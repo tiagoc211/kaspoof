@@ -332,9 +332,15 @@ LWF negative result.**
   Final baseline vs clean baseline: 40 spoofed identifier paths (9 SMBIOS +
   3 registry + 6 volumes + 18 disk + 2 GPU + 2 MAC) + 2 volatile IPv4 + 2
   unrelated Windows Update OS fields (build 26300.10251 / 26H2).
-- Remaining: `disks[i].model`/`pnpDeviceId`, GPU driverVersion/date/
-  VideoProcessor/PNPDeviceID, Bluetooth PAN MAC, HwidDisk laptop revert drill +
-  20-cycle run, formal `LAB-12`, Phase 5 `LAB-13`/`LAB-14`.
+- Later on 2026-12-26: HwidDisk laptop revert drill (`LAB-34`), VM 20-cycle
+  soak (`LAB-35`), `LAB-12`/`LAB-13`/`LAB-14` closed (kd dump analysis, native
+  x64 Health+Inventory checks, Windows 25H2->26H2 servicing survived), HwidCtl
+  v3 `diskpnp` (`LAB-36`: Win32_DiskDrive model/caption = disk product token,
+  diff = exactly 2 paths -> 42 spoofed paths vs clean = 46 fields) and the
+  Bluetooth PAN keyword attempt (`LAB-37`, negative: PAN driver ignores
+  `NetworkAddress`, reverted). Remaining: `pnpDeviceId`, GPU driverVersion/
+  date/VideoProcessor/PNPDeviceID, Bluetooth PAN MAC, NVMe protocol-specific
+  Identify (unsupported).
 
 ### Phase 5 — Native x64 target
 

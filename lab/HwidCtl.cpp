@@ -11,6 +11,10 @@
 //             {4d36e968-...}): DeviceDesc and Mfg -> derived tokens (changes
 //             Win32_VideoController Name / AdapterCompatibility).
 //             DriverVersion/DriverDate/VideoProcessor/PNPDeviceID stay.
+//   diskpnp   DiskDrive-class PnP device instances (Enum\SCSI\* with ClassGUID
+//             {4d36e967-...}): FriendlyName -> disk "product" field token
+//             (same derivation as HwidDisk's StorageDeviceProperty ProductId
+//             patch), so Win32_DiskDrive Model/Caption match Get-Disk Model.
 //   volume    NTFS boot-sector serial (8 bytes at offset 0x48) of every fixed
 //             NTFS volume (all drive letters: C:, D:, E:, ...), patched through
 //             \\.\X: (full 512-byte sector write, flushed); the mounted
@@ -24,7 +28,7 @@
 // rolls itself back).  `vmctl reset` discards the whole clone instead.
 //
 // Commands:
-//   apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-arp]
+//   apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-arp]
 //   restore
 //   status [--json]
 //   selftest
@@ -289,6 +293,8 @@ std::string FormatUuid(const Uuid16& input, bool braces, bool upper, bool setV4)
     return out;
 }
 
+void Sha256Into(const std::string& data, Hash32& out);
+
 Hash32 Sha256(const std::string& data) {
     BCRYPT_ALG_HANDLE alg = nullptr;
     NTSTATUS st = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0);
@@ -299,6 +305,10 @@ Hash32 Sha256(const std::string& data) {
     BCryptCloseAlgorithmProvider(alg, 0);
     if (st < 0) throw AppError("BCryptHash(SHA256) failed", 1);
     return out;
+}
+
+void Sha256Into(const std::string& data, Hash32& out) {
+    out = Sha256(data);
 }
 
 Bytes Derive(const std::string& seed, const std::string& domain, size_t len) {
@@ -949,6 +959,27 @@ struct ArpChange {
 
 const std::wstring kEnumPciKey = L"SYSTEM\\CurrentControlSet\\Enum\\PCI";
 const std::wstring kDisplayClassGuid = L"{4d36e968-e325-11ce-bfc1-08002be10318}";
+const std::wstring kEnumScsiKey = L"SYSTEM\\CurrentControlSet\\Enum\\SCSI";
+const std::wstring kDiskClassGuid = L"{4d36e967-e325-11ce-bfc1-08002be10318}";
+
+// Same token as HwidDisk.c HwidDiskFillDerived("product", orig): Crockford
+// chars from SHA-256("hwidlab/disk-field/v1/product:" + seed + ":" + orig),
+// digest re-hashed every 32 chars; length equals the original string length.
+std::string DiskProductToken(const std::string& seed, const std::string& orig) {
+    static const char kAlphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    const std::string material = "hwidlab/disk-field/v1/product:" + seed + ":" + orig;
+    Hash32 h = Sha256(material);
+    std::string out;
+    out.reserve(orig.size());
+    for (size_t i = 0; i < orig.size(); ++i) {
+        if (i > 0 && (i % 32) == 0) {
+            const std::string prev(reinterpret_cast<const char *>(h.data()), h.size());
+            Sha256Into(prev, h);
+        }
+        out.push_back(kAlphabet[h[i % 32] & 31]);
+    }
+    return out;
+}
 
 std::string CrockfordToken(const std::string& seed, const std::string& domain) {
     static const char kAlphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -969,6 +1000,7 @@ struct ApplyOptions {
     bool skipRegistry = false;
     bool skipVolume = false;
     bool skipGpu = false;
+    bool skipDiskPnp = false;
     bool skipArp = false;
     std::wstring seed;
     bool seedGiven = false;
@@ -1034,6 +1066,23 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                     const std::string orig = WideToUtf8(RegStringFromBytes(mfg.data));
                     AddRegPlan(plan, instKey, L"Mfg", CrockfordToken(seedUtf8, "gpu-mfg:" + orig));
                 }
+            }
+        }
+    }
+
+    if (!options.skipDiskPnp) {
+        for (const std::wstring& dev : RegEnumSubkeys(kEnumScsiKey)) {
+            const std::wstring devKey = kEnumScsiKey + L"\\" + dev;
+            for (const std::wstring& inst : RegEnumSubkeys(devKey)) {
+                const std::wstring instKey = devKey + L"\\" + inst;
+                RegValue cls = RegQueryValue(instKey, L"ClassGUID");
+                if (!cls.exists || cls.type != REG_SZ) continue;
+                if (_wcsicmp(RegStringFromBytes(cls.data).c_str(), kDiskClassGuid.c_str()) != 0) continue;
+                RegValue fn = RegQueryValue(instKey, L"FriendlyName");
+                if (!fn.exists || fn.type != REG_SZ) continue;
+                const std::string orig = WideToUtf8(RegStringFromBytes(fn.data));
+                if (orig.empty()) continue;
+                AddRegPlan(plan, instKey, L"FriendlyName", DiskProductToken(seedUtf8, orig));
             }
         }
     }
@@ -1179,8 +1228,8 @@ int CmdApply(const ApplyOptions& options) {
                            ": run `HwidCtl.exe restore` first, or rebuild the work VM with vmctl reset",
                        3);
     }
-    if (options.skipRegistry && options.skipVolume && options.skipGpu && options.skipArp) {
-        throw AppError("all layers skipped (--skip-registry --skip-volume --skip-gpu --skip-arp); nothing to do", 2);
+    if (options.skipRegistry && options.skipVolume && options.skipGpu && options.skipDiskPnp && options.skipArp) {
+        throw AppError("all layers skipped (--skip-registry --skip-volume --skip-gpu --skip-diskpnp --skip-arp); nothing to do", 2);
     }
     const std::wstring seed = options.seedGiven ? options.seed : RandomSeed();
     Plan plan = BuildPlan(options, seed);
@@ -1265,6 +1314,7 @@ int CmdApply(const ApplyOptions& options) {
     if (options.skipRegistry) Print(L"skipped: registry");
     if (options.skipVolume) Print(L"skipped: volume");
     if (options.skipGpu) Print(L"skipped: gpu");
+    if (options.skipDiskPnp) Print(L"skipped: diskpnp");
     if (options.skipArp) Print(L"skipped: arp");
     Print(L"apply ok");
     return 0;
@@ -1669,9 +1719,9 @@ void PrintHelp() {
     Print(L"HwidCtl " + std::wstring(kVersion) + L" - hwid-lab Phase 2 user-mode identifier layer");
     Print(L"");
     Print(L"usage:");
-    Print(L"  HwidCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-arp]");
+    Print(L"  HwidCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-arp]");
     Print(L"      Journal original values, then set MachineGuid, hardware profile GUID(s),");
-    Print(L"      SQMClient MachineId, display DeviceDesc/Mfg, every fixed NTFS volume's");
+    Print(L"      SQMClient MachineId, display DeviceDesc/Mfg, disk PnP FriendlyName, every fixed NTFS volume's");
     Print(L"      boot-sector serial and the default");
     Print(L"      gateway's ARP neighbor to values derived from the seed. Without --seed");
     Print(L"      a random 16-byte hex seed is generated. Volume serial shows after reboot.");
@@ -1723,6 +1773,8 @@ int wmain(int argc, wchar_t** argv) {
                     options.skipVolume = true;
                 } else if (arg == L"--skip-gpu") {
                     options.skipGpu = true;
+                } else if (arg == L"--skip-diskpnp") {
+                    options.skipDiskPnp = true;
                 } else if (arg == L"--skip-arp") {
                     options.skipArp = true;
                 } else {

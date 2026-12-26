@@ -44,10 +44,17 @@ $ClassBase = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-B
 function Out([string]$s) { Write-Output $s }
 
 function Get-Journal {
+    # Note: do not wrap the ConvertFrom-Json result in @() before returning.
+    # In Windows PowerShell 5.1 a JSON array comes back as one object through
+    # the pipeline and @($raw | ConvertFrom-Json) nests it; assigning first and
+    # letting the function unroll the array keeps a flat list for callers.
     if (Test-Path -LiteralPath $Journal) {
         try {
             $raw = Get-Content -LiteralPath $Journal -Raw
-            if ($raw -and $raw.Trim().Length -gt 0) { return @($raw | ConvertFrom-Json) }
+            if ($raw -and $raw.Trim().Length -gt 0) {
+                $parsed = $raw | ConvertFrom-Json
+                if ($null -ne $parsed) { return $parsed }
+            }
         } catch { }
     }
     return @()
@@ -157,7 +164,7 @@ if ($Action -eq 'apply') {
 
         $rec = [pscustomobject]@{
             guid            = $a.InterfaceGuid
-            name            = $name
+            name            = $a.Name
             classKey        = $ck.SubKey
             original        = $orig
             spoof           = $spoof
@@ -181,9 +188,9 @@ if ($Action -eq 'apply') {
 }
 
 if ($Action -eq 'revert') {
-    $names = @($adapterNames)
-    foreach ($e in $entries) { if ($names -notcontains $e.name) { $names += $e.name } }
-    foreach ($name in $names) {
+    # Revert only the adapters requested via -Adapter (name or wildcard); do
+    # not implicitly revert other journaled adapters.
+    foreach ($name in $adapterNames) {
         $a = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
         if (-not $a) { Out ("adapter=$name present=False"); continue }
         $ck = Find-ClassKey $a

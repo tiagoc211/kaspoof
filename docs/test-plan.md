@@ -1103,6 +1103,29 @@ After reboot: `p3-p4unified-baseline-before.json` vs the clean baseline
 `LAB-33`. Note the laptop took a Windows feature update during this session
 (26200.9457 25H2 -> 26300.10251 26H2); that diff is environmental.
 
+### HwidCtl v3 — disk PnP FriendlyName (`diskpnp`) and Bluetooth PAN attempt
+
+`HwidCtl` v3 (`LAB-36`) walks DiskDrive-class PnP instances under
+`Enum\SCSI\*` (`ClassGUID {4d36e967-e325-11ce-bfc1-08002be10318}`) and sets
+`FriendlyName` to the same token HwidDisk derives for the StorageDeviceProperty
+`ProductId` (`hwidlab/disk-field/v1/product:<seed>:<orig>`, Crockford, same
+length as the original string). VM check: `Win32_DiskDrive.Model/Caption` =
+`KX1WP8ZCBYM3CJ` = `Get-PhysicalDisk.Model`. Laptop: journal 10 records;
+`p3-p4diskpnp` vs `p4reinstalled` = exactly 2 paths (`disks.value[0].model`,
+`disks.value[1].model`); vs clean = 46 fields = **42 spoofed identifier paths**
+(9 SMBIOS, 3 registry, 6 volumes, 20 disk, 2 GPU, 2 MAC) + 2 IPv4 + 2 OS.
+
+Bluetooth PAN (`LAB-37`, negative): the disconnected `Ligação de Rede
+Bluetooth 2` adapter (class key 0004) accepted the Registry write and the
+`Ndi\Params\NetworkAddress` definition was created, but the PAN driver
+ignored the keyword (`mac_equals_spoof=False`); reverted cleanly
+(`removed_value=True`, `removed_param_key=True`, MAC back to original). Also
+fixed `lab/mac-spoof.ps1`: Windows PowerShell 5.1 journal flattening,
+revert now only touches the `-Adapter` list (wildcards such as `*Bluetooth*`
+work), journal stores the real adapter name. The MAC journal was rebuilt for
+Wi-Fi 2 + Ethernet 2 from the class-key `Ndi\Params\NetworkAddress\default`
+originals (`derived_matches_current=True` both).
+
 ## Quick smoke suite (≈2 min)
 
 ```sh

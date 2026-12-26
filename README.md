@@ -315,7 +315,9 @@ returned `STORAGE_DEVICE_DESCRIPTOR` in place with a stable derived token:
 - Kernel disk filter v2/v5 (`HwidDisk`, x64 v5): disk serial/firmware/model/
   friendlyName/UniqueId on both disks (18 paths incl. raw pass-through
   surfaces: SCSI INQUIRY std/VPD 0x80/VPD 0x83, ATA IDENTIFY, UniqueId binary
-  NAA/EUI). Win32_DiskDrive `model`/`pnpDeviceId` remain original.
+  NAA/EUI). `HwidCtl` v3 `diskpnp` additionally patches the disk PnP
+  `FriendlyName` so Win32_DiskDrive `model`/`caption` match (2 more paths);
+  `pnpDeviceId` remains original.
 - User-mode layer v2 (`HwidCtl`): all fixed NTFS volumes (C:, D:, E:) and GPU
   display `DeviceDesc`/`Mfg` (2 paths: `gpu.name`, `adapterCompatibility`) —
   journaled, restore reverts.
@@ -324,8 +326,8 @@ returned `STORAGE_DEVICE_DESCRIPTOR` in place with a stable derived token:
   the script). Bluetooth PAN untouched.
 - All layers now share **one master seed** `laptop-master-20261226-d4c1e7a9`
   (SMBIOS ESP config, `HwidDisk` seed, `hwidctl` journal, `mac-spoof`).
-- Total vs the clean laptop baseline: **40 spoofed identifier paths**
-  (9 SMBIOS, 3 registry, 6 volumes, 18 disk, 2 GPU, 2 MAC) + 2 volatile IPv4
+- Total vs the clean laptop baseline: **42 spoofed identifier paths**
+  (9 SMBIOS, 3 registry, 6 volumes, 20 disk, 2 GPU, 2 MAC) + 2 volatile IPv4
   fields; the diff also shows an unrelated Windows Update OS build change
   (26200.9457/25H2 → 26300.10251/26H2).
 - Phase 5: `LAB-12` Pass (kd.exe dump analysis), `LAB-13` Pass (Health.ps1 +

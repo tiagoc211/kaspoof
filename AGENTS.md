@@ -401,7 +401,7 @@ Rules for VM experiments:
 
 ## 6. Evidence and test tracking
 
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-33`:
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-37`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
   UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
   `LAB-27` Phase 4 disk-serial filter, `LAB-28` NIC MAC NetworkAddress
@@ -609,8 +609,8 @@ Rules for VM experiments:
   std/VPD80/VPD83 direct + buffered patched on both disks, HDD ATA IDENTIFY
   buffered + direct serial/fw/model patched (NVMe ATA returns err=50 as
   expected). Expanded laptop disk surfaces = 18 paths (2 disks x
-  serial/firmware/model/friendlyName/UniqueId). Residual: `disks[i].model`
-  and `pnpDeviceId` (Win32_DiskDrive naming) unchanged; NVMe
+  serial/firmware/model/friendlyName/UniqueId); `disks[i].model` was later
+  closed by HwidCtl v3 `diskpnp` (see LAB-36); `pnpDeviceId` stays; NVMe
   ProtocolSpecific Identify also unsupported on this Windows stack (err=1).
   Evidence: `runs/phase4/vm-disk2-after.json`,
   `runs/phase4/vm-disk-verifier-cycles.log`,
@@ -634,8 +634,9 @@ Rules for VM experiments:
   Parameters\Seed`, `hwidctl apply --seed <master> --skip-arp` (journal seed =
   master), `mac-spoof.ps1 apply -Seed <master>` (mac journal entries record
   seed). After reboot: `p4unified` baseline diff vs the clean pre-Phase-3
-  baseline (`p3-before-baseline-before.json`) = 44 fields: **40 spoofed
-  identifier paths** (9 SMBIOS, 3 registry, 6 volumes, 18 disk, 2 GPU, 2 MAC)
+  baseline (`p3-before-baseline-before.json`) = 44 fields at that point:
+  **40 spoofed identifier paths** (9 SMBIOS, 3 registry, 6 volumes, 18 disk,
+  2 GPU, 2 MAC)
   + 2 volatile IPv4 fields + 2 unrelated OS fields (laptop took a Windows
   update to build 26300.10251 / 26H2 during the session; not a spoof). All 40
   identifiers also differ from the pre-unify state (`p4v5`; 42 diff = 40 +
@@ -658,10 +659,33 @@ Rules for VM experiments:
   x10 stable; LAB-07 + reboot checks). `LAB-14` Pass (real Windows feature
   update 26200.9457/25H2 -> 26300.10251/26H2 mid-session; post-update all
   layers worked/re-derived; evidence p4apply vs p4disk2 baselines).
-- Remaining optional coverage residuals: `disks[i].model`/`pnpDeviceId`, GPU
-  driver version/date, VideoProcessor and PNPDeviceID, Bluetooth PAN MAC,
-  NVMe protocol-specific Identify not supported by this Windows stack, and
-  wiring the MAC layer into HwidCtl / a single apply-all convenience wrapper.
+- **HwidCtl v3 `diskpnp` + Bluetooth attempt (2026-12-26, LAB-36/37):**
+  `HwidCtl` now patches DiskDrive-class PnP instances under `Enum\SCSI\*`
+  `FriendlyName` with the same token HwidDisk derives for the StorageDeviceProperty
+  `ProductId` (`hwidlab/disk-field/v1/product:<seed>:<orig>`, Crockford, same
+  length) → `Win32_DiskDrive.Model`/`Caption` equal `Get-PhysicalDisk.Model`
+  (`X356BKSXNV926WCXXQW2`, `APY0WDEHK4C1XKFZETR7Z1WY2H`); journal 10 records;
+  `p3-p4diskpnp` baseline diff vs `p4reinstalled` = exactly 2 paths
+  (`disks.value[0].model`, `disks.value[1].model`); vs clean = 46 fields =
+  **42 spoofed identifier paths** (9 SMBIOS, 3 registry, 6 volumes, 20 disk,
+  2 GPU, 2 MAC) + 2 volatile IPv4 + 2 OS-update fields. VM selftest + apply +
+  restore verified (WMI model matched HwidDisk product token KX1W...).
+  Bluetooth PAN (`Ligação de Rede Bluetooth 2`, class key 0004, disconnected):
+  `NetworkAddress` keyword + created `Ndi\Params\NetworkAddress` were set and
+  the adapter restarted, but the PAN driver ignores the keyword →
+  `mac_equals_spoof=False`; reverted cleanly (`removed_value=True`,
+  `removed_param_key=True`, MAC back). `mac-spoof.ps1` fixed: Windows
+  PowerShell 5.1 journal flattening (Get-Journal nesting), revert now only
+  touches adapters passed via `-Adapter` (with wildcard support, e.g.
+  `*Bluetooth*`), journal stores the real adapter name; the two lost MAC
+  journal entries (Wi-Fi 2, Ethernet 2) were rebuilt on the laptop from the
+  class-key `Ndi\Params\NetworkAddress\default` originals and verified
+  (derived_matches_current=True both, journal 2 entries). Negative result:
+  BT PAN MAC cannot be changed via the keyword; kept as documented residual.
+- Remaining optional coverage residuals: `pnpDeviceId` (Win32_DiskDrive/PNP),
+  GPU driver version/date, VideoProcessor and PNPDeviceID, Bluetooth PAN MAC
+  (keyword not honoured), NVMe protocol-specific Identify not supported by
+  this Windows stack, and a single apply-all convenience wrapper.
 - `vmctl` implements doctor/status/disk/logs/prune/clone-base/reset/start/stop/
   exec/run-ps/push/pull/health/capture-baseline/diff-baseline; 31 unit tests
   pass (`./.conda/bin/python -m pytest`).
