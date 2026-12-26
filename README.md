@@ -162,10 +162,11 @@ baseline diffs. Defender detected the unsigned x64 exe as
 for `C:\ProgramData\hwidlab` and a rebuild let the final status check pass.
 Raw evidence is kept locally under `runs/realhw/` (gitignored). See
 [`docs/test-plan.md`](docs/test-plan.md#real-hardware-validation--dedicated-x64-laptop-2026-12-2425)
-and `lab/laptop/`. This is native user-mode coverage only; native firmware
-(the x64 UEFI image on the laptop), kernel (LAB-09..12) and full native
-regression (LAB-13/14) remain open. The ARM64 VM firmware view (LAB-07) is
-covered by Phase 3 below.
+and `lab/laptop/`. This is native user-mode coverage only (as of Phase 2); the native firmware,
+kernel and regression items listed there were closed later: `LAB-12` Pass
+(kd.exe dump analysis), `LAB-13` Pass (Health.ps1 + native x64 Inventory build/
+counts + LAB-07), `LAB-14` Pass (Windows 25H2->26H2 update survived), and the
+HwidDisk revert drill passed (see "Current identifier-layer state" below).
 
 ## Phase 3 — UEFI / SMBIOS layer
 
