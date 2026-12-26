@@ -641,6 +641,14 @@ Rules for VM experiments:
   identifiers also differ from the pre-unify state (`p4v5`; 42 diff = 40 +
   2 IPv4). Future seeds must be this master. Evidence:
   `runs/realhw/phase3/p3-p4unified-baseline-before.json`. Matrix: `LAB-33`.
+- **HwidDisk laptop revert drill (LAB-34):** uninstall -> reboot: service absent,
+  `UpperFilters=partmgr`, both disks' serial/uniqueId/model back to hardware
+  originals (`p4diskrevert` vs clean has 0 disk paths; vs unified = the 18
+  disk paths only); reinstall v5 with master seed -> reboot: identical tokens
+  re-derived, `p4reinstalled` vs `p4unified` = 0 diffs. VM plain soak (LAB-35):
+  20/20 reboot cycles OK (`runs/phase4/vm-disk-20cycles.log`).
+  Evidence laptop: `p3-p4diskrevert-baseline-before.json`,
+  `p3-p4reinstalled-baseline-before.json`.
 - Remaining gaps: `disks[i].model`/`pnpDeviceId`, GPU driver version/date,
   VideoProcessor and PNPDeviceID, Bluetooth PAN MAC, NVMe protocol-specific
   Identify not supported by this Windows stack, laptop HwidDisk revert drill

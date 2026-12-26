@@ -329,8 +329,9 @@ returned `STORAGE_DEVICE_DESCRIPTOR` in place with a stable derived token:
   (26200.9457/25H2 → 26300.10251/26H2).
 - Not yet covered: `disks[i].model`/`pnpDeviceId`, GPU driver version/date/
   VideoProcessor/PNPDeviceID, Bluetooth PAN MAC, NVMe protocol-specific
-  Identify (unsupported by this Windows stack), HwidDisk laptop revert drill
-  and 20-cycle run (VM: 10/10 Driver Verifier cycles). ARP is per-boot and off
+  Identify (unsupported by this Windows stack). HwidDisk laptop revert drill
+  passed (originals return; reinstall re-derives identical tokens) and VM
+  soaks passed (10/10 Verifier + 20/20 plain cycles). ARP is per-boot and off
   by default in the persistent layer. Undo NIC MAC: `lab/mac-spoof.ps1 -Action
   revert`; restarting Wi-Fi drops a T3 session carried over Wi-Fi ~10–20 s.
 - Undo: `hwidctl.exe restore` (user-mode journal) + reboot; remove `HwidDisk`
