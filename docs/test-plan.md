@@ -321,10 +321,16 @@ Status 2026-12-25:
   the device symlink gone; no ETW/kernel trace captured.
 - **LAB-11 Pass:** targeted standard Verifier run above (no bug check or
   violation; next boot cleared).
-- **LAB-12 Blocked:** no crash dump exists and no WinDbg/symbol session has
-  been opened yet (`dumpMode=3` is enabled; pull `C:\Windows\Minidump\*.dmp`
-  and `C:\Windows\MEMORY.DMP` with `./vmctl pull` before resetting after a bug
-  check).
+- **LAB-12 Pass (2026-12-26):** lab minidumps from the Phase 4 bring-up
+  (`C:\Windows\Minidump\122626-9859-01.dmp`, pulled to
+  `runs/phase4/lab12-dump-122626-9859-01.dmp`) opened with WDK `kd.exe -z`
+  (arm64 Debuggers) and `srv*` symbols: `!analyze -v` gives
+  `BUGCHECK_CODE 0x1e` (KMODE_EXCEPTION_NOT_HANDLED, c0000005),
+  `FAILURE_BUCKET_ID AV_wfplwfs!LwfLowerOidRequestComplete`, readable stack
+  (`ndis!ndisFInvokeOidRequestComplete+0x2c`, `wfplwfs!LwfLowerOidRequestComplete+0x2dc`,
+  `nt!KeBugCheck2+0x32c`, ...). Unloaded `HwidNet.sys` resolved as module range
+  only (frame `HwidNet+0x2530`). Full log `runs/phase4/lab12-kd-analysis.txt`;
+  `dumpMode=3` was already enabled. Matrix `LAB-12` Pass.
 
 Evidence (VM): `runs/20261225T054115Z-build-hwidecho`,
 `runs/20261225T054701Z-build-hwidecho-x64`, `runs/20261225T054323Z-sign-hwidecho`,
@@ -373,11 +379,27 @@ load in testsigning mode (VM evidence). Guest `dumpMode=3` already set.
 
 ### LAB-13 / LAB-14 — Native x64 regression
 
-The dedicated laptop is available. `LAB-13` requires the full native case set,
-including the independent firmware check in `LAB-07`, which is still blocked.
-`LAB-14` requires a repeatable native baseline and a Windows servicing cycle.
-The Phase 2 x64 laptop validation (user-mode only, below) does not satisfy
-either case.
+The dedicated laptop is available.
+
+- **LAB-13 Pass (2026-12-26):** repeated on the native x64 laptop: `Health.ps1`
+  (schema 1; probes os/secureBoot/deviceGuard/tpm/dumpMode/disks/adapters/
+  memoryDevices all `observed`, 1763 B JSON uploaded as
+  `runs/realhw/phase3/p4-lab13-health.json`); native x64 `Inventory.cpp` built
+  on the laptop with MSVC (`inventory.exe` 272896 B), `--self-test` PASS,
+  `--fixture` counts 1/1/1/2 endMarker true trailingBytes 0, `--counts` x10
+  stable identical output; independent firmware view `LAB-07` Pass on laptop;
+  restart/cold-boot (`LAB-05/06`) evidenced by the many laptop reboots in
+  `LAB-28..34` with state re-checked after each boot. (`build-inventory.ps1`
+  gained `-Arch arm64|x64`; default remains arm64.)
+- **LAB-14 Pass (2026-12-26):** servicing cycle = a real Windows feature update
+  the laptop installed mid-session (`26200.9457 25H2 -> 26300.10251 26H2`,
+  visible as `os.value.build`/`displayVersion` between the `p4apply` and
+  `p4disk2` baselines). Post-update: SMBIOS UEFI still auto-patches, HwidCtl
+  registry/volumes/GPU persisted, HwidDisk loaded and patched all 18 disk
+  paths, both MACs stayed `02` tokens; identifiers re-derived deterministically
+  under the master seed afterwards; no update-related failures. Evidence
+  `p3-p4apply-baseline-before.json` (pre), `p3-p4disk2-baseline-before.json`
+  (post), `p3-p4unified-baseline-before.json`, `p3-p4reinstalled-baseline-before.json`.
 
 ### LAB-15 — Rollback
 

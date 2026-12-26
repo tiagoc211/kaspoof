@@ -649,12 +649,19 @@ Rules for VM experiments:
   20/20 reboot cycles OK (`runs/phase4/vm-disk-20cycles.log`).
   Evidence laptop: `p3-p4diskrevert-baseline-before.json`,
   `p3-p4reinstalled-baseline-before.json`.
-- Remaining gaps: `disks[i].model`/`pnpDeviceId`, GPU driver version/date,
-  VideoProcessor and PNPDeviceID, Bluetooth PAN MAC, NVMe protocol-specific
-  Identify not supported by this Windows stack, laptop HwidDisk revert drill
-  (VM revert + Verifier only), HwidDisk 20 plain cycles (10 Verifier cycles in
-  VM done), formal `LAB-12` dump run (kd.exe on VM minidumps done ad hoc
-  during LAB-29/30), `LAB-13`/`LAB-14` Phase 5 native regression.
+- **Phase 5 / LAB-12..14 (2026-12-26):** `LAB-12` Pass (pulled
+  `runs/phase4/lab12-dump-122626-9859-01.dmp`, `kd.exe -z` + `srv*` symbols,
+  `!analyze -v` 0x1e AV_wfplwfs!LwfLowerOidRequestComplete, log
+  `runs/phase4/lab12-kd-analysis.txt`). `LAB-13` Pass on laptop (`Health.ps1`
+  all probes observed → `p4-lab13-health.json`; native x64 Inventory build with
+  new `build-inventory.ps1 -Arch x64`, self-test + fixture 1/1/1/2 + counts
+  x10 stable; LAB-07 + reboot checks). `LAB-14` Pass (real Windows feature
+  update 26200.9457/25H2 -> 26300.10251/26H2 mid-session; post-update all
+  layers worked/re-derived; evidence p4apply vs p4disk2 baselines).
+- Remaining optional coverage residuals: `disks[i].model`/`pnpDeviceId`, GPU
+  driver version/date, VideoProcessor and PNPDeviceID, Bluetooth PAN MAC,
+  NVMe protocol-specific Identify not supported by this Windows stack, and
+  wiring the MAC layer into HwidCtl / a single apply-all convenience wrapper.
 - `vmctl` implements doctor/status/disk/logs/prune/clone-base/reset/start/stop/
   exec/run-ps/push/pull/health/capture-baseline/diff-baseline; 31 unit tests
   pass (`./.conda/bin/python -m pytest`).
