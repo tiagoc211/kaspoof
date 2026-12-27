@@ -793,8 +793,15 @@ Rules for VM experiments:
   signed Valid, hot-swap, standard Driver Verifier (Flags 0x001209bb, driver
   listed) reboot OK, 3/3 apply+restore cycles under verifier, disk-probe OK,
   0 dumps, verifier reset + reboot OK; reinstall via install script verified
-  after INF experiments. Laptop: v7 hot-swapped and rebooting; post-patch
-  SMART/disk probe pending sign-in.
+  after INF experiments. Laptop v7 post-reboot: `svc=Running`, SMART probe
+  `ok=True drvErr=0 ret=528`, `model_matches_win=True`; the remaining
+  `serial_matches_win=False` / fw mismatch was a derivation inconsistency
+  (ATA/VPD80/SMART serial derived from leading-space-padded original vs
+  StorageDeviceProperty trimming both ends; ATA fw salt `ata-fw` vs
+  `revision`). HwidDisk v8 (x64 sha 35fcc1f0...): `HwidDiskWriteSerialField`
+  trims both ends, ATA fw + NVMe FR use salt `revision`; VM verified
+  `win_serial=Q939FXYXET5D` == disk-probe product/serial/vpd80. Laptop v8
+  hot-swapped + rebooted; post-reboot verify pending sign-in.
 - **Kernel depth evaluation (2026-12-27, LAB-45, negative results):**
   `IOCTL_STORAGE_PROTOCOL_COMMAND` (0x2D13C3) with STORAGE_PROTOCOL_COMMAND
   (Version 1, ProtocolType NVMe, 64-byte Identify OPC 0x06, CNS 0/1) returns

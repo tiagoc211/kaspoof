@@ -369,10 +369,17 @@ static void HwidDiskWriteSerialField(char *dst, ULONG fieldLen, const char *orig
     char token[HWIDDISK_TOKEN_LEN + 1];
     ULONG tlen, i;
 
+    /* Trim both ends (ATA serials are space padded on the left, SCSI/VPD and
+     * StorageDeviceProperty on the right) so every surface derives the same
+     * canonical token as StorageDeviceProperty.SerialNumber. */
     while (origLen > 0 && (orig[origLen - 1] == ' ' || orig[origLen - 1] == 0)) origLen--;
-    tlen = origLen;
+    {
+        ULONG start = 0;
+        while (start < origLen && (orig[start] == ' ' || orig[start] == 0)) start++;
+        for (i = start; i < origLen; ++i) trimmed[i - start] = orig[i];
+        tlen = origLen - start;
+    }
     if (tlen > sizeof(trimmed) - 1) tlen = sizeof(trimmed) - 1;
-    for (i = 0; i < tlen; ++i) trimmed[i] = orig[i];
     trimmed[tlen] = 0;
     HwidDiskDeriveSerial(trimmed, token);
     for (i = 0; i < fieldLen; ++i) {
@@ -504,6 +511,13 @@ static void HwidDiskPatchUniqueId(PVOID Buffer, ULONG Length)
     }
 }
 
+/* Length of an ASCII field without trailing spaces / NULs. */
+static ULONG HwidDiskTrimLen(const char *s, ULONG len)
+{
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == 0)) len--;
+    return len;
+}
+
 /* NVMe Identify Controller data (4096 bytes): SN 4..23, MN 24..63, FR 64..71. */
 static void HwidDiskPatchNvmeIdentify(PVOID Data, ULONG Length)
 {
@@ -525,10 +539,11 @@ static void HwidDiskPatchNvmeIdentify(PVOID Data, ULONG Length)
     HwidDiskDeriveModel(orig, 40, out, 40);
     RtlCopyMemory(d + 24, out, 40);
 
-    /* Firmware revision (8 bytes). */
+    /* Firmware revision (8 bytes). Same "revision" salt as
+     * StorageDeviceProperty.ProductRevision (Get-Disk FirmwareVersion). */
     for (i = 0; i < 8; ++i) orig[i] = (char)d[64 + i];
     orig[8] = 0;
-    HwidDiskFillDerived("nvme-fr", orig, 8, out, 8);
+    HwidDiskFillDerived("revision", orig, HwidDiskTrimLen(orig, 8), out, 8);
     RtlCopyMemory(d + 64, out, 8);
 }
 
@@ -641,9 +656,11 @@ static void HwidDiskPatchAtaIdentify(PVOID Data, ULONG Length)
     HwidDiskWriteSerialField(derived, 20, orig, 20);
     HwidDiskAtaWriteField(d + 20, 20, derived, 20);
 
-    /* Firmware words 23..26 -> bytes 46..53 (8 bytes). */
+    /* Firmware words 23..26 -> bytes 46..53 (8 bytes). Same "revision" salt as
+     * StorageDeviceProperty.ProductRevision so Get-Disk FirmwareVersion and
+     * raw IDENTIFY agree. */
     HwidDiskAtaReadField(d + 46, 8, orig);
-    HwidDiskFillDerived("ata-fw", orig, 8, field, 8);
+    HwidDiskFillDerived("revision", orig, HwidDiskTrimLen(orig, 8), field, 8);
     HwidDiskAtaWriteField(d + 46, 8, field, 8);
 
     /* Model words 27..46 -> bytes 54..93 (40 bytes). */
