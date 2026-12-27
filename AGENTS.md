@@ -401,7 +401,7 @@ Rules for VM experiments:
 
 ## 6. Evidence and test tracking
 
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-60`:
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-61`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
   UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
   `LAB-27` Phase 4 disk-serial filter, `LAB-28` NIC MAC NetworkAddress
@@ -897,6 +897,14 @@ Rules for VM experiments:
   -Path` (unprotect + new-identity), `-Mode status -Json` (hwidlab-status-v1).
   VM self-heal path verified (boot entry repaired rc=0, reboot_required=True);
   laptop preflight all green, repair no drift, backup write verified.
+- **HwidCtl v10 journal v3 (2026-12-28, LAB-61):** journal file is
+  `# hwidctl journal v3` + base64(machine-scope DPAPI over the v2 text, entropy
+  `hwidlab/journal/v3`); legacy v1/v2 journals still decode. VM: legacy v2
+  restore 19 records -> apply -> v3 (2 lines, no plaintext) -> status --json ->
+  v3 restore ok. Laptop: legacy v2 restore 60 records -> apply same seed ->
+  v3, status --json journal_exists/seed ok, HwidLab status unchanged
+  (SPOOF ACTIVE unified), repair no drift. `hwidctl-x64.exe` sha
+  10645b446ee0b0a5d37873592886515ab3116a1f77a72fc3d3f22bdeac496067.
 - Remaining residuals / accepted traces (after LAB-46 deep-clean, 218 registry
   hits): **disk PNP device path** (original vendor/product in `Enum\SCSI`,
   `Services\disk|partmgr|EhStorClass\Enum`, `DeviceClasses`, `DeviceContainers`,

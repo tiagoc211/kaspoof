@@ -105,7 +105,7 @@ signing blocked on user certificate.
 
 | ID | Done | Item | Notes |
 |---|---|---|---|
-| H1 | [ ] | Journal secrecy upgrade: current XOR key derives from the seed stored on disk (recoverable originals). Consider DPAPI- or TPM-sealed key for restore data | Trade-off: restore convenience |
+| H1 | [x] | Journal secrecy upgrade: current XOR key derives from the seed stored on disk (recoverable originals). Consider DPAPI- or TPM-sealed key for restore data | DONE for hwidctl (v10, x64 sha 10645b44...): journal v3 = machine-scope DPAPI wrapping the v2 text, legacy v2/v1 readable; verified VM + laptop (legacy restore 60 records -> apply -> v3, status --json, repair ok; no plaintext keys). MAC journal still v2 XOR (seed-derived) — remaining; TPM sealing not implemented (DPAPI enough on same machine) |
 | H2 | [ ] | Rename self-identifying footprint: service/driver/INF name, `ProgramData\hwidlab`, `C:\hwid-lab`, registry path, INF strings | Cheap now; must be before E1 attestation submission |
 | H3 | [x] | Ensure logs never persist seeds/originals; wipe logs by default | |
 | H4 | [x] | Decide seed storage location(s) (ESP only / registry only / both) and protect if feasible | |

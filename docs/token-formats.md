@@ -72,8 +72,12 @@ NetworkAddress\default` holds the spoofed MAC (never the original).
 
 ## Journals and secrets
 
-- `hwidctl-journal.tsv`: v2 (`# hwidctl journal v2`), XOR keystream chained
-  from `SHA-256("hwidlab/journal/v2/<seed>")`, base64.
+- `hwidctl-journal.tsv`: **v3** (`# hwidctl journal v3`), the complete v2 text
+  (XOR keystream chained from `SHA-256("hwidlab/journal/v2/<seed>")`, base64)
+  wrapped in machine-scope DPAPI (`CryptProtectData`, entropy
+  `hwidlab/journal/v3`, `CRYPTPROTECT_LOCAL_MACHINE`), base64. Without this
+  machine's DPAPI key the file cannot be decoded. Legacy v2/v1 journals are
+  still readable (v2 was used up to hwidctl v9c).
 - `mac-journal.json`: v2 (`# mac journal v2`), keystream from
   `hwidlab/mac-journal/v2/<seed>`.
 - Seed: `master-<16 hex>` stored in ESP `smbios-config.txt`,

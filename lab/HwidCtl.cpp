@@ -796,6 +796,44 @@ std::string JournalUnbase64(const std::string& text) {
     return out;
 }
 
+// Journal v3: the complete v2 text (XOR body + seed header) is wrapped with
+// Windows DPAPI at machine scope. Without this machine's DPAPI key the file
+// cannot be decoded even though the seed is present on the machine.
+static const char kJournalV3Magic[] = "# hwidctl journal v3";
+std::string JournalProtect(const std::string& plain, bool* ok) {
+    static const char kEntropy[] = "hwidlab/journal/v3";
+    DATA_BLOB in, out, ent;
+    in.pbData = const_cast<BYTE*>(reinterpret_cast<const BYTE*>(plain.data()));
+    in.cbData = static_cast<DWORD>(plain.size());
+    ent.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kEntropy));
+    ent.cbData = static_cast<DWORD>(sizeof(kEntropy) - 1);
+    if (!CryptProtectData(&in, L"hwidlab journal", &ent, nullptr, nullptr,
+                          CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+        if (ok) *ok = false;
+        return std::string();
+    }
+    std::string r(reinterpret_cast<const char*>(out.pbData), out.cbData);
+    LocalFree(out.pbData);
+    if (ok) *ok = true;
+    return r;
+}
+std::string JournalUnprotect(const std::string& enc, bool* ok) {
+    static const char kEntropy[] = "hwidlab/journal/v3";
+    DATA_BLOB in, out, ent;
+    in.pbData = const_cast<BYTE*>(reinterpret_cast<const BYTE*>(enc.data()));
+    in.cbData = static_cast<DWORD>(enc.size());
+    ent.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kEntropy));
+    ent.cbData = static_cast<DWORD>(sizeof(kEntropy) - 1);
+    if (!CryptUnprotectData(&in, nullptr, &ent, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+        if (ok) *ok = false;
+        return std::string();
+    }
+    std::string r(reinterpret_cast<const char*>(out.pbData), out.cbData);
+    LocalFree(out.pbData);
+    if (ok) *ok = true;
+    return r;
+}
+
 std::string JournalEncode(const std::wstring& seed, const std::vector<JournalRec>& recs) {
     const std::string seedUtf8 = WideToUtf8(seed);
     std::string body;
@@ -809,10 +847,15 @@ std::string JournalEncode(const std::wstring& seed, const std::vector<JournalRec
         body += "\t" + CheckedField(rec.c);
         body += "\t" + HexEncode(rec.data) + "\n";
     }
-    std::string out = "# hwidctl journal v2\n";
-    out += "# seed " + HexEncode(StringToBytes(seedUtf8)) + "\n";
-    out += JournalBase64(JournalXor(seedUtf8, body)) + "\n";
-    return out;
+    std::string v2 = "# hwidctl journal v2\n";
+    v2 += "# seed " + HexEncode(StringToBytes(seedUtf8)) + "\n";
+    v2 += JournalBase64(JournalXor(seedUtf8, body)) + "\n";
+    bool ok = false;
+    const std::string prot = JournalProtect(v2, &ok);
+    if (ok && !prot.empty()) {
+        return std::string(kJournalV3Magic) + "\n" + JournalBase64(prot) + "\n";
+    }
+    return v2;
 }
 
 std::vector<std::string> SplitTabs(const std::string& line) {
@@ -885,6 +928,21 @@ JournalFile JournalDecodeV1(const std::string& text) {
 }
 
 JournalFile JournalDecode(const std::string& text) {
+    // v3 container: "# hwidctl journal v3" / <base64 DPAPI blob of the v2 text>
+    if (text.compare(0, sizeof(kJournalV3Magic) - 1, kJournalV3Magic) == 0) {
+        size_t p1 = text.find('\n');
+        std::string blob;
+        if (p1 != std::string::npos) {
+            for (char c : text.substr(p1 + 1)) {
+                if (c != '\r' && c != '\n' && c != ' ' && c != '\t') blob.push_back(c);
+            }
+        }
+        if (blob.empty()) throw AppError("journal v3 truncated", 1);
+        bool ok = false;
+        const std::string inner = JournalUnprotect(JournalUnbase64(blob), &ok);
+        if (!ok) throw AppError("journal v3 DPAPI decrypt failed (journal was created on another machine?)", 1);
+        return JournalDecode(inner);
+    }
     // v2 container: "# hwidctl journal v2" / "# seed <hex>" / <base64 blob>
     const std::string v2magic = "# hwidctl journal v2";
     if (text.compare(0, v2magic.size(), v2magic) == 0) {
@@ -2077,9 +2135,9 @@ int CmdSelftest() {
     recs.push_back(arp);
     const std::wstring journalSeed = L"seed-\u00e4";
     const std::string encoded = JournalEncode(journalSeed, recs);
-    check(encoded.rfind("# hwidctl journal v2\n", 0) == 0, "journal v2 magic");
+    check(encoded.rfind("# hwidctl journal v3\n", 0) == 0, "journal v3 magic (DPAPI)");
     check(encoded.find("192.168") == std::string::npos && encoded.find("02-00-00") == std::string::npos,
-          "journal v2 obfuscated");
+          "journal v3 opaque");
     const JournalFile decoded = JournalDecode(encoded);
     check(decoded.seed == journalSeed && decoded.recs.size() == recs.size(), "journal roundtrip header");
     bool recordsEqual = true;
@@ -2091,7 +2149,24 @@ int CmdSelftest() {
         }
     }
     check(recordsEqual, "journal roundtrip records");
-    check(JournalEncode(decoded.seed, decoded.recs) == encoded, "journal re-encode stable");
+    {
+        // DPAPI ciphertext is randomized per call: stability means decode(re-encode) == records.
+        const JournalFile again = JournalDecode(JournalEncode(decoded.seed, decoded.recs));
+        bool same = again.seed == decoded.seed && again.recs.size() == decoded.recs.size();
+        for (size_t i = 0; same && i < again.recs.size(); ++i) {
+            same = again.recs[i].kind == decoded.recs[i].kind && again.recs[i].a == decoded.recs[i].a &&
+                   again.recs[i].b == decoded.recs[i].b && again.recs[i].c == decoded.recs[i].c &&
+                   again.recs[i].data == decoded.recs[i].data;
+        }
+        check(same, "journal re-encode stable");
+    }
+    {
+        // legacy v2 text must still decode
+        std::string v2 = "# hwidctl journal v2\n# seed " + HexEncode(StringToBytes(WideToUtf8(journalSeed))) + "\n" +
+                         JournalBase64(JournalXor(WideToUtf8(journalSeed), "reg\tA\tB\tC\t0102\n")) + "\n";
+        const JournalFile leg = JournalDecode(v2);
+        check(leg.seed == journalSeed && leg.recs.size() == 1, "journal v2 legacy decode");
+    }
     expectThrow([] { JournalDecode("not a journal\n"); }, "journal bad magic");
     expectThrow([] { JournalDecode(std::string(kJournalMagic) + "\nreg\ta\tb\tc\n"); },
                 "journal field count");
