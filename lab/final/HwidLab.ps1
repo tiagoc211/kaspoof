@@ -350,6 +350,46 @@ function Clear-DeepTraces {
     Get-ChildItem -Path $env:TEMP -Filter '*hwid*' -Force -ErrorAction SilentlyContinue | ForEach-Object {
         Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
     }
+    # Residual copies of identifiers outside the journaled layers: app caches,
+    # stale hardware-config history and feature-update leftovers. Best-effort:
+    # protected keys are reported as not removed, never forced.
+    $regVals = @(
+        @{ Path = 'HKLM:\SOFTWARE\TeamViewer'; Name = 'LastMACUsed' },
+        @{ Path = 'HKCU:\Software\Microsoft\OneDrive'; Name = 'MachineGuidCollection' },
+        @{ Path = 'HKCU:\Software\Microsoft\OneDrive'; Name = 'HostNameCollection' },
+        @{ Path = 'HKCU:\Software\Microsoft\OneDrive'; Name = 'UserDomainCollection' },
+        @{ Path = 'HKLM:\SOFTWARE\Microsoft\MSLicensing\HardwareID'; Name = 'ClientHWID' }
+    )
+    foreach ($r in $regVals) {
+        if (-not (Test-Path -LiteralPath $r.Path)) { continue }
+        $had = $null -ne (Get-ItemProperty -LiteralPath $r.Path -Name $r.Name -ErrorAction SilentlyContinue)
+        if ($had) { Remove-ItemProperty -LiteralPath $r.Path -Name $r.Name -Force -ErrorAction SilentlyContinue }
+        $gone = $null -eq (Get-ItemProperty -LiteralPath $r.Path -Name $r.Name -ErrorAction SilentlyContinue)
+        $done.Add('reg_cache ' + $r.Name + ' removed=' + (-not $had -or $gone))
+    }
+    foreach ($k in @('HKCU:\Software\Microsoft\DeveloperTools\HardwareCache')) {
+        if (Test-Path -LiteralPath $k) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue }
+        $done.Add('reg_cache ' + (Split-Path $k -Leaf) + ' removed=' + (-not (Test-Path -LiteralPath $k)))
+    }
+    try {
+        $curUuid = [string](Get-CimInstance Win32_ComputerSystemProduct).UUID
+        $hcRemoved = 0; $hcFailed = 0
+        Get-ChildItem 'HKLM:\SYSTEM\HardwareConfig' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\{[0-9a-fA-F-]{36}\}$' } | ForEach-Object {
+            if ($curUuid -and ($_.PSChildName.Trim('{', '}') -ne $curUuid)) {
+                try { Remove-Item -LiteralPath $_.PSPath -Recurse -Force -ErrorAction Stop; $hcRemoved++ } catch { $hcFailed++ }
+            }
+        }
+        $done.Add('hardwareconfig_stale_removed=' + $hcRemoved + ' failed=' + $hcFailed)
+    } catch { $done.Add('hardwareconfig_error=' + $_.Exception.Message) }
+    foreach ($k in @('HKLM:\SYSTEM\Setup\Upgrade\PnP', 'HKLM:\SYSTEM\Setup\Upgrade\NetworkDriverBackup')) {
+        $existed = Test-Path -LiteralPath $k
+        if ($existed) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue }
+        $done.Add('setup_leftover ' + (Split-Path $k -Leaf) + ' existed=' + $existed + ' removed=' + (-not (Test-Path -LiteralPath $k)))
+    }
+    $srcOs = @(Get-ChildItem 'HKLM:\SYSTEM\Setup' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'Source OS*' })
+    $srcN = 0
+    foreach ($s in $srcOs) { try { Remove-Item -LiteralPath $s.PSPath -Recurse -Force -ErrorAction Stop; $srcN++ } catch { } }
+    $done.Add('setup_leftover SourceOS removed=' + $srcN + '/' + $srcOs.Count)
     Clear-Artifacts
     $done.Add('own_artifacts_cleared=True')
     return ($done -join [Environment]::NewLine)

@@ -1,0 +1,62 @@
+; HwidDisk.inf - DiskDrive class upper filter (installation + attestation signing package).
+;
+; Installs:
+;   - HwidDisk.sys -> %SystemRoot%\System32\drivers\HwidDisk.sys (boot-start kernel service)
+;   - appends "HwidDisk" to the DiskDrive class UpperFilters
+;   - the seed is written separately: HKLM\SYSTEM\CurrentControlSet\Services\HwidDisk\Parameters\Seed
+;     (REG_SZ; HwidCtl / HwidLab / install-hwiddisk.ps1 set it; the driver default is harmless)
+;
+; Installation on the lab machines is done by lab/driver/install-hwiddisk.ps1 -Action install
+; (it registers the service, writes Parameters\Seed and appends the class UpperFilters).
+; Note: on Windows 11 the legacy DefaultInstall path (InfDefaultInstall / InstallHinfSection)
+; is silently refused for this INF; it is kept as the attestation/signability descriptor and
+; the class-filter definition (AddReg 0x00010008 appends "HwidDisk" to UpperFilters).
+; Uninstall: lab/driver/install-hwiddisk.ps1 -Action uninstall; reboot.
+;
+; Inf2Cat signability: passes `Inf2Cat /driver:<dir> /os:10_X64` (Errors: None, Warnings: None).
+; For Microsoft attestation signing, submit a .cab containing HwidDisk.inf + HwidDisk.sys
+; (see docs/signing.md). Raise DriverVer for every submission.
+
+[Version]
+Signature="$Windows NT$"
+Class=DiskDrive
+ClassGuid={4d36e967-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+CatalogFile=HwidDisk.cat
+DriverVer=12/27/2026,7.0.0.0
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+HwidDisk.sys=1,,
+
+[DefaultInstall]
+CopyFiles=HwidDisk_CopyFiles
+AddReg=HwidDisk_ClassFilter
+
+[DefaultInstall.Services]
+AddService=HwidDisk,0x00000002,HwidDisk_Service
+
+[HwidDisk_CopyFiles]
+HwidDisk.sys
+
+; Append the filter to the DiskDrive class UpperFilters (0x00010008 = REG_MULTI_SZ + append).
+[HwidDisk_ClassFilter]
+HKLM,SYSTEM\CurrentControlSet\Control\Class\{4d36e967-e325-11ce-bfc1-08002be10318},UpperFilters,0x00010008,HwidDisk
+
+[HwidDisk_Service]
+DisplayName=%HwidDisk.SvcDesc%
+ServiceType=1
+StartType=0
+ErrorControl=1
+ServiceBinary=%12%\HwidDisk.sys
+
+[Strings]
+Provider="hwid-lab"
+DiskName="HWID Lab Disk Filter"
+HwidDisk.SvcDesc="HWID Lab Disk Filter"

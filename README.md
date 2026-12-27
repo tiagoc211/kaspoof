@@ -343,11 +343,19 @@ returned `STORAGE_DEVICE_DESCRIPTOR` in place with a stable derived token:
   aligned with the current SMBIOS serial/UUID/SKU; ProductId copies
   (`DefaultProductKey2`, IE Registration) and OneSettings `deviceid` aligned;
   `Ndi\Params\NetworkAddress\default` holds the spoofed MAC.
-- Registry leak audit (`lab/leak-audit.ps1`): 332 -> 291 hits for the original
-  identifiers across HKLM\SYSTEM, HKLM\SOFTWARE and HKCU (716k keys / 1.8M
-  values); remaining hits are documented residuals (disk PNP device paths,
-  stale HardwareConfig/Setup-upgrade keys, app caches, digital product key
-  blobs).
+- Registry leak audit (`lab/leak-audit.ps1`): 332 -> 291 (hwidctl v8b OEM +
+  ProductId/OneSettings cleanup) -> **218 hits** after the extended deep-clean
+  (stale `HardwareConfig` history, `Setup\Upgrade\NetworkDriverBackup`,
+  `Setup\Source OS*`, app caches); remaining hits are documented residuals
+  (disk PNP device paths created by the port driver at enumeration, `SWD\COMPUTER`
+  device ID, `DigitalProductId` blobs, `IntegrityServices` WBCL,
+  ACL-protected `Setup\Upgrade\PnP`, app MRU / rename leftovers).
+- SMART bypass closed: `HwidDisk` v7 also patches ATA IDENTIFY returned via
+  `IOCTL_SMART_RCV_DRIVE_DATA` and trims padded model fields so ATA/NVMe/WMI
+  model tokens agree.
+- Signing-ready package: `lab/driver/HwidDisk.inf` (Inf2Cat clean) +
+  `lab/driver/make-signing-package.ps1` (cat + cab) + `docs/signing.md`;
+  attestation signing blocked on a user code-signing certificate.
 - Total vs the clean laptop baseline: **48 fields = 44 spoofed identifier
   paths** (9 SMBIOS + 2 computer-name, 4 registry incl. ProductId, 1 install
   date, 6 volumes, 20 disk, 2 MAC) + 2 volatile IPv4

@@ -19,6 +19,10 @@
 //   * IOCTL_ATA_PASS_THROUGH(_DIRECT) IDENTIFY DEVICE (0xEC):
 //       serial (words 10..19), firmware (23..26), model (27..46) -> derived
 //       (ATA byte order preserved)
+//   * SMART_RCV_DRIVE_DATA (IOCTL_SMART_RCV_DRIVE_DATA 0x7C088) with bCommandReg =
+//       ID_CMD (0xEC) / ATAPI_ID_CMD (0xA1): the 512-byte ATA IDENTIFY block at
+//       SENDCMDOUTPARAMS.bBuffer (+16) is patched like IDENTIFY above (this
+//       legacy SMART path bypasses ATA_PASS_THROUGH).
 //
 // Install as a class upper filter of DiskDrive (HKLM\...\Class\{4D36E967-...}\
 // UpperFilters += HwidDisk) with the service HwidDisk (start= boot); a reboot
@@ -29,6 +33,7 @@
 #include <ntddk.h>
 #include <ntddstor.h>
 #include <ntddscsi.h>
+#include <ntdddisk.h>
 
 #define HWIDDISK_SEED_MAX   96
 #define HWIDDISK_TOKEN_LEN  12
@@ -44,6 +49,7 @@ typedef struct _DEVICE_EXTENSION {
 #define HWIDDISK_PATCH_UNIQUE_ID     2u
 #define HWIDDISK_PATCH_PROTOCOL_SPEC 3u
 #define HWIDDISK_PATCH_DEVICE_ID     4u
+#define HWIDDISK_PATCH_SMART_IDENTIFY 5u
 
 typedef enum _HWIDDISK_PATCH_KIND {
     PatchScsiBuffered = 1,
@@ -247,18 +253,25 @@ static void HwidDiskDeriveModel(const char *orig, ULONG origLen, char *out, ULON
     static const char kPrefix[] = "hwidlab/disk-model/v1/";
     u8 buf[HWIDDISK_HASH_MAX];
     u8 cur[32];
-    u32 m = 0, i, pos = 0, idx = 1;
+    u32 m = 0, i, pos = 0, idx = 1, outLen;
     const char *p;
+
+    /* Fixed-width fields (ATA 40, NVMe 40, SCSI 16) are space padded: derive
+     * from the trimmed original so every surface maps to the same token as the
+     * NUL-terminated StorageDeviceProperty ProductId, then pad with spaces. */
+    while (origLen > 0 && (orig[origLen - 1] == ' ' || orig[origLen - 1] == 0)) origLen--;
+    outLen = (origLen < n) ? origLen : n;
+    for (i = 0; i < n; ++i) out[i] = ' ';
+    if (outLen == 0) return;
 
     for (p = kPrefix; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
     for (p = g_Seed; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
     if (m < sizeof(buf) - 1) buf[m++] = ':';
     for (i = 0; i < origLen && m < sizeof(buf) - 1; ++i) buf[m++] = (u8)orig[i];
     Sha256(buf, m, cur);
-    for (i = 0; i < n; ++i) out[i] = ' ';
-    for (p = kDiskBrands[cur[0] % 10]; *p && pos < n; ++p) out[pos++] = *p;
-    if (pos < n) out[pos++] = ' ';
-    while (pos < n) {
+    for (p = kDiskBrands[cur[0] % 10]; *p && pos < outLen; ++p) out[pos++] = *p;
+    if (pos < outLen) out[pos++] = ' ';
+    while (pos < outLen) {
         if (idx >= 32) {
             u8 tmp[32];
             RtlCopyMemory(tmp, cur, 32);
@@ -710,7 +723,7 @@ static NTSTATUS HwidDiskPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVO
 
     if (Context != NULL) {
         ULONG_PTR c = (ULONG_PTR)Context;
-        if (c <= HWIDDISK_PATCH_DEVICE_ID) {
+        if (c <= HWIDDISK_PATCH_SMART_IDENTIFY) {
             PVOID sys = Irp->AssociatedIrp.SystemBuffer;
             ULONG len = (ULONG)Irp->IoStatus.Information;
             if (len > 0x100000) len = 0x100000;
@@ -725,6 +738,12 @@ static NTSTATUS HwidDiskPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVO
                     /* STORAGE_DEVICE_ID_DESCRIPTOR: identifiers start at +12 */
                     HwidDiskPatchIdentifierList((u8 *)sys, len, 0);
                     HwidDiskPatchUniqueId(sys, len);
+                } else if (c == HWIDDISK_PATCH_SMART_IDENTIFY) {
+                    /* SENDCMDOUTPARAMS: cBufferSize (4) + DRIVERSTATUS (12,
+                     * bDriverError at +4) + bBuffer[512] at +16. */
+                    if (len >= 16 + 512 && ((u8 *)sys)[4] == 0) {
+                        HwidDiskPatchAtaIdentify((u8 *)sys + 16, 512);
+                    }
                 }
             }
         } else {
@@ -800,6 +819,13 @@ static NTSTATUS HwidDiskDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
                 a->DataTransferLength >= 512) {
                 completionContext = HwidDiskPrepareDirect(PatchAtaDirect, &a->DataBuffer, a->DataBuffer,
                     512, NULL, 0);
+            }
+        } else if (code == (ULONG)SMART_RCV_DRIVE_DATA && inLen >= 32 && outLen >= 16 + 512) {
+            /* SENDCMDINPARAMS (packed): irDriveRegs.bCommandReg is at +10.
+             * The same SystemBuffer is overwritten with SENDCMDOUTPARAMS. */
+            UCHAR cmdReg = ((PUCHAR)sys)[10];
+            if (cmdReg == 0xEC || cmdReg == 0xA1) {
+                completionContext = (PVOID)(ULONG_PTR)HWIDDISK_PATCH_SMART_IDENTIFY;
             }
         }
     }

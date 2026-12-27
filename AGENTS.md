@@ -401,7 +401,7 @@ Rules for VM experiments:
 
 ## 6. Evidence and test tracking
 
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-44`:
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-48`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
   UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
   `LAB-27` Phase 4 disk-serial filter, `LAB-28` NIC MAC NetworkAddress
@@ -778,7 +778,62 @@ Rules for VM experiments:
   audit: 291 hits / 17 labels; all 8 HP areas gone; sys_serial 9->1, sys_uuid
   14->6, sys_sku 29->21, net0/net1 4->2/19->9, product_id 7->5, telemetry 1->0,
   computer_name 103->101. Remaining hits are documented residuals below.
-- Remaining residuals / accepted traces (after LAB-44 leak audit, 291 registry
+- **SMART IOCTL leak -> HwidDisk v7 (2026-12-27, LAB-47):** `IOCTL_SMART_RCV_DRIVE_DATA`
+  (0x7C088, `irDriveRegs.bCommandReg` = 0xEC ID_CMD) on `\\.\PhysicalDrive0`
+  returned the raw ATA IDENTIFY (original serial/fw/model) on the laptop,
+  bypassing `ATA_PASS_THROUGH` patching; NVMe drive1 returns err=50 and VM has
+  no SMART support. HwidDisk v7 (`lab/driver/HwidDisk.c`, x64 sha 95d08b38...)
+  intercepts `SMART_RCV_DRIVE_DATA` in the DEVICE_CONTROL dispatch (packed
+  SENDCMDINPARAMS command byte at +10), and in the completion routine patches
+  the 512-byte IDENTIFY at `SENDCMDOUTPARAMS.bBuffer` (+16) when
+  `bDriverError == 0`. `HwidDiskDeriveModel` now trims trailing spaces/NULs
+  before hashing and derives a token of the trimmed original length, so ATA
+  40-byte / NVMe 40-byte / StorageDeviceProperty product fields map to the
+  same realistic model string and pad with spaces. VM: arm64+x64 built,
+  signed Valid, hot-swap, standard Driver Verifier (Flags 0x001209bb, driver
+  listed) reboot OK, 3/3 apply+restore cycles under verifier, disk-probe OK,
+  0 dumps, verifier reset + reboot OK; reinstall via install script verified
+  after INF experiments. Laptop: v7 hot-swapped and rebooting; post-patch
+  SMART/disk probe pending sign-in.
+- **Kernel depth evaluation (2026-12-27, LAB-45, negative results):**
+  `IOCTL_STORAGE_PROTOCOL_COMMAND` (0x2D13C3) with STORAGE_PROTOCOL_COMMAND
+  (Version 1, ProtocolType NVMe, 64-byte Identify OPC 0x06, CNS 0/1) returns
+  err=1 (ERROR_INVALID_FUNCTION) on VM and on both laptop drives, same as
+  StorageDeviceProtocolSpecificProperty: no NVMe Identify path through this
+  stack. VM `RegRenameKey` experiment on
+  `Enum\SCSI\Disk&Ven_NVMe&Prod_QEMU_NVMe_Ctrl` (plus updating
+  `Services\disk|partmgr|EhStorClass\Enum`): live the storage stack loses the
+  disk (Get-Disk fails, WMI model empty); after reboot PnP re-enumerates from
+  hardware and recreates the original key + original disk Enum value, leaving
+  the renamed key as an orphan duplicate. Disk PNPDeviceId is produced by the
+  port driver at enumeration before upper filters load: not spoofable by
+  registry rename; would need port/miniport-level work (out of scope).
+- **Extended deep-clean (2026-12-27, LAB-46):** HwidLab.ps1 `Clear-DeepTraces`
+  now also removes TeamViewer `LastMACUsed`, OneDrive `MachineGuidCollection`/
+  `HostNameCollection`/`UserDomainCollection`, MSLicensing `ClientHWID`,
+  `HKCU\Software\Microsoft\DeveloperTools\HardwareCache`, stale
+  `HKLM\SYSTEM\HardwareConfig\{GUID}` subkeys not matching the current SMBIOS
+  UUID, and best-effort `Setup\Upgrade\PnP` / `NetworkDriverBackup` /
+  `Setup\Source OS*`. Laptop run: 1/1 Source OS, stale HardwareConfig 3
+  removed, NetworkDriverBackup removed, `Setup\Upgrade\PnP` protected (ACL,
+  removed=False); audit 291 -> 218 hits (labels 17 -> 10). VM: deep-clean ran
+  and rebooted fine. Remaining 218: app MRU / rename leftovers (HKCU
+  AppModel links 65, WinNT Print+TaskCache 26, CloudStore 13, Print 15, Intel
+  Wireless 6), disk PNP path strings (~105), SWD\COMPUTER 10, DigitalProductId
+  blobs 3, IntegrityServices WBCL 4, Setup\Upgrade\PnP 2.
+- **Signing readiness (2026-12-27, LAB-48):** `lab/driver/HwidDisk.inf`
+  (DefaultInstall class-upper-filter INF, SourceDisksNames/Files, AddService
+  boot kernel service, AddReg UpperFilters append 0x00010008) passes
+  `Inf2Cat /os:10_X64` with Errors: None, Warnings: None;
+  `lab/driver/make-signing-package.ps1` generates `hwiddisk.cat` and packs
+  `HwidDisk.cab` for Partner Center attestation; `docs/signing.md` has the
+  full checklist (cert, submission, post-sign deploy, testsigning/Secure
+  Boot/VBS/test-cert/Defender-exclusion cleanup). Legacy `InfDefaultInstall` /
+  `InstallHinfSection DefaultInstall` is silently refused on Win11 for this
+  INF -> install stays `install-hwiddisk.ps1` (re-verified on VM after
+  experiments: service Running, UpperFilters=partmgr,HwidDisk). **Blocked on
+  user certificate + Partner Center account.**
+- Remaining residuals / accepted traces (after LAB-46 deep-clean, 218 registry
   hits): **disk PNP device path** (original vendor/product in `Enum\SCSI`,
   `Services\disk|partmgr|EhStorClass\Enum`, `DeviceClasses`, `DeviceContainers`,
   `Hardware Profiles`; also exposed as `Win32_DiskDrive.PNPDeviceID`) - created
@@ -786,10 +841,10 @@ Rules for VM experiments:
   `HKLM\SYSTEM\HardwareConfig\{original-uuid}` (+ ComputerIds/ProductIds/
   SystemSKU/SystemFamily), `Enum\SWD\COMPUTER` device ID, `Setup\Upgrade\PnP`
   + `NetworkDriverBackup` + `Source OS` feature-update leftovers,
-  `IntegrityServices` WBCL EUI, `MSLicensing\HardwareID\ClientHWID`,
-  `DigitalProductId` blobs; app caches and normal-rename leftovers
-  (TaskCache/Print/Intel Wireless Folders/CloudStore/AppModel+Taskband links/
-  TeamViewer/OneDrive/DeveloperTools HardwareCache); GPU PNPDeviceID /
+  `IntegrityServices` WBCL EUI, `DigitalProductId` blobs (cannot be
+  regenerated without the product key); app MRU / normal-rename leftovers
+  (TaskCache/Print/Intel Wireless Folders/CloudStore/AppModel+Taskband links);
+  `Setup\Upgrade\PnP` (TrustedInstaller ACL); GPU PNPDeviceID /
   DriverVersion / DriverDate / VBIOS; Bluetooth PAN MAC; NVMe
   protocol-specific Identify (stack returns err=1); TPM; monitors/USB/CPU;
   uniform-random token shapes for SMBIOS registry tokens (disk models and GPU

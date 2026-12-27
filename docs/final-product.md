@@ -129,3 +129,36 @@ Idempotent, crash-safe: pending ops in a state file.
 2. Encrypted/obfuscated journal + artifact cleanup + realistic token shapes.
 3. Final GUI app + wizard flow (new seed → apply → restart → verify → restore).
 4. Full regression on laptop + docs.
+
+
+---
+
+## Update 2026-12-27 (after LAB-38..LAB-48)
+
+Delivered since this plan was written:
+
+- Guided app `lab/final/HwidLab.ps1` (GUI + CLI `status | new-identity |
+  restore | deep-clean`), unified master seed across SMBIOS/HwidDisk/HwidCtl/
+  MAC, obfuscated v2 journals, artifact cleanup.
+- Coverage now **44 spoofed identifier paths** vs clean (48 diff fields incl.
+  2 volatile IPv4 + 2 OS-update): 9 SMBIOS, 2 computer-name, 4 registry
+  (MachineGuid, HwProfileGuid, telemetry id, ProductId), InstallDate,
+  6 volumes, 20 disk (incl. realistic vendor/model tokens via HwidDisk v7 +
+  HwidCtl), 2 MAC. + HP/Hewlett-Packard OEM property copies, ProductId copies,
+  OneSettings deviceid, EventLog name, `Ndi\Params\NetworkAddress\default`
+  (hwidctl v8b / mac-spoof fix), stale HardwareConfig + upgrade leftovers
+  (deep-clean).
+- GPU: consistency guard instead of a fake name (Name = VideoProcessor = class
+  DriverDesc = 1060, matching PCI ID 10DE:1C20). GPU identity stays a residual.
+- Kernel depth: IOCTL_STORAGE_PROTOCOL_COMMAND NVMe Identify unsupported
+  (err=1) on VM and laptop; Enum\SCSI rename experiment negative (PnP
+  recreates original key); disk PNPDeviceId stays residual. SMART_RCV_DRIVE_DATA
+  leak found and patched in HwidDisk v7 (VM verifier clean; laptop verify
+  pending).
+- Registry leak audit `lab/leak-audit.ps1`: 332 -> 218 hits; remaining list
+  documented in AGENTS.md. Normal-rename leftovers / app MRUs / DigitalProductId
+  blobs / IntegrityServices / SWD device ID / protected Setup\Upgrade\PnP are
+  the accepted residue (plus disk PNP path).
+- Signing: `HwidDisk.inf` Inf2Cat clean + `make-signing-package.ps1` cab +
+  `docs/signing.md`; attestation blocked on the user's certificate. TPM,
+  monitors, USB, CPU, Bluetooth PAN MAC, GPU PNP remain uncovered.

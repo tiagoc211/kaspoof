@@ -1,0 +1,74 @@
+# Driver signing & production-readiness checklist — hwid-lab
+
+Status: **blocked on user-supplied certificate + Microsoft Partner Center account.**
+Everything that can be prepared without them is done:
+
+- `lab/driver/HwidDisk.inf` — DiskDrive class upper-filter INF; passes
+  `Inf2Cat /os:10_X64` with **Errors: None, Warnings: None** (verified on the VM).
+- `lab/driver/make-signing-package.ps1` — copies the x64 `HwidDisk.sys` next to
+  the INF, runs Inf2Cat (generates `HwidDisk.cat`) and packs
+  `HwidDisk.cab` (makecab LZX) for Partner Center submission.
+  Verified on the VM: `signpkg = {HwidDisk.cab, hwiddisk.cat, HwidDisk.inf, HwidDisk.sys}`.
+- `lab/driver/install-hwiddisk.ps1` — installs/uninstalls the filter (service,
+  `Parameters\Seed`, class `UpperFilters`). This is the supported installer on
+  Windows 11; the legacy `DefaultInstall` path is recognised but silently
+  refused by Windows 11 for this INF.
+
+## What the user has to provide / do (cannot be automated)
+
+1. **Code-signing certificate + Partner Center**
+   - Microsoft Partner Center account (individual or company), verified.
+   - An EV (or accepted) code-signing certificate in the name of the account
+     holder. Partner Center → Account settings → Certificates, or sign with
+     the EV cert on the submission.
+   - Register for the **Windows Hardware Dev Center / Attestation signing**
+     program (free for individuals; company accounts may need tax/business
+     verification).
+2. **Submit the attestation package**
+   1. On the build VM: `powershell -File make-signing-package.ps1` → `HwidDisk.cab`.
+      Bump `DriverVer` in `HwidDisk.inf` for every submission.
+   2. Partner Center → *Windows drivers* → *Submit new driver* → driver type
+      **Attestation** → upload `HwidDisk.cab`.
+   3. Wait for Microsoft's signed package (contains `HwidDisk.sys` signed by
+      *Microsoft Windows Hardware Compatibility Publisher* + signed
+      `HwidDisk.cat`). Signing usually takes minutes to a few hours.
+3. **Deploy the signed package** (give the returned `HwidDisk.sys` + `.cat` to
+   `HwidDisk-x64.sys` / `C:\ProgramData\hwidlab\driver\`):
+   - hot-swap `HwidDisk.sys` the same way as the test-signed builds
+     (rename → copy → reboot), or run `install-hwiddisk.ps1` on a clean machine.
+   - The driver's seed comes from `HKLM\SYSTEM\CurrentControlSet\Services\HwidDisk\Parameters\Seed`
+     (HwidLab / HwidCtl set it; the default seed is harmless).
+
+## Turning test mode off (do this only **after** the Microsoft-signed driver is in place)
+
+Current lab laptop state: `testsigning=Yes`, Secure Boot off in BIOS, VBS=0,
+Defender exclusion for `C:\ProgramData\hwidlab` and `C:\hwid-lab`, lab test
+certificate in Root/TrustedPublisher stores, `hwidlab-test.pfx` on disk.
+After the production-signed driver is installed and verified:
+
+1. Replace the test-signed `HwidDisk.sys` with the attestation-signed one; reboot;
+   verify `Get-Service HwidDisk` = Running and disk tokens still applied.
+2. Remove the lab test certificate from `Cert:\LocalMachine\Root` and
+   `Cert:\LocalMachine\TrustedPublisher` (thumbprint recorded in the test
+   driver's signature; use `Get-ChildItem Cert:\LocalMachine\TrustedPublisher`).
+3. Delete `C:\ProgramData\hwidlab\driver\hwidlab-test.pfx` and any
+   `*.cer` copies.
+4. Remove the Defender path exclusions (`Remove-MpPreference -ExclusionPath ...`).
+5. `bcdedit /set testsigning off`; re-enable Secure Boot in BIOS (and VBS if
+   wanted: `bcdedit /set hypervisorlaunchtype auto` / Windows Security →
+   Device security → Core isolation).
+6. Reboot, verify Secure Boot on (`Confirm-SecureBootUEFI`), testsigning off
+   (`bcdedit /enum {current}`), driver still loads and spoof is active.
+
+## Anti-detection notes (honest)
+
+- With a Microsoft attestation signature the driver no longer carries the
+  "test signed / TESTSIGNING" flag, so the classic "testsigning is on" and
+  "lab test certificate installed" tells disappear.
+- Remaining operating tells are design-level and documented in
+  `AGENTS.md` → *Remaining residuals*: driver/service name `HwidDisk`,
+  `C:\ProgramData\hwidlab` files (journals, seed, scripts), the GitHub repo on
+  disk (`C:\hwid-lab`), unsigned/owner-takeover quirks. Renaming the service
+  and folder is possible (requires touching INF/scripts/`HwidDisk.c` seed key
+  path) but does not change the driver's signer name; do it before submitting
+  the attestation package if desired.
