@@ -1,0 +1,454 @@
+# HwidLab.ps1 - hwid-lab "final" desktop app (WinForms UI + CLI core).
+#
+# Flow (all layers share one master seed):
+#   New identity : generate random seed -> revert old -> stage SMBIOS ESP seed,
+#                  HwidDisk service seed -> hwidctl apply --seed (registry incl.
+#                  computer name/ProductId/InstallDate, GPU, disk PnP FriendlyName,
+#                  all fixed NTFS volumes) -> mac-spoof apply (Wi-Fi 2, Ethernet
+#                  2, no restart) -> prompt Restart. One reboot activates SMBIOS
+#                  (UEFI pre-boot), HwidDisk (boot driver), computer name, MACs
+#                  and refreshes mounted volume serials.
+#   Status       : compares the four layer seeds and prints derived tokens.
+#   Restore      : hwidctl restore, mac-spoof revert, SMBIOS config -> probe,
+#                  HwidDisk uninstall -> prompt Restart (originals return).
+#
+# Modes: -Mode gui (default) | status | new-identity | restore
+#        -Seed <hex> for new-identity (default: random 16-byte hex)
+#        -NoReboot (CLI: do not schedule Restart)
+param(
+    [ValidateSet('gui', 'status', 'new-identity', 'restore')]
+    [string]$Mode = 'gui',
+    [string]$Seed = '',
+    [switch]$NoReboot
+)
+
+$ErrorActionPreference = 'Stop'
+$AppTitle = 'HWID Lab - Final'
+$Repo = 'C:\hwid-lab'
+$Hwidctl = 'C:\ProgramData\hwidlab\hwidctl.exe'
+$MacSpoof = Join-Path $Repo 'lab\mac-spoof.ps1'
+$DiskInstall = Join-Path $Repo 'lab\driver\install-hwiddisk.ps1'
+$SvcKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\HwidDisk'
+$HwidJournal = 'C:\ProgramData\hwidlab\hwidctl-journal.tsv'
+$MacJournal = 'C:\ProgramData\hwidlab\mac-journal.json'
+$Adapters = @('Wi-Fi 2', 'Ethernet 2')
+$SavedSmbios = 'C:\ProgramData\hwidlab\smbios-config.original.txt'
+
+function Test-Admin {
+    return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Get-SmbiosConfig {
+    # returns hashtable @{mode=...; seed=...; raw=@(...)} or $null
+    $res = @{ mode = ''; seed = ''; raw = @() }
+    $ok = $false
+    $mounted = $false
+    try {
+        & mountvol.exe S: /s *> $null
+        if ($LASTEXITCODE -eq 0) {
+            $mounted = $true
+            if (Test-Path -LiteralPath 'S:\EFI\hwidlab\smbios-config.txt') {
+                $lines = @(Get-Content -LiteralPath 'S:\EFI\hwidlab\smbios-config.txt')
+                $res.raw = $lines
+                foreach ($l in $lines) {
+                    if ($l -match '^mode=(.*)$') { $res.mode = $Matches[1].Trim() }
+                    if ($l -match '^seed=(.*)$') { $res.seed = $Matches[1].Trim() }
+                }
+                $ok = $true
+            }
+        }
+    } catch { } finally {
+        if ($mounted) { & mountvol.exe S: /d *> $null }
+    }
+    if ($ok) { return $res } else { return $null }
+}
+
+function Set-SmbiosConfig([string]$newMode, [string]$newSeed) {
+    $lines = @("mode=$newMode", "seed=$newSeed")
+    $mounted = $false
+    try {
+        & mountvol.exe S: /s *> $null
+        if ($LASTEXITCODE -ne 0) { throw 'mountvol S: /s failed' }
+        $mounted = $true
+        $dir = 'S:\EFI\hwidlab'
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        # keep a one-time backup of the pre-spoof config (probe/default) for reference
+        if (-not (Test-Path -LiteralPath $SavedSmbios)) {
+            $cfg = Join-Path $dir 'smbios-config.txt'
+            if (Test-Path -LiteralPath $cfg) { Copy-Item -LiteralPath $cfg -Destination $SavedSmbios -Force }
+        }
+        Set-Content -LiteralPath (Join-Path $dir 'smbios-config.txt') -Value $lines -Encoding ASCII
+    } finally {
+        if ($mounted) { & mountvol.exe S: /d *> $null }
+    }
+}
+
+function Get-DiskSeed {
+    try { return [string](Get-ItemProperty -Path (Join-Path $SvcKey 'Parameters') -Name Seed -ErrorAction Stop).Seed } catch { return '' }
+}
+function Get-HwidctlSeed {
+    if (-not (Test-Path -LiteralPath $HwidJournal)) { return '' }
+    try {
+        $out = & powershell.exe -NoProfile -Command "& '$Hwidctl' status --json" 2>$null
+        $j = ($out -join "`n") | ConvertFrom-Json
+        if ($j.journal -and $j.journal.exists -and $j.journal.seed) { return [string]$j.journal.seed }
+    } catch { }
+    return ''
+}
+function Get-MacSeed {
+    if (-not (Test-Path -LiteralPath $MacJournal)) { return '' }
+    try {
+        $raw = Get-Content -LiteralPath $MacJournal -Raw
+        $j = $raw | ConvertFrom-Json
+        foreach ($e in @($j)) { if ($e.seed) { return [string]$e.seed } }
+    } catch { }
+    return ''
+}
+function Get-MacEntries {
+    if (-not (Test-Path -LiteralPath $MacJournal)) { return @() }
+    try {
+        $raw = Get-Content -LiteralPath $MacJournal -Raw
+        $j = $raw | ConvertFrom-Json
+        return @($j)
+    } catch { return @() }
+}
+
+function Get-DerivedNetMac([string]$seed, [string]$orig12) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $h = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes("hwidlab/net/v1/$seed`:$orig12"))
+        return ('02' + (($h[0..4] | ForEach-Object { $_.ToString('x2') }) -join ''))
+    } finally { $sha.Dispose() }
+}
+
+function Get-StatusReport {
+    $L = New-Object System.Collections.Generic.List[string]
+    $smb = Get-SmbiosConfig
+    $smbSeed = if ($smb) { $smb.seed } else { '' }
+    $smbMode = if ($smb) { $smb.mode } else { '(no config)' }
+    $diskSeed = Get-DiskSeed
+    $ctlSeed = Get-HwidctlSeed
+    $macSeed = Get-MacSeed
+    $macEntries = Get-MacEntries
+    $svc = Get-Service -Name HwidDisk -ErrorAction SilentlyContinue
+    $ctlJournal = Test-Path -LiteralPath $HwidJournal
+    $seeds = @($smbSeed, $diskSeed, $ctlSeed, $macSeed) | Where-Object { $_ -ne '' }
+    $unified = ($seeds.Count -ge 2) -and (@($seeds | Sort-Object -Unique).Count -eq 1)
+
+    $L.Add('=== SEED ===')
+    $L.Add('smbios   : mode=' + $smbMode + ' seed=' + $(if ($smbSeed) { $smbSeed } else { '<none>' }))
+    $L.Add('hwiddisk : service=' + $(if ($svc) { [string]$svc.Status } else { 'Absent' }) + ' seed=' + $(if ($diskSeed) { $diskSeed } else { '<none>' }))
+    $L.Add('hwidctl  : journal=' + $(if ($ctlJournal) { 'present' } else { 'absent' }) + ' seed=' + $(if ($ctlSeed) { $ctlSeed } else { '<none>' }))
+    $L.Add('mac      : journal=' + $(if (Test-Path -LiteralPath $MacJournal) { 'present' } else { 'absent' }) + ' entries=' + $macEntries.Count + ' seed=' + $(if ($macSeed) { $macSeed } else { '<none>' }))
+    $L.Add('unified  : ' + $(if ($unified) { 'YES' } else { 'NO' }))
+    $L.Add('')
+
+    $L.Add('=== CURRENT VIEW (derived values) ===')
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        $L.Add('computer : ' + $os.CSName + '   (registry staged: ' + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName' -ErrorAction SilentlyContinue).ComputerName + ')')
+        $L.Add('productId: ' + $os.SerialNumber)
+        $L.Add('install  : ' + $os.InstallDate.ToString('yyyy-MM-dd'))
+    } catch { $L.Add('os view failed: ' + $_.Exception.Message) }
+    try {
+        $vols = @(Get-CimInstance Win32_LogicalDisk -ErrorAction Stop | Where-Object { $_.DriveType -eq 3 } | Sort-Object DeviceID)
+        $L.Add('volumes  : ' + (($vols | ForEach-Object { $_.DeviceID + '=' + $_.VolumeSerialNumber }) -join '  '))
+    } catch { }
+    try {
+        $nics = @(Get-NetAdapter -ErrorAction Stop | Sort-Object ifIndex)
+        $L.Add('network  : ' + (($nics | ForEach-Object { $_.Name + '=' + $_.MacAddress }) -join '  '))
+    } catch { }
+    try {
+        $disks = @(Get-Disk -ErrorAction Stop | Sort-Object Number)
+        foreach ($d in $disks) { $L.Add('disk' + $d.Number + '    : serial=' + $d.SerialNumber + ' uniqueId=' + $d.UniqueId + ' model=' + $d.Model) }
+    } catch { }
+    try {
+        $gpu = Get-CimInstance Win32_VideoController -ErrorAction Stop | Select-Object -First 1
+        $L.Add('gpu      : ' + $gpu.Name + ' / ' + $gpu.AdapterCompatibility)
+    } catch { }
+    if ($unified) { $L.Add(''); $L.Add('STATE: SPOOF ACTIVE (all layer seeds match)') }
+    elseif ($seeds.Count -eq 0) { $L.Add(''); $L.Add('STATE: ORIGINAL (no layer spoofer active)') }
+    else { $L.Add(''); $L.Add('STATE: PARTIAL / PENDING SEED (restart required or layers out of sync)') }
+    return ($L -join [Environment]::NewLine)
+}
+
+function Invoke-Logged([string]$Label, [scriptblock]$Action) {
+    $out = & $Action 2>&1 | Out-String
+    return ("[" + $Label + "] `n" + $out.Trim())
+}
+
+function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
+    $log = New-Object System.Collections.Generic.List[string]
+    if (-not (Test-Admin)) { throw 'Administrator rights are required.' }
+    if (-not $newSeed) {
+        $bytes = New-Object byte[] 8
+        $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+        $rng.GetBytes($bytes); $rng.Dispose()
+        $newSeed = 'master-' + (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
+    }
+    $log.Add('New master seed: ' + $newSeed)
+
+    # 1) undo any existing spoof (originals become the baseline again)
+    if (Test-Path -LiteralPath $HwidJournal) {
+        $r = & $Hwidctl restore 2>&1 | Out-String
+        $log.Add('[hwidctl restore] rc=' + $LASTEXITCODE + ' ' + (($r -split "`r?`n" | Select-Object -Last 1)))
+    }
+    # 2) stage boot-time layers for the next boot
+    Set-PropertyChecked -Path (Join-Path $SvcKey 'Parameters') -Name 'Seed' -Value $newSeed
+    $log.Add('[hwiddisk] Parameters\Seed = ' + $newSeed + ' (active after restart)')
+    Set-SmbiosConfig -newMode 'patch' -newSeed $newSeed
+    $log.Add('[smbios] ESP config mode=patch seed=' + $newSeed + ' (active after restart)')
+
+    # 3) apply live user-mode layers with the new seed
+    $r = & $Hwidctl apply --seed $newSeed --skip-arp 2>&1 | Out-String
+    $rc = $LASTEXITCODE
+    $tail = ($r -split "`r?`n" | Where-Object { $_ -match 'journal:|apply ok|already exists|error' } | Select-Object -Last 2) -join ' | '
+    $log.Add('[hwidctl apply] rc=' + $rc + ' ' + $tail)
+    if ($rc -ne 0) { throw ("hwidctl apply failed: " + $r) }
+
+    # 4) MACs (no adapter restart here: the Restart activates them, avoids dropping the network mid-apply)
+    # NOTE: -Adapter must be one comma-joined token for powershell.exe -File;
+    # mac-spoof re-derives from its journaled originals (never from a spoofed MAC).
+    $adapterArg = ($Adapters -join ',')
+    $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action apply -Seed $newSeed -Adapter $adapterArg -NoRestart 2>&1 | Out-String
+    $log.Add('[mac-spoof apply] ' + (($r -split "`r?`n" | Where-Object { $_ -match '^adapter=' } | ForEach-Object { $_.Trim() }) -join ' | '))
+
+    # 5) state check
+    $st = Get-StatusReport
+    $unified = $st -match 'unified  : YES'
+    $log.Add('unified seed now: ' + $(if ($unified) { 'YES' } else { 'NO (pending layers activate after restart)' }))
+    if (-not $NoRebootFlag) {
+        $log.Add('')
+        $log.Add('RESTART REQUIRED: SMBIOS (pre-boot), HwidDisk, computer name, MACs and mounted volume serials activate after a restart.')
+    }
+    return ($log -join [Environment]::NewLine)
+}
+
+function Set-PropertyChecked([string]$Path, [string]$Name, $Value) {
+    if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force | Out-Null }
+    Set-ItemProperty -Path $Path -Name $Name -Value $Value -Type String
+}
+
+function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
+    $log = New-Object System.Collections.Generic.List[string]
+    if (-not (Test-Admin)) { throw 'Administrator rights are required.' }
+    if (Test-Path -LiteralPath $HwidJournal) {
+        $r = & $Hwidctl restore 2>&1 | Out-String
+        $log.Add('[hwidctl restore] rc=' + $LASTEXITCODE + ' ' + (($r -split "`r?`n" | Select-Object -Last 1)))
+    } else { $log.Add('[hwidctl restore] no journal - nothing to undo') }
+    if ((Test-Path -LiteralPath $MacSpoof)) {
+        $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action revert -Adapter ($Adapters -join ',') -NoRestart 2>&1 | Out-String
+        $log.Add('[mac-spoof revert] ' + (($r -split "`r?`n" | Where-Object { $_ -match '^adapter=' } | ForEach-Object { $_.Trim() }) -join ' | '))
+    }
+    try {
+        $cfg = Get-SmbiosConfig
+        $seed = if ($cfg -and $cfg.seed) { $cfg.seed } else { 'restored' }
+        Set-SmbiosConfig -newMode 'probe' -newSeed $seed
+        $log.Add('[smbios] ESP config mode=probe (UEFI app stops patching -> original SMBIOS after restart)')
+    } catch { $log.Add('[smbios] ESP update failed: ' + $_.Exception.Message) }
+    if (Test-Path -LiteralPath $DiskInstall) {
+        $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $DiskInstall -Action uninstall 2>&1 | Out-String
+        $log.Add('[hwiddisk uninstall] ' + (($r -split "`r?`n" | Where-Object { $_ -match 'removed_from_upper|reboot_required' } | ForEach-Object { $_.Trim() }) -join ' | '))
+    }
+    if (-not $NoRebootFlag) {
+        $log.Add('')
+        $log.Add('RESTART REQUIRED to finish restoring originals (SMBIOS, disk filter, computer name, MACs).')
+    }
+    return ($log -join [Environment]::NewLine)
+}
+
+function Start-Restart {
+    & shutdown.exe /r /t 5 /c "HWID Lab: restarting to apply changes" | Out-Null
+}
+
+# ---------------------------------------------------------------------------
+# CLI modes
+# ---------------------------------------------------------------------------
+if ($Mode -eq 'status') { Write-Output (Get-StatusReport); exit 0 }
+if ($Mode -eq 'new-identity') {
+    try { $txt = Invoke-NewIdentity -newSeed $Seed -NoRebootFlag:$NoReboot; Write-Output $txt }
+    catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+    if (-not $NoReboot) { Start-Restart }
+    exit 0
+}
+if ($Mode -eq 'restore') {
+    try { $txt = Invoke-RestoreOriginals -NoRebootFlag:$NoReboot; Write-Output $txt }
+    catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+    if (-not $NoReboot) { Start-Restart }
+    exit 0
+}
+
+# ---------------------------------------------------------------------------
+# GUI (WinForms)
+# ---------------------------------------------------------------------------
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+$form = New-Object System.Windows.Forms.Form
+$form.Text = $AppTitle
+$form.Size = New-Object System.Drawing.Size(820, 620)
+$form.StartPosition = 'CenterScreen'
+$form.BackColor = [System.Drawing.Color]::FromArgb(24, 26, 32)
+$form.ForeColor = [System.Drawing.Color]::FromArgb(230, 232, 236)
+$form.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
+
+$title = New-Object System.Windows.Forms.Label
+$title.Text = 'HWID Lab'
+$title.Font = New-Object System.Drawing.Font('Segoe UI', 18, [System.Drawing.FontStyle]::Bold)
+$title.ForeColor = [System.Drawing.Color]::FromArgb(120, 200, 255)
+$title.Location = New-Object System.Drawing.Point(18, 10)
+$title.AutoSize = $true
+$form.Controls.Add($title)
+
+$sub = New-Object System.Windows.Forms.Label
+$sub.Text = 'Hardware identity workshop - all layers derive from one master seed'
+$sub.ForeColor = [System.Drawing.Color]::FromArgb(150, 156, 168)
+$sub.Location = New-Object System.Drawing.Point(150, 22)
+$sub.AutoSize = $true
+$form.Controls.Add($sub)
+
+$tabs = New-Object System.Windows.Forms.TabControl
+$tabs.Location = New-Object System.Drawing.Point(16, 54)
+$tabs.Size = New-Object System.Drawing.Size(772, 470)
+$form.Controls.Add($tabs)
+
+function New-TabPage([string]$name) {
+    $p = New-Object System.Windows.Forms.TabPage
+    $p.Text = $name
+    $p.BackColor = [System.Drawing.Color]::FromArgb(32, 35, 43)
+    $p.ForeColor = [System.Drawing.Color]::FromArgb(230, 232, 236)
+    return $p
+}
+function New-Button([string]$text, [int]$x, [int]$y, [int]$w = 220, [int]$h = 34) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text = $text
+    $b.Location = New-Object System.Drawing.Point($x, $y)
+    $b.Size = New-Object System.Drawing.Size($w, $h)
+    $b.FlatStyle = 'Flat'
+    $b.BackColor = [System.Drawing.Color]::FromArgb(48, 90, 150)
+    $b.ForeColor = [System.Drawing.Color]::White
+    $b.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(80, 140, 220)
+    return $b
+}
+function New-TextBox([int]$x, [int]$y, [int]$w, [int]$h) {
+    $t = New-Object System.Windows.Forms.TextBox
+    $t.Location = New-Object System.Drawing.Point($x, $y)
+    $t.Size = New-Object System.Drawing.Size($w, $h)
+    $t.Multiline = $true
+    $t.ReadOnly = $true
+    $t.ScrollBars = 'Vertical'
+    $t.BackColor = [System.Drawing.Color]::FromArgb(18, 20, 25)
+    $t.ForeColor = [System.Drawing.Color]::FromArgb(200, 230, 205)
+    $t.Font = New-Object System.Drawing.Font('Consolas', 9.5)
+    $t.WordWrap = $false
+    return $t
+}
+
+# ---- Tab 1: Status
+$tabStatus = New-TabPage 'Status'
+$txtStatus = New-TextBox 12 12 740 360
+$tabStatus.Controls.Add($txtStatus)
+$btnRefresh = New-Button 'Refresh status' 12 382 160
+$tabStatus.Controls.Add($btnRefresh)
+$btnNewTab = New-Button 'New identity...' 184 382 160
+$btnNewTab.Add_Click({ $tabs.SelectedTab = $tabNew })
+$tabStatus.Controls.Add($btnNewTab)
+$btnRestoreTab = New-Button 'Restore originals...' 356 382 180
+$btnRestoreTab.Add_Click({ $tabs.SelectedTab = $tabRestore })
+$tabStatus.Controls.Add($btnRestoreTab)
+$tabs.TabPages.Add($tabStatus)
+
+# ---- Tab 2: New identity
+$tabNew = New-TabPage 'New identity'
+$lblSeed = New-Object System.Windows.Forms.Label
+$lblSeed.Text = 'Master seed (leave empty to generate a random one):'
+$lblSeed.Location = New-Object System.Drawing.Point(14, 16)
+$lblSeed.AutoSize = $true
+$tabNew.Controls.Add($lblSeed)
+$txtSeed = New-Object System.Windows.Forms.TextBox
+$txtSeed.Location = New-Object System.Drawing.Point(14, 40)
+$txtSeed.Size = New-Object System.Drawing.Size(430, 26)
+$txtSeed.BackColor = [System.Drawing.Color]::FromArgb(18, 20, 25)
+$txtSeed.ForeColor = [System.Drawing.Color]::FromArgb(230, 232, 236)
+$tabNew.Controls.Add($txtSeed)
+$btnGen = New-Button 'Generate random seed' 454 38 180 28
+$btnGen.Add_Click({
+    $bytes = New-Object byte[] 8
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    $rng.GetBytes($bytes); $rng.Dispose()
+    $txtSeed.Text = 'master-' + (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
+})
+$tabNew.Controls.Add($btnGen)
+$btnApply = New-Button 'Apply new identity' 14 78 220
+$tabNew.Controls.Add($btnApply)
+$btnRestart = New-Button 'Restart now' 244 78 140
+$btnRestart.Enabled = $false
+$btnRestart.Add_Click({ Start-Restart })
+$tabNew.Controls.Add($btnRestart)
+$txtNewLog = New-TextBox 12 122 740 320
+$tabNew.Controls.Add($txtNewLog)
+$tabs.TabPages.Add($tabNew)
+
+# ---- Tab 3: Restore
+$tabRestore = New-TabPage 'Restore originals'
+$lblRestore = New-Object System.Windows.Forms.Label
+$lblRestore.Text = 'Undo every layer: hwidctl restore, MAC revert, SMBIOS app -> probe mode, HwidDisk uninstall.'
+$lblRestore.Location = New-Object System.Drawing.Point(14, 16)
+$lblRestore.AutoSize = $true
+$tabRestore.Controls.Add($lblRestore)
+$btnRestoreGo = New-Button 'Restore originals' 14 46 220
+$tabRestore.Controls.Add($btnRestoreGo)
+$btnRestart2 = New-Button 'Restart now' 244 46 140
+$btnRestart2.Enabled = $false
+$btnRestart2.Add_Click({ Start-Restart })
+$tabRestore.Controls.Add($btnRestart2)
+$txtRestoreLog = New-TextBox 12 92 740 350
+$tabRestore.Controls.Add($txtRestoreLog)
+$tabs.TabPages.Add($tabRestore)
+
+$statusLine = New-Object System.Windows.Forms.Label
+$statusLine.Location = New-Object System.Drawing.Point(18, 536)
+$statusLine.Size = New-Object System.Drawing.Size(780, 24)
+$statusLine.ForeColor = [System.Drawing.Color]::FromArgb(150, 156, 168)
+$form.Controls.Add($statusLine)
+
+function Refresh-Status {
+    try { $txtStatus.Text = Get-StatusReport; $statusLine.Text = 'Status refreshed ' + (Get-Date -Format HH:mm:ss) }
+    catch { $txtStatus.Text = 'error: ' + $_.Exception.Message }
+}
+$btnRefresh.Add_Click({ Refresh-Status })
+
+$btnApply.Add_Click({
+    $btnApply.Enabled = $false; $btnGen.Enabled = $false
+    $statusLine.Text = 'Applying new identity...'
+    [System.Windows.Forms.Application]::DoEvents()
+    try {
+        $txtNewLog.Text = Invoke-NewIdentity -newSeed $txtSeed.Text.Trim() -NoRebootFlag
+        $btnRestart.Enabled = $true
+        $statusLine.Text = 'New identity staged - restart the computer to activate all layers.'
+    } catch {
+        $txtNewLog.Text = "ERROR: " + $_.Exception.Message
+        $statusLine.Text = 'Apply failed'
+    }
+    $btnApply.Enabled = $true; $btnGen.Enabled = $true
+})
+
+$btnRestoreGo.Add_Click({
+    $btnRestoreGo.Enabled = $false
+    $statusLine.Text = 'Restoring originals...'
+    [System.Windows.Forms.Application]::DoEvents()
+    try {
+        $txtRestoreLog.Text = Invoke-RestoreOriginals -NoRebootFlag
+        $btnRestart2.Enabled = $true
+        $statusLine.Text = 'Restore staged - restart the computer to finish.'
+    } catch {
+        $txtRestoreLog.Text = "ERROR: " + $_.Exception.Message
+        $statusLine.Text = 'Restore failed'
+    }
+    $btnRestoreGo.Enabled = $true
+})
+
+$form.Add_Shown({ Refresh-Status })
+[void]$form.ShowDialog()

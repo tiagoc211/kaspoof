@@ -326,8 +326,14 @@ returned `STORAGE_DEVICE_DESCRIPTOR` in place with a stable derived token:
   the script). Bluetooth PAN untouched.
 - All layers now share **one master seed** `laptop-master-20261226-d4c1e7a9`
   (SMBIOS ESP config, `HwidDisk` seed, `hwidctl` journal, `mac-spoof`).
-- Total vs the clean laptop baseline: **42 spoofed identifier paths**
-  (9 SMBIOS, 3 registry, 6 volumes, 20 disk, 2 GPU, 2 MAC) + 2 volatile IPv4
+- Final app `lab/final/HwidLab.ps1` (WinForms GUI + CLI): New identity
+  generates a random master seed, stages SMBIOS/HwidDisk seeds, applies
+  hwidctl + MAC layer, asks for one Restart; Status compares all layer seeds.
+  First full run: seed `master-a224fdb72c0f9719`, computer `DESKTOP-QZKH2G2`,
+  ProductId and InstallDate derived (v4 coverage).
+- Total vs the clean laptop baseline: **46 spoofed identifier paths**
+  (9 SMBIOS + 2 computer-name, 4 registry incl. ProductId, 1 install date,
+  6 volumes, 20 disk, 2 GPU, 2 MAC) + 2 volatile IPv4
   fields; the diff also shows an unrelated Windows Update OS build change
   (26200.9457/25H2 → 26300.10251/26H2).
 - Phase 5: `LAB-12` Pass (kd.exe dump analysis), `LAB-13` Pass (Health.ps1 +

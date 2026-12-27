@@ -401,7 +401,7 @@ Rules for VM experiments:
 
 ## 6. Evidence and test tracking
 
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-37`:
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-38`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
   UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
   `LAB-27` Phase 4 disk-serial filter, `LAB-28` NIC MAC NetworkAddress
@@ -682,10 +682,35 @@ Rules for VM experiments:
   class-key `Ndi\Params\NetworkAddress\default` originals and verified
   (derived_matches_current=True both, journal 2 entries). Negative result:
   BT PAN MAC cannot be changed via the keyword; kept as documented residual.
+- **HwidCtl v4 coverage + final app (2026-12-27, LAB-38):** HwidCtl now also
+  derives `ProductId` (00330-XXXXX-XXXXX-AAxxx, live in Win32_OperatingSystem.
+  SerialNumber), `InstallDate` (REG_DWORD 100-599 days earlier, live in WMI) and
+  the computer name `DESKTOP-XXXXXXX` (ComputerName/ActiveComputerName/Tcpip
+  Hostname/NV Hostname; active after reboot -> os.computerName and
+  computer.systemName). VM apply/reboot/restore verified (13 records).
+  `lab/final/HwidLab.ps1`: WinForms GUI (Status / New identity / Restore) +
+  CLI `-Mode status|new-identity|restore`; new-identity generates a random
+  16-byte seed, restores old journal, stages SMBIOS ESP seed + HwidDisk seed,
+  runs `hwidctl apply --seed`, `mac-spoof apply -Seed <seed> -NoRestart` (uses
+  journal originals; adapters passed comma-joined for powershell -File), then
+  prompts Restart. Laptop end-to-end: seed `master-a224fdb72c0f9719`, after
+  reboot status unified YES, computer `DESKTOP-QZKH2G2`, productId
+  `00330-28866-46561-AA129`, install 2026-04-10, volumes C=0288043F
+  D=D6DF3651 E=FA6B902E, Wi-Fi 02-D7-86-80-05-77, Ethernet 02-69-97-70-C9-1A,
+  disk0 90GSHV17Q6W9 / 518B68E305A285BD / DK429RCMVWK32884BJN4, disk1
+  DKA8X4J33B59 / QM2GAYB6QJS69ASTXSHP / FJNH6NWJFD9FJ31FC7PWQA35X0, GPU
+  0KQQZQ61P7DD / CXN07G6Y34F3. `p4finalnew` diff vs `p4diskpnp` = 48
+  (46 spoofed paths re-derived + 2 IPv4); vs clean = 50 fields (46 spoofed =
+  9 SMBIOS + computer name effects 2 + registry 4 incl ProductId + installDate
+  1 + volumes 6 + disk 20 + GPU 2 + MAC 2; + 2 IPv4 + 2 OS-update). GUI
+  screenshot `runs/realhw/phase3/p4-final-ui.png`. Renaming the computer made
+  the T3 environment unreachable until the user re-linked `DESKTOP-QZKH2G2`
+  (same environment id). HwidLab Restore wrapper not yet run end-to-end.
 - Remaining optional coverage residuals: `pnpDeviceId` (Win32_DiskDrive/PNP),
   GPU driver version/date, VideoProcessor and PNPDeviceID, Bluetooth PAN MAC
-  (keyword not honoured), NVMe protocol-specific Identify not supported by
-  this Windows stack, and a single apply-all convenience wrapper.
+  (keyword not honoured), NVMe protocol-specific Identify not supported by this
+  Windows stack. Stealth hygiene (encrypted journals, artifact cleanup,
+  realistic token shapes) still pending.
 - `vmctl` implements doctor/status/disk/logs/prune/clone-base/reset/start/stop/
   exec/run-ps/push/pull/health/capture-baseline/diff-baseline; 31 unit tests
   pass (`./.conda/bin/python -m pytest`).

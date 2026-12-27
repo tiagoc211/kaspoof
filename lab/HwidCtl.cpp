@@ -7,6 +7,9 @@
 //   registry  HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid
 //             HKLM\SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\*\HwProfileGuid
 //             HKLM\SOFTWARE\Microsoft\SQMClient\MachineId               (telemetry id)
+//             ProductId + InstallDate (Windows NT\CurrentVersion), computer
+//             name (ComputerName / ActiveComputerName / Tcpip Hostname + NV
+//             Hostname -> DESKTOP-XXXXXXX; full effect after reboot)
 //   gpu       display-class PnP device instances (Enum\PCI\* with ClassGUID
 //             {4d36e968-...}): DeviceDesc and Mfg -> derived tokens (changes
 //             Win32_VideoController Name / AdapterCompatibility).
@@ -913,6 +916,7 @@ struct RegChange {
     std::wstring subkey;
     std::wstring name;
     RegValue old;
+    DWORD type = REG_SZ;
     Bytes newData;
 };
 
@@ -990,6 +994,23 @@ std::string CrockfordToken(const std::string& seed, const std::string& domain) {
     return out;
 }
 
+std::string DerivedComputerName(const std::string& seed) {
+    // Windows NetBIOS name limit is 15 chars: "DESKTOP-" + 7 Crockford chars.
+    std::string token = CrockfordToken(seed, "computer-name");
+    return "DESKTOP-" + token.substr(0, 7);
+}
+
+std::string DerivedProductId(const std::string& seed, const std::string& orig) {
+    // Same shape as a retail ProductId: 00330-80000-00000-AA123 (digits derived).
+    Hash32 h = Sha256("hwidlab/hwidctl/v1/product-id:" + seed + ":" + orig);
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "00330-%05u-%05u-AA%03u",
+                  (static_cast<unsigned>(h[0]) << 8 | h[1]) % 100000,
+                  (static_cast<unsigned>(h[2]) << 8 | h[3]) % 100000,
+                  (static_cast<unsigned>(h[4]) % 1000));
+    return std::string(buf);
+}
+
 struct Plan {
     std::vector<RegChange> regs;
     std::vector<VolumeChange> volumes;
@@ -1017,7 +1038,25 @@ void AddRegPlan(Plan& plan, const std::wstring& subkey, const std::wstring& name
     change.subkey = subkey;
     change.name = name;
     change.old = std::move(old);
+    change.type = REG_SZ;
     change.newData = RegStringBytes(Utf8ToWide(newText));
+    plan.regs.push_back(std::move(change));
+}
+
+void AddRegDwordPlan(Plan& plan, const std::wstring& subkey, const std::wstring& name,
+                     DWORD newValue) {
+    RegValue old = RegQueryValue(subkey, name);
+    if (old.exists && old.type != REG_DWORD) {
+        throw AppError(WideToUtf8(L"unexpected value type " + std::to_wstring(old.type) +
+                                  L" at HKLM\\" + subkey + L"\\" + name));
+    }
+    RegChange change;
+    change.subkey = subkey;
+    change.name = name;
+    change.old = std::move(old);
+    change.type = REG_DWORD;
+    change.newData = {static_cast<uint8_t>(newValue & 0xFF), static_cast<uint8_t>((newValue >> 8) & 0xFF),
+                      static_cast<uint8_t>((newValue >> 16) & 0xFF), static_cast<uint8_t>((newValue >> 24) & 0xFF)};
     plan.regs.push_back(std::move(change));
 }
 
@@ -1046,6 +1085,29 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
             AddRegPlan(plan, kSqmKey, kSqmMachineIdName,
                        FormatUuid(DeriveUuid(seedUtf8, "telemetry-machine-id"), true, true, true));
         }
+        // Windows ProductId + InstallDate (what Win32_OperatingSystem reports).
+        const std::wstring cvKey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+        RegValue pid = RegQueryValue(cvKey, L"ProductId");
+        if (pid.exists && pid.type == REG_SZ) {
+            AddRegPlan(plan, cvKey, L"ProductId",
+                       DerivedProductId(seedUtf8, WideToUtf8(RegStringFromBytes(pid.data))));
+        }
+        RegValue inst = RegQueryValue(cvKey, L"InstallDate");
+        if (inst.exists && inst.type == REG_DWORD && inst.data.size() == 4) {
+            uint32_t oldEpoch = static_cast<uint32_t>(inst.data[0]) | (static_cast<uint32_t>(inst.data[1]) << 8) |
+                                (static_cast<uint32_t>(inst.data[2]) << 16) | (static_cast<uint32_t>(inst.data[3]) << 24);
+            Hash32 h = Sha256("hwidlab/hwidctl/v1/install-date:" + seedUtf8);
+            uint32_t spanDays = 100 + ((static_cast<uint32_t>(h[0]) << 8 | h[1]) % 500); // 100..599 days earlier
+            uint32_t delta = spanDays * 86400u;
+            uint32_t newEpoch = (oldEpoch > delta) ? (oldEpoch - delta) : oldEpoch;
+            AddRegDwordPlan(plan, cvKey, L"InstallDate", newEpoch);
+        }
+        // Computer name (takes effect after reboot).
+        const std::string newName = DerivedComputerName(seedUtf8);
+        AddRegPlan(plan, L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName", L"ComputerName", newName);
+        AddRegPlan(plan, L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName", L"ComputerName", newName);
+        AddRegPlan(plan, L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters", L"Hostname", newName);
+        AddRegPlan(plan, L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters", L"NV Hostname", newName);
     }
 
     if (!options.skipGpu) {
@@ -1267,9 +1329,17 @@ int CmdApply(const ApplyOptions& options) {
     std::wstring failure;
     try {
         for (const RegChange& change : plan.regs) {
-            RegSetValueData(change.subkey, change.name, REG_SZ, change.newData);
+            RegSetValueData(change.subkey, change.name, change.type, change.newData);
+            std::wstring shownNew;
+            if (change.type == REG_DWORD && change.newData.size() == 4) {
+                DWORD v = static_cast<DWORD>(change.newData[0]) | (static_cast<DWORD>(change.newData[1]) << 8) |
+                          (static_cast<DWORD>(change.newData[2]) << 16) | (static_cast<DWORD>(change.newData[3]) << 24);
+                shownNew = L"<dword " + std::to_wstring(v) + L">";
+            } else {
+                shownNew = RegStringFromBytes(change.newData);
+            }
             Print(L"registry: HKLM\\" + change.subkey + L"\\" + change.name + L": " +
-                  DisplayRegValue(change.old) + L" -> " + RegStringFromBytes(change.newData));
+                  DisplayRegValue(change.old) + L" -> " + shownNew);
             tick();
         }
         for (const VolumeChange& volume : plan.volumes) {
