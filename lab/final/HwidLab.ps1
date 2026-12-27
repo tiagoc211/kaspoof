@@ -96,22 +96,58 @@ function Get-HwidctlSeed {
     } catch { }
     return ''
 }
-function Get-MacSeed {
-    if (-not (Test-Path -LiteralPath $MacJournal)) { return '' }
+function Convert-MacJournalXor([string]$seed, [byte[]]$data) {
+    $sha = [Security.Cryptography.SHA256]::Create()
     try {
-        $raw = Get-Content -LiteralPath $MacJournal -Raw
-        $j = $raw | ConvertFrom-Json
-        foreach ($e in @($j)) { if ($e.seed) { return [string]$e.seed } }
-    } catch { }
-    return ''
+        $key = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes("hwidlab/mac-journal/v2/$seed"))
+        $out = New-Object byte[] $data.Length
+        $pos = 0
+        while ($pos -lt $data.Length) {
+            for ($i = 0; $i -lt $key.Length -and $pos -lt $data.Length; $i++) {
+                $out[$pos] = [byte]($data[$pos] -bxor $key[$i]); $pos++
+            }
+            if ($pos -lt $data.Length) { $key = $sha.ComputeHash($key) }
+        }
+        return ,$out
+    } finally { $sha.Dispose() }
 }
-function Get-MacEntries {
+
+function Get-MacJournalEntries {
+    # reads mac-journal.json: v2 (obfuscated "# mac journal v2") or legacy v1 JSON
     if (-not (Test-Path -LiteralPath $MacJournal)) { return @() }
     try {
         $raw = Get-Content -LiteralPath $MacJournal -Raw
-        $j = $raw | ConvertFrom-Json
-        return @($j)
+        if (-not $raw -or $raw.Trim().Length -eq 0) { return @() }
+        $parsed = $null
+        if ($raw.StartsWith('# mac journal v2')) {
+            $lines = @($raw -split "`r?`n")
+            $seedHex = ''
+            if ($lines.Count -gt 1 -and $lines[1] -match '^# seed ([0-9a-fA-F]+)$') { $seedHex = $Matches[1] }
+            $seedStr = ''
+            for ($i = 0; $i + 1 -lt $seedHex.Length; $i += 2) {
+                $seedStr += [char][Convert]::ToByte($seedHex.Substring($i, 2), 16)
+            }
+            if ($lines.Count -ge 3) {
+                $blob = (($lines[2..($lines.Count - 1)]) -join '').Trim()
+                if ($blob.Length -gt 0) {
+                    $plain = Convert-MacJournalXor $seedStr ([Convert]::FromBase64String($blob))
+                    $parsed = ([Text.Encoding]::UTF8.GetString($plain)) | ConvertFrom-Json
+                }
+            }
+        } else {
+            $parsed = $raw | ConvertFrom-Json
+        }
+        if ($null -eq $parsed) { return @() }
+        return $parsed
     } catch { return @() }
+}
+function Get-MacSeed {
+    $entries = @(Get-MacJournalEntries)
+    foreach ($e in $entries) { if ($e.seed) { return [string]$e.seed } }
+    return ''
+}
+function Get-MacEntries {
+    return @(Get-MacJournalEntries)
 }
 
 function Get-DerivedNetMac([string]$seed, [string]$orig12) {
@@ -218,6 +254,7 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     $st = Get-StatusReport
     $unified = $st -match 'unified  : YES'
     $log.Add('unified seed now: ' + $(if ($unified) { 'YES' } else { 'NO (pending layers activate after restart)' }))
+    Clear-Artifacts
     if (-not $NoRebootFlag) {
         $log.Add('')
         $log.Add('RESTART REQUIRED: SMBIOS (pre-boot), HwidDisk, computer name, MACs and mounted volume serials activate after a restart.')
@@ -251,11 +288,35 @@ function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
         $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $DiskInstall -Action uninstall 2>&1 | Out-String
         $log.Add('[hwiddisk uninstall] ' + (($r -split "`r?`n" | Where-Object { $_ -match 'removed_from_upper|reboot_required' } | ForEach-Object { $_.Trim() }) -join ' | '))
     }
+    Clear-Artifacts
     if (-not $NoRebootFlag) {
         $log.Add('')
         $log.Add('RESTART REQUIRED to finish restoring originals (SMBIOS, disk filter, computer name, MACs).')
     }
     return ($log -join [Environment]::NewLine)
+}
+
+function Clear-Artifacts {
+    # Remove spoiler traces (logs, helper scripts, backup config) left by earlier
+    # lab runs. Essential binaries, the driver and the obfuscated journals stay.
+    $junk = @(
+        'C:\ProgramData\hwidlab\hwidctl-restore.log', 'C:\ProgramData\hwidlab\hwidctl-apply.log',
+        'C:\ProgramData\hwidlab\unify-run.log', 'C:\ProgramData\hwidlab\unify-run.ps1',
+        'C:\ProgramData\hwidlab\rebuild-mac-journal.ps1', 'C:\ProgramData\hwidlab\idtest.log',
+        'C:\ProgramData\hwidlab\j.log', 'C:\ProgramData\hwidlab\smbios-config.original.txt',
+        'C:\ProgramData\hwidlab\mac-revert.log', 'C:\ProgramData\hwidlab\mac-apply.log',
+        'C:\ProgramData\hwidlab\HwidLab.ps1', 'C:\ProgramData\hwidlab\mac-spoof.ps1',
+        'C:\ProgramData\hwidlab\HwidCtl.cpp', 'C:\ProgramData\hwidlab\HwidNet.c', 'C:\ProgramData\hwidlab\HwidNet.inf',
+        'C:\ProgramData\hwidlab\HwidDisk.c', 'C:\ProgramData\hwidlab\HwidNet.sys', 'C:\ProgramData\hwidlab\HwidNet.cat',
+        'C:\ProgramData\hwidlab\HwidEcho.sys', 'C:\ProgramData\hwidlab\disk-probe.ps1', 'C:\ProgramData\hwidlab\nvme_variants.ps1',
+        'C:\ProgramData\hwidlab\mac-apply-run.ps1', 'C:\ProgramData\hwidlab\mac-apply.log',
+        'C:\ProgramData\hwidlab\mac-revert-run.ps1', 'C:\ProgramData\hwidlab\mac-revert.log',
+        'C:\ProgramData\hwidlab\hwidctl.obj', 'C:\ProgramData\hwidlab\Inventory.cpp', 'C:\ProgramData\hwidlab\inventory.exe',
+        'C:\ProgramData\hwidlab\inventory.obj', 'C:\ProgramData\hwidlab\laptop-provision.json',
+        'C:\ProgramData\hwidlab\winget-Git.Git.err.log', 'C:\ProgramData\hwidlab\winget-Git.Git.out.log',
+        'C:\ProgramData\hwidlab\winget-Python.Python.3.12.err.log', 'C:\ProgramData\hwidlab\winget-Python.Python.3.12.out.log'
+    )
+    foreach ($f in $junk) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
 }
 
 function Start-Restart {

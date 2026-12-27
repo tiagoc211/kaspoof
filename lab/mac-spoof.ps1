@@ -43,16 +43,46 @@ $ClassBase = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-B
 
 function Out([string]$s) { Write-Output $s }
 
+function Convert-JournalXor([string]$seed, [byte[]]$data) {
+    # XOR keystream chained from SHA-256("hwidlab/mac-journal/v2/" + seed)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $key = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes("hwidlab/mac-journal/v2/$seed"))
+        $out = New-Object byte[] $data.Length
+        $pos = 0
+        while ($pos -lt $data.Length) {
+            for ($i = 0; $i -lt $key.Length -and $pos -lt $data.Length; $i++) {
+                $out[$pos] = [byte]($data[$pos] -bxor $key[$i]); $pos++
+            }
+            if ($pos -lt $data.Length) { $key = $sha.ComputeHash($key) }
+        }
+        return ,$out
+    } finally { $sha.Dispose() }
+}
+
 function Get-Journal {
-    # Note: do not wrap the ConvertFrom-Json result in @() before returning.
-    # In Windows PowerShell 5.1 a JSON array comes back as one object through
-    # the pipeline and @($raw | ConvertFrom-Json) nests it; assigning first and
-    # letting the function unroll the array keeps a flat list for callers.
+    # Journal v2 is obfuscated: originals (MACs) are not readable as plain text.
+    # v1 (plain JSON array) files are still accepted for backward compatibility.
     if (Test-Path -LiteralPath $Journal) {
         try {
             $raw = Get-Content -LiteralPath $Journal -Raw
             if ($raw -and $raw.Trim().Length -gt 0) {
-                $parsed = $raw | ConvertFrom-Json
+                $parsed = $null
+                if ($raw.StartsWith('# mac journal v2')) {
+                    $lines = @($raw -split "`r?`n")
+                    $seedHex = ''
+                    if ($lines.Count -gt 1 -and $lines[1] -match '^# seed ([0-9a-fA-F]+)$') { $seedHex = $Matches[1] }
+                    $seed = ''
+                    for ($i = 0; $i + 1 -lt $seedHex.Length; $i += 2) {
+                        $seed += [char][Convert]::ToByte($seedHex.Substring($i, 2), 16)
+                    }
+                    $blob = (($lines[2..($lines.Count - 1)]) -join '').Trim()
+                    $bytes = [Convert]::FromBase64String($blob)
+                    $plain = Convert-JournalXor $seed $bytes
+                    $parsed = ([Text.Encoding]::UTF8.GetString($plain)) | ConvertFrom-Json
+                } else {
+                    $parsed = $raw | ConvertFrom-Json
+                }
                 if ($null -ne $parsed) { return $parsed }
             }
         } catch { }
@@ -63,8 +93,15 @@ function Get-Journal {
 function Save-Journal($entries) {
     $dir = Split-Path -Parent $Journal
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-    $json = ConvertTo-Json -InputObject @($entries) -Depth 5
-    Set-Content -LiteralPath $Journal -Value $json -Encoding UTF8
+    $arr = @($entries)
+    $seed = ''
+    if ($arr.Count -gt 0 -and $arr[0].seed) { $seed = [string]$arr[0].seed }
+    $json = ConvertTo-Json -InputObject $arr -Depth 5
+    $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+    $enc = Convert-JournalXor $seed $bytes
+    $seedHex = (([Text.Encoding]::UTF8.GetBytes($seed)) | ForEach-Object { $_.ToString('x2') }) -join ''
+    $text = "# mac journal v2`n# seed $seedHex`n" + [Convert]::ToBase64String($enc) + "`n"
+    Set-Content -LiteralPath $Journal -Value $text -Encoding ASCII
 }
 
 function Find-ClassKey($a) {

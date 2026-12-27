@@ -55,6 +55,7 @@
 #include <iphlpapi.h>
 #include <netioapi.h>
 #include <bcrypt.h>
+#include <wincrypt.h>
 
 #include <algorithm>
 #include <array>
@@ -70,6 +71,7 @@
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "advapi32.lib")
 
 namespace {
@@ -745,19 +747,71 @@ std::string CheckedField(const std::wstring& text) {
     return WideToUtf8(text);
 }
 
+// Journal v2: originals are stored XOR-obfuscated (keystream chained from
+// SHA-256("hwidlab/journal/v2/" + seed)) and base64-encoded so a plain string
+// scan of C:\ProgramData\hwidlab does not reveal the original identifiers.
+std::string JournalXor(const std::string& seed, std::string data) {
+    Hash32 key = Sha256("hwidlab/journal/v2/" + seed);
+    size_t pos = 0;
+    while (pos < data.size()) {
+        for (size_t i = 0; i < key.size() && pos < data.size(); ++i, ++pos) {
+            data[pos] = static_cast<char>(data[pos] ^ key[i]);
+        }
+        if (pos < data.size()) {
+            const std::string prev(reinterpret_cast<const char*>(key.data()), key.size());
+            key = Sha256(prev);
+        }
+    }
+    return data;
+}
+
+std::string JournalBase64(const std::string& data) {
+    DWORD chars = 0;
+    if (!CryptBinaryToStringA(reinterpret_cast<const BYTE*>(data.data()), static_cast<DWORD>(data.size()),
+                              CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &chars)) {
+        throw AppError("journal base64 encode failed", 1);
+    }
+    std::string out(chars, '\0');
+    if (!CryptBinaryToStringA(reinterpret_cast<const BYTE*>(data.data()), static_cast<DWORD>(data.size()),
+                              CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, &out[0], &chars)) {
+        throw AppError("journal base64 encode failed", 1);
+    }
+    out.resize(chars);
+    while (!out.empty() && (out.back() == '\0' || out.back() == '\r' || out.back() == '\n')) out.pop_back();
+    return out;
+}
+
+std::string JournalUnbase64(const std::string& text) {
+    DWORD bytes = 0;
+    if (!CryptStringToBinaryA(text.c_str(), static_cast<DWORD>(text.size()), CRYPT_STRING_BASE64, nullptr, &bytes,
+                              nullptr, nullptr)) {
+        throw AppError("journal base64 decode failed", 1);
+    }
+    std::string out(bytes, '\0');
+    if (!CryptStringToBinaryA(text.c_str(), static_cast<DWORD>(text.size()), CRYPT_STRING_BASE64,
+                              reinterpret_cast<BYTE *>(&out[0]), &bytes, nullptr, nullptr)) {
+        throw AppError("journal base64 decode failed", 1);
+    }
+    out.resize(bytes);
+    return out;
+}
+
 std::string JournalEncode(const std::wstring& seed, const std::vector<JournalRec>& recs) {
-    std::string out = std::string(kJournalMagic) + "\n";
-    out += "# seed " + HexEncode(StringToBytes(WideToUtf8(seed))) + "\n";
+    const std::string seedUtf8 = WideToUtf8(seed);
+    std::string body;
     for (const JournalRec& rec : recs) {
         const char* kind = "reg";
         if (rec.kind == RecKind::Volume) kind = "volume";
         if (rec.kind == RecKind::Arp) kind = "arp";
-        out += kind;
-        out += "\t" + CheckedField(rec.a);
-        out += "\t" + CheckedField(rec.b);
-        out += "\t" + CheckedField(rec.c);
-        out += "\t" + HexEncode(rec.data) + "\n";
+        body += kind;
+        body += "\t" + CheckedField(rec.a);
+        body += "\t" + CheckedField(rec.b);
+        body += "\t" + CheckedField(rec.c);
+        body += "\t" + HexEncode(rec.data) + "\n";
     }
+    std::string out = "# hwidctl journal v2\n";
+    out += "# seed " + HexEncode(StringToBytes(seedUtf8)) + "\n";
+    out += JournalBase64(JournalXor(seedUtf8, body)) + "\n";
     return out;
 }
 
@@ -776,7 +830,7 @@ std::vector<std::string> SplitTabs(const std::string& line) {
     return fields;
 }
 
-JournalFile JournalDecode(const std::string& text) {
+JournalFile JournalDecodeV1(const std::string& text) {
     JournalFile out;
     std::vector<std::string> lines;
     size_t start = 0;
@@ -828,6 +882,29 @@ JournalFile JournalDecode(const std::string& text) {
         out.recs.push_back(std::move(rec));
     }
     return out;
+}
+
+JournalFile JournalDecode(const std::string& text) {
+    // v2 container: "# hwidctl journal v2" / "# seed <hex>" / <base64 blob>
+    const std::string v2magic = "# hwidctl journal v2";
+    if (text.compare(0, v2magic.size(), v2magic) == 0) {
+        size_t p1 = text.find('\n');
+        if (p1 == std::string::npos) throw AppError("journal v2 truncated", 1);
+        size_t p2 = text.find('\n', p1 + 1);
+        const std::string seedLine = text.substr(p1 + 1, (p2 == std::string::npos ? text.size() : p2) - (p1 + 1));
+        const std::string prefix = "# seed ";
+        if (seedLine.compare(0, prefix.size(), prefix) != 0) throw AppError("journal v2 seed header missing", 1);
+        const std::string seedUtf8 = BytesToString(HexDecode(seedLine.substr(prefix.size())));
+        std::string blob;
+        if (p2 != std::string::npos) {
+            for (char c : text.substr(p2 + 1)) {
+                if (c != '\r' && c != '\n' && c != ' ' && c != '\t') blob.push_back(c);
+            }
+        }
+        const std::string body = JournalXor(seedUtf8, JournalUnbase64(blob));
+        return JournalDecodeV1(std::string(kJournalMagic) + "\n# seed " + seedLine.substr(prefix.size()) + "\n" + body);
+    }
+    return JournalDecodeV1(text);
 }
 
 bool FileExists(const std::wstring& path) {
@@ -1728,7 +1805,9 @@ int CmdSelftest() {
     recs.push_back(arp);
     const std::wstring journalSeed = L"seed-\u00e4";
     const std::string encoded = JournalEncode(journalSeed, recs);
-    check(encoded.rfind(std::string(kJournalMagic) + "\n", 0) == 0, "journal magic");
+    check(encoded.rfind("# hwidctl journal v2\n", 0) == 0, "journal v2 magic");
+    check(encoded.find("192.168") == std::string::npos && encoded.find("02-00-00") == std::string::npos,
+          "journal v2 obfuscated");
     const JournalFile decoded = JournalDecode(encoded);
     check(decoded.seed == journalSeed && decoded.recs.size() == recs.size(), "journal roundtrip header");
     bool recordsEqual = true;

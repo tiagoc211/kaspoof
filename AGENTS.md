@@ -401,7 +401,7 @@ Rules for VM experiments:
 
 ## 6. Evidence and test tracking
 
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-38`:
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-39`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
   UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
   `LAB-27` Phase 4 disk-serial filter, `LAB-28` NIC MAC NetworkAddress
@@ -706,11 +706,24 @@ Rules for VM experiments:
   screenshot `runs/realhw/phase3/p4-final-ui.png`. Renaming the computer made
   the T3 environment unreachable until the user re-linked `DESKTOP-QZKH2G2`
   (same environment id). HwidLab Restore wrapper not yet run end-to-end.
-- Remaining optional coverage residuals: `pnpDeviceId` (Win32_DiskDrive/PNP),
-  GPU driver version/date, VideoProcessor and PNPDeviceID, Bluetooth PAN MAC
-  (keyword not honoured), NVMe protocol-specific Identify not supported by this
-  Windows stack. Stealth hygiene (encrypted journals, artifact cleanup,
-  realistic token shapes) still pending.
+- **Stealth hygiene (2026-12-27, LAB-39):** `hwidctl-journal.tsv` is now v2:
+  body XOR-obfuscated with a SHA-256 chained keystream seeded by
+  `hwidlab/journal/v2/<seed>` and base64-encoded (v1 plain journals still
+  decode); `mac-journal.json` is v2 (`# mac journal v2`, same scheme with
+  `hwidlab/mac-journal/v2/<seed>`); `HwidLab.ps1` reads both. Laptop migrated
+  in place (same seed): journal heads v2, `plain_scan_leaks=0`, status
+  entries=2 unified YES, SPOOF ACTIVE. `HwidLab.ps1` `Clear-Artifacts` +
+  manual cleanup removed logs/scripts/build leftovers and
+  `C:\hwid-lab\runs\realhw`; `ProgramData\hwidlab` now holds only
+  `driver\`, `setup\`, `uefi\`, `hwidctl.exe`, `hwidctl-journal.tsv`,
+  `mac-journal.json`.
+- Remaining residuals / accepted traces: `pnpDeviceId` (Win32_DiskDrive/PNP),
+  GPU driver version/date/VideoProcessor/PNPDeviceID, Bluetooth PAN MAC,
+  NVMe protocol-specific Identify (unsupported by stack); uniform-random token
+  shapes (not vendor-realistic); driver/service name `HwidDisk`, test-signed
+  driver + testsigning on, test cert/pfx in `ProgramData\hwidlab\driver`,
+  `setup\uefi` dirs and the `C:\hwid-lab` repo on disk; `HwidLab` Restore
+  wrapper not yet run end-to-end on the laptop.
 - `vmctl` implements doctor/status/disk/logs/prune/clone-base/reset/start/stop/
   exec/run-ps/push/pull/health/capture-baseline/diff-baseline; 31 unit tests
   pass (`./.conda/bin/python -m pytest`).
