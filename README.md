@@ -334,11 +334,23 @@ returned `STORAGE_DEVICE_DESCRIPTOR` in place with a stable derived token:
 - Realistic disk models (v6): `<brand> <derived code>` e.g. `Kingston
   VKR6F1FF-4M` / `Samsung -6BY96CMH-N6TMB3KQ`, identical across
   Win32_DiskDrive, Get-Disk and Get-PhysicalDisk.
-- GPU (hwidctl v7): same-vendor realistic model name, laptop shows
-  `NVIDIA GeForce GTX 1070` / `NVIDIA` (was a random token).
-- Total vs the clean laptop baseline: **46 spoofed identifier paths**
-  (9 SMBIOS + 2 computer-name, 4 registry incl. ProductId, 1 install date,
-  6 volumes, 20 disk, 2 GPU, 2 MAC) + 2 volatile IPv4
+- GPU (hwidctl v8): consistency guard, no fake model name - `Win32_VideoController`
+  Name, VideoProcessor, class DriverDesc/ChipType and the PCI device ID
+  (`10DE:1C20`) all agree on `NVIDIA GeForce GTX 1060`. (v7's random
+  same-vendor name was removed: a GTX 1070 label on a GTX 1060 PCI ID is a
+  spoofing tell.)
+- HP/Hewlett-Packard OEM property copies (`CommonInfo`, `System Properties`)
+  aligned with the current SMBIOS serial/UUID/SKU; ProductId copies
+  (`DefaultProductKey2`, IE Registration) and OneSettings `deviceid` aligned;
+  `Ndi\Params\NetworkAddress\default` holds the spoofed MAC.
+- Registry leak audit (`lab/leak-audit.ps1`): 332 -> 291 hits for the original
+  identifiers across HKLM\SYSTEM, HKLM\SOFTWARE and HKCU (716k keys / 1.8M
+  values); remaining hits are documented residuals (disk PNP device paths,
+  stale HardwareConfig/Setup-upgrade keys, app caches, digital product key
+  blobs).
+- Total vs the clean laptop baseline: **48 fields = 44 spoofed identifier
+  paths** (9 SMBIOS + 2 computer-name, 4 registry incl. ProductId, 1 install
+  date, 6 volumes, 20 disk, 2 MAC) + 2 volatile IPv4
   fields; the diff also shows an unrelated Windows Update OS build change
   (26200.9457/25H2 → 26300.10251/26H2).
 - Phase 5: `LAB-12` Pass (kd.exe dump analysis), `LAB-13` Pass (Health.ps1 +

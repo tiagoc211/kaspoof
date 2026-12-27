@@ -401,7 +401,7 @@ Rules for VM experiments:
 
 ## 6. Evidence and test tracking
 
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-42`:
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-44`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
   UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
   `LAB-27` Phase 4 disk-serial filter, `LAB-28` NIC MAC NetworkAddress
@@ -750,11 +750,51 @@ Rules for VM experiments:
   (45 distinct changed identifier paths + 2 IPv4 + 2 OS; vendor NVIDIA equals
   the original so it stops being a distinct changed path). Residual:
   `PNPDeviceID`/PCI ID and DriverVersion still show the real GTX 1060.
-- Remaining residuals / accepted traces: `pnpDeviceId` (Win32_DiskDrive/PNP),
-  GPU driver version/date/VideoProcessor/PNPDeviceID, Bluetooth PAN MAC,
-  NVMe protocol-specific Identify (unsupported by stack); uniform-random token
-  shapes (not vendor-realistic); driver/service name `HwidDisk`, test-signed
-  driver + testsigning on, test cert/pfx in `ProgramData\hwidlab\driver`,
+- **GPU consistency guard (2026-12-27, LAB-43):** recon showed Win32_VideoController
+  VideoProcessor comes from the display class key `HardwareInformation.ChipType`/
+  `AdapterString` (still GTX 1060) while v7 wrote Enum DeviceDesc = GTX 1070, and
+  the unchangeable PCI ID (`VEN_10DE&DEV_1C20` = GTX 1060) plus VBIOS/DriverVersion
+  still identify the real GPU: a mismatched name is an obvious spoof tell. HwidCtl
+  v8 `DerivedGpuName` now returns the model name from the resolved INF DeviceDesc
+  (after the last `;`), `DerivedGpuMfg` the vendor (NVIDIA/AMD/Intel) or original,
+  and BuildPlan aligns Enum DeviceDesc/Mfg + class DriverDesc/AdapterString/ChipType
+  only when they disagree (no-op on a healthy machine). Laptop: Name =
+  VideoProcessor = 1060, compat NVIDIA, consistent with PCI ID; `p4consistent` diff
+  vs `p4gpu` = 1 (name), vs clean = 48 fields (44 spoofed paths + 2 IPv4 + 2 OS).
+  GPU name is no longer spoofed; PCI PNPDeviceID / DriverVersion / VBIOS stay.
+- **Registry leak audit + residual copy cleanup (2026-12-27, LAB-44):**
+  `lab/leak-audit.ps1` (needles from `lab/laptop/make-leak-needles.py`, local only)
+  scans HKLM\SYSTEM, HKLM\SOFTWARE and HKCU (716k keys / 1.8M values) for 61
+  needle variants in key/value names, strings and binary ascii/utf16/hex;
+  uploads the detailed report to the relay and prints aggregate counts only.
+  First audit: 332 hits / 18 labels. hwidctl v8b x64 sha f254f3b2... adds:
+  HP/Hewlett-Packard (`CommonInfo` + `System Properties`, both views)
+  SerialNumber/serialnumber -> current SMBIOS Type 1 serial (RSMB 0x07), UUID ->
+  `{lowercase}` SMBIOS UUID, ProductNumber/productnumber -> SMBIOS SKU (offsets
+  0x19/0x1A); `DefaultProductKey2\ProductId` + `Internet Explorer\Registration\
+  ProductId` -> derived ProductId; OneSettings `deviceid` -> derived telemetry id;
+  EventLog State\LastComputerName -> derived name. mac-spoof writes the spoofed
+  MAC (not the original) into `Ndi\Params\NetworkAddress\default`. Second
+  audit: 291 hits / 17 labels; all 8 HP areas gone; sys_serial 9->1, sys_uuid
+  14->6, sys_sku 29->21, net0/net1 4->2/19->9, product_id 7->5, telemetry 1->0,
+  computer_name 103->101. Remaining hits are documented residuals below.
+- Remaining residuals / accepted traces (after LAB-44 leak audit, 291 registry
+  hits): **disk PNP device path** (original vendor/product in `Enum\SCSI`,
+  `Services\disk|partmgr|EhStorClass\Enum`, `DeviceClasses`, `DeviceContainers`,
+  `Hardware Profiles`; also exposed as `Win32_DiskDrive.PNPDeviceID`) - created
+  by the port driver at enumeration before filters load; stale
+  `HKLM\SYSTEM\HardwareConfig\{original-uuid}` (+ ComputerIds/ProductIds/
+  SystemSKU/SystemFamily), `Enum\SWD\COMPUTER` device ID, `Setup\Upgrade\PnP`
+  + `NetworkDriverBackup` + `Source OS` feature-update leftovers,
+  `IntegrityServices` WBCL EUI, `MSLicensing\HardwareID\ClientHWID`,
+  `DigitalProductId` blobs; app caches and normal-rename leftovers
+  (TaskCache/Print/Intel Wireless Folders/CloudStore/AppModel+Taskband links/
+  TeamViewer/OneDrive/DeveloperTools HardwareCache); GPU PNPDeviceID /
+  DriverVersion / DriverDate / VBIOS; Bluetooth PAN MAC; NVMe
+  protocol-specific Identify (stack returns err=1); TPM; monitors/USB/CPU;
+  uniform-random token shapes for SMBIOS registry tokens (disk models and GPU
+  now realistic/consistent); driver/service name `HwidDisk`, test-signed driver
+  + testsigning on, test cert/pfx in `ProgramData\hwidlab\driver`,
   `setup\uefi` dirs and the `C:\hwid-lab` repo on disk; `HwidLab` Restore
   wrapper not yet run end-to-end on the laptop.
 - `vmctl` implements doctor/status/disk/logs/prune/clone-base/reset/start/stop/

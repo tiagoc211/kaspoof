@@ -128,13 +128,26 @@ function Get-DerivedMac([string]$seed, [string]$orig12) {
 function Get-Mac12($a) { return (($a.MacAddress -replace '[^0-9A-Fa-f]', '').ToLower()) }
 
 # Create the Ndi\Params\NetworkAddress keyword definition when missing.
+# The "default" placeholder must hold the spoofed MAC, never the original one
+# (it is world-readable in the registry). If the subkey already exists and its
+# default still equals the original MAC, rewrite it to the spoofed MAC.
 # Returns $true when this call created the subkey.
-function Ensure-ParamKey([string]$classPath, [string]$orig12) {
+function Ensure-ParamKey([string]$classPath, [string]$orig12, [string]$spoof12) {
     $p = Join-Path $classPath 'Ndi\Params\NetworkAddress'
-    if (Test-Path -LiteralPath $p) { return $false }
+    if (Test-Path -LiteralPath $p) {
+        try {
+            $cur = [string](Get-ItemProperty -LiteralPath $p -Name 'default' -ErrorAction Stop).default
+            if ([string]::IsNullOrEmpty($cur) -or $cur.ToLower() -eq $orig12.ToLower()) {
+                New-ItemProperty -LiteralPath $p -Name 'default' -Value $spoof12.ToUpper() -PropertyType String -Force | Out-Null
+            }
+        } catch {
+            New-ItemProperty -LiteralPath $p -Name 'default' -Value $spoof12.ToUpper() -PropertyType String -Force | Out-Null
+        }
+        return $false
+    }
     New-Item -Path $p -Force | Out-Null
     New-ItemProperty -LiteralPath $p -Name 'ParamDesc' -Value 'Network Address' -PropertyType String -Force | Out-Null
-    New-ItemProperty -LiteralPath $p -Name 'default' -Value $orig12.ToUpper() -PropertyType String -Force | Out-Null
+    New-ItemProperty -LiteralPath $p -Name 'default' -Value $spoof12.ToUpper() -PropertyType String -Force | Out-Null
     New-ItemProperty -LiteralPath $p -Name 'LimitText' -Value '12' -PropertyType String -Force | Out-Null
     New-ItemProperty -LiteralPath $p -Name 'Optional' -Value '1' -PropertyType String -Force | Out-Null
     New-ItemProperty -LiteralPath $p -Name 'type' -Value 'edit' -PropertyType String -Force | Out-Null
@@ -195,7 +208,7 @@ if ($Action -eq 'apply') {
             $hadValue = ($null -ne $ck.Props.NetworkAddress)
         }
         $spoof = Get-DerivedMac $Seed $orig
-        $madeParam = Ensure-ParamKey $ck.Path $orig
+        $madeParam = Ensure-ParamKey $ck.Path $orig $spoof
         if ($madeParam) { $createdParam = $true }
         New-ItemProperty -LiteralPath $ck.Path -Name 'NetworkAddress' -Value $spoof.ToUpper() -PropertyType String -Force | Out-Null
 

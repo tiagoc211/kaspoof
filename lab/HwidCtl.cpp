@@ -1082,30 +1082,107 @@ bool ContainsFold(const std::string& haystack, const char* needle) {
     return h.find(n) != std::string::npos;
 }
 
+// Display identity has to stay consistent with the PCI device ID (VEN/DEV in
+// the instance path), which user-mode code cannot change: a GPU name that
+// disagrees with its PCI ID (e.g. "GTX 1070" on a 10DE:1C20 = GTX 1060) is an
+// obvious spoofing tell. The canonical name is therefore the real model name
+// from the resolved INF DeviceDesc (the text after the last ';'), used to
+// align Enum DeviceDesc, class DriverDesc and HardwareInformation.* (the source
+// of Win32_VideoController VideoProcessor). Empty/unresolved -> fallback token.
+std::string DerivedGpuName(const std::string& seed, const std::string& origDesc) {
+    std::string name = origDesc;
+    size_t semi = name.rfind(';');
+    if (semi != std::string::npos) name = name.substr(semi + 1);
+    size_t a = name.find_first_not_of(" \t");
+    if (a != std::string::npos) {
+        size_t b = name.find_last_not_of(" \t");
+        name = name.substr(a, b - a + 1);
+    } else {
+        name.clear();
+    }
+    if (name.empty() || name[0] == '@') return CrockfordToken(seed, "gpu-desc:" + origDesc);
+    return name;
+}
+
 std::string DerivedGpuMfg(const std::string& seed, const std::string& origMfg, const std::string& origDesc) {
     const std::string both = origMfg + " " + origDesc;
     if (ContainsFold(both, "nvidia")) return "NVIDIA";
     if (ContainsFold(both, "amd") || ContainsFold(both, "advanced micro") || ContainsFold(both, "radeon")) return "AMD";
     if (ContainsFold(both, "intel")) return "Intel";
-    return CrockfordToken(seed, "gpu-mfg:" + origMfg);
+    (void)seed;
+    // Unknown vendor: keep the original provider string (consistency guard).
+    std::string m = origMfg;
+    size_t semi = m.rfind(';');
+    if (semi != std::string::npos) m = m.substr(semi + 1);
+    size_t a = m.find_first_not_of(" \t");
+    if (a == std::string::npos) return origMfg;
+    size_t b = m.find_last_not_of(" \t");
+    return m.substr(a, b - a + 1);
 }
 
-std::string DerivedGpuName(const std::string& seed, const std::string& origDesc, const std::string& origMfg) {
-    static const char* const kNvidia[] = {"NVIDIA GeForce RTX 2060", "NVIDIA GeForce RTX 3060", "NVIDIA GeForce GTX 1650",
-                                          "NVIDIA GeForce GTX 1660 SUPER", "NVIDIA GeForce RTX 3050", "NVIDIA GeForce GTX 1070",
-                                          "NVIDIA GeForce GTX 1050 Ti", "NVIDIA GeForce RTX 2070 SUPER"};
-    static const char* const kAmd[] = {"AMD Radeon RX 580", "AMD Radeon RX 6600", "AMD Radeon RX 5700 XT",
-                                       "AMD Radeon RX 6700 XT", "AMD Radeon RX 5500 XT"};
-    static const char* const kIntel[] = {"Intel(R) UHD Graphics 630", "Intel(R) Iris(R) Xe Graphics",
-                                         "Intel(R) UHD Graphics 620", "Intel(R) Arc(TM) A750 Graphics"};
-    const std::string both = origDesc + " " + origMfg;
-    Hash32 h = Sha256("hwidlab/hwidctl/v1/gpu-model:" + seed + ":" + origDesc);
-    unsigned pick = (static_cast<unsigned>(h[0]) << 8 | h[1]);
-    if (ContainsFold(both, "nvidia")) return kNvidia[pick % (sizeof(kNvidia) / sizeof(kNvidia[0]))];
-    if (ContainsFold(both, "amd") || ContainsFold(both, "advanced micro") || ContainsFold(both, "radeon"))
-        return kAmd[pick % (sizeof(kAmd) / sizeof(kAmd[0]))];
-    if (ContainsFold(both, "intel")) return kIntel[pick % (sizeof(kIntel) / sizeof(kIntel[0]))];
-    return CrockfordToken(seed, "gpu-desc:" + origDesc);
+// Current SMBIOS identity as Windows reports it (GetSystemFirmwareTable RSMB):
+// System serial / SKU / family / product strings and the UUID rendered the
+// same way Windows formats it (first three fields little-endian on the wire).
+struct SmbiosIdentity {
+    bool ok = false;
+    std::string serial, uuid, sku, family, product;
+};
+
+std::string SmbiosString(const uint8_t* p, const uint8_t* end, uint8_t idx) {
+    if (idx == 0) return std::string();
+    uint32_t cur = 1;
+    while (p < end) {
+        if (*p == 0) return std::string();
+        const uint8_t* start = p;
+        while (p < end && *p != 0) ++p;
+        if (cur == idx) return std::string(reinterpret_cast<const char*>(start), static_cast<size_t>(p - start));
+        ++cur;
+        if (p < end) ++p;
+    }
+    return std::string();
+}
+
+SmbiosIdentity ReadSmbiosIdentity() {
+    SmbiosIdentity id;
+    DWORD size = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);
+    if (size < 16) return id;
+    std::vector<uint8_t> buf(size);
+    DWORD n = GetSystemFirmwareTable('RSMB', 0, buf.data(), size);
+    if (n < 16 || n > size) return id;
+    DWORD tlen = static_cast<DWORD>(buf[4]) | (static_cast<DWORD>(buf[5]) << 8) |
+                 (static_cast<DWORD>(buf[6]) << 16) | (static_cast<DWORD>(buf[7]) << 24);
+    if (tlen > n - 8) tlen = n - 8;
+    const uint8_t* p = buf.data() + 8;
+    const uint8_t* end = p + tlen;
+    while (p + 4 <= end) {
+        const uint8_t type = p[0];
+        const uint8_t slen = p[1];
+        if (slen < 4 || p + slen > end) break;
+        const uint8_t* f = p;
+        const uint8_t* s = p + slen;
+        const uint8_t* e = s;
+        while (e + 1 < end && !(e[0] == 0 && e[1] == 0)) ++e;
+        if (e + 1 >= end) break;
+        const uint8_t* strEnd = e + 1;
+        if (type == 1 && slen >= 0x19) {
+            id.serial = SmbiosString(s, strEnd, f[7]);
+            // Type 1 layout: UUID 0x08..0x17, wake-up 0x18, SKU 0x19, family 0x1A.
+            id.sku = slen > 0x19 ? SmbiosString(s, strEnd, f[0x19]) : std::string();
+            id.family = slen > 0x1A ? SmbiosString(s, strEnd, f[0x1A]) : std::string();
+            id.product = SmbiosString(s, strEnd, f[5]);
+            const uint8_t* u = f + 8;
+            char t[48];
+            _snprintf_s(t, sizeof(t), _TRUNCATE,
+                        "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                        u[3], u[2], u[1], u[0], u[5], u[4], u[7], u[6], u[8], u[9],
+                        u[10], u[11], u[12], u[13], u[14], u[15]);
+            id.uuid = t;
+            id.ok = true;
+            break;
+        }
+        p = e + 2;
+    }
+    return id;
 }
 
 std::string DerivedComputerName(const std::string& seed) {
@@ -1194,17 +1271,35 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
             throw AppError("no HwProfileGuid value found under HKLM\\" +
                            WideToUtf8(kHwProfilesKey) + " (registry layer cannot be planned)");
         }
+        const std::string newTelemetry =
+            FormatUuid(DeriveUuid(seedUtf8, "telemetry-machine-id"), true, true, true);
         RegValue sqm = RegQueryValue(kSqmKey, kSqmMachineIdName);
         if (sqm.exists) {
-            AddRegPlan(plan, kSqmKey, kSqmMachineIdName,
-                       FormatUuid(DeriveUuid(seedUtf8, "telemetry-machine-id"), true, true, true));
+            AddRegPlan(plan, kSqmKey, kSqmMachineIdName, newTelemetry);
+        }
+        // OneSettings cached telemetry device id keeps a copy of the old id.
+        {
+            const std::wstring onesKey =
+                L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OneSettings\\WSD\\SetupPlatform\\QueryParameters";
+            RegValue dev = RegQueryValue(onesKey, L"deviceid");
+            if (dev.exists && dev.type == REG_SZ) {
+                const std::string cur = WideToUtf8(RegStringFromBytes(dev.data));
+                if (cur != newTelemetry) AddRegPlan(plan, onesKey, L"deviceid", newTelemetry);
+            }
         }
         // Windows ProductId + InstallDate (what Win32_OperatingSystem reports).
+        // ProductId is also copied to DefaultProductKey2 and IE Registration.
         const std::wstring cvKey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
         RegValue pid = RegQueryValue(cvKey, L"ProductId");
         if (pid.exists && pid.type == REG_SZ) {
-            AddRegPlan(plan, cvKey, L"ProductId",
-                       DerivedProductId(seedUtf8, WideToUtf8(RegStringFromBytes(pid.data))));
+            const std::string newPid = DerivedProductId(seedUtf8, WideToUtf8(RegStringFromBytes(pid.data)));
+            AddRegPlan(plan, cvKey, L"ProductId", newPid);
+            for (const wchar_t* copyKey : {L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\DefaultProductKey2",
+                                           L"SOFTWARE\\Microsoft\\Internet Explorer\\Registration"}) {
+                RegValue cp = RegQueryValue(copyKey, L"ProductId");
+                if (!cp.exists || cp.type != REG_SZ) continue;
+                if (WideToUtf8(RegStringFromBytes(cp.data)) != newPid) AddRegPlan(plan, copyKey, L"ProductId", newPid);
+            }
         }
         RegValue inst = RegQueryValue(cvKey, L"InstallDate");
         if (inst.exists && inst.type == REG_DWORD && inst.data.size() == 4) {
@@ -1216,15 +1311,51 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
             uint32_t newEpoch = (oldEpoch > delta) ? (oldEpoch - delta) : oldEpoch;
             AddRegDwordPlan(plan, cvKey, L"InstallDate", newEpoch);
         }
+        // OEM system-property copies (HP/Hewlett-Packard): static factory keys
+        // that keep the original serial / UUID / product number; align them
+        // with the current SMBIOS identity so nothing disagrees with WMI.
+        {
+            SmbiosIdentity sid = ReadSmbiosIdentity();
+            if (sid.ok) {
+                // HP stores the UUID braced and lower-case, e.g. {e88c59d5-...}.
+                std::string hpUuid = "{" + sid.uuid + "}";
+                for (char& c : hpUuid) c = static_cast<char>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+                for (const wchar_t* base : {L"SOFTWARE\\HP", L"SOFTWARE\\Hewlett-Packard",
+                                            L"SOFTWARE\\WOW6432Node\\HP", L"SOFTWARE\\WOW6432Node\\Hewlett-Packard"}) {
+                    for (const wchar_t* leaf : {L"CommonInfo", L"System Properties"}) {
+                        const std::wstring key = std::wstring(base) + L"\\" + leaf;
+                        struct { const wchar_t* name; const std::string* val; } map[] = {
+                            {L"SerialNumber", &sid.serial}, {L"serialnumber", &sid.serial},
+                            {L"ProductNumber", &sid.sku}, {L"productnumber", &sid.sku},
+                            {L"UUID", &hpUuid},
+                        };
+                        for (const auto& m : map) {
+                            if (m.val->empty()) continue;
+                            RegValue v = RegQueryValue(key, m.name);
+                            if (!v.exists || v.type != REG_SZ) continue;
+                            if (WideToUtf8(RegStringFromBytes(v.data)) != *m.val) AddRegPlan(plan, key, m.name, *m.val);
+                        }
+                    }
+                }
+            }
+        }
         // Computer name (takes effect after reboot).
         const std::string newName = DerivedComputerName(seedUtf8);
         AddRegPlan(plan, L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName", L"ComputerName", newName);
         AddRegPlan(plan, L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName", L"ComputerName", newName);
         AddRegPlan(plan, L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters", L"Hostname", newName);
         AddRegPlan(plan, L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters", L"NV Hostname", newName);
+        // Event Log service keeps the pre-rename name here.
+        {
+            const std::wstring evKey = L"SYSTEM\\CurrentControlSet\\Services\\EventLog\\State";
+            RegValue last = RegQueryValue(evKey, L"LastComputerName");
+            if (last.exists && last.type == REG_SZ && WideToUtf8(RegStringFromBytes(last.data)) != newName)
+                AddRegPlan(plan, evKey, L"LastComputerName", newName);
+        }
     }
 
     if (!options.skipGpu) {
+        std::string canonicalGpu;
         for (const std::wstring& dev : RegEnumSubkeys(kEnumPciKey)) {
             const std::wstring devKey = kEnumPciKey + L"\\" + dev;
             for (const std::wstring& inst : RegEnumSubkeys(devKey)) {
@@ -1236,11 +1367,26 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 RegValue mfg = RegQueryValue(instKey, L"Mfg");
                 const std::string origDesc = (desc.exists && desc.type == REG_SZ) ? WideToUtf8(RegStringFromBytes(desc.data)) : std::string();
                 const std::string origMfg = (mfg.exists && mfg.type == REG_SZ) ? WideToUtf8(RegStringFromBytes(mfg.data)) : std::string();
-                if (desc.exists && desc.type == REG_SZ) {
-                    AddRegPlan(plan, instKey, L"DeviceDesc", DerivedGpuName(seedUtf8, origDesc, origMfg));
-                }
-                if (mfg.exists && mfg.type == REG_SZ) {
-                    AddRegPlan(plan, instKey, L"Mfg", DerivedGpuMfg(seedUtf8, origMfg, origDesc));
+                const std::string name = DerivedGpuName(seedUtf8, origDesc);
+                const std::string vendor = DerivedGpuMfg(seedUtf8, origMfg, origDesc);
+                if (canonicalGpu.empty() && !origDesc.empty() && name != CrockfordToken(seedUtf8, "gpu-desc:" + origDesc))
+                    canonicalGpu = name;
+                if (desc.exists && desc.type == REG_SZ && name != origDesc) AddRegPlan(plan, instKey, L"DeviceDesc", name);
+                if (mfg.exists && mfg.type == REG_SZ && vendor != origMfg) AddRegPlan(plan, instKey, L"Mfg", vendor);
+            }
+        }
+        // Align the display class key's driver strings with the canonical
+        // model name (Win32_VideoController VideoProcessor = ChipType/AdapterString).
+        if (!canonicalGpu.empty()) {
+            const std::wstring classRoot = std::wstring(L"SYSTEM\\CurrentControlSet\\Control\\Class\\") + kDisplayClassGuid;
+            for (const std::wstring& sub : RegEnumSubkeys(classRoot)) {
+                if (sub.empty() || sub[0] < L'0' || sub[0] > L'9') continue; // skip Configuration/Properties
+                const std::wstring clsKey = classRoot + L"\\" + sub;
+                for (const wchar_t* vn : {L"DriverDesc", L"HardwareInformation.AdapterString", L"HardwareInformation.ChipType", L"VideoProcessor"}) {
+                    RegValue v = RegQueryValue(clsKey, vn);
+                    if (!v.exists || v.type != REG_SZ) continue;
+                    const std::string cur = WideToUtf8(RegStringFromBytes(v.data));
+                    if (!cur.empty() && cur != canonicalGpu) AddRegPlan(plan, clsKey, vn, canonicalGpu);
                 }
             }
         }
@@ -1907,7 +2053,8 @@ void PrintHelp() {
     Print(L"usage:");
     Print(L"  HwidCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-arp]");
     Print(L"      Journal original values, then set MachineGuid, hardware profile GUID(s),");
-    Print(L"      SQMClient MachineId, display DeviceDesc/Mfg, disk PnP FriendlyName, every fixed NTFS volume's");
+    Print(L"      SQMClient MachineId, display consistency (DeviceDesc/Mfg/DriverDesc/ChipType),");
+    Print(L"      disk PnP FriendlyName, every fixed NTFS volume's");
     Print(L"      boot-sector serial and the default");
     Print(L"      gateway's ARP neighbor to values derived from the seed. Without --seed");
     Print(L"      a random 16-byte hex seed is generated. Volume serial shows after reboot.");
