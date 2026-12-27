@@ -30,7 +30,7 @@ signing blocked on user certificate.
 | ID | Done | Item | Notes |
 |---|---|---|---|
 | B1 | [ ] | Audit + patch extra SMBIOS types: Type 4 CPU records, Type 11 OEM strings, Type 39 power supply, Type 43 TPM device, batteries | Only where identifiers actually exist |
-| B2 | [ ] | Audit UEFI NVRAM variables for vendor copies of UUID/serial (SystemUUID-like); decide whether any can be safely overlaid | In-memory SMBIOS patch leaves NVRAM copies original |
+| B2 | [ ] | Audit UEFI NVRAM variables for vendor copies of UUID/serial (SystemUUID-like), firmware boot entries and the WinRE link; decide whether any can be safely overlaid | In-memory SMBIOS patch leaves NVRAM copies original |
 | B3 | [ ] | Audit ACPI tables: `MSDM` (OEM key), SLIC, `_UID` in DSDT/SSDT | Likely read-only residuals; document |
 | B4 | [ ] | Monitor EDID override (Microsoft-documented `EDID_OVERRIDE` / monitor-INF path), valid EDID (PNP code, product, serial, week/year, checksum) | Medium effort/risk; checksum + timing/capability blocks must stay valid |
 | B5 | [ ] | TPM surface: only metadata (`Win32_Tpm` strings) touchable; EK/EK-cert/AIK are hardware-bound | Document as hard anchor unless TBS-level interception is ever attempted (not recommended) |
@@ -39,6 +39,10 @@ signing blocked on user certificate.
 | B8 | [ ] | USB device serials / Container IDs (needs USB filter driver) | Decide whether ever in scope |
 | B9 | [ ] | GPU UUID / NVML / board serial | No validated method; keep consistency guard, document |
 | B10 | [ ] | CHID verification: `ComputerHardwareIds` (WDK) before/after seed change; never missing/duplicated | Verification item |
+| B11 | [ ] | Bluetooth PAN MAC / Bluetooth radio address (`Ligação de Rede Bluetooth 2` currently untouched; keyword ignored by PAN driver — LAB-37) | Project residual; also in HWIDChecker's BLUETOOTH ADAPTERS section |
+| B12 | [ ] | Other Windows/advertising install IDs: Advertising ID, MSA Device PUID (GDID), WU `DPId4`, `SusClientIdValidation`, `WppRecorder_TraceGuid` | From HWIDChecker/Windows-Identifiers list; decide scope |
+| B13 | [ ] | CPU identity (CPUID leaf, `Win32_Processor.ProcessorId`, any serial): silicon-bound; only SMBIOS Type 4 records are patchable (B1) | Decide: document residual (no CPUID spoofing without hypervisor) |
+| B14 | [ ] | GPU `PNPDeviceID`/PCI ID, `DriverVersion`, `DriverDate`, VBIOS string residuals: evaluate registry-level alignment or document | Currently only name/vendor consistency guard (LAB-43) |
 
 ## C. Leak audit & verification tooling
 
@@ -50,6 +54,7 @@ signing blocked on user certificate.
 | C4 | [ ] | Automated cross-view consistency harness (raw IOCTL vs WMI vs registry vs Get-Disk/Get-PhysicalDisk per domain) | Would have caught the serial/firmware issues automatically |
 | C5 | [ ] | Leak-audit baseline snapshots stored per release | Measurable regressions |
 | C6 | [ ] | Add needles for firmware/OEM/catalog values to the audit list | Covers newly spoofed surfaces |
+| C7 | [ ] | WMI repository / stale WMI cache and registry-cache audit: check whether old identifiers persist, evaluate rebuild/clean | WMI repository already listed under C1; this is the explicit follow-up/repair item |
 
 ## D. Kernel / storage depth
 
@@ -71,6 +76,7 @@ signing blocked on user certificate.
 | E4 | [ ] | VBS/HVCI verification of the filter-only design after signing | |
 | E5 | [ ] | Static analysis (SDV, `/analyze`) + optional HLK/WHQL validation of INF | |
 | E6 | [ ] | UI/doc warning: BitLocker recovery key risk when toggling Secure Boot/testsigning | |
+| E7 | [ ] | Antivirus / SmartScreen false-positive submission and reputation for the signed user-mode binaries (test-signed driver + UEFI app + registry edits are the shape AV/PUA heuristics dislike) | After E1; optional but expected for shipping |
 
 ## F. Robustness & operational lifecycle
 
@@ -120,7 +126,7 @@ signing blocked on user certificate.
 
 | ID | Done | Item | Notes |
 |---|---|---|---|
-| J1 | [ ] | Single residual register: each residual, why, effort to fix, risk (disk PNP, Storage-WMI firmware, TPM, EFI NVRAM, ACPI, USB, GPU, app MRUs, DigitalProductId, WBCL, protected `Setup\Upgrade\PnP`) | Much of this lives in AGENTS.md; consolidate |
+| J1 | [ ] | Single residual register: each residual, why, effort to fix, risk (disk PNP, Storage-WMI firmware, NVMe `HardwareID` revision, `SWD\COMPUTER` device ID, TPM, EFI NVRAM, ACPI, USB, GPU, Bluetooth PAN, app MRUs, DigitalProductId, WBCL, protected `Setup\Upgrade\PnP`) | Much of this lives in AGENTS.md; consolidate |
 | J2 | [ ] | Threat model & limits: what engineering-best does/does not cover (TPM/attestation anchors, Secure Boot dependency) | |
 | J3 | [ ] | Update `docs/signing.md` with the Secure Boot / UEFI-app caveat (E2) | |
 | J4 | [ ] | Keep README/final-product test counts current with matrix | |
