@@ -24,7 +24,7 @@ paths** + 2 volatile IPv4 + 2 OS-update fields.
 | TPM | EK, EK certificate, AIK, `Win32_Tpm` metadata | n/a | Hardware root of trust; a verifier can send a nonce challenge a fake EK cannot answer | B5, L3, M1 |
 | Monitor EDID | `DISPLAY\AUO23ED`, `WmiMonitorID`, EDID serial 0 | n/a | Not touched; Windows EDID override / INF path documented | B4, M8 |
 | USB / Bluetooth / CPU / battery | USB serials; BT PAN MAC `18-56-80-F8-11-6D`; CPUID; battery | n/a | Untouched (BT keyword ignored by PAN driver, LAB-37); CPUID silicon-bound | B8, B11, B13, M9, M10 |
-| Store/OS metadata | `SWD`, `SusClientId`, `Dhcpv6DUID`, profile/interface GUIDs, BCD object GUIDs, machine SID, GPT disk/partition GUIDs | n/a | Not covered yet (journaled registry items are easy; SID/GPT rewrites risky) | B6, B7, B12, L6, M12 |
+| Store/OS metadata | `SWD` device ID; `SusClientIdValidation` (348-byte blob tied to old SusClientId; left as-is); Advertising ID (HKCU, 32 chars); 2 NetworkList profile GUIDs; interface GUIDs; BCD object GUIDs; machine/profile SIDs; GPT disk/partition GUIDs; BuildGUID absent | n/a | `Dhcpv6DUID` + `SusClientId` spoofed journaled (hwidctl v11b). Remaining items: HKCU Advertising ID is per-user (not in SYSTEM/hwidctl context); interface GUIDs/profile GUIDs/BCD GUIDs/SIDs/GPT are risky or structural | B6, B7, B12, L6, M12 |
 
 ## B. Normal-rename / user artefacts (not tool-specific)
 

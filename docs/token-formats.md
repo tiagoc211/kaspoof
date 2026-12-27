@@ -69,6 +69,8 @@ NetworkAddress\default` holds the spoofed MAC (never the original).
 | Computer name (ComputerName, ActiveComputerName, Tcpip Hostname/NV Hostname, EventLog LastComputerName) | `DESKTOP-` + 7 Crockford chars |
 | HP / Hewlett-Packard OEM properties | aligned to the *current* SMBIOS serial / `{lowercase UUID}` / SKU |
 | Disk PnP `FriendlyName` | same catalog model as HwidDisk (mirror in `DiskProductToken`) |
+| `Dhcpv6DUID` (REG_BINARY) | same length as original, DUID-LLT header `00 01 00 01` (Ethernet), rest derived from `SHA-256("hwidlab/hwidctl/v1/dhcpv6-duid:" + seed)` + chained hash, last 6 bytes with locally-administered unicast bit (x2) |
+| Windows Update `SusClientId` | lowercase v4 UUID without braces from `wu-susclientid` domain (36 chars) |
 
 ## Journals and secrets
 

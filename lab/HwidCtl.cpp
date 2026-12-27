@@ -1389,6 +1389,22 @@ void AddRegPlan(Plan& plan, const std::wstring& subkey, const std::wstring& name
     plan.regs.push_back(std::move(change));
 }
 
+void AddRegBinaryPlan(Plan& plan, const std::wstring& subkey, const std::wstring& name,
+                      const Bytes& newData) {
+    RegValue old = RegQueryValue(subkey, name);
+    if (old.exists && old.type != REG_BINARY) {
+        throw AppError(WideToUtf8(L"unexpected value type " + std::to_wstring(old.type) +
+                                  L" at HKLM\\" + subkey + L"\\" + name));
+    }
+    RegChange change;
+    change.subkey = subkey;
+    change.name = name;
+    change.old = std::move(old);
+    change.type = REG_BINARY;
+    change.newData = newData;
+    plan.regs.push_back(std::move(change));
+}
+
 void AddRegDwordPlan(Plan& plan, const std::wstring& subkey, const std::wstring& name,
                      DWORD newValue) {
     RegValue old = RegQueryValue(subkey, name);
@@ -1431,6 +1447,32 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
         RegValue sqm = RegQueryValue(kSqmKey, kSqmMachineIdName);
         if (sqm.exists) {
             AddRegPlan(plan, kSqmKey, kSqmMachineIdName, newTelemetry);
+        }
+        // Windows install-time network/update identifiers (B6/B12): DHCPv6 DUID
+        // and the Windows Update client id.
+        {
+            const std::wstring tcp6 = L"SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters";
+            RegValue duid = RegQueryValue(tcp6, L"Dhcpv6DUID");
+            if (duid.exists && duid.type == REG_BINARY && duid.data.size() >= 10 && duid.data.size() <= 64) {
+                Bytes nd(duid.data.size());
+                Hash32 h = Sha256("hwidlab/hwidctl/v1/dhcpv6-duid:" + seedUtf8);
+                Hash32 h2 = Sha256(std::string(reinterpret_cast<const char *>(h.data()), h.size()));
+                nd[0] = 0x00; nd[1] = 0x01; nd[2] = 0x00; nd[3] = 0x01; // DUID-LLT, Ethernet
+                size_t k = 4;
+                for (uint8_t b : h) { if (k < nd.size()) nd[k++] = b; }
+                for (uint8_t b : h2) { if (k < nd.size()) nd[k++] = b; }
+                size_t la = nd.size() - 6; // last 6 bytes: locally administered unicast link address
+                nd[la] = static_cast<uint8_t>((nd[la] & 0xFC) | 0x02);
+                if (nd != duid.data) AddRegBinaryPlan(plan, tcp6, L"Dhcpv6DUID", nd);
+            }
+        }
+        {
+            const std::wstring wu = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate";
+            RegValue sus = RegQueryValue(wu, L"SusClientId");
+            if (sus.exists && sus.type == REG_SZ) {
+                const std::string newSus = FormatUuid(DeriveUuid(seedUtf8, "wu-susclientid"), false, false, true);
+                if (WideToUtf8(RegStringFromBytes(sus.data)) != newSus) AddRegPlan(plan, wu, L"SusClientId", newSus);
+            }
         }
         // OneSettings cached telemetry device id keeps a copy of the old id.
         {
@@ -1741,8 +1783,10 @@ int CmdApply(const ApplyOptions& options) {
                 DWORD v = static_cast<DWORD>(change.newData[0]) | (static_cast<DWORD>(change.newData[1]) << 8) |
                           (static_cast<DWORD>(change.newData[2]) << 16) | (static_cast<DWORD>(change.newData[3]) << 24);
                 shownNew = L"<dword " + std::to_wstring(v) + L">";
-            } else {
+            } else if (change.type == REG_SZ || change.type == REG_EXPAND_SZ) {
                 shownNew = RegStringFromBytes(change.newData);
+            } else {
+                shownNew = L"<type " + std::to_wstring(change.type) + L", " + std::to_wstring(change.newData.size()) + L" bytes>";
             }
             // Never print the original value (logs must not persist original identifiers).
             Print(L"registry: HKLM\\" + change.subkey + L"\\" + change.name + L": <original hidden> -> " +

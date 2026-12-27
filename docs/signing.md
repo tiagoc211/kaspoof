@@ -60,6 +60,28 @@ Toggling Secure Boot, test signing, or TPM state with BitLocker enabled can
 trigger BitLocker recovery prompts. Keep BitLocker off/suspended during lab
 changes; if re-enabling it later, make sure the recovery key is saved first.
 
+## L1 — attestation practicalities (research, 2026-12-28)
+
+- **Requirement:** Microsoft's driver attestation signing requires a Partner Center
+  (Hardware Dev Center) account associated with **at least one valid EV code-signing
+  certificate**. The submitted CAB may be signed with an Authenticode cert registered
+  to the account, but the account itself must hold an EV cert. All certs SHA-256
+  (`signtool sign /fd sha256`).
+- **Individual path:** "Sole Proprietor EV" code-signing certificates are issued to
+  individuals without a registered company (e.g. SSL.com, GlobalSign, Sectigo,
+  DigiCert). Validation is personal identity verification; the key is delivered on a
+  hardware token / HSM.
+- **Indicative 1-year EV pricing** (CA store listings seen Dec 2026): roughly
+  US$349 (SSL.com) to ~US$972 (DigiCert); budget ~US$350–800/yr + token.
+- **Not a substitute:** Azure Trusted Signing (~US$10/month, non-EV) does not meet the
+  EV requirement for kernel-mode attestation.
+- **Flow:** buy EV → create Partner Center hardware dashboard account with the EV
+  cert → sign `HwidDisk.cab` (from `make-signing-package.ps1`) → submit
+  *Submit new hardware* → driver → **Attestation** → upload → receive MS-signed
+  package (Windows Hardware Compatibility Publisher) → deploy `HwidDisk.sys` + `.cat`.
+- **Caveat:** this signs the kernel driver only. Secure Boot still blocks the unsigned
+  UEFI SMBIOS app until E2/L2 is resolved (see below).
+
 ## Turning test mode off (do this only **after** the Microsoft-signed driver is in place)
 
 Current lab laptop state: `testsigning=Yes`, Secure Boot off in BIOS, VBS=0,

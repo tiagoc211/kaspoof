@@ -401,7 +401,7 @@ Rules for VM experiments:
 
 ## 6. Evidence and test tracking
 
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-61`:
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-63`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
   UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
   `LAB-27` Phase 4 disk-serial filter, `LAB-28` NIC MAC NetworkAddress
@@ -905,6 +905,21 @@ Rules for VM experiments:
   v3, status --json journal_exists/seed ok, HwidLab status unchanged
   (SPOOF ACTIVE unified), repair no drift. `hwidctl-x64.exe` sha
   10645b446ee0b0a5d37873592886515ab3116a1f77a72fc3d3f22bdeac496067.
+- **Registry identity additions (2026-12-28, LAB-62/63):** hwidctl v11b
+  (x64 sha `a8e7310c...`) adds journaled `Dhcpv6DUID` (REG_BINARY, 14 bytes:
+  DUID-LLT 00 01 00 01 + derived bytes + locally-administered link address) and
+  Windows Update `SusClientId` (lowercase v4 GUID, 36 chars). v11 failed on a
+  `WideCharToMultiByte` log-print bug for REG_BINARY values and rolled back
+  cleanly (v3 journal removed, originals restored — rollback safety observed);
+  v11b fixes log formatting for non-string types. Laptop: apply 66 lines,
+  DUID hash 5343fba055 -> 8a657062d8 (len 14, la_bit True), SusClientId
+  c0722e3ba3 -> 2a1792ecaa (guid_shape True); restore returns both original
+  hashes; re-apply reproduces derived values; consistency 59/0; repair ok.
+  Documented-decision items closed: B5, B7, B8, B9, B11, B13, B14; B6/B12
+  partial (remaining: Advertising ID HKCU, profile/interface/BCD GUIDs, machine
+  SID, SusClientIdValidation). L1 attestation practicalities written in
+  docs/signing.md (EV cert mandatory — Sole Proprietor EV ~US$349–972/yr; Azure
+  Trusted Signing non-EV not accepted).
 - Remaining residuals / accepted traces (after LAB-46 deep-clean, 218 registry
   hits): **disk PNP device path** (original vendor/product in `Enum\SCSI`,
   `Services\disk|partmgr|EhStorClass\Enum`, `DeviceClasses`, `DeviceContainers`,
