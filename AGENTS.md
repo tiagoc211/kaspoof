@@ -746,8 +746,10 @@ Rules for VM experiments:
   (NVIDIA/AMD/Intel) and write a plausible same-vendor model picked by seed
   hash (laptop: `NVIDIA GeForce GTX 1070` / `NVIDIA`; unsupported vendors keep
   the old token fallback). hwidctl v7 x64 sha 3049a94f...; restore+apply same
-  seed; `p4gpu` diff vs `p4realmodel` = exactly 2 GPU paths; vs clean 50 fields.
-  Residual: `PNPDeviceID`/PCI ID and DriverVersion still show the real GTX 1060.
+  seed; `p4gpu` diff vs `p4realmodel` = exactly 2 GPU paths; vs clean = 49 fields
+  (45 distinct changed identifier paths + 2 IPv4 + 2 OS; vendor NVIDIA equals
+  the original so it stops being a distinct changed path). Residual:
+  `PNPDeviceID`/PCI ID and DriverVersion still show the real GTX 1060.
 - Remaining residuals / accepted traces: `pnpDeviceId` (Win32_DiskDrive/PNP),
   GPU driver version/date/VideoProcessor/PNPDeviceID, Bluetooth PAN MAC,
   NVMe protocol-specific Identify (unsupported by stack); uniform-random token
