@@ -401,7 +401,7 @@ Rules for VM experiments:
 
 ## 6. Evidence and test tracking
 
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-53`:
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-60`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
   UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
   `LAB-27` Phase 4 disk-serial filter, `LAB-28` NIC MAC NetworkAddress
@@ -886,6 +886,17 @@ Rules for VM experiments:
     personal MRU left untouched). Baseline `p4clean2` vs clean = 47 fields =
     43 spoofed identifier paths + 2 IPv4 + 2 OS-update (chassis placeholder no
     longer changed); p4clean2 == p4real2.
+- **HwidLab maintenance modes (2026-12-28, LAB-59/60):** `-Mode preflight`
+  (admin, SMBIOS config, firmware boot entry/order, HwidDisk service/UpperFilters/
+  seed, driver signature, seed layers, journals, BitLocker, Secure Boot, pending
+  reboot), `-Mode repair [-NoReboot]` (drift check + self-heal: expected seed =
+  majority across layers; rewrites SMBIOS config, re-stages boot entry via
+  `lab\uefi\stage-smbios.ps1` if missing/out of order, reinstalls HwidDisk or
+  aligns its seed, re-applies hwidctl/mac journals), `-Mode backup-seed -Path`
+  (HWIDLAB-SEED-V1 file, DPAPI CurrentUser-protected JSON), `-Mode restore-seed
+  -Path` (unprotect + new-identity), `-Mode status -Json` (hwidlab-status-v1).
+  VM self-heal path verified (boot entry repaired rc=0, reboot_required=True);
+  laptop preflight all green, repair no drift, backup write verified.
 - Remaining residuals / accepted traces (after LAB-46 deep-clean, 218 registry
   hits): **disk PNP device path** (original vendor/product in `Enum\SCSI`,
   `Services\disk|partmgr|EhStorClass\Enum`, `DeviceClasses`, `DeviceContainers`,

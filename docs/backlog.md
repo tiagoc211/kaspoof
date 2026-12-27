@@ -82,9 +82,9 @@ signing blocked on user certificate.
 
 | ID | Done | Item | Notes |
 |---|---|---|---|
-| F1 | [ ] | Repair / drift-check mode: re-verify UEFI boot entry, service, seed; re-stage SMBIOS after feature updates/BCD resets | |
+| F1 | [x] | Repair / drift-check mode: re-verify UEFI boot entry, service, seed; re-stage SMBIOS after feature updates/BCD resets | |
 | F2 | [ ] | Re-test survival on future Windows feature updates (26H2 passed) | |
-| F3 | [ ] | Boot-entry resilience: detect/recover if firmware reorders or clears `{fwbootmgr}` sequence | |
+| F3 | [x] | Boot-entry resilience: detect/recover if firmware reorders or clears `{fwbootmgr}` sequence | |
 | F4 | [ ] | Multi-machine portability: second real machine / different vendor, Intel RST RAID0, NVMe-only, no TPM, desktop | |
 | F5 | [ ] | Windows 10 / older build compatibility (only if that matrix is wanted) | |
 | F6 | [ ] | Crash-safe journaling: atomic write + fsync, partial-failure rollback test per layer | |
@@ -93,13 +93,13 @@ signing blocked on user certificate.
 
 | ID | Done | Item | Notes |
 |---|---|---|---|
-| G1 | [ ] | Seed backup/export (encrypted), import, seed history | |
+| G1 | [x] | Seed backup/export (encrypted), import, seed history | |
 | G2 | [ ] | Profiles / named identities (`clean`, `new identity`, saved seeds) | |
-| G3 | [ ] | Dry-run / preflight: show planned changes and system checks (BitLocker, pending reboot, driver, ESP) before applying | |
-| G4 | [ ] | Doctor/status score: per-layer status + consistency summary + coverage vs clean | |
+| G3 | [~] | Dry-run / preflight: show planned changes and system checks (BitLocker, pending reboot, driver, ESP) before applying | |
+| G4 | [x] | Doctor/status score: per-layer status + consistency summary + coverage vs clean | |
 | G5 | [ ] | GUI polish: pt-BR localization, progress/error reporting, confirmation guard for Restore | |
 | G6 | [ ] | Single versioned installer/release: signed user-mode exes, checksums, changelog | |
-| G7 | [ ] | Documented CLI/JSON mode (exit codes, `status --json`) for scripting | |
+| G7 | [x] | Documented CLI/JSON mode (exit codes, `status --json`) for scripting | |
 
 ## H. Tool security & footprint hygiene
 

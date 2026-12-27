@@ -84,3 +84,5 @@ some things are out of reach by design.
 - `lab/fs-leak-audit.ps1` — filesystem artifact audit (27 hits, Recent MRU).
 - `lab/uefi-audit.ps1` — raw SMBIOS vs WMI/cache, ACPI list, CHID rotation.
 - `lab/TestMatrix.csv` + `docs/backlog.md` — evidence and open items.
+- `HwidLab.ps1 -Mode preflight | repair | status -Json | backup-seed | restore-seed` —
+  drift check/self-heal, DPAPI seed backup, machine-readable status.

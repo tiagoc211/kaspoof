@@ -12,13 +12,17 @@
 #   Restore      : hwidctl restore, mac-spoof revert, SMBIOS config -> probe,
 #                  HwidDisk uninstall -> prompt Restart (originals return).
 #
-# Modes: -Mode gui (default) | status | new-identity | restore
+# Modes: -Mode gui (default) | status | new-identity | restore | deep-clean |
+#        preflight | repair | backup-seed | restore-seed
 #        -Seed <hex> for new-identity (default: random 16-byte hex)
-#        -NoReboot (CLI: do not schedule Restart)
+#        -Path <file> for backup-seed / restore-seed
+#        -Json (with status) / -NoReboot (CLI: do not schedule Restart)
 param(
-    [ValidateSet('gui', 'status', 'new-identity', 'restore', 'deep-clean')]
+    [ValidateSet('gui', 'status', 'new-identity', 'restore', 'deep-clean', 'preflight', 'repair', 'backup-seed', 'restore-seed')]
     [string]$Mode = 'gui',
     [string]$Seed = '',
+    [string]$Path = '',
+    [switch]$Json,
     [switch]$NoReboot
 )
 
@@ -444,6 +448,197 @@ function Clear-DeepTraces {
     return ($done -join [Environment]::NewLine)
 }
 
+function Get-FwBootState {
+    $r = @{ entryId = ''; entryPath = ''; order = @(); oursInOrder = $false; oursFirst = $false; ok = $false }
+    try {
+        $fw = @(& bcdedit.exe /enum firmware 2>$null)
+        $cur = ''; $desc = ''
+        foreach ($line in $fw) {
+            $t = [string]$line
+            if ($t -match '^\s*identifier\s+(\{[0-9a-fA-F\-]+\})') { $cur = $Matches[1]; $desc = ''; continue }
+            if ($t -match '^\s*description\s+(.+?)\s*$') { $desc = $Matches[1].Trim(); if ($desc -eq 'HWID Lab UEFI SMBIOS') { $r.entryId = $cur } ; continue }
+            if ($t -match '^\s*path\s+(.+?)\s*$' -and $desc -eq 'HWID Lab UEFI SMBIOS' -and $r.entryId) { $r.entryPath = $Matches[1].Trim() }
+        }
+        $ord = @(& bcdedit.exe /enum '{fwbootmgr}' 2>$null)
+        $collect = $false
+        foreach ($line in $ord) {
+            $t = [string]$line
+            if ($t -match '^\s*displayorder\s+(.*)$') { $collect = $true; $rest = $Matches[1].Trim(); if ($rest) { $r.order += @($rest -split '\s+') }; continue }
+            if ($collect) {
+                if ($t -match '^\s+(\{[0-9a-fA-F\-]+\})') { $r.order += $Matches[1] }
+                elseif ($t -match '^\s*$') { continue } else { $collect = $false }
+            }
+        }
+        if ($r.entryId) {
+            $r.oursInOrder = ($r.order -contains $r.entryId)
+            if ($r.order.Count -gt 0) { $r.oursFirst = ($r.order[0] -eq $r.entryId) }
+            $r.ok = ($r.oursInOrder -and $r.oursFirst)
+        }
+    } catch { }
+    return $r
+}
+
+function Get-CurrentSeed {
+    $smb = Get-SmbiosConfig
+    $cands = @()
+    if ($smb -and $smb.mode -eq 'patch' -and $smb.seed) { $cands += [string]$smb.seed }
+    $ds = Get-DiskSeed; if ($ds) { $cands += $ds }
+    $cs = Get-HwidctlSeed; if ($cs) { $cands += $cs }
+    if (-not $cands.Count) { return '' }
+    return ($cands | Group-Object | Sort-Object Count -Descending | Select-Object -First 1).Name
+}
+
+function Invoke-Preflight {
+    $L = New-Object System.Collections.Generic.List[string]
+    $L.Add('admin=' + (Test-Admin))
+    $smb = Get-SmbiosConfig
+    $L.Add('smbios_config=' + $(if ($smb) { 'mode=' + $smb.mode + ' seed_present=' + [bool]$smb.seed } else { 'missing' }))
+    $fw = Get-FwBootState
+    $L.Add('fw_boot_entry=' + [bool]$fw.entryId + ' in_order=' + $fw.oursInOrder + ' first=' + $fw.oursFirst)
+    $svc = Get-Service -Name HwidDisk -ErrorAction SilentlyContinue
+    $L.Add('hwiddisk_service=' + $(if ($svc) { [string]$svc.Status } else { 'Absent' }))
+    $upper = @()
+    try { $upper = @((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E967-E325-11CE-BFC1-08002BE10318}' -ErrorAction SilentlyContinue).UpperFilters | Where-Object { $_ }) } catch { }
+    $L.Add('upper_filters_has_hwiddisk=' + ($upper -contains 'HwidDisk'))
+    $drv = 'C:\Windows\System32\drivers\HwidDisk.sys'
+    $L.Add('driver_file=' + (Test-Path -LiteralPath $drv))
+    if (Test-Path -LiteralPath $drv) {
+        $sig = Get-AuthenticodeSignature -LiteralPath $drv -ErrorAction SilentlyContinue
+        $L.Add('driver_signature=' + $(if ($sig) { [string]$sig.Status } else { 'unknown' }))
+    }
+    $seeds = @()
+    if ($smb -and $smb.seed -and $smb.mode -eq 'patch') { $seeds += [string]$smb.seed }
+    $ds = Get-DiskSeed; if ($ds) { $seeds += $ds }
+    $cs = Get-HwidctlSeed; if ($cs) { $seeds += $cs }
+    $mu = Get-MacSeed; if ($mu) { $seeds += $mu }
+    $uniq = @($seeds | Sort-Object -Unique)
+    $L.Add('seed_layers=' + $seeds.Count + ' distinct=' + $uniq.Count + ' unified=' + (($seeds.Count -ge 2) -and ($uniq.Count -eq 1)))
+    $L.Add('hwidctl_journal=' + (Test-Path -LiteralPath $HwidJournal))
+    $L.Add('mac_journal=' + (Test-Path -LiteralPath $MacJournal))
+    try { $bl = (Get-BitLockerVolume -MountPoint 'C:' -ErrorAction Stop).ProtectionStatus; $L.Add('bitlocker_c=' + [string]$bl) } catch { $L.Add('bitlocker_c=unknown_or_unavailable') }
+    try { $sb = Confirm-SecureBootUEFI -ErrorAction Stop; $L.Add('secure_boot=' + $sb) } catch { $L.Add('secure_boot=unknown') }
+    $pending = $false
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $pending = $true }
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $pending = $true }
+    $L.Add('pending_reboot=' + $pending)
+    return ($L -join [Environment]::NewLine)
+}
+
+function Invoke-Repair {
+    if (-not (Test-Admin)) { throw 'Administrator rights are required.' }
+    $L = New-Object System.Collections.Generic.List[string]
+    $needReboot = $false
+    $smb = Get-SmbiosConfig
+    $ds = Get-DiskSeed; $cs = Get-HwidctlSeed; $ms = Get-MacSeed
+    $expected = Get-CurrentSeed
+    if (-not $expected) { throw 'no seed found in any layer (SMBIOS config, HwidDisk, hwidctl, MAC journal)' }
+    $L.Add('expected_seed=' + $expected)
+    $fw = Get-FwBootState
+    $stage = Join-Path $Repo 'lab\uefi\stage-smbios.ps1'
+    if (-not $fw.ok) {
+        if (Test-Path -LiteralPath $stage) {
+            $null = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stage -Mode 'patch' -Seed $expected 2>&1 | Out-String
+            $L.Add('[smbios] boot entry/order repaired via stage-smbios (rc=' + $LASTEXITCODE + ')')
+            $needReboot = $true
+        } else { $L.Add('[smbios] boot entry/order wrong and stage-smbios.ps1 missing') }
+    } else {
+        if ($smb -and $smb.mode -eq 'patch' -and [string]$smb.seed -eq $expected) { $L.Add('[smbios] ok (mode=patch, seed matches, boot entry first)') }
+        else { Set-SmbiosConfig -newMode 'patch' -newSeed $expected; $L.Add('[smbios] ESP config rewritten to mode=patch with expected seed'); $needReboot = $true }
+    }
+    $upper = @()
+    try { $upper = @((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E967-E325-11CE-BFC1-08002BE10318}' -ErrorAction SilentlyContinue).UpperFilters | Where-Object { $_ }) } catch { }
+    $svc = Get-Service -Name HwidDisk -ErrorAction SilentlyContinue
+    if (-not $svc -or ($upper -notcontains 'HwidDisk')) {
+        if (Test-Path -LiteralPath $DiskInstall) {
+            $null = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $DiskInstall -Action 'install' -Seed $expected 2>&1 | Out-String
+            $L.Add('[hwiddisk] filter reinstalled (rc=' + $LASTEXITCODE + ')')
+            $needReboot = $true
+        } else { $L.Add('[hwiddisk] missing service/UpperFilters and install script missing') }
+    } elseif ($ds -ne $expected) {
+        Set-ItemProperty -Path (Join-Path $SvcKey 'Parameters') -Name Seed -Value $expected -Type String
+        $L.Add('[hwiddisk] Parameters\Seed aligned to expected (active after restart)')
+        $needReboot = $true
+    } else { $L.Add('[hwiddisk] ok (service present, seed matches)') }
+    if (Test-Path -LiteralPath $HwidJournal) {
+        if ($cs -eq $expected) { $L.Add('[hwidctl] ok (journal present, seed matches)') }
+        else {
+            & $Hwidctl restore *> $null
+            & $Hwidctl apply --seed $expected --skip-arp *> $null
+            $L.Add('[hwidctl] re-applied with expected seed (rc=' + $LASTEXITCODE + ')')
+        }
+    } else {
+        & $Hwidctl apply --seed $expected --skip-arp *> $null
+        $L.Add('[hwidctl] journal missing -> applied expected seed (rc=' + $LASTEXITCODE + ')')
+    }
+    $present = @($Adapters | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
+    if ((Test-Path -LiteralPath $MacSpoof) -and $present.Count -gt 0) {
+        if ($ms -eq $expected) { $L.Add('[mac] ok (journal seed matches)') }
+        else {
+            $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action apply -Seed $expected -Adapter ($Adapters -join ',') -NoRestart 2>&1 | Out-String
+            $L.Add('[mac] applied expected seed: ' + (($r -split "`r?`n" | Where-Object { $_ -match '^adapter=' }) -join ' | '))
+        }
+    } else { $L.Add('[mac] adapters not present on this machine; skipped') }
+    $st = Get-StatusReport
+    $L.Add('unified_after=' + [bool]($st -match 'unified  : YES'))
+    $L.Add('reboot_required=' + $needReboot)
+    Clear-Artifacts
+    return ($L -join [Environment]::NewLine)
+}
+
+function Protect-SeedText([string]$text) {
+    Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
+    $bytes = [Text.Encoding]::UTF8.GetBytes($text)
+    $entropy = [Text.Encoding]::UTF8.GetBytes('hwidlab-seed-v1')
+    $enc = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $entropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+    return [Convert]::ToBase64String($enc)
+}
+function Unprotect-SeedText([string]$b64) {
+    Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
+    $enc = [Convert]::FromBase64String($b64)
+    $entropy = [Text.Encoding]::UTF8.GetBytes('hwidlab-seed-v1')
+    $bytes = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $entropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+    return [Text.Encoding]::UTF8.GetString($bytes)
+}
+function Invoke-BackupSeed([string]$OutPath) {
+    if (-not $OutPath) { throw 'backup-seed requires -Path <file>' }
+    $seed = Get-CurrentSeed
+    if (-not $seed) { throw 'no active seed found to back up' }
+    $obj = [ordered]@{ format = 'hwidlab-seed-v1'; seed = $seed; exportedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); computer = $env:COMPUTERNAME }
+    $blob = Protect-SeedText ($obj | ConvertTo-Json -Compress)
+    $dir = Split-Path -Parent $OutPath
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    Set-Content -LiteralPath $OutPath -Value @('HWIDLAB-SEED-V1', $blob) -Encoding ASCII
+    return ('seed_backup_written=True protection=dpapi-current-user bytes=' + (Get-Item -LiteralPath $OutPath).Length)
+}
+function Invoke-RestoreSeed([string]$InPath, [switch]$NoRebootFlag) {
+    if (-not $InPath -or -not (Test-Path -LiteralPath $InPath)) { throw 'restore-seed requires an existing -Path file' }
+    $lines = @(Get-Content -LiteralPath $InPath | Where-Object { $_ -and $_.Trim() })
+    if ($lines.Count -lt 2 -or $lines[0].Trim() -ne 'HWIDLAB-SEED-V1') { throw 'not a hwidlab seed backup file' }
+    $obj = (Unprotect-SeedText $lines[1].Trim()) | ConvertFrom-Json
+    $seed = [string]$obj.seed
+    if (-not $seed) { throw 'seed backup has no seed value' }
+    return (Invoke-NewIdentity -newSeed $seed -NoRebootFlag:$NoRebootFlag)
+}
+function Get-StatusJson {
+    $text = Get-StatusReport
+    $smb = Get-SmbiosConfig
+    $svc = Get-Service -Name HwidDisk -ErrorAction SilentlyContinue
+    $state = (($text -split "`r?`n" | Where-Object { $_ -match '^STATE:' } | Select-Object -First 1) + '')
+    $obj = [ordered]@{
+        format = 'hwidlab-status-v1'
+        timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        seed = (Get-CurrentSeed)
+        unified = [bool]($text -match 'unified  : YES')
+        state = $state.Trim()
+        smbios = @{ mode = $(if ($smb) { $smb.mode } else { '' }); seed = $(if ($smb) { [string]$smb.seed } else { '' }) }
+        hwiddisk = @{ service = $(if ($svc) { [string]$svc.Status } else { 'Absent' }); seed = (Get-DiskSeed) }
+        hwidctl = @{ journal = (Test-Path -LiteralPath $HwidJournal); seed = (Get-HwidctlSeed) }
+        mac = @{ journal = (Test-Path -LiteralPath $MacJournal); entries = (Get-MacEntries).Count; seed = (Get-MacSeed) }
+        report = $text
+    }
+    return ($obj | ConvertTo-Json -Depth 5)
+}
+
 function Start-Restart {
     & shutdown.exe /r /t 5 /c "HWID Lab: restarting to apply changes" | Out-Null
 }
@@ -451,7 +646,30 @@ function Start-Restart {
 # ---------------------------------------------------------------------------
 # CLI modes
 # ---------------------------------------------------------------------------
-if ($Mode -eq 'status') { Write-Output (Get-StatusReport); exit 0 }
+if ($Mode -eq 'status') {
+    if ($Json) { Write-Output (Get-StatusJson) } else { Write-Output (Get-StatusReport) }
+    exit 0
+}
+if ($Mode -eq 'preflight') {
+    try { Write-Output (Invoke-Preflight) } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+    exit 0
+}
+if ($Mode -eq 'repair') {
+    try { $txt = Invoke-Repair; Write-Output $txt }
+    catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+    if (($txt -match 'reboot_required=True') -and (-not $NoReboot)) { Start-Restart }
+    exit 0
+}
+if ($Mode -eq 'backup-seed') {
+    try { Write-Output (Invoke-BackupSeed -OutPath $Path) } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+    exit 0
+}
+if ($Mode -eq 'restore-seed') {
+    try { $txt = Invoke-RestoreSeed -InPath $Path -NoRebootFlag:$NoReboot; Write-Output $txt }
+    catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+    if (-not $NoReboot) { Start-Restart }
+    exit 0
+}
 if ($Mode -eq 'new-identity') {
     try { $txt = Invoke-NewIdentity -newSeed $Seed -NoRebootFlag:$NoReboot; Write-Output $txt }
     catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
