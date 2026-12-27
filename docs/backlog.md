@@ -121,7 +121,7 @@ signing blocked on user certificate.
 | I4 | [ ] | 32-bit/WOW64 + ARM64 caller probes | |
 | I5 | [ ] | CI gate: baseline diff vs clean must equal the expected 48 fields | |
 | I6 | [ ] | Second real hardware test (different OEM: Dell/Lenovo) for OEM-specific keys | HP-only keys currently exercised |
-| I7 | [ ] | Display-mode preservation check: after apply/restore/reboot, refresh rate, resolution, HDR, multi-monitor layout and per-app GPU prefs are unchanged | Guards against regressing into the crude "resets 144 Hz to 60 Hz on every apply" behavior (other spoofers wipe `GraphicsDrivers\Configuration` / re-enumerate the GPU); apply to B4/M2/M8 |
+| I7 | [ ] | Display-mode preservation check (optional / best-effort): after apply/restore/reboot, refresh rate, resolution, HDR, multi-monitor layout and per-app GPU prefs are unchanged | Default design still keeps the display stack untouched (no need to reset). If B4/M2/M8 unavoidably reset display settings, owner accepts that as non-blocking; restore where cheap |
 
 ## J. Documentation / honesty
 
@@ -192,7 +192,8 @@ mark `[x]` with the verdict (adopted / dropped with reason / documented).
 - **Refresh-rate / display resets are not a spoof feature.** Resetting
   `GraphicsDrivers\Configuration` or re-enumerating the GPU changes no hardware
   identity; it only loses user display settings. Keep the display stack
-  untouched; if B4/M2/M8 force a re-enumeration, restore the settings (I7).
+  untouched by default; if B4/M2/M8 force a re-enumeration, the owner accepts the
+  display-settings reset as non-blocking — restore best-effort (I7).
 
 ## Starter set (highest value per effort)
 
