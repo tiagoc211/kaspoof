@@ -98,8 +98,9 @@ public static class FsLeakAudit
         }
     }
 
-    public static string Run(string[] needleLines, string[] roots, int maxFileBytes, out string summary)
+    public static string Run(string[] needleLines, string[] roots, int maxFileBytes, out string summary, string skipPath)
     {
+        string skipFull = string.IsNullOrEmpty(skipPath) ? null : Path.GetFullPath(skipPath);
         var needles = BuildNeedles(needleLines);
         var hits = new List<string>();
         var labelCount = new Dictionary<string, int>();
@@ -112,6 +113,9 @@ public static class FsLeakAudit
             catch (Exception) { continue; }
             foreach (var f in enumFiles)
             {
+                string fullPath = null;
+                try { fullPath = Path.GetFullPath(f); } catch (Exception) { }
+                if (skipFull != null && string.Equals(fullPath, skipFull, StringComparison.OrdinalIgnoreCase)) continue;
                 // filename check
                 string lowName = Path.GetFileName(f).ToLowerInvariant();
                 foreach (var nd in needles)
@@ -175,7 +179,7 @@ Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Obje
 $lines = Get-Content -LiteralPath $Needles -Encoding UTF8
 $summary = ''
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
-$text = [FsLeakAudit]::Run($lines, [string[]]$roots, $MaxFileMB * 1024 * 1024, [ref]$summary)
+$text = [FsLeakAudit]::Run($lines, [string[]]$roots, $MaxFileMB * 1024 * 1024, [ref]$summary, $Needles)
 $sw.Stop()
 Set-Content -LiteralPath $Report -Value $text -Encoding UTF8
 Write-Output ("fs_audit_seconds=" + [int]$sw.Elapsed.TotalSeconds)

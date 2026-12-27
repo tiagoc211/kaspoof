@@ -401,7 +401,7 @@ Rules for VM experiments:
 
 ## 6. Evidence and test tracking
 
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-49`:
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-53`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
   UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
   `LAB-27` Phase 4 disk-serial filter, `LAB-28` NIC MAC NetworkAddress
@@ -861,6 +861,31 @@ Rules for VM experiments:
   INF -> install stays `install-hwiddisk.ps1` (re-verified on VM after
   experiments: service Running, UpperFilters=partmgr,HwidDisk). **Blocked on
   user certificate + Partner Center account.**
+- **Realism v2 + audit tooling (2026-12-27, LAB-50..53):**
+  - SMBIOS `SmbiosUefi.c` v2: pattern-preserving derivation from the original
+    strings (no `HLAB-` tokens), placeholder originals kept; laptop now serial
+    `6PO7524UWC` (10), family `256X_1662JM HP OMEN`, SKU `0NG14MX#HX8`,
+    baseboard `QMIQL887LOO491`, DIMM `6Y5472CD` / `25PLC2C81AI-7N6B8`, chassis
+    placeholder kept; CHIDs rotate (9/15 changed; verified with WDK
+    ComputerHardwareIds). Rules in `docs/token-formats.md`.
+  - HwidDisk v9b (x64 sha `6fcabaaa...`) + HwidCtl v9b (`9a911694...`): disk
+    models from real vendor catalogs matched by media class/capacity/length
+    (1 TB HDD `WDC WD10EZEX-08WN4A0`, 256 GB NVMe `SAMSUNG MZVLB256HAHQ-000L7`),
+    pattern-preserving serials (`NO9733ECCYUUEQ`, `0189_66P3_14Q9_92N2.`) and
+    firmware (`LQ2SS7N1`, `TBB13P3E`) identical across descriptor/ATA/VPD80/
+    SMART/NVMe/FW-info; `IOCTL_STORAGE_FIRMWARE_GET_INFO` patched (D1, LAB-49
+    residual closed).
+  - New tools: `lab/consistency-check.ps1` (59 pass / 0 fail on laptop),
+    `lab/uefi-audit.ps1` (raw SMBIOS vs WMI vs cache, ACPI list, extra SMBIOS
+    types, CHID compare), `lab/fs-leak-audit.ps1` (filesystem artifacts).
+  - Deep-clean v2/v3 (HwidLab.ps1): WER, Panther APPRAISER/FolderMoveLog/
+    WinSetupMon/Rollback BCD copy, MoSetup logs, SCM.EVM, setupapi.upgrade.log,
+    `ProgramData\hwidlab\uefi\out`, SDK/WDK installer logs in user Temp, lab
+    temp outputs, thumbcache_*.db. Filesystem leak audit 507 -> 134 -> 27 hits
+    (remaining 27 = old computer name inside user's Recent shortcuts/jumplists;
+    personal MRU left untouched). Baseline `p4clean2` vs clean = 47 fields =
+    43 spoofed identifier paths + 2 IPv4 + 2 OS-update (chassis placeholder no
+    longer changed); p4clean2 == p4real2.
 - Remaining residuals / accepted traces (after LAB-46 deep-clean, 218 registry
   hits): **disk PNP device path** (original vendor/product in `Enum\SCSI`,
   `Services\disk|partmgr|EhStorClass\Enum`, `DeviceClasses`, `DeviceContainers`,

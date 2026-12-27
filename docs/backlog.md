@@ -18,8 +18,8 @@ signing blocked on user certificate.
 | ID | Done | Item | Notes |
 |---|---|---|---|
 | A1 | [x] | Remove `HLAB-` prefixes from all derived tokens (systemFamily, SKU, memory part, anything else branded) | DONE LAB-50 (SMBIOS pattern-preserving v2; no HLAB anywhere; `docs/token-formats.md`) |
-| A2 | [~] | Catalog-based disk models matched to media type (HDD vs SSD/NVMe), capacity and interface | v9 catalog live (`WDC WD10SPZX-21Z10T0`); v9b adds capacity-class matching + shorter-model NUL padding; laptop verify pending |
-| A3 | [~] | Vendor-shaped disk serials and firmware from the same model family | pattern-preserving serial/firmware live (same length/classes as original); serial prefix not re-mapped to the new catalog vendor yet |
+| A2 | [x] | Catalog-based disk models matched to media type (HDD vs SSD/NVMe), capacity and interface | DONE LAB-51: v9b live: 1TB HDD -> `WDC WD10EZEX-08WN4A0`, 256GB NVMe -> `SAMSUNG MZVLB256HAHQ-000L7` (capacity + length matched, NUL padded) |
+| A3 | [x] | Vendor-shaped disk serials and firmware from the same model family | pattern-preserving serial/fw live & consistent across ATA/VPD80/SMART/NVMe/descriptor/FW-info (`NO9733ECCYUUEQ`, `0189_66P3_14Q9_92N2.`, `LQ2SS7N1`, `TBB13P3E`); serial keeps the original vendor's format shape (not re-mapped to catalog vendor) |
 | A4 | [ ] | Decide MAC strategy: keep `02:` locally-administered vs real OUI + changed last 3 bytes | Decision only; no code until chosen |
 | A5 | [x] | SMBIOS value realism review (UUID v4 OK, serial grammar, no serial reused across types 1/2/3, no all-0/FF sentinels) | verified LAB-50 (UUID v4, serial lengths, placeholders kept e.g. chassis; DIMM 8-hex serial) |
 | A6 | [x] | Computer-name realism check (`DESKTOP-XXXXXXX`; Crockford already avoids ambiguous chars) | verified (DESKTOP-XXXXXXX unchanged) |
@@ -29,7 +29,7 @@ signing blocked on user certificate.
 
 | ID | Done | Item | Notes |
 |---|---|---|---|
-| B1 | [~] | Audit + patch extra SMBIOS types: Type 4 CPU records, Type 11 OEM strings, Type 39 power supply, Type 43 TPM device, batteries | audit done: T4 serial/asset/part empty; T22 battery serial empty; T0 static; T11 13 OEM strings (incl 64/21/16-char) left as-is unless reviewed; T43 TPM vendor/fw only; T4/T0 hashes in uefi-audit smbios.extra |
+| B1 | [x] | Audit + patch extra SMBIOS types: Type 4 CPU records, Type 11 OEM strings, Type 39 power supply, Type 43 TPM device, batteries | audited: T4 serial/asset/part empty, T22 battery serial empty, T0 static, T43 vendor/fw only; T11 13 OEM strings left as-is (documented); no unpatched unique identifiers found |
 | B2 | [ ] | Audit UEFI NVRAM variables for vendor copies of UUID/serial (SystemUUID-like), firmware boot entries and the WinRE link; decide whether any can be safely overlaid | In-memory SMBIOS patch leaves NVRAM copies original |
 | B3 | [ ] | Audit ACPI tables: `MSDM` (OEM key), SLIC, `_UID` in DSDT/SSDT | Likely read-only residuals; document |
 | B4 | [ ] | Monitor EDID override (Microsoft-documented `EDID_OVERRIDE` / monitor-INF path), valid EDID (PNP code, product, serial, week/year, checksum) | Medium effort/risk; checksum + timing/capability blocks must stay valid; must preserve or migrate `GraphicsDrivers\Configuration` so refresh rate/resolution/HDR/multi-monitor layout survive (see I7) |
@@ -48,10 +48,10 @@ signing blocked on user certificate.
 
 | ID | Done | Item | Notes |
 |---|---|---|---|
-| C1 | [~] | Filesystem leak audit: Prefetch, AmCache, ShimCache, UserAssist, RecentDocs, jump lists, WER reports, USN/MFT strings, driver-store copies, event logs, WMI repository | script `lab/fs-leak-audit.ps1` (ASCII+UTF-16+filename, safe dir walk); VM test ok; laptop full run pending |
+| C1 | [x] | Filesystem leak audit: Prefetch, AmCache, ShimCache, UserAssist, RecentDocs, jump lists, WER reports, USN/MFT strings, driver-store copies, event logs, WMI repository | DONE LAB-52/53: `lab/fs-leak-audit.ps1` (ASCII+UTF-16+filename, safe walk) + deep-clean v3: filesystem hits 507 -> 134 -> 27 (all remaining = old computer name in user's Recent shortcuts/jumplists, normal-rename MRU left alone) |
 | C2 | [x] | UEFI/ACPI/SMBIOS audit: raw SMBIOS vs Windows cache, UEFI variables, ACPI tables, current CHIDs | script `lab/uefi-audit.ps1`: raw SMBIOS vs WMI vs mssmbios cache, ACPI table list, CHID via WDK tool; run on VM + laptop. UEFI variable probe returns absent (GetFirmwareEnvironmentVariable path needs revisit) |
 | C3 | [ ] | Cross-check with a third-party read-only inventory (HWIDChecker-style) before/after | Discover fields we have not thought of |
-| C4 | [~] | Automated cross-view consistency harness (raw IOCTL vs WMI vs registry vs Get-Disk/Get-PhysicalDisk per domain) | script `lab/consistency-check.ps1`: laptop 55/4 (pre) -> 57/2 (firmware trailing-space) -> trim+NUL-pad fix pending v9b verify |
+| C4 | [x] | Automated cross-view consistency harness (raw IOCTL vs WMI vs registry vs Get-Disk/Get-PhysicalDisk per domain) | DONE: `lab/consistency-check.ps1` laptop 55/4 -> 57/2 -> **59 pass / 0 fail** (LAB-51) |
 | C5 | [ ] | Leak-audit baseline snapshots stored per release | Measurable regressions |
 | C6 | [ ] | Add needles for firmware/OEM/catalog values to the audit list | Covers newly spoofed surfaces |
 | C7 | [ ] | WMI repository / stale WMI cache and registry-cache audit: check whether old identifiers persist, evaluate rebuild/clean | WMI repository already listed under C1; this is the explicit follow-up/repair item |
@@ -60,7 +60,7 @@ signing blocked on user certificate.
 
 | ID | Done | Item | Notes |
 |---|---|---|---|
-| D1 | [~] | FirmwareVersion via Storage WMI (LAB-49): try intercepting `IOCTL_STORAGE_FIRMWARE_GET_INFO` (`STORAGE_HW_FIRMWARE_INFO.Slot[].Revision[16]`) in HwidDisk | v9/v9b patches STORAGE_HW_FIRMWARE_INFO Revision[16] (NUL padded); VM `fwinfo slot=[6.0]` matches; laptop pending v9b verify |
+| D1 | [x] | FirmwareVersion via Storage WMI (LAB-49): try intercepting `IOCTL_STORAGE_FIRMWARE_GET_INFO` (`STORAGE_HW_FIRMWARE_INFO.Slot[].Revision[16]`) in HwidDisk | DONE: FW-info Revision[16] patched (NUL padded); laptop Get-Disk = Get-PhysicalDisk = Get-StorageFirmwareInformation = Win32_DiskDrive = `LQ2SS7N1`/`TBB13P3E` (v9b) |
 | D2 | [ ] | NVMe `Enum\SCSI\...\HardwareID` revision copy of original firmware | PnP-owned; likely document only |
 | D3 | [ ] | Port/miniport-level disk PNP id | Large/high risk; likely out of scope, keep documented |
 | D4 | [ ] | USBSTOR / SD-card / NVMe-multi-namespace coverage tests for HwidDisk + hwidctl | Does behavior hold outside SATA/NVMe single-disk? |

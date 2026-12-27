@@ -390,6 +390,55 @@ function Clear-DeepTraces {
     $srcN = 0
     foreach ($s in $srcOs) { try { Remove-Item -LiteralPath $s.PSPath -Recurse -Force -ErrorAction Stop; $srcN++ } catch { } }
     $done.Add('setup_leftover SourceOS removed=' + $srcN + '/' + $srcOs.Count)
+    # WER reports, feature-update logs, old probe output copies and our test temp files.
+    foreach ($d in @('C:\ProgramData\Microsoft\Windows\WER', 'C:\ProgramData\Microsoft\Windows\WER\ReportArchive', 'C:\ProgramData\Microsoft\Windows\WER\ReportQueue', 'C:\ProgramData\Microsoft\Windows\WER\Temp')) {
+        if (Test-Path -LiteralPath $d) { Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        $w = Join-Path $_.FullName 'AppData\Local\Microsoft\Windows\WER'
+        if (Test-Path -LiteralPath $w) { Get-ChildItem -LiteralPath $w -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    $done.Add('wer_cleaned=True')
+    $up = 0
+    foreach ($f in @('C:\Windows\INF\setupapi.upgrade.log', 'C:\Windows\Panther\FolderMoveLog.TXT', 'C:\Windows\Panther\WinSetupMon.log', 'C:\Windows\Panther\Rollback\FolderMoveLog.TXT', 'C:\Windows\Panther\Journals\FolderMoveLog.TXT', 'C:\Windows\Panther\monitor\WinSetupMon.log', 'C:\Windows\Panther\Rollback\EFI\Microsoft\Recovery\BCD')) {
+        if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath $f)) { $up++ } }
+    }
+    foreach ($pat in @('C:\Windows\Panther\APPRAISER_*', 'C:\Windows\Panther\*_APPRAISER_*', 'C:\Windows\Logs\MoSetup\*.log', 'C:\Windows\System32\LogFiles\Scm\SCM.EVM*')) {
+        Get-ChildItem -Path $pat -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            $full = $_.FullName
+            Remove-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $full)) { $up++ }
+        }
+    }
+    $done.Add('setup_update_logs_removed=' + $up)
+    $uo = 0
+    if (Test-Path -LiteralPath 'C:\ProgramData\hwidlab\uefi\out') {
+        Get-ChildItem -LiteralPath 'C:\ProgramData\hwidlab\uefi\out' -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue; $uo++
+        }
+    }
+    $done.Add('uefi_out_cleared=' + $uo)
+    $tp = 0
+    Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        $td = Join-Path $_.FullName 'AppData\Local\Temp'
+        if (-not (Test-Path -LiteralPath $td)) { return }
+        # Windows SDK / WDK installer logs (contain the pre-spoof computer name)
+        foreach ($sd in @('windowssdk', 'wdk')) {
+            $sp = Join-Path $td $sd
+            if (Test-Path -LiteralPath $sp) { Remove-Item -LiteralPath $sp -Recurse -Force -ErrorAction SilentlyContinue; $tp++ }
+        }
+        Get-ChildItem -LiteralPath $td -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(full-|noarp-|failinject-|p2|status-|hwid|smbios|disk-probe|smart-probe|consistency|uefi-audit|fs-leak|leak-audit|chids|audit-|ata-proto|nvme-cmd|find-hdr|find-chid|find-tools|pkg-test|inf-|vm-|make-|dd_setup_.*(winsdksetup|Windows_Driver_Kit))' } | ForEach-Object {
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue; $tp++
+        }
+        # Explorer thumbnail cache DBs (old volume serial / paths; rebuilt automatically)
+        $th = Join-Path $_.FullName 'AppData\Local\Microsoft\Windows\Explorer'
+        if (Test-Path -LiteralPath $th) {
+            Get-ChildItem -LiteralPath $th -Filter 'thumbcache_*.db' -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue; $tp++
+            }
+        }
+    }
+    $done.Add('temp_lab_outputs_removed=' + $tp)
     Clear-Artifacts
     $done.Add('own_artifacts_cleared=True')
     return ($done -join [Environment]::NewLine)

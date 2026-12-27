@@ -332,39 +332,22 @@ returned `STORAGE_DEVICE_DESCRIPTOR` in place with a stable derived token:
   hwidctl + MAC layer, asks for one Restart; Status compares all layer seeds.
   First full run: seed `master-a224fdb72c0f9719`, computer `DESKTOP-QZKH2G2`,
   ProductId and InstallDate derived (v4 coverage).
-- Realistic disk models (v6): `<brand> <derived code>` e.g. `Kingston
-  VKR6F1FF-4M` / `Samsung -6BY96CMH-N6TMB3KQ`, identical across
-  Win32_DiskDrive, Get-Disk and Get-PhysicalDisk.
-- GPU (hwidctl v8): consistency guard, no fake model name - `Win32_VideoController`
-  Name, VideoProcessor, class DriverDesc/ChipType and the PCI device ID
-  (`10DE:1C20`) all agree on `NVIDIA GeForce GTX 1060`. (v7's random
-  same-vendor name was removed: a GTX 1070 label on a GTX 1060 PCI ID is a
-  spoofing tell.)
-- HP/Hewlett-Packard OEM property copies (`CommonInfo`, `System Properties`)
-  aligned with the current SMBIOS serial/UUID/SKU; ProductId copies
-  (`DefaultProductKey2`, IE Registration) and OneSettings `deviceid` aligned;
-  `Ndi\Params\NetworkAddress\default` holds the spoofed MAC.
-- Registry leak audit (`lab/leak-audit.ps1`): 332 -> 291 (hwidctl v8b OEM +
-  ProductId/OneSettings cleanup) -> **218 hits** after the extended deep-clean
-  (stale `HardwareConfig` history, `Setup\Upgrade\NetworkDriverBackup`,
-  `Setup\Source OS*`, app caches); remaining hits are documented residuals
-  (disk PNP device paths created by the port driver at enumeration, `SWD\COMPUTER`
-  device ID, `DigitalProductId` blobs, `IntegrityServices` WBCL,
-  ACL-protected `Setup\Upgrade\PnP`, app MRU / rename leftovers).
-- SMART bypass closed: `HwidDisk` v7/v8 also patches ATA IDENTIFY returned via
-  `IOCTL_SMART_RCV_DRIVE_DATA`, trims padded model/serial fields so ATA/VPD80/
-  SMART/descriptor/WMI tokens agree (`Get-Disk serial = ATA serial = SMART
-  serial`, model matches); firmware via raw/WMI paths is derived, but
-  `Get-Disk`/`Get-PhysicalDisk.FirmwareVersion` still shows the original
-  firmware string (LAB-49 residual).
-- Signing-ready package: `lab/driver/HwidDisk.inf` (Inf2Cat clean) +
-  `lab/driver/make-signing-package.ps1` (cat + cab) + `docs/signing.md`;
-  attestation signing blocked on a user code-signing certificate.
-- Total vs the clean laptop baseline: **48 fields = 44 spoofed identifier
-  paths** (9 SMBIOS + 2 computer-name, 4 registry incl. ProductId, 1 install
-  date, 6 volumes, 20 disk, 2 MAC) + 2 volatile IPv4
-  fields; the diff also shows an unrelated Windows Update OS build change
-  (26200.9457/25H2 → 26300.10251/26H2).
+- Realistic disk models: catalog models matched by media class/capacity/length
+  (1 TB HDD `WDC WD10EZEX-08WN4A0`, 256 GB NVMe `SAMSUNG MZVLB256HAHQ-000L7`),
+  pattern-preserving serials (`NO9733ECCYUUEQ`, `0189_66P3_14Q9_92N2.`) and
+  firmware (`LQ2SS7N1`, `TBB13P3E`) identical across Win32_DiskDrive, Get-Disk,
+  Get-PhysicalDisk, Get-StorageFirmwareInformation and raw IDENTIFY/INQUIRY.
+- Realistic SMBIOS tokens: pattern-preserving from the OEM original (serial
+  `6PO7524UWC`, family `256X_1662JM HP OMEN`, SKU `0NG14MX#HX8`, DIMM
+  `6Y5472CD`/`25PLC2C81AI-7N6B8`, placeholder chassis kept); CHIDs rotate with
+  the SMBIOS fields (9/15 changed).
+- Cross-view consistency harness: **59 pass / 0 fail**; filesystem leak audit
+  507 -> 27 hits (remaining = old name in user Recent items).
+- Total vs the clean laptop baseline: **47 fields = 43 spoofed identifier
+  paths** (8 SMBIOS + 2 computer-name, 4 registry incl. ProductId, 1 install
+  date, 6 volumes, 20 disk, 2 MAC) + 2 volatile IPv4 fields; the diff also
+  shows an unrelated Windows Update OS build change (26200.9457/25H2 →
+  26300.10251/26H2).
 - Phase 5: `LAB-12` Pass (kd.exe dump analysis), `LAB-13` Pass (Health.ps1 +
   native x64 Inventory build/counts + LAB-07), `LAB-14` Pass (survived the
   Windows 25H2->26H2 feature update). HwidDisk laptop revert drill
