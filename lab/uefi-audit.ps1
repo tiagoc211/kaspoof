@@ -1,0 +1,202 @@
+# uefi-audit.ps1 - read-only UEFI / ACPI / SMBIOS / CHID audit (C2 + B10).
+#   - raw SMBIOS (RSMB) identity vs Windows WMI vs mssmbios cache value presence
+#   - ACPI firmware tables present (signatures + sizes only; no table contents)
+#   - a few common UEFI variables (presence/length only)
+#   - CHID list via ComputerHardwareIds.exe (WDK): compare with a previous file
+# Output is tokens/hashes + booleans only (no original identifiers).
+param(
+    [string]$ChidExe = '',
+    [string]$ChidOut = 'C:\ProgramData\hwidlab\chids.txt',
+    [string]$CompareChid = ''
+)
+$ErrorActionPreference = 'Stop'
+$src = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class UefiAudit
+{
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint GetSystemFirmwareTable(uint sig, uint id, byte[] buf, uint size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint EnumSystemFirmwareTables(uint sig, byte[] buf, uint size);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool GetFirmwareEnvironmentVariableW(string name, string guid, byte[] buf, uint size);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool OpenProcessToken(IntPtr h, uint access, out IntPtr tok);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool AdjustTokenPrivileges(IntPtr tok, bool disable, ref LUID_AND_ATTRIBUTES newState, uint len, IntPtr prev, IntPtr retLen);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool LookupPrivilegeValueW(string sys, string name, out long luid);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    struct LUID_AND_ATTRIBUTES { public long Luid; public uint Attr; }
+
+    public static bool EnablePriv()
+    {
+        IntPtr tok;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x28, out tok)) return false;
+        long luid;
+        if (!LookupPrivilegeValueW(null, "SeSystemEnvironmentPrivilege", out luid)) return false;
+        LUID_AND_ATTRIBUTES la = new LUID_AND_ATTRIBUTES(); la.Luid = luid; la.Attr = 2;
+        return AdjustTokenPrivileges(tok, false, ref la, 0, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    public static int FwVarLen(string name)
+    {
+        byte[] buf = new byte[4096];
+        if (!GetFirmwareEnvironmentVariableW(name, "{00000000-0000-0000-0000-000000000000}", buf, (uint)buf.Length)) return -1;
+        return (int)buf.Length;
+    }
+
+    public static string AcpiTables()
+    {
+        uint n = EnumSystemFirmwareTables(0x41435049, null, 0);
+        if (n == 0) return "count=0";
+        byte[] b = new byte[n];
+        n = EnumSystemFirmwareTables(0x41435049, b, n);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i + 4 <= n; i += 4)
+        {
+            string sig = Encoding.ASCII.GetString(b, i, 4);
+            uint sz = 0;
+            byte[] one = new byte[4096];
+            // table size = 4-byte signature + table; GetSystemFirmwareTable returns the full table
+            byte[] tmp = GetAcpi(sig);
+            sz = tmp == null ? 0 : (uint)tmp.Length;
+            if (sb.Length > 0) sb.Append(",");
+            sb.Append(sig.Trim() + ":" + sz);
+        }
+        return sb.ToString();
+    }
+
+    static byte[] GetAcpi(string sig)
+    {
+        byte[] s = Encoding.ASCII.GetBytes(sig);
+        uint id = (uint)(s[0] | (s[1] << 8) | (s[2] << 16) | (s[3] << 24));
+        uint sz = GetSystemFirmwareTable(0x41435049, id, null, 0);
+        if (sz == 0) return null;
+        byte[] b = new byte[sz];
+        if (GetSystemFirmwareTable(0x41435049, id, b, sz) < 8) return null;
+        return b;
+    }
+
+    // SMBIOS mssmbios cache registry value size (SMBiosData) read via raw API is not
+    // available here; we report the raw table length + structure count instead.
+    static string Str(byte[] b, int s, int e, int idx)
+    {
+        if (idx <= 0) return "";
+        int cur = 1, p = s;
+        while (p < e)
+        {
+            int st = p;
+            while (p < e && b[p] != 0) p++;
+            if (cur == idx) return Encoding.ASCII.GetString(b, st, p - st);
+            cur++;
+            p++;
+        }
+        return "";
+    }
+
+    public static string[] SmbiosSystem()
+    {
+        uint size = GetSystemFirmwareTable(0x52534D42, 0, null, 0);
+        if (size < 16) return new string[] { "", "", "", "", "", "" };
+        byte[] b = new byte[size];
+        if (GetSystemFirmwareTable(0x52534D42, 0, b, size) < 16) return new string[] { "", "", "", "", "", "" };
+        int tlen = BitConverter.ToInt32(b, 4);
+        int p = 8, end = 8 + tlen;
+        while (p + 4 <= end)
+        {
+            byte type = b[p], slen = b[p + 1];
+            if (slen < 4) break;
+            int s = p + slen, e = s;
+            while (e + 1 < end && !(b[e] == 0 && b[e + 1] == 0)) e++;
+            if (type == 1 && slen >= 0x1A)
+            {
+                string serial = Str(b, s, e, b[p + 7]);
+                string sku = Str(b, s, e, b[p + 0x19]);
+                string family = Str(b, s, e, b[p + 0x1A]);
+                string product = Str(b, s, e, b[p + 5]);
+                string mfg = Str(b, s, e, b[p + 4]);
+                int u = p + 8;
+                string uuid = string.Format("{0:X2}{1:X2}{2:X2}{3:X2}-{4:X2}{5:X2}-{6:X2}{7:X2}-{8:X2}{9:X2}-{10:X2}{11:X2}{12:X2}{13:X2}{14:X2}{15:X2}",
+                    b[u + 3], b[u + 2], b[u + 1], b[u], b[u + 5], b[u + 4], b[u + 7], b[u + 6],
+                    b[u + 8], b[u + 9], b[u + 10], b[u + 11], b[u + 12], b[u + 13], b[u + 14], b[u + 15]);
+                return new string[] { serial, uuid, sku, family, product, mfg };
+            }
+            p = e + 2;
+        }
+        return new string[] { "", "", "", "", "", "" };
+    }
+
+    public static string SmbiosSummary()
+    {
+        uint sz = GetSystemFirmwareTable(0x52534D42, 0, null, 0);
+        if (sz < 8) return "missing";
+        byte[] b = new byte[sz];
+        GetSystemFirmwareTable(0x52534D42, 0, b, sz);
+        int tlen = BitConverter.ToInt32(b, 4);
+        int p = 8, end = 8 + tlen, types = 0;
+        StringBuilder sb = new StringBuilder();
+        while (p + 4 <= end)
+        {
+            byte type = b[p], slen = b[p + 1];
+            if (slen < 4) break;
+            types++;
+            string t = type.ToString();
+            if (!sb.ToString().Contains("|" + t + "|")) sb.Append("|" + t + "|");
+            int s = p + slen, e = s;
+            while (e + 1 < end && !(b[e] == 0 && b[e + 1] == 0)) e++;
+            p = e + 2;
+        }
+        return "len=" + tlen + " structs=" + types + " types=" + sb.ToString();
+    }
+}
+'@
+Add-Type -TypeDefinition $src -Language CSharp
+Write-Output ("smbios=" + [UefiAudit]::SmbiosSummary())
+
+$sm = [UefiAudit]::SmbiosSystem()
+function Sha8([string]$s) { if ($null -eq $s) { $s = '' }; $h = [System.Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($s)); return ([BitConverter]::ToString($h) -replace '-', '').Substring(0, 8).ToLower() + '/len' + $s.Length }
+Write-Output ("raw.type1 serial=" + (Sha8 $sm[0]) + " uuid=" + (Sha8 $sm[1]) + " sku=" + (Sha8 $sm[2]) + " family=" + (Sha8 $sm[3]) + " product=" + $sm[4] + " mfg=" + $sm[5])
+
+# mssmbios cache value (registry) presence + size; not parsed (may be absent in newer builds)
+$ms = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\mssmbios\Data' -ErrorAction SilentlyContinue
+if ($ms) {
+    $props = $ms.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' }
+    Write-Output ("mssmbios.cache values=" + (($props | ForEach-Object { $_.Name + ':' + $(if ($_.Value -is [byte[]]) { $_.Value.Length } else { [string]$_.Value }) }) -join ','))
+} else { Write-Output 'mssmbios.cache absent' }
+
+# ACPI tables
+Write-Output ("acpi=" + [UefiAudit]::AcpiTables())
+
+# UEFI variables (presence/length only; needs SeSystemEnvironmentPrivilege)
+[void][UefiAudit]::EnablePriv()
+foreach ($v in @('BootOrder', 'BootCurrent', 'SystemUuid', 'SystemUUID', 'system-uuid', 'UUID', 'SystemSerialNumber', 'SerialNumber', 'MSDM', 'MSDM_Key', 'SecureBoot', 'PK', 'KEK', 'db', 'dbx')) {
+    $len = [UefiAudit]::FwVarLen($v)
+    Write-Output ("uefivar " + $v + " present=" + ($len -ge 0) + $(if ($len -gt 0) { " len=" + $len } else { '' }))
+}
+
+# CHID check
+if (-not $ChidExe) {
+    $cand = @('C:\ProgramData\hwidlab\computerhardwareids.exe')
+    $cand += @(Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter ComputerHardwareIds.exe -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\' } | ForEach-Object { $_.FullName })
+    $ChidExe = $cand | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+}
+if ($ChidExe -and (Test-Path -LiteralPath $ChidExe)) {
+    $out = & $ChidExe 2>&1 | Out-String
+    $guids = @([regex]::Matches($out, '\{[0-9a-fA-F-]{36}\}') | ForEach-Object { $_.Value.ToLower() })
+    Write-Output ("chid.count=" + $guids.Count)
+    Write-Output ("chid.list=" + ($guids -join ' '))
+    if ($ChidOut) { Set-Content -LiteralPath $ChidOut -Value ($guids -join "`n") -Encoding ASCII }
+    if ($CompareChid -and (Test-Path -LiteralPath $CompareChid)) {
+        $prev = @(Get-Content -LiteralPath $CompareChid | Where-Object { $_ })
+        $same = @($guids | Where-Object { $prev -contains $_ }).Count
+        Write-Output ("chid.changed=" + ($guids.Count - $same) + "/" + $guids.Count + " previous_present=" + $prev.Count)
+    }
+    $info = ($out -split "`r?`n") | Where-Object { $_ -match 'BIOS Vendor:|System Manufacturer:|System Family:|System Product Name:|SKU Number:|System Enclosure' } | ForEach-Object { $_.Trim() }
+    Write-Output ("chid.info=" + ($info -join ' | '))
+} else { Write-Output 'chid.exe not found' }

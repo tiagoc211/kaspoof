@@ -1,0 +1,227 @@
+# consistency-check.ps1 - cross-view identifier consistency harness (read-only).
+# Compares what Windows reports through different views for the same domain:
+#   raw SMBIOS (RSMB) vs WMI vs registry vs raw StorageDeviceProperty IOCTL vs
+#   Get-Disk / Get-PhysicalDisk / NetAdapter. Prints PASS/FAIL per check; on a
+#   mismatch only short hashes/lengths are printed (never raw values).
+param([switch]$Verbose2)
+$ErrorActionPreference = 'Stop'
+$src = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class HwCheck
+{
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint GetSystemFirmwareTable(uint sig, uint id, byte[] buf, uint size);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr templ);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(IntPtr h, uint code, byte[] inBuf, int inLen, byte[] outBuf, int outLen, out int ret, IntPtr ov);
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr h);
+
+    static string Str(byte[] b, int s, int e, int idx)
+    {
+        if (idx <= 0) return "";
+        int cur = 1, p = s;
+        while (p < e)
+        {
+            int st = p;
+            while (p < e && b[p] != 0) p++;
+            if (cur == idx) return Encoding.ASCII.GetString(b, st, p - st);
+            cur++;
+            p++; // skip NUL
+        }
+        return "";
+    }
+
+    // Returns: serial, uuid, sku, family, product, manufacturer
+    public static string[] SmbiosSystem()
+    {
+        uint size = GetSystemFirmwareTable(0x52534D42, 0, null, 0);
+        if (size < 16) return new string[] { "", "", "", "", "", "" };
+        byte[] b = new byte[size];
+        if (GetSystemFirmwareTable(0x52534D42, 0, b, size) < 16) return new string[] { "", "", "", "", "", "" };
+        int tlen = BitConverter.ToInt32(b, 4);
+        int p = 8, end = 8 + tlen;
+        while (p + 4 <= end)
+        {
+            byte type = b[p], slen = b[p + 1];
+            if (slen < 4) break;
+            int s = p + slen, e = s;
+            while (e + 1 < end && !(b[e] == 0 && b[e + 1] == 0)) e++;
+            if (type == 1 && slen >= 0x1A)
+            {
+                string serial = Str(b, s, e, b[p + 7]);
+                string sku = Str(b, s, e, b[p + 0x19]);
+                string family = Str(b, s, e, b[p + 0x1A]);
+                string product = Str(b, s, e, b[p + 5]);
+                string mfg = Str(b, s, e, b[p + 4]);
+                int u = p + 8;
+                string uuid = string.Format("{0:X2}{1:X2}{2:X2}{3:X2}-{4:X2}{5:X2}-{6:X2}{7:X2}-{8:X2}{9:X2}-{10:X2}{11:X2}{12:X2}{13:X2}{14:X2}{15:X2}",
+                    b[u + 3], b[u + 2], b[u + 1], b[u], b[u + 5], b[u + 4], b[u + 7], b[u + 6],
+                    b[u + 8], b[u + 9], b[u + 10], b[u + 11], b[u + 12], b[u + 13], b[u + 14], b[u + 15]);
+                return new string[] { serial, uuid, sku, family, product, mfg };
+            }
+            p = e + 2;
+        }
+        return new string[] { "", "", "", "", "", "" };
+    }
+
+    // Raw StorageDeviceProperty: vendor, product, revision, serial (trimmed).
+    public static string[] Descriptor(string path)
+    {
+        IntPtr h = CreateFileW(path, 0x80000000u | 0x40000000u, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (h == new IntPtr(-1)) return new string[] { "ERR=" + Marshal.GetLastWin32Error(), "", "", "" };
+        try
+        {
+            byte[] inBuf = new byte[12];
+            Array.Copy(BitConverter.GetBytes(0u), 0, inBuf, 0, 4);
+            byte[] outBuf = new byte[1024];
+            int ret = 0;
+            if (!DeviceIoControl(h, 0x002D1400u, inBuf, 12, outBuf, outBuf.Length, out ret, IntPtr.Zero))
+                return new string[] { "ERR=" + Marshal.GetLastWin32Error(), "", "", "" };
+            int vend = BitConverter.ToInt32(outBuf, 12), prod = BitConverter.ToInt32(outBuf, 16),
+                rev = BitConverter.ToInt32(outBuf, 20), ser = BitConverter.ToInt32(outBuf, 24);
+            Func<int, string> rd = off =>
+            {
+                if (off <= 0 || off >= ret) return "";
+                int n = 0;
+                while (off + n < ret && outBuf[off + n] != 0) n++;
+                return Encoding.ASCII.GetString(outBuf, off, n).Trim();
+            };
+            return new string[] { rd(vend), rd(prod), rd(rev), rd(ser) };
+        }
+        finally { CloseHandle(h); }
+    }
+}
+'@
+Add-Type -TypeDefinition $src -Language CSharp
+
+$script:fail = 0; $script:pass = 0
+function Sha8([string]$s) {
+    if ($null -eq $s) { $s = '' }
+    $h = [System.Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($s))
+    return ([BitConverter]::ToString($h) -replace '-', '').Substring(0, 8).ToLower() + '/len' + $s.Length
+}
+function Check([string]$name, [string]$a, [string]$b) {
+    $x = if ($null -eq $a) { '' } else { $a.Trim() }
+    $y = if ($null -eq $b) { '' } else { $b.Trim() }
+    if ($x -ceq $y) {
+        $script:pass++
+        if ($Verbose2) { Write-Output ("PASS " + $name + " = " + $(if ($x.Length -gt 40) { $x.Substring(0, 40) + '...' } else { $x })) }
+    } else {
+        $script:fail++
+        Write-Output ("FAIL " + $name + " : " + (Sha8 $x) + " != " + (Sha8 $y))
+    }
+}
+
+# ---------- SMBIOS vs WMI ----------
+$sm = [HwCheck]::SmbiosSystem()
+$cs = Get-CimInstance Win32_ComputerSystem
+$bios = Get-CimInstance Win32_BIOS
+$csp = Get-CimInstance Win32_ComputerSystemProduct
+Check 'smbios.serial==bios.serial' $sm[0] $bios.SerialNumber
+Check 'smbios.serial==csp.identifyingNumber' $sm[0] $csp.IdentifyingNumber
+Check 'smbios.uuid==csp.uuid' $sm[1] $csp.UUID
+Check 'smbios.sku==cs.systemSku' $sm[2] $cs.SystemSKUNumber
+Check 'smbios.family==cs.family' $sm[3] $cs.SystemFamily
+Check 'smbios.product==cs.model' $sm[4] $cs.Model
+Check 'smbios.manufacturer==cs.manufacturer' $sm[5] $cs.Manufacturer
+Check 'csp.uuid==vm.uuid' $csp.UUID (Get-CimInstance Win32_ComputerSystemProduct).UUID
+
+# ---------- OEM (HP) copies vs SMBIOS ----------
+foreach ($k in @('HKLM:\SOFTWARE\HP\CommonInfo', 'HKLM:\SOFTWARE\Hewlett-Packard\CommonInfo', 'HKLM:\SOFTWARE\WOW6432Node\HP\CommonInfo', 'HKLM:\SOFTWARE\WOW6432Node\Hewlett-Packard\CommonInfo')) {
+    $p = Get-ItemProperty -LiteralPath $k -ErrorAction SilentlyContinue
+    if ($null -eq $p) { continue }
+    if ($null -ne $p.SerialNumber) { Check ("hp.serial:" + ($k -replace 'HKLM:\\SOFTWARE\\', '')) ([string]$p.SerialNumber) $sm[0] }
+    if ($null -ne $p.ProductNumber) { Check ("hp.sku:" + ($k -replace 'HKLM:\\SOFTWARE\\', '')) ([string]$p.ProductNumber) $sm[2] }
+    if ($null -ne $p.UUID) { Check ("hp.uuid:" + ($k -replace 'HKLM:\\SOFTWARE\\', '')) ([string]$p.UUID).Trim('{', '}').ToUpper() $sm[1].ToUpper() }
+}
+
+# ---------- computer name ----------
+$cn = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName').ComputerName
+Check 'computerName.active==CurrentControlSet' (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ActiveComputerName').ComputerName $cn
+Check 'computerName.env==reg' $env:COMPUTERNAME $cn
+Check 'computerName.wmi==reg' $cs.Name $cn
+Check 'computerName.tcpip==reg' (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters').Hostname $cn
+
+# ---------- ProductId / InstallDate ----------
+$cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+Check 'productId.os==reg' (Get-CimInstance Win32_OperatingSystem).SerialNumber $cv.ProductId
+Check 'productId.defaultProductKey2==reg' (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\DefaultProductKey2' -ErrorAction SilentlyContinue).ProductId $cv.ProductId
+Check 'productId.ieRegistration==reg' (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Internet Explorer\Registration' -ErrorAction SilentlyContinue).ProductId $cv.ProductId
+$epoch = [int]$cv.InstallDate; $inst = [DateTimeOffset]::FromUnixTimeSeconds($epoch).UtcDateTime
+$wmiInst = ([DateTime](Get-CimInstance Win32_OperatingSystem).InstallDate).ToUniversalTime()
+Check 'installDate.os==reg' $wmiInst.ToString('yyyy-MM-dd') $inst.ToString('yyyy-MM-dd')
+
+# ---------- telemetry id ----------
+$tele = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\SQMClient' -ErrorAction SilentlyContinue).MachineId
+$ones = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OneSettings\WSD\SetupPlatform\QueryParameters' -ErrorAction SilentlyContinue).deviceid
+if ($tele -and $ones) { Check 'telemetry.sqm==onesettings' $ones $tele }
+$eid = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\State' -ErrorAction SilentlyContinue).LastComputerName
+if ($null -ne $eid) { Check 'eventlog.lastComputerName==cn' $eid $cn }
+
+# ---------- disks ----------
+$wmiDisks = @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)
+$gDisks = @(Get-Disk | Sort-Object Number)
+$pDisks = @(Get-PhysicalDisk | Sort-Object DeviceId)
+$enumScsi = @{}
+foreach ($k in Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\SCSI' -ErrorAction SilentlyContinue) {
+    foreach ($i in Get-ChildItem $k.PSPath -ErrorAction SilentlyContinue) {
+        $fn = (Get-ItemProperty $i.PSPath -ErrorAction SilentlyContinue).FriendlyName
+        if ($fn) { $enumScsi[[string]$i.PSChildName] = [string]$fn }
+    }
+}
+for ($n = 0; $n -lt $wmiDisks.Count; $n++) {
+    $w = $wmiDisks[$n]; $gd = $gDisks | Where-Object { $_.Number -eq $w.Index } | Select-Object -First 1
+    $pd = $pDisks | Where-Object { $_.DeviceId -eq [string]$w.Index } | Select-Object -First 1
+    if (-not $gd -or -not $pd) { continue }
+    Check ("disk" + $w.Index + ".model.wmi==getdisk") ([string]$w.Model) ([string]$gd.Model)
+    Check ("disk" + $w.Index + ".model.wmi==getphysicaldisk") ([string]$w.Model) ([string]$pd.Model)
+    Check ("disk" + $w.Index + ".model.wmi==getphysicaldisk.friendly") ([string]$w.Model) ([string]$pd.FriendlyName)
+    Check ("disk" + $w.Index + ".serial.wmi==getdisk") ([string]$w.SerialNumber) ([string]$gd.SerialNumber)
+    Check ("disk" + $w.Index + ".serial.wmi==getphysicaldisk") ([string]$w.SerialNumber) ([string]$pd.SerialNumber)
+    Check ("disk" + $w.Index + ".fw.wmi==getdisk") ([string]$w.FirmwareRevision) ([string]$gd.FirmwareVersion)
+    Check ("disk" + $w.Index + ".fw.wmi==getphysicaldisk") ([string]$w.FirmwareRevision) ([string]$pd.FirmwareVersion)
+    Check ("disk" + $w.Index + ".uniqueId.getdisk==getphysicaldisk") ([string]$gd.UniqueId) ([string]$pd.UniqueId)
+    $d = [HwCheck]::Descriptor("\\.\PhysicalDrive" + $w.Index)
+    if ($d[0] -notlike 'ERR=*') {
+        $wmiVendor = ''
+        if ([string]$w.Model -match '^(\S+)') { $wmiVendor = $Matches[1] }
+        Check ("disk" + $w.Index + ".raw.product==wmi.model") ([string]$d[1]) ([string]$w.Model)
+        Check ("disk" + $w.Index + ".raw.serial==wmi.serial") ([string]$d[3]) ([string]$w.SerialNumber)
+        Check ("disk" + $w.Index + ".raw.revision==wmi.fw") ([string]$d[2]) ([string]$w.FirmwareRevision)
+    } else { Write-Output ("SKIP disk" + $w.Index + ".raw (" + $d[0] + ")") }
+}
+
+# ---------- GPU ----------
+$gpu = Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -like 'PCI\*' } | Select-Object -First 1
+if ($gpu) {
+    $classKey = Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' } | Select-Object -First 1
+    if ($classKey) {
+        $cp = Get-ItemProperty $classKey.PSPath
+        Check 'gpu.name==class.DriverDesc' ([string]$gpu.Name) ([string]$cp.DriverDesc)
+        Check 'gpu.videoProcessor==class.ChipType' ([string]$gpu.VideoProcessor) ([string]$cp.'HardwareInformation.ChipType')
+        Check 'gpu.name==class.AdapterString' ([string]$gpu.Name) ([string]$cp.'HardwareInformation.AdapterString')
+    }
+    $pci = if ([string]$gpu.PNPDeviceID -match 'VEN_([0-9A-Fa-f]{4})&DEV_([0-9A-Fa-f]{4})') { ($Matches[1] + ':' + $Matches[2]).ToUpper() } else { '' }
+    Write-Output ("INFO gpu.pci=" + $pci + " name=" + $gpu.Name + " compat=" + $gpu.AdapterCompatibility)
+}
+
+# ---------- network ----------
+foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -or $_.Name -like 'Wi-Fi*' -or $_.Name -like 'Ethernet*' })) {
+    $mac = ($na.MacAddress -replace '[^0-9A-Fa-f]', '').ToUpper()
+    $ck = Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' } | ForEach-Object { Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue } | Where-Object { $_.NetCfgInstanceId -eq $na.InterfaceGuid } | Select-Object -First 1
+    if ($ck) {
+        $naddr = [string]$ck.NetworkAddress
+        if ($naddr) { Check ("nic." + $na.Name + ".mac==NetworkAddress") $mac $naddr }
+        $ndi = Get-ItemProperty (Join-Path ($ck.PSPath -replace '^Microsoft\.PowerShell\.Core\\Registry::', 'HKLM:\') 'Ndi\Params\NetworkAddress') -ErrorAction SilentlyContinue
+        if ($ndi -and $ndi.default -and $naddr) { Check ("nic." + $na.Name + ".ndi_default==NetworkAddress") ([string]$ndi.default) $naddr }
+    }
+}
+
+Write-Output ("SUMMARY pass=" + $script:pass + " fail=" + $script:fail)
+exit $(if ($script:fail -gt 0) { 1 } else { 0 })

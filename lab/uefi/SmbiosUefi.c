@@ -26,10 +26,17 @@
 //
 // Derivation (mirrors HwidCtl.cpp conventions):
 //   hash   = SHA-256("hwidlab/smbios/v1/" + domain + ":" + seed)
-//   token  = first N symbols of hash bytes & 31 over Crockford base32
-//            "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 //   UUID   = first 16 hash bytes, RFC 4122 version 4 / variant bits, stored
 //            in SMBIOS little-endian layout (so WMI shows the standard string)
+//   strings = format-preserving pattern derivation from the ORIGINAL string:
+//            digits -> derived digit, A-Z -> derived upper letter, a-z -> derived
+//            lower letter, punctuation/spaces kept. Length and OEM grammar stay
+//            identical (e.g. HP 10-char serial stays 10 chars, "4JW49EA#AB9"
+//            keeps the '#' layout, DIMM part "16ATF2G64HZ-2G6E1" stays 20 chars).
+//            system-family additionally keeps pure-letter words (e.g. "HP OMEN")
+//            and only derives code tokens containing digits/underscores/dashes.
+//            OEM placeholder strings ("Chassis Serial Number", "Default string",
+//            "To Be Filled By O.E.M.", "Not Specified", ...) are left unchanged.
 //   domains: system-uuid, system-serial, system-sku, system-family,
 //            baseboard-serial, chassis-serial, memory-serial:<n>, memory-part:<n>
 //
@@ -329,22 +336,6 @@ static void derive_hash(const char *seed, const char *domain, u8 out[32]) {
     sha256((const u8 *)msg, p, out);
 }
 
-static void derive_token(const char *seed, const char *domain, char *out, u32 n) {
-    u8 h[32];
-    derive_hash(seed, domain, h);
-    for (u32 i = 0; i < n; ++i) out[i] = kAlphabet[h[i] & 31];
-    out[n] = 0;
-}
-
-static void derive_prefixed(const char *seed, const char *domain, const char *prefix, u32 n, char *out) {
-    u8 h[32];
-    u32 p = 0;
-    derive_hash(seed, domain, h);
-    while (*prefix) out[p++] = *prefix++;
-    for (u32 i = 0; i < n; ++i) out[p++] = kAlphabet[h[i] & 31];
-    out[p] = 0;
-}
-
 // SMBIOS UUID raw layout (bytes_le): the standard UUID value b[0..15] is stored
 // as b3 b2 b1 b0 b5 b4 b7 b6 b8..b15. Version/variant bits are set on the value.
 static void derive_uuid_le(const char *seed, const char *domain, u8 raw[16]) {
@@ -356,6 +347,87 @@ static void derive_uuid_le(const char *seed, const char *domain, u8 raw[16]) {
     raw[4] = h[5]; raw[5] = h[4];
     raw[6] = h[7]; raw[7] = h[6];
     for (int i = 8; i < 16; ++i) raw[i] = h[i];
+}
+
+static int s_eq_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        char x = *a++, y = *b++;
+        if (x >= 'A' && x <= 'Z') x = (char)(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = (char)(y - 'A' + 'a');
+        if (x != y) return 0;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static int is_placeholder(const char *s) {
+    static const char *const kPh[] = {
+        "", "None", "N/A", "Not Specified", "Not Available", "Unknown", "Default",
+        "Default string", "To Be Filled By O.E.M.", "To be filled by O.E.M.",
+        "System Serial Number", "System SKU Number", "System Family",
+        "System Product Name", "Base Board Serial Number", "Baseboard Serial Number",
+        "Chassis Serial Number", "Chassis Serial", "Serial Number", "Part Number",
+        "0123456789", "123456789", "00000000", "XXXXXXXX", "OEM", "O.E.M.",
+        "Notebook", "x.x", "0"
+    };
+    for (u32 i = 0; i < sizeof(kPh) / sizeof(kPh[0]); ++i) {
+        if (s_eq_ci(s, kPh[i])) return 1;
+    }
+    return 0;
+}
+
+// Format-preserving derivation: same length and character classes as orig.
+static void derive_pattern(const char *seed, const char *domain, const char *orig, char *out) {
+    u8 h[32], tmp[32];
+    u32 n = s_len(orig), idx = 0;
+    derive_hash(seed, domain, h);
+    for (u32 i = 0; i < n; ++i) {
+        char c = orig[i];
+        if (c >= '0' && c <= '9') {
+            if (idx >= 32) { mem_copy(tmp, h, 32); sha256(tmp, 32, h); idx = 0; }
+            out[i] = (char)('0' + (h[idx++] % 10));
+        } else if (c >= 'A' && c <= 'Z') {
+            if (idx >= 32) { mem_copy(tmp, h, 32); sha256(tmp, 32, h); idx = 0; }
+            out[i] = (char)('A' + (h[idx++] % 26));
+        } else if (c >= 'a' && c <= 'z') {
+            if (idx >= 32) { mem_copy(tmp, h, 32); sha256(tmp, 32, h); idx = 0; }
+            out[i] = (char)('a' + (h[idx++] % 26));
+        } else {
+            out[i] = c;
+        }
+    }
+    out[n] = 0;
+}
+
+// Family strings like "103C_5335KV HP OMEN": derive only tokens that contain a
+// digit / '_' / '-'; keep plain words (brand / product-line names) unchanged.
+static void derive_family(const char *seed, const char *domain, const char *orig, char *out) {
+    u32 n = s_len(orig), p = 0, i = 0;
+    int changed = 0;
+    while (i < n) {
+        u32 st = i;
+        while (i < n && orig[i] != ' ') ++i;
+        u32 wl = i - st;
+        int code = 0;
+        for (u32 k = 0; k < wl; ++k) {
+            char c = orig[st + k];
+            if ((c >= '0' && c <= '9') || c == '_' || c == '-') code = 1;
+        }
+        if (code && wl > 0) {
+            char word[128], dw[128];
+            u32 cw = wl > sizeof(word) - 1 ? sizeof(word) - 1 : wl;
+            for (u32 k = 0; k < cw; ++k) word[k] = orig[st + k];
+            word[cw] = 0;
+            derive_pattern(seed, domain, word, dw);
+            for (u32 k = 0; k < cw; ++k) out[p++] = dw[k];
+            changed = 1;
+        } else {
+            for (u32 k = 0; k < wl; ++k) out[p++] = orig[st + k];
+        }
+        if (i < n && orig[i] == ' ') out[p++] = ' ';
+        if (i < n) ++i;
+    }
+    out[p] = 0;
+    if (!changed) derive_pattern(seed, domain, orig, out);
 }
 
 static void make_domain(char *out, const char *base, u32 index) {
@@ -619,6 +691,18 @@ static u32 serialize_table(u8 *out, u32 cap) {
     return p;
 }
 
+// Read the string referenced by fmt[off] (empty when absent/unset).
+static int get_string(STRUC *s, u32 off, char *out, u32 cap) {
+    if (off >= (u32)s->fmt[1]) { out[0] = 0; return 0; }
+    u8 idx = s->fmt[off];
+    if (idx == 0 || idx > s->nstr) { out[0] = 0; return 0; }
+    const char *src = s->strs[idx - 1];
+    u32 i = 0;
+    while (src[i] && i + 1 < cap) { out[i] = src[i]; ++i; }
+    out[i] = 0;
+    return 1;
+}
+
 // Replace / append a string referenced by fmt[off]; returns 0 if field absent.
 static int set_string(STRUC *s, u32 off, const char *val) {
     if (off >= (u32)s->fmt[1]) return 0;
@@ -763,15 +847,22 @@ static void load_config(char *mode, u32 modecap, char *seed, u32 seedcap) {
 // ---------------------------------------------------------------------------
 static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
     u32 mem_idx = 0;
-    char val[64];
+    char val[STR_MAX + 1];
+    char orig[STR_MAX + 1];
     char dom[64];
     for (u32 i = 0; i < g_nstruc; ++i) {
         STRUC *s = &g_struc[i];
         u8 type = s->fmt[0];
         if (type == 1) {
             if (g_fields & 1) {
-                derive_token(seed, "system-serial", val, 12);
-                set_string_logged(s, 0x07, val, "system-serial", applied);
+                if (get_string(s, 0x07, orig, sizeof(orig)) && !is_placeholder(orig)) {
+                    derive_pattern(seed, "system-serial", orig, val);
+                    set_string_logged(s, 0x07, val, "system-serial", applied);
+                } else {
+                    r_s("patch type=1 handle=0x"); r_hex(s->handle, 4);
+                    r_s(" system-serial: placeholder/empty original kept\r\n");
+                    *skipped += 1;
+                }
             }
             if (g_fields & 2) {
                 if ((u32)s->fmt[1] >= 0x18) {
@@ -789,20 +880,44 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                 }
             }
             if (g_fields & 1) {
-                derive_prefixed(seed, "system-sku", "HLAB-", 8, val);
-                set_string_logged(s, 0x19, val, "system-sku", applied);
-                derive_prefixed(seed, "system-family", "HLAB-", 8, val);
-                set_string_logged(s, 0x1A, val, "system-family", applied);
+                if (get_string(s, 0x19, orig, sizeof(orig)) && !is_placeholder(orig)) {
+                    derive_pattern(seed, "system-sku", orig, val);
+                    set_string_logged(s, 0x19, val, "system-sku", applied);
+                } else {
+                    r_s("patch type=1 handle=0x"); r_hex(s->handle, 4);
+                    r_s(" system-sku: placeholder/empty original kept\r\n");
+                    *skipped += 1;
+                }
+                if (get_string(s, 0x1A, orig, sizeof(orig)) && !is_placeholder(orig)) {
+                    derive_family(seed, "system-family", orig, val);
+                    set_string_logged(s, 0x1A, val, "system-family", applied);
+                } else {
+                    r_s("patch type=1 handle=0x"); r_hex(s->handle, 4);
+                    r_s(" system-family: placeholder/empty original kept\r\n");
+                    *skipped += 1;
+                }
             }
         } else if (type == 2) {
             if (g_fields & 16) {
-                derive_token(seed, "baseboard-serial", val, 12);
-                set_string_logged(s, 0x07, val, "baseboard-serial", applied);
+                if (get_string(s, 0x07, orig, sizeof(orig)) && !is_placeholder(orig)) {
+                    derive_pattern(seed, "baseboard-serial", orig, val);
+                    set_string_logged(s, 0x07, val, "baseboard-serial", applied);
+                } else {
+                    r_s("patch type=2 handle=0x"); r_hex(s->handle, 4);
+                    r_s(" baseboard-serial: placeholder/empty original kept\r\n");
+                    *skipped += 1;
+                }
             }
         } else if (type == 3) {
             if (g_fields & 4) {
-                derive_token(seed, "chassis-serial", val, 12);
-                set_string_logged(s, 0x07, val, "chassis-serial", applied);
+                if (get_string(s, 0x07, orig, sizeof(orig)) && !is_placeholder(orig)) {
+                    derive_pattern(seed, "chassis-serial", orig, val);
+                    set_string_logged(s, 0x07, val, "chassis-serial", applied);
+                } else {
+                    r_s("patch type=3 handle=0x"); r_hex(s->handle, 4);
+                    r_s(" chassis-serial: placeholder/empty original kept\r\n");
+                    *skipped += 1;
+                }
             }
         } else if (type == 17) {
             // Only populated memory devices (Size at 0x0C != 0) are patched and
@@ -815,11 +930,23 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                     *skipped += 1;
                 } else {
                     make_domain(dom, "memory-serial", mem_idx);
-                    derive_token(seed, dom, val, 12);
-                    set_string_logged(s, 0x18, val, "memory-serial", applied);
+                    if (get_string(s, 0x18, orig, sizeof(orig)) && !is_placeholder(orig)) {
+                        derive_pattern(seed, dom, orig, val);
+                        set_string_logged(s, 0x18, val, "memory-serial", applied);
+                    } else {
+                        r_s("patch type=17 handle=0x"); r_hex(s->handle, 4);
+                        r_s(" memory-serial: placeholder/empty original kept\r\n");
+                        *skipped += 1;
+                    }
                     make_domain(dom, "memory-part", mem_idx);
-                    derive_prefixed(seed, dom, "HLAB-", 8, val);
-                    set_string_logged(s, 0x1A, val, "memory-part", applied);
+                    if (get_string(s, 0x1A, orig, sizeof(orig)) && !is_placeholder(orig)) {
+                        derive_pattern(seed, dom, orig, val);
+                        set_string_logged(s, 0x1A, val, "memory-part", applied);
+                    } else {
+                        r_s("patch type=17 handle=0x"); r_hex(s->handle, 4);
+                        r_s(" memory-part: placeholder/empty original kept\r\n");
+                        *skipped += 1;
+                    }
                     mem_idx++;
                 }
             } else if (msize != 0) {

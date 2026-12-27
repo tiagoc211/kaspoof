@@ -21,8 +21,15 @@
 //       (ATA byte order preserved)
 //   * SMART_RCV_DRIVE_DATA (IOCTL_SMART_RCV_DRIVE_DATA 0x7C088) with bCommandReg =
 //       ID_CMD (0xEC) / ATAPI_ID_CMD (0xA1): the 512-byte ATA IDENTIFY block at
-//       SENDCMDOUTPARAMS.bBuffer (+16) is patched like IDENTIFY above (this
-//       legacy SMART path bypasses ATA_PASS_THROUGH).
+//       SENDCMDOUTPARAMS.bBuffer (+16) is patched like IDENTIFY above.
+//   * IOCTL_STORAGE_FIRMWARE_GET_INFO (0x2D1C00): each STORAGE_HW_FIRMWARE_SLOT_INFO
+//       Revision[16] -> format-preserving "revision" pattern (Storage WMI
+//       FirmwareVersion / Get-StorageFirmwareInformation).
+//
+// String realism (v9): disk models come from real vendor model catalogs matched
+// by media class (HDD/SSD) and exact original length (mirrored in HwidCtl's
+// DiskProductToken); serials and firmware revisions are format-preserving
+// derivations of the trimmed original (same length / character classes).
 //
 // Install as a class upper filter of DiskDrive (HKLM\...\Class\{4D36E967-...}\
 // UpperFilters += HwidDisk) with the service HwidDisk (start= boot); a reboot
@@ -50,6 +57,9 @@ typedef struct _DEVICE_EXTENSION {
 #define HWIDDISK_PATCH_PROTOCOL_SPEC 3u
 #define HWIDDISK_PATCH_DEVICE_ID     4u
 #define HWIDDISK_PATCH_SMART_IDENTIFY 5u
+#define HWIDDISK_PATCH_FW_INFO       6u
+/* CTL_CODE(IOCTL_STORAGE_BASE=0x2D, 0x0700, METHOD_BUFFERED, FILE_ANY_ACCESS) */
+#define HWIDDISK_IOCTL_FW_GET_INFO   0x002D1C00u
 
 typedef enum _HWIDDISK_PATCH_KIND {
     PatchScsiBuffered = 1,
@@ -194,24 +204,58 @@ static void HwidDiskReadSeed(VOID)
 
 static const char kCrockford[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-static void HwidDiskDeriveSerial(const char *orig, char *out)
+static int HwidDiskContainsCI(const char *hay, const char *needle)
 {
-    static const char kPrefix[] = "hwidlab/disk/v1/";
+    size_t i, nlen = 0, hlen = 0;
+    while (hay[hlen]) hlen++;
+    while (needle[nlen]) nlen++;
+    if (nlen == 0 || nlen > hlen) return 0;
+    for (i = 0; i + nlen <= hlen; ++i) {
+        size_t k;
+        for (k = 0; k < nlen; ++k) {
+            char a = hay[i + k], b = needle[k];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+        }
+        if (k == nlen) return 1;
+    }
+    return 0;
+}
+
+/* Format-preserving derivation: same length and character classes as orig.
+ * digest = SHA-256("hwidlab/disk-pattern/v1/" + domain + ":" + seed + ":" + orig)
+ * digits -> digit, A-Z -> upper, a-z -> lower, anything else kept. */
+static void HwidDiskDerivePattern(const char *domain, const char *orig, char *out)
+{
+    static const char kPrefix[] = "hwidlab/disk-pattern/v1/";
     u8 buf[HWIDDISK_HASH_MAX];
     u8 digest[32];
-    u32 n = 0, i;
+    u8 tmp[32];
+    u32 m = 0, i, idx = 0;
     const char *p;
 
-    for (p = kPrefix; *p && n < sizeof(buf) - 1; ++p) buf[n++] = (u8)*p;
-    for (p = g_Seed; *p && n < sizeof(buf) - 1; ++p) buf[n++] = (u8)*p;
-    if (n < sizeof(buf) - 1) buf[n++] = ':';
-    for (p = orig; *p && n < sizeof(buf) - 1; ++p) buf[n++] = (u8)*p;
+    for (p = kPrefix; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
+    for (p = domain; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
+    if (m < sizeof(buf) - 1) buf[m++] = ':';
+    for (p = g_Seed; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
+    if (m < sizeof(buf) - 1) buf[m++] = ':';
+    for (p = orig; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
+    Sha256(buf, m, digest);
 
-    Sha256(buf, n, digest);
-    for (i = 0; i < HWIDDISK_TOKEN_LEN; ++i) {
-        out[i] = kCrockford[digest[i] & 31];
+    for (i = 0; orig[i] != 0; ++i) {
+        char c = orig[i];
+        if (idx >= 32) {
+            RtlCopyMemory(tmp, digest, 32);
+            Sha256(tmp, 32, digest);
+            idx = 0;
+        }
+        if (c >= '0' && c <= '9') out[i] = (char)('0' + (digest[idx++] % 10));
+        else if (c >= 'A' && c <= 'Z') out[i] = (char)('A' + (digest[idx++] % 26));
+        else if (c >= 'a' && c <= 'z') out[i] = (char)('a' + (digest[idx++] % 26));
+        else out[i] = c;
     }
-    out[HWIDDISK_TOKEN_LEN] = 0;
+    out[i] = 0;
 }
 
 /* Fill out[0..n-1] with a deterministic Crockford token derived from salt+orig. */
@@ -241,23 +285,61 @@ static void HwidDiskFillDerived(const char *salt, const char *orig, ULONG origLe
     }
 }
 
-/* Realistic disk model string of length n: brand from a real vendor list +
- * derived alnum code with '-' separators, e.g. "Samsung FJNH6NW-JF9FJ31".
- * Deterministic and identical to HwidCtl's DiskProductToken(). */
+/* Real vendor disk model catalogs (v2). Choose a model whose length equals the
+ * trimmed original model length and whose media class matches the original
+ * (HDD vs SSD), selected by hash. Mirrored in HwidCtl.cpp DiskProductToken. */
+static const char *const kHddModels[] = {
+    "ST1000DM010-2EP102", "ST2000DM008-2FR102", "ST500DM009-2F110A", "ST4000DM004-2CV104",
+    "WDC WD10EZEX-08WN4A0", "WDC WD5000AZLX-00K4KA0", "WDC WD20EZBX-00AYRA0", "WDC WD10SPZX-21Z10T0",
+    "TOSHIBA HDWD110", "TOSHIBA DT01ACA100", "TOSHIBA DT01ACA200", "TOSHIBA MQ04ABF100",
+    "HGST HTS721010A9E630", "HGST HTS541010B7E610", "HGST HTS725050A7E630", "HGST HTS545050B7E660"
+};
+static const char *const kSsdModels[] = {
+    "Samsung SSD 970 EVO Plus 500GB", "Samsung SSD 970 EVO Plus 1TB", "Samsung SSD 970 EVO Plus 250GB",
+    "Samsung SSD 970 EVO Plus 2TB",
+    "Samsung SSD 980 PRO 500GB", "Samsung SSD 980 PRO 1TB", "Samsung SSD 860 EVO 500GB",
+    "Samsung SSD 870 QVO 1TB", "Samsung SSD 980 500GB",
+    "WDC PC SN730 SDBQNTY-256G-1001", "WDC PC SN530 SDBPNPZ-512G-1002", "WDC PC SN520 SDAPNUW-256G-1006",
+    "WD Blue SN550 500GB", "WD Blue SN570 1TB",
+    "KINGSTON SA2000M8500G", "KINGSTON SNVS/500G", "KINGSTON SNV2S/1000G", "KINGSTON SUV400S37240G",
+    "CT500MX500SSD1", "CT1000MX500SSD1", "CT500P1SSD8", "CT1000P3PSSD8",
+    "SK hynix PC601 HFS512GD9TNG-L2A0A", "SK hynix BC501 HFM256GDJTNG-8310A", "SK hynix PC711 HFS001TDE9X081N",
+    "INTEL SSDPEKNW512G8", "INTEL SSDPEKKW256G7", "INTEL SSDSC2KW512G8",
+    "Micron_2200V_MTFDHBA512TCK", "Micron_2450_MTFDKBA512TFK",
+    "SanDisk SDSSDH3 500G", "SanDisk SDSSDA240G",
+    "TOSHIBA THNSN5256GPUK", "TOSHIBA XG6 KXG60ZNV512G"
+};
 static const char *const kDiskBrands[10] = {
     "Samsung", "WDC", "Seagate", "Toshiba", "Kingston",
     "Crucial", "Intel", "SK hynix", "Micron", "SanDisk"
 };
+
+static int HwidDiskIsHddModel(const char *orig)
+{
+    static const char *const kHddMarkers[] = {
+        "hgst", "hts", "hua", "travelstar", "wdc wd", "wd10", "wd20", "wd50", "wd80", "wd500",
+        "st1000", "st2000", "st500", "st400", "st3000", "st4000", "st8000", "seagate",
+        "toshiba hdw", "toshiba dt", "toshiba mq", "barracuda", "hitachi"
+    };
+    for (size_t i = 0; i < sizeof(kHddMarkers) / sizeof(kHddMarkers[0]); ++i) {
+        if (HwidDiskContainsCI(orig, kHddMarkers[i])) return 1;
+    }
+    return 0;
+}
+
 static void HwidDiskDeriveModel(const char *orig, ULONG origLen, char *out, ULONG n)
 {
-    static const char kPrefix[] = "hwidlab/disk-model/v1/";
+    static const char kPrefix[] = "hwidlab/disk-model/v2/";
     u8 buf[HWIDDISK_HASH_MAX];
     u8 cur[32];
     u32 m = 0, i, pos = 0, idx = 1, outLen;
     const char *p;
+    const char *const *catalog;
+    size_t catalogCount, k, matches = 0, pick;
+    int isHdd;
 
     /* Fixed-width fields (ATA 40, NVMe 40, SCSI 16) are space padded: derive
-     * from the trimmed original so every surface maps to the same token as the
+     * from the trimmed original so every surface maps to the same model as the
      * NUL-terminated StorageDeviceProperty ProductId, then pad with spaces. */
     while (origLen > 0 && (orig[origLen - 1] == ' ' || orig[origLen - 1] == 0)) origLen--;
     outLen = (origLen < n) ? origLen : n;
@@ -269,6 +351,30 @@ static void HwidDiskDeriveModel(const char *orig, ULONG origLen, char *out, ULON
     if (m < sizeof(buf) - 1) buf[m++] = ':';
     for (i = 0; i < origLen && m < sizeof(buf) - 1; ++i) buf[m++] = (u8)orig[i];
     Sha256(buf, m, cur);
+
+    isHdd = HwidDiskIsHddModel(orig);
+    catalog = isHdd ? kHddModels : kSsdModels;
+    catalogCount = isHdd ? sizeof(kHddModels) / sizeof(kHddModels[0])
+                         : sizeof(kSsdModels) / sizeof(kSsdModels[0]);
+    for (k = 0; k < catalogCount; ++k) {
+        size_t l = 0;
+        while (catalog[k][l]) ++l;
+        if (l == outLen) matches++;
+    }
+    if (matches > 0) {
+        pick = cur[0] % matches;
+        for (k = 0; k < catalogCount; ++k) {
+            size_t l = 0;
+            while (catalog[k][l]) ++l;
+            if (l != outLen) continue;
+            if (pick == 0) {
+                for (i = 0; i < outLen; ++i) out[i] = catalog[k][i];
+                return;
+            }
+            pick--;
+        }
+    }
+    /* Fallback (no catalog model of this exact length): brand + derived code. */
     for (p = kDiskBrands[cur[0] % 10]; *p && pos < outLen; ++p) out[pos++] = *p;
     if (pos < outLen) out[pos++] = ' ';
     while (pos < outLen) {
@@ -361,29 +467,44 @@ static void HwidDiskPatchFixedField(char *s, ULONG len, const char *salt)
     }
 }
 
-/* Trimmed original serial -> canonical 12-char token, written into a fixed-width
- * space-padded ASCII field. */
+/* Trimmed original serial -> format-preserving derived serial (same length and
+ * character classes), written into a fixed-width space-padded ASCII field. */
 static void HwidDiskWriteSerialField(char *dst, ULONG fieldLen, const char *orig, ULONG origLen)
 {
-    char trimmed[128];
-    char token[HWIDDISK_TOKEN_LEN + 1];
-    ULONG tlen, i;
+    char trimmed[256];
+    char pattern[256];
+    ULONG tlen, i, start = 0;
 
-    /* Trim both ends (ATA serials are space padded on the left, SCSI/VPD and
-     * StorageDeviceProperty on the right) so every surface derives the same
-     * canonical token as StorageDeviceProperty.SerialNumber. */
     while (origLen > 0 && (orig[origLen - 1] == ' ' || orig[origLen - 1] == 0)) origLen--;
-    {
-        ULONG start = 0;
-        while (start < origLen && (orig[start] == ' ' || orig[start] == 0)) start++;
-        for (i = start; i < origLen; ++i) trimmed[i - start] = orig[i];
-        tlen = origLen - start;
-    }
+    while (start < origLen && (orig[start] == ' ' || orig[start] == 0)) start++;
+    tlen = origLen - start;
     if (tlen > sizeof(trimmed) - 1) tlen = sizeof(trimmed) - 1;
+    for (i = 0; i < tlen; ++i) trimmed[i] = orig[start + i];
     trimmed[tlen] = 0;
-    HwidDiskDeriveSerial(trimmed, token);
+    if (tlen > 0) HwidDiskDerivePattern("serial", trimmed, pattern);
+    else pattern[0] = 0;
     for (i = 0; i < fieldLen; ++i) {
-        dst[i] = (i < HWIDDISK_TOKEN_LEN) ? token[i] : ' ';
+        dst[i] = (i < tlen) ? pattern[i] : ' ';
+    }
+}
+
+/* Format-preserving "revision" pattern field: trims trailing spaces/NULs,
+ * derives the pattern from the trimmed original, pads the remaining bytes of
+ * the fixed-width field with spaces (string callers keep their NUL). */
+static void HwidDiskPatchRevisionField(char *s, ULONG fieldLen)
+{
+    char orig[64];
+    char pat[64];
+    ULONG tlen = fieldLen, i;
+
+    while (tlen > 0 && (s[tlen - 1] == ' ' || s[tlen - 1] == 0)) tlen--;
+    if (tlen == 0) return;
+    if (tlen > sizeof(orig) - 1) tlen = sizeof(orig) - 1;
+    for (i = 0; i < tlen; ++i) orig[i] = s[i];
+    orig[tlen] = 0;
+    HwidDiskDerivePattern("revision", orig, pat);
+    for (i = 0; i < fieldLen; ++i) {
+        s[i] = (i < tlen) ? pat[i] : ' ';
     }
 }
 
@@ -395,14 +516,14 @@ static void HwidDiskPatchDescriptor(PVOID Buffer, ULONG Length)
     char *s;
     ULONG maxLen, len, start, end, w, i;
     char orig[128];
-    char token[HWIDDISK_TOKEN_LEN + 1];
+    char token[128];
 
     if (Buffer == NULL || Length < sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
         return;
     }
     desc = (PSTORAGE_DEVICE_DESCRIPTOR)Buffer;
 
-    /* Serial number -> canonical 12-char token (existing behaviour). */
+    /* Serial number -> format-preserving derived serial (same as ATA/SCSI/SMART). */
     if (desc->SerialNumberOffset != 0 && desc->SerialNumberOffset < Length) {
         maxLen = Length - desc->SerialNumberOffset;
         s = (char *)Buffer + desc->SerialNumberOffset;
@@ -420,8 +541,8 @@ static void HwidDiskPatchDescriptor(PVOID Buffer, ULONG Length)
                 if (tlen > sizeof(orig) - 1) tlen = sizeof(orig) - 1;
                 for (i = 0; i < tlen; ++i) orig[i] = s[start + i];
                 orig[tlen] = 0;
-                HwidDiskDeriveSerial(orig, token);
-                w = HWIDDISK_TOKEN_LEN;
+                HwidDiskDerivePattern("serial", orig, token);
+                w = tlen;
                 if (w > len) w = len;
                 for (i = 0; i < w; ++i) s[i] = token[i];
                 s[w] = 0;
@@ -439,7 +560,9 @@ static void HwidDiskPatchDescriptor(PVOID Buffer, ULONG Length)
         HwidDiskPatchModelField(ps, plen);
     }
     if (desc->ProductRevisionOffset != 0 && desc->ProductRevisionOffset < Length) {
-        HwidDiskPatchTextInPlace((char *)Buffer + desc->ProductRevisionOffset, Length - desc->ProductRevisionOffset, "revision");
+        char *rp = (char *)Buffer + desc->ProductRevisionOffset;
+        ULONG rl = HwidDiskStrLen(rp, Length - desc->ProductRevisionOffset);
+        if (rl > 0) HwidDiskPatchRevisionField(rp, rl);
     }
 }
 
@@ -528,23 +651,42 @@ static void HwidDiskPatchNvmeIdentify(PVOID Data, ULONG Length)
 
     if (d == NULL || Length < 72) return;
 
-    /* Serial number (20 bytes, ASCII, space padded) -> canonical token. */
+    /* Serial number (20 bytes, ASCII, space padded) -> format-preserving serial. */
     for (i = 0; i < 20 && i < sizeof(orig) - 1; ++i) orig[i] = (char)d[4 + i];
     orig[20] = 0;
     HwidDiskWriteSerialField((char *)d + 4, 20, orig, 20);
 
-    /* Model number (40 bytes). */
+    /* Model number (40 bytes) -> catalog model. */
     for (i = 0; i < 40 && i < sizeof(orig) - 1; ++i) orig[i] = (char)d[24 + i];
     orig[40] = 0;
     HwidDiskDeriveModel(orig, 40, out, 40);
     RtlCopyMemory(d + 24, out, 40);
 
-    /* Firmware revision (8 bytes). Same "revision" salt as
-     * StorageDeviceProperty.ProductRevision (Get-Disk FirmwareVersion). */
-    for (i = 0; i < 8; ++i) orig[i] = (char)d[64 + i];
-    orig[8] = 0;
-    HwidDiskFillDerived("revision", orig, HwidDiskTrimLen(orig, 8), out, 8);
+    /* Firmware revision (8 bytes) -> "revision" pattern (same as descriptor). */
+    for (i = 0; i < 8; ++i) out[i] = (char)d[64 + i];
+    out[8] = 0;
+    HwidDiskPatchRevisionField(out, 8);
     RtlCopyMemory(d + 64, out, 8);
+}
+
+/* STORAGE_HW_FIRMWARE_INFO reply (IOCTL_STORAGE_FIRMWARE_GET_INFO):
+ * Version(4) Size(4) flags(1) SlotCount(1 @9) ActiveSlot(1) Pending(1)
+ * FirmwareShared(1) Reserved(3) ImagePayloadAlignment(4) ImagePayloadMaxSize(4)
+ * then Slot[SlotCount] of 32 bytes: Version(4) Size(4) SlotNumber(1) flags(1)
+ * Reserved1(6) Revision[16] at +16. */
+static void HwidDiskPatchFirmwareInfo(PVOID Buffer, ULONG Length)
+{
+    u8 *b = (u8 *)Buffer;
+    ULONG count, i;
+
+    if (b == NULL || Length < 24) return;
+    count = b[9];
+    if (count > 16) count = 16;
+    for (i = 0; i < count; ++i) {
+        ULONG off = 24 + i * 32;
+        if (off + 32 > Length) break;
+        HwidDiskPatchRevisionField((char *)b + off + 16, 16);
+    }
 }
 
 /* STORAGE_PROTOCOL_DATA_DESCRIPTOR reply to StorageDeviceProtocolSpecificProperty /
@@ -645,25 +787,26 @@ static void HwidDiskAtaWriteField(u8 *dst, ULONG fieldBytes, const char *asciiSr
 static void HwidDiskPatchAtaIdentify(PVOID Data, ULONG Length)
 {
     u8 *d = (u8 *)Data;
-    char orig[64];
-    char derived[64];
-    char field[64];
+    char orig[80];
+    char field[80];
+    ULONG tlen;
 
     if (d == NULL || Length < 512) return;
 
-    /* Serial words 10..19 -> bytes 20..39 (20 bytes). */
+    /* Serial words 10..19 -> bytes 20..39 (20 bytes): format-preserving. */
     HwidDiskAtaReadField(d + 20, 20, orig);
-    HwidDiskWriteSerialField(derived, 20, orig, 20);
-    HwidDiskAtaWriteField(d + 20, 20, derived, 20);
+    HwidDiskWriteSerialField((char *)d + 20, 20, orig, 20);
 
-    /* Firmware words 23..26 -> bytes 46..53 (8 bytes). Same "revision" salt as
-     * StorageDeviceProperty.ProductRevision so Get-Disk FirmwareVersion and
-     * raw IDENTIFY agree. */
+    /* Firmware words 23..26 -> bytes 46..53 (8 bytes). "revision" pattern. */
     HwidDiskAtaReadField(d + 46, 8, orig);
-    HwidDiskFillDerived("revision", orig, HwidDiskTrimLen(orig, 8), field, 8);
-    HwidDiskAtaWriteField(d + 46, 8, field, 8);
+    tlen = HwidDiskTrimLen(orig, 8);
+    if (tlen > 0) {
+        orig[tlen] = 0;
+        HwidDiskDerivePattern("revision", orig, field);
+        HwidDiskAtaWriteField(d + 46, 8, field, tlen);
+    }
 
-    /* Model words 27..46 -> bytes 54..93 (40 bytes). */
+    /* Model words 27..46 -> bytes 54..93 (40 bytes): catalog model. */
     HwidDiskAtaReadField(d + 54, 40, orig);
     HwidDiskDeriveModel(orig, 40, field, 40);
     HwidDiskAtaWriteField(d + 54, 40, field, 40);
@@ -740,7 +883,7 @@ static NTSTATUS HwidDiskPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVO
 
     if (Context != NULL) {
         ULONG_PTR c = (ULONG_PTR)Context;
-        if (c <= HWIDDISK_PATCH_SMART_IDENTIFY) {
+        if (c <= HWIDDISK_PATCH_FW_INFO) {
             PVOID sys = Irp->AssociatedIrp.SystemBuffer;
             ULONG len = (ULONG)Irp->IoStatus.Information;
             if (len > 0x100000) len = 0x100000;
@@ -755,6 +898,8 @@ static NTSTATUS HwidDiskPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVO
                     /* STORAGE_DEVICE_ID_DESCRIPTOR: identifiers start at +12 */
                     HwidDiskPatchIdentifierList((u8 *)sys, len, 0);
                     HwidDiskPatchUniqueId(sys, len);
+                } else if (c == HWIDDISK_PATCH_FW_INFO) {
+                    HwidDiskPatchFirmwareInfo(sys, len);
                 } else if (c == HWIDDISK_PATCH_SMART_IDENTIFY) {
                     /* SENDCMDOUTPARAMS: cBufferSize (4) + DRIVERSTATUS (12,
                      * bDriverError at +4) + bBuffer[512] at +16. */
@@ -837,6 +982,8 @@ static NTSTATUS HwidDiskDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
                 completionContext = HwidDiskPrepareDirect(PatchAtaDirect, &a->DataBuffer, a->DataBuffer,
                     512, NULL, 0);
             }
+        } else if (code == HWIDDISK_IOCTL_FW_GET_INFO && outLen >= 24) {
+            completionContext = (PVOID)(ULONG_PTR)HWIDDISK_PATCH_FW_INFO;
         } else if (code == (ULONG)SMART_RCV_DRIVE_DATA && inLen >= 32 && outLen >= 16 + 512) {
             /* SENDCMDINPARAMS (packed): irDriveRegs.bCommandReg is at +10.
              * The same SystemBuffer is overwritten with SENDCMDOUTPARAMS. */

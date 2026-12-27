@@ -1052,19 +1052,74 @@ std::string CrockfordToken(const std::string& seed, const std::string& domain) {
     return out;
 }
 
-// Realistic disk model token; MUST match HwidDisk.c HwidDiskDeriveModel():
-// brand from a real vendor list + derived alnum code with '-' separators,
-// length equal to the original string (e.g. "Samsung FJNH6NW-JF9FJ31").
-std::string DiskProductToken(const std::string& seed, const std::string& orig) {
+bool ContainsFold(const std::string& haystack, const char* needle) {
+    std::string h, n;
+    for (char c : haystack) h.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c));
+    for (const char* p = needle; *p; ++p) n.push_back(*p);
+    return h.find(n) != std::string::npos;
+}
+
+// Realistic disk model token; MUST match HwidDisk.c HwidDiskDeriveModel() (v2):
+// catalog model of the same media class (HDD/SSD) and exact original length,
+// selected by hash; fallback brand + derived code when no catalog entry matches.
+std::string DiskProductToken(const std::string& seed, const std::string& origRaw) {
+    static const char *const kHddModels[] = {
+        "ST1000DM010-2EP102", "ST2000DM008-2FR102", "ST500DM009-2F110A", "ST4000DM004-2CV104",
+        "WDC WD10EZEX-08WN4A0", "WDC WD5000AZLX-00K4KA0", "WDC WD20EZBX-00AYRA0", "WDC WD10SPZX-21Z10T0",
+        "TOSHIBA HDWD110", "TOSHIBA DT01ACA100", "TOSHIBA DT01ACA200", "TOSHIBA MQ04ABF100",
+        "HGST HTS721010A9E630", "HGST HTS541010B7E610", "HGST HTS725050A7E630", "HGST HTS545050B7E660"};
+    static const char *const kSsdModels[] = {
+        "Samsung SSD 970 EVO Plus 500GB", "Samsung SSD 970 EVO Plus 1TB", "Samsung SSD 970 EVO Plus 250GB",
+        "Samsung SSD 970 EVO Plus 2TB",
+        "Samsung SSD 980 PRO 500GB", "Samsung SSD 980 PRO 1TB", "Samsung SSD 860 EVO 500GB",
+        "Samsung SSD 870 QVO 1TB", "Samsung SSD 980 500GB",
+        "WDC PC SN730 SDBQNTY-256G-1001", "WDC PC SN530 SDBPNPZ-512G-1002", "WDC PC SN520 SDAPNUW-256G-1006",
+        "WD Blue SN550 500GB", "WD Blue SN570 1TB",
+        "KINGSTON SA2000M8500G", "KINGSTON SNVS/500G", "KINGSTON SNV2S/1000G", "KINGSTON SUV400S37240G",
+        "CT500MX500SSD1", "CT1000MX500SSD1", "CT500P1SSD8", "CT1000P3PSSD8",
+        "SK hynix PC601 HFS512GD9TNG-L2A0A", "SK hynix BC501 HFM256GDJTNG-8310A", "SK hynix PC711 HFS001TDE9X081N",
+        "INTEL SSDPEKNW512G8", "INTEL SSDPEKKW256G7", "INTEL SSDSC2KW512G8",
+        "Micron_2200V_MTFDHBA512TCK", "Micron_2450_MTFDKBA512TFK",
+        "SanDisk SDSSDH3 500G", "SanDisk SDSSDA240G",
+        "TOSHIBA THNSN5256GPUK", "TOSHIBA XG6 KXG60ZNV512G"};
     static const char *const kBrands[10] = {"Samsung", "WDC", "Seagate", "Toshiba", "Kingston",
                                             "Crucial", "Intel", "SK hynix", "Micron", "SanDisk"};
+    static const char *const kHddMarkers[] = {
+        "hgst", "hts", "hua", "travelstar", "wdc wd", "wd10", "wd20", "wd50", "wd80", "wd500",
+        "st1000", "st2000", "st500", "st400", "st3000", "st4000", "st8000", "seagate",
+        "toshiba hdw", "toshiba dt", "toshiba mq", "barracuda", "hitachi"};
     static const char kAlphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    Hash32 cur = Sha256("hwidlab/disk-model/v1/" + seed + ":" + orig);
-    std::string out(orig.size(), ' ');
+
+    std::string orig = origRaw;
+    while (!orig.empty() && (orig.back() == ' ' || orig.back() == '\0')) orig.pop_back();
+    if (orig.empty()) return std::string(origRaw.size(), ' ');
+    bool isHdd = false;
+    for (const char *m : kHddMarkers) {
+        if (ContainsFold(orig, m)) { isHdd = true; break; }
+    }
+    const char *const *catalog = isHdd ? kHddModels : kSsdModels;
+    size_t count = isHdd ? sizeof(kHddModels) / sizeof(kHddModels[0]) : sizeof(kSsdModels) / sizeof(kSsdModels[0]);
+    Hash32 cur = Sha256("hwidlab/disk-model/v2/" + seed + ":" + orig);
+    size_t matches = 0;
+    for (size_t k = 0; k < count; ++k) {
+        if (strlen(catalog[k]) == orig.size()) matches++;
+    }
+    std::string out(origRaw.size(), ' ');
+    if (matches > 0) {
+        size_t pick = cur[0] % matches;
+        for (size_t k = 0; k < count; ++k) {
+            if (strlen(catalog[k]) != orig.size()) continue;
+            if (pick == 0) {
+                for (size_t i = 0; i < orig.size(); ++i) out[i] = catalog[k][i];
+                return out;
+            }
+            pick--;
+        }
+    }
     size_t pos = 0, idx = 1;
-    for (const char *p = kBrands[cur[0] % 10]; *p && pos < out.size(); ++p) out[pos++] = *p;
-    if (pos < out.size()) out[pos++] = ' ';
-    while (pos < out.size()) {
+    for (const char *p = kBrands[cur[0] % 10]; *p && pos < orig.size(); ++p) out[pos++] = *p;
+    if (pos < orig.size()) out[pos++] = ' ';
+    while (pos < orig.size()) {
         if (idx >= 32) {
             cur = Sha256(std::string(reinterpret_cast<const char *>(cur.data()), cur.size()));
             idx = 0;
@@ -1073,13 +1128,6 @@ std::string DiskProductToken(const std::string& seed, const std::string& orig) {
         else out[pos++] = kAlphabet[cur[idx++] & 31];
     }
     return out;
-}
-
-bool ContainsFold(const std::string& haystack, const char* needle) {
-    std::string h, n;
-    for (char c : haystack) h.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c));
-    for (const char* p = needle; *p; ++p) n.push_back(*p);
-    return h.find(n) != std::string::npos;
 }
 
 // Display identity has to stay consistent with the PCI device ID (VEN/DEV in
