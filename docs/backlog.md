@@ -32,7 +32,7 @@ signing blocked on user certificate.
 | B1 | [ ] | Audit + patch extra SMBIOS types: Type 4 CPU records, Type 11 OEM strings, Type 39 power supply, Type 43 TPM device, batteries | Only where identifiers actually exist |
 | B2 | [ ] | Audit UEFI NVRAM variables for vendor copies of UUID/serial (SystemUUID-like), firmware boot entries and the WinRE link; decide whether any can be safely overlaid | In-memory SMBIOS patch leaves NVRAM copies original |
 | B3 | [ ] | Audit ACPI tables: `MSDM` (OEM key), SLIC, `_UID` in DSDT/SSDT | Likely read-only residuals; document |
-| B4 | [ ] | Monitor EDID override (Microsoft-documented `EDID_OVERRIDE` / monitor-INF path), valid EDID (PNP code, product, serial, week/year, checksum) | Medium effort/risk; checksum + timing/capability blocks must stay valid |
+| B4 | [ ] | Monitor EDID override (Microsoft-documented `EDID_OVERRIDE` / monitor-INF path), valid EDID (PNP code, product, serial, week/year, checksum) | Medium effort/risk; checksum + timing/capability blocks must stay valid; must preserve or migrate `GraphicsDrivers\Configuration` so refresh rate/resolution/HDR/multi-monitor layout survive (see I7) |
 | B5 | [ ] | TPM surface: only metadata (`Win32_Tpm` strings) touchable; EK/EK-cert/AIK are hardware-bound | Document as hard anchor unless TBS-level interception is ever attempted (not recommended) |
 | B6 | [ ] | Windows install identities: `SusClientId`, `Dhcpv6DUID`, network profile GUIDs, `BuildGUID`, interface GUIDs (`NetCfgInstanceId`), BCD object GUIDs, machine SID | Decide scope; journaled registry ones first |
 | B7 | [ ] | GPT disk/partition GUIDs (currently original) | Rewriting GPT is risky; likely document only |
@@ -121,6 +121,7 @@ signing blocked on user certificate.
 | I4 | [ ] | 32-bit/WOW64 + ARM64 caller probes | |
 | I5 | [ ] | CI gate: baseline diff vs clean must equal the expected 48 fields | |
 | I6 | [ ] | Second real hardware test (different OEM: Dell/Lenovo) for OEM-specific keys | HP-only keys currently exercised |
+| I7 | [ ] | Display-mode preservation check: after apply/restore/reboot, refresh rate, resolution, HDR, multi-monitor layout and per-app GPU prefs are unchanged | Guards against regressing into the crude "resets 144 Hz to 60 Hz on every apply" behavior (other spoofers wipe `GraphicsDrivers\Configuration` / re-enumerate the GPU); apply to B4/M2/M8 |
 
 ## J. Documentation / honesty
 
@@ -188,6 +189,10 @@ mark `[x]` with the verdict (adopted / dropped with reason / documented).
   "undetected" claims are **not** in this backlog. Everything technical —
   including TPM, GPU, PCI, hypervisor/DMA, firmware/hardware routes — is above
   in L/M as evaluate items.
+- **Refresh-rate / display resets are not a spoof feature.** Resetting
+  `GraphicsDrivers\Configuration` or re-enumerating the GPU changes no hardware
+  identity; it only loses user display settings. Keep the display stack
+  untouched; if B4/M2/M8 force a re-enumeration, restore the settings (I7).
 
 ## Starter set (highest value per effort)
 
