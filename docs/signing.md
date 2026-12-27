@@ -39,6 +39,27 @@ Everything that can be prepared without them is done:
    - The driver's seed comes from `HKLM\SYSTEM\CurrentControlSet\Services\HwidDisk\Parameters\Seed`
      (HwidLab / HwidCtl set it; the default seed is harmless).
 
+## Secure Boot caveat (E2 / J3)
+
+The signed-driver step above covers `HwidDisk.sys`. **Secure Boot also gates our
+UEFI SMBIOS application** (`\EFI\hwidlab\smbios.efi`, chainloaded by a
+firmware boot entry): it is unsigned, so firmware with Secure Boot enabled will
+not execute it. Options (tracked in `docs/backlog.md` L2/M15):
+1. move SMBIOS spoofing into the signed kernel driver (`mssmbios` cache path),
+2. sign the UEFI app with Microsoft UEFI CA / enroll our cert or hash in `db`
+   (requires BIOS setup access, may be locked on consumer firmware),
+3. shim + MOK chainload (requires enrolling a MOK once).
+
+Until one of those is implemented, turning Secure Boot back on disables the
+SMBIOS spoof (WMI shows the real SMBIOS; `HwidLab -Mode status` would show a
+seed mismatch). Test Secure Boot changes on the VM Secure Boot profile first.
+
+## BitLocker warning (E6)
+
+Toggling Secure Boot, test signing, or TPM state with BitLocker enabled can
+trigger BitLocker recovery prompts. Keep BitLocker off/suspended during lab
+changes; if re-enabling it later, make sure the recovery key is saved first.
+
 ## Turning test mode off (do this only **after** the Microsoft-signed driver is in place)
 
 Current lab laptop state: `testsigning=Yes`, Secure Boot off in BIOS, VBS=0,

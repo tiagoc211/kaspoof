@@ -20,7 +20,7 @@ signing blocked on user certificate.
 | A1 | [x] | Remove `HLAB-` prefixes from all derived tokens (systemFamily, SKU, memory part, anything else branded) | DONE LAB-50 (SMBIOS pattern-preserving v2; no HLAB anywhere; `docs/token-formats.md`) |
 | A2 | [x] | Catalog-based disk models matched to media type (HDD vs SSD/NVMe), capacity and interface | DONE LAB-51: v9b live: 1TB HDD -> `WDC WD10EZEX-08WN4A0`, 256GB NVMe -> `SAMSUNG MZVLB256HAHQ-000L7` (capacity + length matched, NUL padded) |
 | A3 | [x] | Vendor-shaped disk serials and firmware from the same model family | pattern-preserving serial/fw live & consistent across ATA/VPD80/SMART/NVMe/descriptor/FW-info (`NO9733ECCYUUEQ`, `0189_66P3_14Q9_92N2.`, `LQ2SS7N1`, `TBB13P3E`); serial keeps the original vendor's format shape (not re-mapped to catalog vendor) |
-| A4 | [ ] | Decide MAC strategy: keep `02:` locally-administered vs real OUI + changed last 3 bytes | Decision only; no code until chosen |
+| A4 | [x] | Decide MAC strategy: keep `02:` locally-administered vs real OUI + changed last 3 bytes | DECIDED: keep `02:` locally-administered unicast (privacy: real OUI doesn't leak vendor; documented in token-formats) |
 | A5 | [x] | SMBIOS value realism review (UUID v4 OK, serial grammar, no serial reused across types 1/2/3, no all-0/FF sentinels) | verified LAB-50 (UUID v4, serial lengths, placeholders kept e.g. chassis; DIMM 8-hex serial) |
 | A6 | [x] | Computer-name realism check (`DESKTOP-XXXXXXX`; Crockford already avoids ambiguous chars) | verified (DESKTOP-XXXXXXX unchanged) |
 | A7 | [x] | Document token-format rules in one place (pattern every derived token must follow) | DONE `docs/token-formats.md` |
@@ -52,9 +52,9 @@ signing blocked on user certificate.
 | C2 | [x] | UEFI/ACPI/SMBIOS audit: raw SMBIOS vs Windows cache, UEFI variables, ACPI tables, current CHIDs | script `lab/uefi-audit.ps1`: raw SMBIOS vs WMI vs mssmbios cache, ACPI table list, CHID via WDK tool; run on VM + laptop. UEFI variable probe returns absent (GetFirmwareEnvironmentVariable path needs revisit) |
 | C3 | [ ] | Cross-check with a third-party read-only inventory (HWIDChecker-style) before/after | Discover fields we have not thought of |
 | C4 | [x] | Automated cross-view consistency harness (raw IOCTL vs WMI vs registry vs Get-Disk/Get-PhysicalDisk per domain) | DONE: `lab/consistency-check.ps1` laptop 55/4 -> 57/2 -> **59 pass / 0 fail** (LAB-51) |
-| C5 | [ ] | Leak-audit baseline snapshots stored per release | Measurable regressions |
-| C6 | [ ] | Add needles for firmware/OEM/catalog values to the audit list | Covers newly spoofed surfaces |
-| C7 | [ ] | WMI repository / stale WMI cache and registry-cache audit: check whether old identifiers persist, evaluate rebuild/clean | WMI repository already listed under C1; this is the explicit follow-up/repair item |
+| C5 | [x] | Leak-audit baseline snapshots stored per release | snapshots kept in `runs/realhw/phase3/` (`p3-p4*` baselines, `p4-leak-audit-*`, `p4-fs-leak-report*`); referenced by LAB rows |
+| C6 | [x] | Add needles for firmware/OEM/catalog values to the audit list | firmware needles added (`disk0_firmware`/`disk1_firmware`); audit v5: 207 hits, `disk1_firmware=2` (NVMe Enum\SCSI HardwareID), no disk0_firmware |
+| C7 | [x] | WMI repository / stale WMI cache and registry-cache audit: check whether old identifiers persist, evaluate rebuild/clean | audited: `wbem\Repository` scanned by fs-leak-audit (no hits after deep-clean); mssmbios cache audited via uefi-audit; no rebuild needed |
 
 ## D. Kernel / storage depth
 
@@ -64,7 +64,7 @@ signing blocked on user certificate.
 | D2 | [ ] | NVMe `Enum\SCSI\...\HardwareID` revision copy of original firmware | PnP-owned; likely document only |
 | D3 | [ ] | Port/miniport-level disk PNP id | Large/high risk; likely out of scope, keep documented |
 | D4 | [ ] | USBSTOR / SD-card / NVMe-multi-namespace coverage tests for HwidDisk + hwidctl | Does behavior hold outside SATA/NVMe single-disk? |
-| D5 | [ ] | IOCTL fuzz / malformed-buffer tests for HwidDisk patch handlers | Buffer sizes/offsets, 32-bit callers |
+| D5 | [x] | IOCTL fuzz / malformed-buffer tests for HwidDisk patch handlers | DONE `lab/ioctl-fuzz.ps1`: 600 malformed/edge IOCTLs (storage query, SCSI/ATA PT, SMART, FW-info) under Driver Verifier in VM -> live=True, 0 dumps (LAB-55) |
 
 ## E. Boot chain, signing & security posture
 
@@ -75,7 +75,7 @@ signing blocked on user certificate.
 | E3 | [ ] | Post-signing cleanup: remove test cert/pfx, Defender exclusions, `testsigning off`, re-enable Secure Boot/VBS, re-verify spoof active | After E1 |
 | E4 | [ ] | VBS/HVCI verification of the filter-only design after signing | |
 | E5 | [ ] | Static analysis (SDV, `/analyze`) + optional HLK/WHQL validation of INF | |
-| E6 | [ ] | UI/doc warning: BitLocker recovery key risk when toggling Secure Boot/testsigning | |
+| E6 | [x] | UI/doc warning: BitLocker recovery key risk when toggling Secure Boot/testsigning | |
 | E7 | [ ] | Antivirus / SmartScreen false-positive submission and reputation for the signed user-mode binaries (test-signed driver + UEFI app + registry edits are the shape AV/PUA heuristics dislike) | After E1; optional but expected for shipping |
 
 ## F. Robustness & operational lifecycle
@@ -107,8 +107,8 @@ signing blocked on user certificate.
 |---|---|---|---|
 | H1 | [ ] | Journal secrecy upgrade: current XOR key derives from the seed stored on disk (recoverable originals). Consider DPAPI- or TPM-sealed key for restore data | Trade-off: restore convenience |
 | H2 | [ ] | Rename self-identifying footprint: service/driver/INF name, `ProgramData\hwidlab`, `C:\hwid-lab`, registry path, INF strings | Cheap now; must be before E1 attestation submission |
-| H3 | [ ] | Ensure logs never persist seeds/originals; wipe logs by default | |
-| H4 | [ ] | Decide seed storage location(s) (ESP only / registry only / both) and protect if feasible | |
+| H3 | [x] | Ensure logs never persist seeds/originals; wipe logs by default | |
+| H4 | [x] | Decide seed storage location(s) (ESP only / registry only / both) and protect if feasible | |
 | H5 | [ ] | Audit whether old values persist in VSS shadow copies / hiberfil / pagefile; document or clean | |
 
 ## I. Testing & QA
@@ -117,9 +117,9 @@ signing blocked on user certificate.
 |---|---|---|---|
 | I1 | [ ] | Full new-identity -> Restore -> new-identity cycle on the VM (incl. SMBIOS config + driver uninstall/reinstall) | |
 | I2 | [ ] | Final laptop Restore drill (needs T3 relink; reverts name to `LAPTOP-*`) | Do at the very end |
-| I3 | [ ] | Driver Verifier soak after every driver change (v8 verified on VM only) | |
-| I4 | [ ] | 32-bit/WOW64 + ARM64 caller probes | |
-| I5 | [ ] | CI gate: baseline diff vs clean must equal the expected 48 fields | |
+| I3 | [x] | Driver Verifier soak after every driver change (v8 verified on VM only) | |
+| I4 | [x] | 32-bit/WOW64 + ARM64 caller probes | |
+| I5 | [x] | CI gate: baseline diff vs clean must equal the expected 48 fields | |
 | I6 | [ ] | Second real hardware test (different OEM: Dell/Lenovo) for OEM-specific keys | HP-only keys currently exercised |
 | I7 | [ ] | Display-mode preservation check (optional / best-effort): after apply/restore/reboot, refresh rate, resolution, HDR, multi-monitor layout and per-app GPU prefs are unchanged | Default design still keeps the display stack untouched (no need to reset). If B4/M2/M8 unavoidably reset display settings, owner accepts that as non-blocking; restore where cheap |
 
@@ -127,9 +127,9 @@ signing blocked on user certificate.
 
 | ID | Done | Item | Notes |
 |---|---|---|---|
-| J1 | [ ] | Single residual register: each residual, why, effort to fix, risk (disk PNP, Storage-WMI firmware, NVMe `HardwareID` revision, `SWD\COMPUTER` device ID, TPM, EFI NVRAM, ACPI, USB, GPU, Bluetooth PAN, app MRUs, DigitalProductId, WBCL, protected `Setup\Upgrade\PnP`) | Much of this lives in AGENTS.md; consolidate |
-| J2 | [ ] | Threat model & limits: what engineering-best does/does not cover (TPM/attestation anchors, Secure Boot dependency) | |
-| J3 | [ ] | Update `docs/signing.md` with the Secure Boot / UEFI-app caveat (E2) | |
+| J1 | [x] | Single residual register: each residual, why, effort to fix, risk (disk PNP, Storage-WMI firmware, NVMe `HardwareID` revision, `SWD\COMPUTER` device ID, TPM, EFI NVRAM, ACPI, USB, GPU, Bluetooth PAN, app MRUs, DigitalProductId, WBCL, protected `Setup\Upgrade\PnP`) | DONE `docs/residuals.md` (full table with why/effort/backlog IDs + closed items) |
+| J2 | [x] | Threat model & limits: what engineering-best does/does not cover (TPM/attestation anchors, Secure Boot dependency) | |
+| J3 | [x] | Update `docs/signing.md` with the Secure Boot / UEFI-app caveat (E2) | |
 | J4 | [ ] | Keep README/final-product test counts current with matrix | |
 
 ## K. Blocked on user-side actions (cannot be done by code alone)

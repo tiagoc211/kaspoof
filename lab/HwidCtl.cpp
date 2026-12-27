@@ -1594,11 +1594,8 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                     uint64_t typeValue = ParseUint64(rec.c);
                     if (typeValue > 0xFFFFFFFFULL) throw AppError("registry type out of range", 1);
                     RegSetValueData(rec.a, rec.b, static_cast<DWORD>(typeValue), rec.data);
-                    std::wstring shown = (static_cast<DWORD>(typeValue) == REG_SZ ||
-                                          static_cast<DWORD>(typeValue) == REG_EXPAND_SZ)
-                                             ? RegStringFromBytes(rec.data)
-                                             : L"<" + std::to_wstring(rec.data.size()) + L" bytes>";
-                    Print(L"restore registry: HKLM\\" + rec.a + L"\\" + rec.b + L" = " + shown);
+                    // Original value is restored silently: never echo it to logs.
+                    Print(L"restore registry: HKLM\\" + rec.a + L"\\" + rec.b + L" = ok (original restored)");
                 }
             } else if (rec.kind == RecKind::Volume) {
                 uint64_t offset = ParseUint64(rec.b);
@@ -1609,7 +1606,7 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                 PatchVolumeBytes(rec.a, static_cast<size_t>(offset), rec.data);
                 std::wstring detail;
                 if (offset == kSerialOffset && rec.data.size() == kSerialLen) {
-                    detail = L" VBR serial 0x" + FormatSerial64(rec.data) + L" (mounted view updates on reboot)";
+                    detail = L" VBR serial restored (original hidden; mounted view updates on reboot)";
                 }
                 Print(L"restore volume: " + rec.a + detail);
             } else {
@@ -1634,12 +1631,6 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
-
-std::wstring DisplayRegValue(const RegValue& value) {
-    if (!value.exists) return L"<absent>";
-    if (value.type == REG_SZ || value.type == REG_EXPAND_SZ) return RegStringFromBytes(value.data);
-    return L"<" + std::to_wstring(value.type) + L", " + std::to_wstring(value.data.size()) + L" bytes>";
-}
 
 int CmdApply(const ApplyOptions& options) {
     if (FileExists(kJournalPath)) {
@@ -1695,15 +1686,16 @@ int CmdApply(const ApplyOptions& options) {
             } else {
                 shownNew = RegStringFromBytes(change.newData);
             }
-            Print(L"registry: HKLM\\" + change.subkey + L"\\" + change.name + L": " +
-                  DisplayRegValue(change.old) + L" -> " + shownNew);
+            // Never print the original value (logs must not persist original identifiers).
+            Print(L"registry: HKLM\\" + change.subkey + L"\\" + change.name + L": <original hidden> -> " +
+                  shownNew);
             tick();
         }
         for (const VolumeChange& volume : plan.volumes) {
             if (!volume.enabled) continue;
             PatchVolumeSerial(volume.drive, volume.newSerial);
-            Print(L"volume: " + volume.drive + L" VBR serial 0x" + FormatSerial64(volume.oldSerial) +
-                  L" -> 0x" + FormatSerial64(volume.newSerial) + L" (takes effect after reboot)");
+            Print(L"volume: " + volume.drive + L" VBR serial -> 0x" + FormatSerial64(volume.newSerial) +
+                  L" (takes effect after reboot; original hidden)");
             tick();
         }
         if (plan.arp.enabled) {

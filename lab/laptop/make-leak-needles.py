@@ -42,6 +42,9 @@ def main(src, out):
         add(f"disk{i}_uniqueid", f"physicalDisks.value[{i}].uniqueId")
         add(f"disk{i}_model", f"physicalDisks.value[{i}].model")
     add("disk0_model_code", "physicalDisks.value[0].model")  # raw with spaces stripped below if code-like
+    # firmware strings are identifiers too (same model family / vendor revision)
+    add("disk0_firmware", "disks.value[0].firmware")
+    add("disk1_firmware", "disks.value[1].firmware")
     for i in range(2):
         add(f"net{i}_mac", f"network.value[{i}].mac")
     # Extra vendor/product tokens derived from the original disk models

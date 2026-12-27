@@ -269,3 +269,37 @@ def test_format_value_truncates_compactly():
     assert format_value({"k": "v"}) == '{"k": "v"}'
     long = format_value("x" * 200, max_len=20)
     assert len(long) == 20 and long.endswith("…")
+
+
+# --- Local evidence gate (I5): only runs where the laptop baseline snapshots exist ---
+_LAPTOP_RUNS = Path(__file__).resolve().parents[1] / "runs" / "realhw" / "phase3"
+
+
+def _load_local(name: str):
+    p = _LAPTOP_RUNS / name
+    if not p.exists():
+        pytest.skip(f"local evidence missing: {p}")
+    return load_baseline(p)
+
+
+def test_laptop_clean_to_latest_expected_diff_gate():
+    """The live laptop baseline must differ from the clean baseline by exactly
+    47 fields: 43 spoofed identifier paths + 2 volatile IPv4 + 2 OS-update fields."""
+    clean = _load_local("p3-before-baseline-before.json")
+    latest = _load_local("p3-p4clean2-baseline-before.json")
+    changes = diff_baselines(clean, latest)
+    paths = sorted(c["path"] for c in changes)
+    os_update = {"os.value.build", "os.value.displayVersion"}
+    ipv4 = {p for p in paths if p.startswith("network.value") and ".ipv4" in p}
+    assert len(changes) == 47, paths
+    assert len([p for p in paths if p not in os_update and p not in ipv4]) == 43
+    assert {p for p in paths if p in os_update} == os_update
+    assert len(ipv4) == 2
+    # placeholder chassis serial must not be reported as changed anymore
+    assert not any("chassis" in p for p in paths)
+
+
+def test_laptop_deepclean_did_not_change_identifiers():
+    a = _load_local("p3-p4real2-baseline-before.json")
+    b = _load_local("p3-p4clean2-baseline-before.json")
+    assert diff_baselines(a, b) == []
