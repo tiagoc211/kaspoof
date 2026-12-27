@@ -131,16 +131,15 @@ signing blocked on user certificate.
 | J3 | [ ] | Update `docs/signing.md` with the Secure Boot / UEFI-app caveat (E2) | |
 | J4 | [ ] | Keep README/final-product test counts current with matrix | |
 
-## K. Blocked on you / out of scope (not actionable by code right now)
+## K. Blocked on user-side actions (cannot be done by code alone)
 
-- **Blocked on user action:** code-signing certificate + Partner Center
-  attestation (E1); physical BIOS decisions for Secure Boot key enrollment and
-  Secure Boot on/off (E2); BitLocker policy (E6).
-- **Out of scope by agreed boundary:** anti-cheat-specific evasion, game /
-  anti-cheat trace cleaning, "undetected" claims. General OS-artifact hygiene
-  (C1) stays in scope.
-- **User-side admin/account tasks:** Microsoft Partner Center registration,
-  certificate purchase/verification (research time/cost item L1 below).
+- **Code-signing certificate + Partner Center attestation** (E1; research item L1).
+- **Physical BIOS actions:** Secure Boot on/off, enrolling our cert/hash into
+  firmware `db`, boot-order/`fwbootmgr` changes (E2 / L2).
+- **BitLocker policy:** enabling/re-enabling BitLocker and recovery-key
+  handling (E6).
+- **Account/admin tasks:** Partner Center registration, certificate
+  purchase/verification, WHQL/HLK account decisions if ever needed (E5).
 
 ## L. R&D / evaluate (previously parked in K — not impossible, just high-risk or high-effort)
 
@@ -158,10 +157,42 @@ commitment; each has a "stop condition" so we don't sink time.
 | L6 | [ ] | GPT disk/partition GUID rotation experiment (VM): `diskpart uniqueid disk`, GPT header CRC rewrite, BCD/BitLocker/recovery impact; start with data disks only | Stop condition: any effect on boot/BCD/recovery → data-disk-only or drop. Relates to B7 |
 | L7 | [ ] | Hypervisor / DMA / VM-based spoofers: review public designs for coverage ideas only (SMBIOS, GPU, monitor, TPM, EFI, USB lists) | Not adopting: conflicts with native Windows + Secure Boot/VBS/HVCI direction; no hardware. Read-only research |
 
+## M. Extended R&D menu (everything else — previously parked; evaluate/prototype, not promised)
+
+Full technical menu per the "do everything" direction. Each item is still an
+*evaluate / prototype* with a stop condition so we don't sink time blindly;
+mark `[x]` with the verdict (adopted / dropped with reason / documented).
+
+| ID | Done | Item | Risk / stop condition |
+|---|---|---|---|
+| M1 | [ ] | **TPM deep interception:** TBS (`\Device\Tpm`) or TPM PDO filter to answer EK public key / EK certificate / NV / capability / AIK queries; analyze whether `TPM2_ActivateCredential`/Quote challenges can be answered (they cannot without the real EK private key unless the TPM itself is virtualized) | VM prototype only. Stop condition: BitLocker / Windows Hello / measured boot breaks, or verifier challenge succeeds → document and drop. Extends L3 |
+| M2 | [ ] | **GPU deep:** map vendor driver paths (NVAPI/NVML/NVCPL/D3DKMT, `\Device\NvXxx` IOCTLs, PCI config reads); evaluate PCI bus filter (M3) for GPU VEN/DEV/SUBSYS/REV or post-start ID overlay; check driver-binding consequences | Stop condition: display driver fails to bind / HVCI blocks / BSOD in VM. Extends L4 |
+| M3 | [ ] | **PCI bus filter driver:** intercept `IRP_MN_READ_CONFIG`/`WRITE_CONFIG` on the PCI bus to alter VEN/DEV/SUBSYS/REV of GPU (and other) devices; solve "must not break INF driver matching at start" ordering | High risk (boot/device breakage). VM only first. Stop condition: unstable or unbootable within 2 cycles |
+| M4 | [ ] | **UEFI NVRAM / runtime firmware variables:** audit vendor UUID/serial copies; evaluate modifying them at runtime (`SetFirmwareEnvironmentVariable`, UEFI runtime driver) or persisting SMBIOS changes to NVRAM | Depends on L2/Secure Boot outcome; stop condition: firmware write-protected / dbx / brick risk → document |
+| M5 | [ ] | **Hypervisor-based approach:** Type-1 / nested hypervisor intercepting SMBIOS, ACPI, CPUID, PCI config, I/O for Windows; design study + feasibility | Conflicts with VBS/HVCI/Secure Boot; huge effort; VM prototype only. Stop condition: no clean integration with Windows 11 requirements |
+| M6 | [ ] | **DMA-hardware approach:** FPGA/DMA card or memory-patching hardware (PCILeech-style) modifying live kernel memory at boot/runtime; also firmware reflash of controller/NIC | Requires extra hardware; out of software-only scope; dangerous. Read/design study only |
+| M7 | [ ] | **External firmware/hardware routes:** DMIEdit/AMIDEWIN (BIOS SMBIOS), SSD MP tools (controller-level serial/model), NIC EEPROM/SPI flashing, inline HDMI EDID emulator (Dr HDMI/CRU), TPM/CPU/board replacement | Not code — hardware/firmware, irreversible/bricking risk, hardware-specific. Evaluate per device, document only |
+| M8 | [ ] | **Display/EDID kernel route:** monitor.sys / display miniport filter or EDID override persistence deep-dive (beyond B4 registry/INF override); WmiMonitorID consistency | VM/display-limited; stop condition: monitor driver reset/black screen or override not persistent |
+| M9 | [ ] | **USB filter driver:** USB device/hub filter to alter USB serial numbers, Container IDs, `Enum\USB`/USBSTOR instance IDs; prototype in VM | Driver-stack complexity; stop condition: USB stack instability in VM. Related to B8 |
+| M10 | [ ] | **Bluetooth:** controller BD_ADDR / PAN adapter MAC / radio address paths; driver/registry/config evaluation (keyword ignored by PAN driver per LAB-37) | Stop condition: radio firmware only / pairing breaks. Related to B11 |
+| M11 | [ ] | **Storage protocol completeness:** enumerate remaining identity-bearing paths (SCSI ATA PASS-THROUGH 0x85/0xA1 via SCSI_PASS_THROUGH, NVMe admin passthrough variants, USB UAS/BOT SCSI, `IOCTL_STORAGE_FIRMWARE_GET_INFO` D1); patch or document each | Stop condition: per-IOCTL verified in VM + laptop |
+| M12 | [ ] | **Windows identity deep:** machine SID / profile SIDs (`Sysprep`/newSID trade-offs), MSA Device PUID (GDID), Advertising ID, WU DPId4, `WppRecorder_TraceGuid`, network profile GUIDs, interface GUIDs/NetCfgInstanceId | Registry ones easy; SID rewrites risky. Related to B6/B12 |
+| M13 | [ ] | **Registry/WMI/OS cache deep clean:** WMI repository rebuild, stale registry caches, AmCache/ShimCache/UserAssist/RecentDocs/jump lists, WER, USN/MFT, VSS/hiberfil/pagefile (extends C1/C7/H5) | Stop condition: never break Windows boot/services; document leftovers |
+| M14 | [ ] | **Driver footprint minimization:** service/object/device names, driver store copies, registry keys, INF strings — rename before signing (H2) and enumerate every trace a scanner could list | Do before E1; no anti-detection hooking |
+| M15 | [ ] | **Kernel SMBIOS path (mssmbios cache) full prototype:** build signed boot-start driver that rewrites `Services\mssmbios\Data\SMBIOSData` / table before WMI and `GetSystemFirmwareTable` consumers; test on Secure Boot VM profile | Same as L2 but as build prototype; stop condition: WMI still returns original or boot instability → document |
+
+## N. Scope note — the one line that stays
+
+- Anti-cheat-specific evasion (bypassing/defeating specific anti-cheat checks,
+  hiding the tool from anti-cheat drivers, game/anti-cheat trace cleaning) and
+  "undetected" claims are **not** in this backlog. Everything technical —
+  including TPM, GPU, PCI, hypervisor/DMA, firmware/hardware routes — is above
+  in L/M as evaluate items.
+
 ## Starter set (highest value per effort)
 
 1. **A1** (`HLAB-` removal) + **A2/A3** (disk model/serial/firmware catalogs)
 2. **C1/C2/C4** (extended audit + cross-view consistency harness)
 3. **B1** extra SMBIOS types + **B10** CHID check
-4. **D1** `IOCTL_STORAGE_FIRMWARE_GET_INFO` + **E2/L2** Secure Boot SMBIOS decision (L2 may retire E2 by moving SMBIOS into the signed kernel driver)
-5. **H1** journal/seed security + **H2** footprint rename (before any signing submission)
+4. **L2 / M15** kernel SMBIOS path (unlocks Secure Boot) + **D1** firmware info
+5. **H1** journal/seed security + **H2/M14** footprint rename before any signing
