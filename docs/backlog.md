@@ -131,22 +131,37 @@ signing blocked on user certificate.
 | J3 | [ ] | Update `docs/signing.md` with the Secure Boot / UEFI-app caveat (E2) | |
 | J4 | [ ] | Keep README/final-product test counts current with matrix | |
 
-## K. Out of scope / blocked (not actionable now)
+## K. Blocked on you / out of scope (not actionable by code right now)
 
-- **Blocked on user:** code-signing certificate + Partner Center attestation
-  (E1); physical BIOS decisions for Secure Boot key enrollment (E2); BitLocker
-  policy (E6).
+- **Blocked on user action:** code-signing certificate + Partner Center
+  attestation (E1); physical BIOS decisions for Secure Boot key enrollment and
+  Secure Boot on/off (E2); BitLocker policy (E6).
 - **Out of scope by agreed boundary:** anti-cheat-specific evasion, game /
-  anti-cheat trace cleaning, "undetected" claims.
-- **Deliberately not pursuing:** TPM EK spoofing via TBS/hypervisor, GPU
-  UUID/NVML spoofing, port/miniport disk-ID work, hypervisor/DMA-style
-  spoofers, GPT rewriting.
+  anti-cheat trace cleaning, "undetected" claims. General OS-artifact hygiene
+  (C1) stays in scope.
+- **User-side admin/account tasks:** Microsoft Partner Center registration,
+  certificate purchase/verification (research time/cost item L1 below).
+
+## L. R&D / evaluate (previously parked in K — not impossible, just high-risk or high-effort)
+
+These are deliberately kept as *evaluate/prototype* items: do the research or a
+VM-only prototype, then keep or drop with a written reason. None is a
+commitment; each has a "stop condition" so we don't sink time.
+
+| ID | Done | Item | Risk / stop condition |
+|---|---|---|---|
+| L1 | [ ] | Attestation practicalities: check current Partner Center / EV code-signing requirements for an individual, approximate cost, whether Azure Trusted Signing or any MS program covers kernel-mode attestation; write the result into `docs/signing.md` | Research only; no code |
+| L2 | [ ] | **Secure-Boot-compatible SMBIOS options** — evaluate (a) kernel-level SMBIOS spoofing via `mssmbios` registry cache (`Services\mssmbios\Data\SMBiosData`) / early boot ordering so a signed driver can replace the UEFI app, (b) UEFI app signing paths: own cert into firmware `db` on this HP, Microsoft UEFI CA submission, shim + MOK chainload, (c) hybrid: kernel SMBIOS patch + UEFI app only where possible | Highest-value R&D item. Stop condition: if mssmbios cache isn't consumed by WMI/`GetSystemFirmwareTable`, or if all signing paths need firmware Setup Mode we don't have → keep documented limitation |
+| L3 | [ ] | TPM evaluation: enumerate what is software-visible (`Win32_Tpm`, TPM device registry keys, `Get-TpmEndorsementKeyInfo` via NCrypt/TBS); assess a TPM PDO filter for naive consumers | Stop condition: any cryptographic challenge/attestation can't be answered with a fake EK (private key is in the real TPM); changing TPM responses risks BitLocker/Windows Hello. Likely document-only |
+| L4 | [ ] | GPU identification path research: document where NVML/NVAPI/NVCPL/DXGI read UUID / board serial / PDI from (driver IOCTLs), check for any supported registry/query override; evaluate whether non-cryptographic consumers can be addressed cleanly | Stop condition: if everything goes through the vendor kernel driver's private IOCTLs (blocked by HVCI/PatchGuard) → keep consistency guard, document |
+| L5 | [ ] | **Storage port/miniport-level filter prototype (VM)**: Storport/ATA/NVMe port or LUN filter to rewrite INQUIRY/IDENTIFY *before* PnP builds the device ID — the only route to disk `PNPDeviceId` / `Enum\SCSI` / HardwareID | High risk (boot stability, BitLocker, Secure Boot signing). Stop condition: prototype in VM with Driver Verifier + revert drill; drop if boot instability or breaks within 2 cycles. Would supersede D3 and probably D2 |
+| L6 | [ ] | GPT disk/partition GUID rotation experiment (VM): `diskpart uniqueid disk`, GPT header CRC rewrite, BCD/BitLocker/recovery impact; start with data disks only | Stop condition: any effect on boot/BCD/recovery → data-disk-only or drop. Relates to B7 |
+| L7 | [ ] | Hypervisor / DMA / VM-based spoofers: review public designs for coverage ideas only (SMBIOS, GPU, monitor, TPM, EFI, USB lists) | Not adopting: conflicts with native Windows + Secure Boot/VBS/HVCI direction; no hardware. Read-only research |
 
 ## Starter set (highest value per effort)
 
 1. **A1** (`HLAB-` removal) + **A2/A3** (disk model/serial/firmware catalogs)
 2. **C1/C2/C4** (extended audit + cross-view consistency harness)
 3. **B1** extra SMBIOS types + **B10** CHID check
-4. **D1** `IOCTL_STORAGE_FIRMWARE_GET_INFO` + **E2** Secure Boot/UEFI decision
-5. **H1** journal/seed security + **H2** footprint rename (before any signing
-   submission)
+4. **D1** `IOCTL_STORAGE_FIRMWARE_GET_INFO` + **E2/L2** Secure Boot SMBIOS decision (L2 may retire E2 by moving SMBIOS into the signed kernel driver)
+5. **H1** journal/seed security + **H2** footprint rename (before any signing submission)
