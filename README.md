@@ -331,6 +331,9 @@ returned `STORAGE_DEVICE_DESCRIPTOR` in place with a stable derived token:
   hwidctl + MAC layer, asks for one Restart; Status compares all layer seeds.
   First full run: seed `master-a224fdb72c0f9719`, computer `DESKTOP-QZKH2G2`,
   ProductId and InstallDate derived (v4 coverage).
+- Realistic disk models (v6): `<brand> <derived code>` e.g. `Kingston
+  VKR6F1FF-4M` / `Samsung -6BY96CMH-N6TMB3KQ`, identical across
+  Win32_DiskDrive, Get-Disk and Get-PhysicalDisk.
 - Total vs the clean laptop baseline: **46 spoofed identifier paths**
   (9 SMBIOS + 2 computer-name, 4 registry incl. ProductId, 1 install date,
   6 volumes, 20 disk, 2 GPU, 2 MAC) + 2 volatile IPv4

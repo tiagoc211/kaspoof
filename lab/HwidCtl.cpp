@@ -1043,31 +1043,35 @@ const std::wstring kDisplayClassGuid = L"{4d36e968-e325-11ce-bfc1-08002be10318}"
 const std::wstring kEnumScsiKey = L"SYSTEM\\CurrentControlSet\\Enum\\SCSI";
 const std::wstring kDiskClassGuid = L"{4d36e967-e325-11ce-bfc1-08002be10318}";
 
-// Same token as HwidDisk.c HwidDiskFillDerived("product", orig): Crockford
-// chars from SHA-256("hwidlab/disk-field/v1/product:" + seed + ":" + orig),
-// digest re-hashed every 32 chars; length equals the original string length.
-std::string DiskProductToken(const std::string& seed, const std::string& orig) {
-    static const char kAlphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    const std::string material = "hwidlab/disk-field/v1/product:" + seed + ":" + orig;
-    Hash32 h = Sha256(material);
-    std::string out;
-    out.reserve(orig.size());
-    for (size_t i = 0; i < orig.size(); ++i) {
-        if (i > 0 && (i % 32) == 0) {
-            const std::string prev(reinterpret_cast<const char *>(h.data()), h.size());
-            Sha256Into(prev, h);
-        }
-        out.push_back(kAlphabet[h[i % 32] & 31]);
-    }
-    return out;
-}
-
 std::string CrockfordToken(const std::string& seed, const std::string& domain) {
     static const char kAlphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     Bytes raw = Derive(seed, domain, 12);
     std::string out;
     out.reserve(raw.size());
     for (uint8_t b : raw) out.push_back(kAlphabet[b & 31]);
+    return out;
+}
+
+// Realistic disk model token; MUST match HwidDisk.c HwidDiskDeriveModel():
+// brand from a real vendor list + derived alnum code with '-' separators,
+// length equal to the original string (e.g. "Samsung FJNH6NW-JF9FJ31").
+std::string DiskProductToken(const std::string& seed, const std::string& orig) {
+    static const char *const kBrands[10] = {"Samsung", "WDC", "Seagate", "Toshiba", "Kingston",
+                                            "Crucial", "Intel", "SK hynix", "Micron", "SanDisk"};
+    static const char kAlphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    Hash32 cur = Sha256("hwidlab/disk-model/v1/" + seed + ":" + orig);
+    std::string out(orig.size(), ' ');
+    size_t pos = 0, idx = 1;
+    for (const char *p = kBrands[cur[0] % 10]; *p && pos < out.size(); ++p) out[pos++] = *p;
+    if (pos < out.size()) out[pos++] = ' ';
+    while (pos < out.size()) {
+        if (idx >= 32) {
+            cur = Sha256(std::string(reinterpret_cast<const char *>(cur.data()), cur.size()));
+            idx = 0;
+        }
+        if ((pos % 9) == 8) out[pos++] = '-';
+        else out[pos++] = kAlphabet[cur[idx++] & 31];
+    }
     return out;
 }
 

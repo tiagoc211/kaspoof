@@ -235,6 +235,55 @@ static void HwidDiskFillDerived(const char *salt, const char *orig, ULONG origLe
     }
 }
 
+/* Realistic disk model string of length n: brand from a real vendor list +
+ * derived alnum code with '-' separators, e.g. "Samsung FJNH6NW-JF9FJ31".
+ * Deterministic and identical to HwidCtl's DiskProductToken(). */
+static const char *const kDiskBrands[10] = {
+    "Samsung", "WDC", "Seagate", "Toshiba", "Kingston",
+    "Crucial", "Intel", "SK hynix", "Micron", "SanDisk"
+};
+static void HwidDiskDeriveModel(const char *orig, ULONG origLen, char *out, ULONG n)
+{
+    static const char kPrefix[] = "hwidlab/disk-model/v1/";
+    u8 buf[HWIDDISK_HASH_MAX];
+    u8 cur[32];
+    u32 m = 0, i, pos = 0, idx = 1;
+    const char *p;
+
+    for (p = kPrefix; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
+    for (p = g_Seed; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
+    if (m < sizeof(buf) - 1) buf[m++] = ':';
+    for (i = 0; i < origLen && m < sizeof(buf) - 1; ++i) buf[m++] = (u8)orig[i];
+    Sha256(buf, m, cur);
+    for (i = 0; i < n; ++i) out[i] = ' ';
+    for (p = kDiskBrands[cur[0] % 10]; *p && pos < n; ++p) out[pos++] = *p;
+    if (pos < n) out[pos++] = ' ';
+    while (pos < n) {
+        if (idx >= 32) {
+            u8 tmp[32];
+            RtlCopyMemory(tmp, cur, 32);
+            Sha256(tmp, 32, cur);
+            idx = 0;
+        }
+        if ((pos % 9) == 8) out[pos++] = '-';
+        else out[pos++] = kCrockford[cur[idx++] & 31];
+    }
+}
+
+/* Replace a fixed-width field with a realistic derived model string. */
+static void HwidDiskPatchModelField(char *s, ULONG len)
+{
+    char out[64];
+    ULONG off;
+    if (len == 0) return;
+    for (off = 0; off < len; off += 64) {
+        ULONG chunk = len - off;
+        if (chunk > 64) chunk = 64;
+        HwidDiskDeriveModel(s + off, chunk, out, chunk);
+        RtlCopyMemory(s + off, out, chunk);
+    }
+}
+
 /* Fill out[0..n-1] with derived raw bytes from salt+orig (chained SHA-256). */
 static void HwidDiskFillBytes(const char *salt, const char *orig, ULONG origLen, u8 *out, ULONG n)
 {
@@ -364,7 +413,10 @@ static void HwidDiskPatchDescriptor(PVOID Buffer, ULONG Length)
         HwidDiskPatchTextInPlace((char *)Buffer + desc->VendorIdOffset, Length - desc->VendorIdOffset, "vendor");
     }
     if (desc->ProductIdOffset != 0 && desc->ProductIdOffset < Length) {
-        HwidDiskPatchTextInPlace((char *)Buffer + desc->ProductIdOffset, Length - desc->ProductIdOffset, "product");
+        char *ps = (char *)Buffer + desc->ProductIdOffset;
+        ULONG pmax = Length - desc->ProductIdOffset;
+        ULONG plen = HwidDiskStrLen(ps, pmax);
+        HwidDiskPatchModelField(ps, plen);
     }
     if (desc->ProductRevisionOffset != 0 && desc->ProductRevisionOffset < Length) {
         HwidDiskPatchTextInPlace((char *)Buffer + desc->ProductRevisionOffset, Length - desc->ProductRevisionOffset, "revision");
@@ -457,7 +509,7 @@ static void HwidDiskPatchNvmeIdentify(PVOID Data, ULONG Length)
     /* Model number (40 bytes). */
     for (i = 0; i < 40 && i < sizeof(orig) - 1; ++i) orig[i] = (char)d[24 + i];
     orig[40] = 0;
-    HwidDiskFillDerived("nvme-mn", orig, 40, out, 40);
+    HwidDiskDeriveModel(orig, 40, out, 40);
     RtlCopyMemory(d + 24, out, 40);
 
     /* Firmware revision (8 bytes). */
@@ -504,7 +556,7 @@ static void HwidDiskPatchScsiInquiry(PVOID Data, ULONG Length, PUCHAR Cdb, UCHAR
     if ((Cdb[1] & 1) == 0) {
         /* Standard INQUIRY: vendor 8, product 16, revision 4 (space padded). */
         HwidDiskPatchFixedField((char *)d + 8, 8, "scsi-vendor");
-        HwidDiskPatchFixedField((char *)d + 16, 16, "scsi-product");
+        HwidDiskPatchModelField((char *)d + 16, 16);
         HwidDiskPatchFixedField((char *)d + 32, 4, "scsi-revision");
         return;
     }
@@ -583,7 +635,7 @@ static void HwidDiskPatchAtaIdentify(PVOID Data, ULONG Length)
 
     /* Model words 27..46 -> bytes 54..93 (40 bytes). */
     HwidDiskAtaReadField(d + 54, 40, orig);
-    HwidDiskFillDerived("ata-model", orig, 40, field, 40);
+    HwidDiskDeriveModel(orig, 40, field, 40);
     HwidDiskAtaWriteField(d + 54, 40, field, 40);
 }
 

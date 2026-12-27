@@ -401,7 +401,7 @@ Rules for VM experiments:
 
 ## 6. Evidence and test tracking
 
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-39`:
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-41`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
   UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
   `LAB-27` Phase 4 disk-serial filter, `LAB-28` NIC MAC NetworkAddress
@@ -728,6 +728,19 @@ Rules for VM experiments:
   config -> probe, HwidDisk uninstall removed_from_upper=True. Full laptop
   Restore cycle not run (renaming back to LAPTOP-* would break the T3 env link
   again); individual primitives verified.
+- **Realistic disk model tokens (2026-12-27, LAB-41):** `HwidDiskDeriveModel`
+  (HwidDisk.c) = vendor brand from a real list (Samsung/WDC/Seagate/Toshiba/
+  Kingston/Crucial/Intel/SK hynix/Micron/SanDisk) + derived alnum code with
+  `-` separators, length = original model string; mirrored in HwidCtl
+  `DiskProductToken` (diskpnp FriendlyName) and used for StorageDeviceProperty
+  ProductId, SCSI INQUIRY product, ATA IDENTIFY model, NVMe MN. VM verified
+  match (Kingston 2K810); laptop HwidDisk v6 hot-swapped (x64 sha e29339ef...),
+  hwidctl v6 (sha 84e1cbb4...) restore+apply same seed: disk0 `Kingston
+  VKR6F1FF-4M`, disk1 `Samsung -6BY96CMH-N6TMB3KQ` identical across
+  Win32_DiskDrive/Get-Disk/Get-PhysicalDisk; p4realmodel diff vs p4finalnew =
+  exactly 8 disk-model paths; vs clean still 50 fields. Note: the work VM hung
+  once during a reboot and was rebuilt with `vmctl reset` (disposable clone;
+  base untouched).
 - Remaining residuals / accepted traces: `pnpDeviceId` (Win32_DiskDrive/PNP),
   GPU driver version/date/VideoProcessor/PNPDeviceID, Bluetooth PAN MAC,
   NVMe protocol-specific Identify (unsupported by stack); uniform-random token
