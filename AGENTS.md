@@ -401,7 +401,7 @@ Rules for VM experiments:
 
 ## 6. Evidence and test tracking
 
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-48`:
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-49`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
   UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
   `LAB-27` Phase 4 disk-serial filter, `LAB-28` NIC MAC NetworkAddress
@@ -801,7 +801,28 @@ Rules for VM experiments:
   `revision`). HwidDisk v8 (x64 sha 35fcc1f0...): `HwidDiskWriteSerialField`
   trims both ends, ATA fw + NVMe FR use salt `revision`; VM verified
   `win_serial=Q939FXYXET5D` == disk-probe product/serial/vpd80. Laptop v8
-  hot-swapped + rebooted; post-reboot verify pending sign-in.
+  hot-swapped + rebooted; post-reboot verification (LAB-47 Pass): `svc=Running`,
+  only `HwidDisk.sys` in drivers, SMART disk0 `ok=True drvErr=0
+  serial_matches_win=True model_matches_win=True` (`serial_sha=b3cba9d6`,
+  `model_sha=602905dc`), disk1 `err=50`; disk-probe descriptor serial
+  `90GSHV17Q6W9`, VPD80 direct+buffered `[90GSHV17Q6W9]`, ATA buffered+direct
+  `serial=90GSHV17Q6W9 fw=02YMMCMQ model=Kingston VKR6F1FF-4M`, std inquiry
+  vendor/product derived; `p4v8` diff vs `p4deepclean` = 0, vs clean = 48
+  fields (44 spoofed paths + 2 IPv4 + 2 OS-update); status SPOOF ACTIVE.
+- **FirmwareVersion residual (2026-12-27, LAB-49):** `Win32_DiskDrive.
+  FirmwareRevision`, StorageDeviceProperty ProductRevision, ATA/SMART IDENTIFY
+  and NVMe FR now show derived tokens (`02YMMCMQ` / `N76QM9T7`), but
+  `Get-Disk`/`Get-PhysicalDisk.FirmwareVersion` (MSFT_PhysicalDisk) still show
+  the original strings `JB0OA3T0` / `CXB73H1Q`, and `Get-StorageFirmwareInformation`
+  on the VM returns `fw_in_slot=1.0` (original) while WMI FirmwareRevision is
+  derived. Registry audit for the firmware strings: 2 hits, only the NVMe
+  `HardwareID` under `Enum\SCSI` (part of the disk PNP residual); disk0
+  firmware is nowhere in the registry. ATA ProtocolSpecific query: err=1 on
+  both drives. Storage WMI evidently sources FirmwareVersion from a
+  storage-provider/`IOCTL_STORAGE_FIRMWARE_GET_INFO`-style surface that does
+  not hit the patched DiskDrive upper-filter paths. Accepted low-severity
+  residual (firmware revision is model-family info already implied by the
+  unspoofable disk PNP ID; serial/model/uniqueId are consistent).
 - **Kernel depth evaluation (2026-12-27, LAB-45, negative results):**
   `IOCTL_STORAGE_PROTOCOL_COMMAND` (0x2D13C3) with STORAGE_PROTOCOL_COMMAND
   (Version 1, ProtocolType NVMe, 64-byte Identify OPC 0x06, CNS 0/1) returns
@@ -849,7 +870,9 @@ Rules for VM experiments:
   SystemSKU/SystemFamily), `Enum\SWD\COMPUTER` device ID, `Setup\Upgrade\PnP`
   + `NetworkDriverBackup` + `Source OS` feature-update leftovers,
   `IntegrityServices` WBCL EUI, `DigitalProductId` blobs (cannot be
-  regenerated without the product key); app MRU / normal-rename leftovers
+  regenerated without the product key); `Get-Disk`/`Get-PhysicalDisk`
+  FirmwareVersion original strings + NVMe Enum\SCSI HardwareID revision
+  (LAB-49); app MRU / normal-rename leftovers
   (TaskCache/Print/Intel Wireless Folders/CloudStore/AppModel+Taskband links);
   `Setup\Upgrade\PnP` (TrustedInstaller ACL); GPU PNPDeviceID /
   DriverVersion / DriverDate / VBIOS; Bluetooth PAN MAC; NVMe

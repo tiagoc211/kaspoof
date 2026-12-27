@@ -350,9 +350,12 @@ returned `STORAGE_DEVICE_DESCRIPTOR` in place with a stable derived token:
   (disk PNP device paths created by the port driver at enumeration, `SWD\COMPUTER`
   device ID, `DigitalProductId` blobs, `IntegrityServices` WBCL,
   ACL-protected `Setup\Upgrade\PnP`, app MRU / rename leftovers).
-- SMART bypass closed: `HwidDisk` v7 also patches ATA IDENTIFY returned via
-  `IOCTL_SMART_RCV_DRIVE_DATA` and trims padded model fields so ATA/NVMe/WMI
-  model tokens agree.
+- SMART bypass closed: `HwidDisk` v7/v8 also patches ATA IDENTIFY returned via
+  `IOCTL_SMART_RCV_DRIVE_DATA`, trims padded model/serial fields so ATA/VPD80/
+  SMART/descriptor/WMI tokens agree (`Get-Disk serial = ATA serial = SMART
+  serial`, model matches); firmware via raw/WMI paths is derived, but
+  `Get-Disk`/`Get-PhysicalDisk.FirmwareVersion` still shows the original
+  firmware string (LAB-49 residual).
 - Signing-ready package: `lab/driver/HwidDisk.inf` (Inf2Cat clean) +
   `lab/driver/make-signing-package.ps1` (cat + cab) + `docs/signing.md`;
   attestation signing blocked on a user code-signing certificate.
