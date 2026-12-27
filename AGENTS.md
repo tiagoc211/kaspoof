@@ -401,7 +401,7 @@ Rules for VM experiments:
 
 ## 6. Evidence and test tracking
 
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-41`:
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-42`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
   UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
   `LAB-27` Phase 4 disk-serial filter, `LAB-28` NIC MAC NetworkAddress
@@ -741,6 +741,13 @@ Rules for VM experiments:
   exactly 8 disk-model paths; vs clean still 50 fields. Note: the work VM hung
   once during a reboot and was rebuilt with `vmctl reset` (disposable clone;
   base untouched).
+- **GPU name realism (2026-12-27, LAB-42):** `DerivedGpuName`/`DerivedGpuMfg`
+  in HwidCtl detect the vendor from the original DeviceDesc/Mfg
+  (NVIDIA/AMD/Intel) and write a plausible same-vendor model picked by seed
+  hash (laptop: `NVIDIA GeForce GTX 1070` / `NVIDIA`; unsupported vendors keep
+  the old token fallback). hwidctl v7 x64 sha 3049a94f...; restore+apply same
+  seed; `p4gpu` diff vs `p4realmodel` = exactly 2 GPU paths; vs clean 50 fields.
+  Residual: `PNPDeviceID`/PCI ID and DriverVersion still show the real GTX 1060.
 - Remaining residuals / accepted traces: `pnpDeviceId` (Win32_DiskDrive/PNP),
   GPU driver version/date/VideoProcessor/PNPDeviceID, Bluetooth PAN MAC,
   NVMe protocol-specific Identify (unsupported by stack); uniform-random token

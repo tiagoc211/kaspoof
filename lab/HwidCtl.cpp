@@ -1075,6 +1075,39 @@ std::string DiskProductToken(const std::string& seed, const std::string& orig) {
     return out;
 }
 
+bool ContainsFold(const std::string& haystack, const char* needle) {
+    std::string h, n;
+    for (char c : haystack) h.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c));
+    for (const char* p = needle; *p; ++p) n.push_back(*p);
+    return h.find(n) != std::string::npos;
+}
+
+std::string DerivedGpuMfg(const std::string& seed, const std::string& origMfg, const std::string& origDesc) {
+    const std::string both = origMfg + " " + origDesc;
+    if (ContainsFold(both, "nvidia")) return "NVIDIA";
+    if (ContainsFold(both, "amd") || ContainsFold(both, "advanced micro") || ContainsFold(both, "radeon")) return "AMD";
+    if (ContainsFold(both, "intel")) return "Intel";
+    return CrockfordToken(seed, "gpu-mfg:" + origMfg);
+}
+
+std::string DerivedGpuName(const std::string& seed, const std::string& origDesc, const std::string& origMfg) {
+    static const char* const kNvidia[] = {"NVIDIA GeForce RTX 2060", "NVIDIA GeForce RTX 3060", "NVIDIA GeForce GTX 1650",
+                                          "NVIDIA GeForce GTX 1660 SUPER", "NVIDIA GeForce RTX 3050", "NVIDIA GeForce GTX 1070",
+                                          "NVIDIA GeForce GTX 1050 Ti", "NVIDIA GeForce RTX 2070 SUPER"};
+    static const char* const kAmd[] = {"AMD Radeon RX 580", "AMD Radeon RX 6600", "AMD Radeon RX 5700 XT",
+                                       "AMD Radeon RX 6700 XT", "AMD Radeon RX 5500 XT"};
+    static const char* const kIntel[] = {"Intel(R) UHD Graphics 630", "Intel(R) Iris(R) Xe Graphics",
+                                         "Intel(R) UHD Graphics 620", "Intel(R) Arc(TM) A750 Graphics"};
+    const std::string both = origDesc + " " + origMfg;
+    Hash32 h = Sha256("hwidlab/hwidctl/v1/gpu-model:" + seed + ":" + origDesc);
+    unsigned pick = (static_cast<unsigned>(h[0]) << 8 | h[1]);
+    if (ContainsFold(both, "nvidia")) return kNvidia[pick % (sizeof(kNvidia) / sizeof(kNvidia[0]))];
+    if (ContainsFold(both, "amd") || ContainsFold(both, "advanced micro") || ContainsFold(both, "radeon"))
+        return kAmd[pick % (sizeof(kAmd) / sizeof(kAmd[0]))];
+    if (ContainsFold(both, "intel")) return kIntel[pick % (sizeof(kIntel) / sizeof(kIntel[0]))];
+    return CrockfordToken(seed, "gpu-desc:" + origDesc);
+}
+
 std::string DerivedComputerName(const std::string& seed) {
     // Windows NetBIOS name limit is 15 chars: "DESKTOP-" + 7 Crockford chars.
     std::string token = CrockfordToken(seed, "computer-name");
@@ -1200,14 +1233,14 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 if (!cls.exists || cls.type != REG_SZ) continue;
                 if (_wcsicmp(RegStringFromBytes(cls.data).c_str(), kDisplayClassGuid.c_str()) != 0) continue;
                 RegValue desc = RegQueryValue(instKey, L"DeviceDesc");
-                if (desc.exists && desc.type == REG_SZ) {
-                    const std::string orig = WideToUtf8(RegStringFromBytes(desc.data));
-                    AddRegPlan(plan, instKey, L"DeviceDesc", CrockfordToken(seedUtf8, "gpu-desc:" + orig));
-                }
                 RegValue mfg = RegQueryValue(instKey, L"Mfg");
+                const std::string origDesc = (desc.exists && desc.type == REG_SZ) ? WideToUtf8(RegStringFromBytes(desc.data)) : std::string();
+                const std::string origMfg = (mfg.exists && mfg.type == REG_SZ) ? WideToUtf8(RegStringFromBytes(mfg.data)) : std::string();
+                if (desc.exists && desc.type == REG_SZ) {
+                    AddRegPlan(plan, instKey, L"DeviceDesc", DerivedGpuName(seedUtf8, origDesc, origMfg));
+                }
                 if (mfg.exists && mfg.type == REG_SZ) {
-                    const std::string orig = WideToUtf8(RegStringFromBytes(mfg.data));
-                    AddRegPlan(plan, instKey, L"Mfg", CrockfordToken(seedUtf8, "gpu-mfg:" + orig));
+                    AddRegPlan(plan, instKey, L"Mfg", DerivedGpuMfg(seedUtf8, origMfg, origDesc));
                 }
             }
         }
