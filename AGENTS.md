@@ -717,6 +717,17 @@ Rules for VM experiments:
   `C:\hwid-lab\runs\realhw`; `ProgramData\hwidlab` now holds only
   `driver\`, `setup\`, `uefi\`, `hwidctl.exe`, `hwidctl-journal.tsv`,
   `mac-journal.json`.
+- **Deep clean + Restore wrapper (2026-12-27, LAB-40):** `HwidLab.ps1` gained
+  `Clear-DeepTraces` (`-Mode deep-clean` / GUI button): clears Setup/System/
+  Application event logs, removes `setupapi.*.log`, Minidump/MEMORY.DMP,
+  LiveKernelReports, Prefetch `*.pf`, PSReadLine histories, temp hwid files and
+  our own artifacts. Laptop run: 456 prefetch + 2 kernel reports removed, logs
+  cleared, setupapi gone; status unchanged (SPOOF ACTIVE, unified seed
+  master-a224fdb72c0f9719). Restore wrapper (`-Mode restore`) tested on the VM
+  (`-NoReboot`): hwidctl restore no-journal, mac revert adapters absent, SMBIOS
+  config -> probe, HwidDisk uninstall removed_from_upper=True. Full laptop
+  Restore cycle not run (renaming back to LAPTOP-* would break the T3 env link
+  again); individual primitives verified.
 - Remaining residuals / accepted traces: `pnpDeviceId` (Win32_DiskDrive/PNP),
   GPU driver version/date/VideoProcessor/PNPDeviceID, Bluetooth PAN MAC,
   NVMe protocol-specific Identify (unsupported by stack); uniform-random token

@@ -348,7 +348,7 @@ returned `STORAGE_DEVICE_DESCRIPTOR` in place with a stable derived token:
   scripts, build leftovers and `C:\hwid-lab\runs\realhw` were removed from
   the laptop. Remaining traces: driver/service name `HwidDisk`, test-signed
   driver + testsigning, test cert/pfx, `C:\hwid-lab` repo, uniform-random
-  token shapes; residual leaks: `pnpDeviceId`, GPU driver version/date/
+  token shapes. Deep clean (`-Mode deep-clean` / GUI button) wipes event logs, SetupAPI logs, crash dumps, prefetch, PS history; Restore wrapper tested on VM. Residual leaks: `pnpDeviceId`, GPU driver version/date/
   VideoProcessor/PNPDeviceID, Bluetooth PAN MAC, NVMe protocol-specific
   Identify (unsupported by stack); `HwidLab` Restore wrapper not yet run
   end-to-end.

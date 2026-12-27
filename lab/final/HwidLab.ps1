@@ -16,7 +16,7 @@
 #        -Seed <hex> for new-identity (default: random 16-byte hex)
 #        -NoReboot (CLI: do not schedule Restart)
 param(
-    [ValidateSet('gui', 'status', 'new-identity', 'restore')]
+    [ValidateSet('gui', 'status', 'new-identity', 'restore', 'deep-clean')]
     [string]$Mode = 'gui',
     [string]$Seed = '',
     [switch]$NoReboot
@@ -319,6 +319,42 @@ function Clear-Artifacts {
     foreach ($f in $junk) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
 }
 
+function Clear-DeepTraces {
+    # Deeper OS-artifact cleanup: event logs, SetupAPI logs, crash dumps, prefetch,
+    # PowerShell history, temp files plus our own leftovers. Does not touch
+    # installed programs or game/anti-cheat data.
+    $done = New-Object System.Collections.Generic.List[string]
+    foreach ($l in @('Setup', 'System', 'Application')) {
+        & wevtutil.exe cl $l *> $null
+        $done.Add('eventlog ' + $l + ' cleared=' + ($LASTEXITCODE -eq 0))
+    }
+    foreach ($f in @('C:\Windows\INF\setupapi.dev.log', 'C:\Windows\INF\setupapi.setup.log', 'C:\Windows\INF\setupapi.app.log', 'C:\Windows\MEMORY.DMP')) {
+        if (Test-Path -LiteralPath $f) {
+            Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+            $done.Add('removed ' + (Split-Path $f -Leaf) + '=' + (-not (Test-Path -LiteralPath $f)))
+        }
+    }
+    foreach ($pat in @('C:\Windows\Minidump\*', 'C:\Windows\LiveKernelReports\*', 'C:\Windows\Prefetch\*.pf')) {
+        $n = 0
+        Get-ChildItem -Path $pat -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue; $n++
+        }
+        $done.Add('cleaned ' + $pat + ' count=' + $n)
+    }
+    $hist = 0
+    Get-ChildItem -Path 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        $h = Join-Path $_.FullName 'AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt'
+        if (Test-Path -LiteralPath $h) { Remove-Item -LiteralPath $h -Force -ErrorAction SilentlyContinue; $hist++ }
+    }
+    $done.Add('ps_history_removed=' + $hist)
+    Get-ChildItem -Path $env:TEMP -Filter '*hwid*' -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Clear-Artifacts
+    $done.Add('own_artifacts_cleared=True')
+    return ($done -join [Environment]::NewLine)
+}
+
 function Start-Restart {
     & shutdown.exe /r /t 5 /c "HWID Lab: restarting to apply changes" | Out-Null
 }
@@ -331,6 +367,10 @@ if ($Mode -eq 'new-identity') {
     try { $txt = Invoke-NewIdentity -newSeed $Seed -NoRebootFlag:$NoReboot; Write-Output $txt }
     catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
     if (-not $NoReboot) { Start-Restart }
+    exit 0
+}
+if ($Mode -eq 'deep-clean') {
+    try { Write-Output (Clear-DeepTraces) } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
     exit 0
 }
 if ($Mode -eq 'restore') {
@@ -419,6 +459,14 @@ $tabStatus.Controls.Add($btnNewTab)
 $btnRestoreTab = New-Button 'Restore originals...' 356 382 180
 $btnRestoreTab.Add_Click({ $tabs.SelectedTab = $tabRestore })
 $tabStatus.Controls.Add($btnRestoreTab)
+$btnDeepClean = New-Button 'Deep clean traces' 548 382 180
+$btnDeepClean.Add_Click({
+    $statusLine.Text = 'Deep cleaning artifact traces...'
+    [System.Windows.Forms.Application]::DoEvents()
+    try { $txtStatus.Text = (Clear-DeepTraces) + [Environment]::NewLine + [Environment]::NewLine + (Get-StatusReport); $statusLine.Text = 'Deep clean finished ' + (Get-Date -Format HH:mm:ss) }
+    catch { $statusLine.Text = 'Deep clean failed: ' + $_.Exception.Message }
+})
+$tabStatus.Controls.Add($btnDeepClean)
 $tabs.TabPages.Add($tabStatus)
 
 # ---- Tab 2: New identity
