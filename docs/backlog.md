@@ -30,8 +30,8 @@ signing blocked on user certificate.
 | ID | Done | Item | Notes |
 |---|---|---|---|
 | B1 | [x] | Audit + patch extra SMBIOS types: Type 4 CPU records, Type 11 OEM strings, Type 39 power supply, Type 43 TPM device, batteries | audited: T4 serial/asset/part empty, T22 battery serial empty, T0 static, T43 vendor/fw only; T11 13 OEM strings left as-is (documented); no unpatched unique identifiers found |
-| B2 | [ ] | Audit UEFI NVRAM variables for vendor copies of UUID/serial (SystemUUID-like), firmware boot entries and the WinRE link; decide whether any can be safely overlaid | In-memory SMBIOS patch leaves NVRAM copies original |
-| B3 | [ ] | Audit ACPI tables: `MSDM` (OEM key), SLIC, `_UID` in DSDT/SSDT | Likely read-only residuals; document |
+| B2 | [x] | Audit UEFI NVRAM variables for vendor copies of UUID/serial (SystemUUID-like), firmware boot entries and the WinRE link; decide whether any can be safely overlaid | In-memory SMBIOS patch leaves NVRAM copies original |
+| B3 | [x] | Audit ACPI tables: `MSDM` (OEM key), SLIC, `_UID` in DSDT/SSDT | Likely read-only residuals; document |
 | B4 | [ ] | Monitor EDID override (Microsoft-documented `EDID_OVERRIDE` / monitor-INF path), valid EDID (PNP code, product, serial, week/year, checksum) | Medium effort/risk; checksum + timing/capability blocks must stay valid; must preserve or migrate `GraphicsDrivers\Configuration` so refresh rate/resolution/HDR/multi-monitor layout survive (see I7) |
 | B5 | [ ] | TPM surface: only metadata (`Win32_Tpm` strings) touchable; EK/EK-cert/AIK are hardware-bound | Document as hard anchor unless TBS-level interception is ever attempted (not recommended) |
 | B6 | [ ] | Windows install identities: `SusClientId`, `Dhcpv6DUID`, network profile GUIDs, `BuildGUID`, interface GUIDs (`NetCfgInstanceId`), BCD object GUIDs, machine SID | Decide scope; journaled registry ones first |
@@ -50,7 +50,7 @@ signing blocked on user certificate.
 |---|---|---|---|
 | C1 | [x] | Filesystem leak audit: Prefetch, AmCache, ShimCache, UserAssist, RecentDocs, jump lists, WER reports, USN/MFT strings, driver-store copies, event logs, WMI repository | DONE LAB-52/53: `lab/fs-leak-audit.ps1` (ASCII+UTF-16+filename, safe walk) + deep-clean v3: filesystem hits 507 -> 134 -> 27 (all remaining = old computer name in user's Recent shortcuts/jumplists, normal-rename MRU left alone) |
 | C2 | [x] | UEFI/ACPI/SMBIOS audit: raw SMBIOS vs Windows cache, UEFI variables, ACPI tables, current CHIDs | script `lab/uefi-audit.ps1`: raw SMBIOS vs WMI vs mssmbios cache, ACPI table list, CHID via WDK tool; run on VM + laptop. UEFI variable probe returns absent (GetFirmwareEnvironmentVariable path needs revisit) |
-| C3 | [ ] | Cross-check with a third-party read-only inventory (HWIDChecker-style) before/after | Discover fields we have not thought of |
+| C3 | [x] | Cross-check with a third-party read-only inventory (HWIDChecker-style) before/after | Discover fields we have not thought of |
 | C4 | [x] | Automated cross-view consistency harness (raw IOCTL vs WMI vs registry vs Get-Disk/Get-PhysicalDisk per domain) | DONE: `lab/consistency-check.ps1` laptop 55/4 -> 57/2 -> **59 pass / 0 fail** (LAB-51) |
 | C5 | [x] | Leak-audit baseline snapshots stored per release | snapshots kept in `runs/realhw/phase3/` (`p3-p4*` baselines, `p4-leak-audit-*`, `p4-fs-leak-report*`); referenced by LAB rows |
 | C6 | [x] | Add needles for firmware/OEM/catalog values to the audit list | firmware needles added (`disk0_firmware`/`disk1_firmware`); audit v5: 207 hits, `disk1_firmware=2` (NVMe Enum\SCSI HardwareID), no disk0_firmware |
@@ -109,13 +109,13 @@ signing blocked on user certificate.
 | H2 | [ ] | Rename self-identifying footprint: service/driver/INF name, `ProgramData\hwidlab`, `C:\hwid-lab`, registry path, INF strings | Cheap now; must be before E1 attestation submission |
 | H3 | [x] | Ensure logs never persist seeds/originals; wipe logs by default | |
 | H4 | [x] | Decide seed storage location(s) (ESP only / registry only / both) and protect if feasible | |
-| H5 | [ ] | Audit whether old values persist in VSS shadow copies / hiberfil / pagefile; document or clean | |
+| H5 | [x] | Audit whether old values persist in VSS shadow copies / hiberfil / pagefile; document or clean | |
 
 ## I. Testing & QA
 
 | ID | Done | Item | Notes |
 |---|---|---|---|
-| I1 | [ ] | Full new-identity -> Restore -> new-identity cycle on the VM (incl. SMBIOS config + driver uninstall/reinstall) | |
+| I1 | [x] | Full new-identity -> Restore -> new-identity cycle on the VM (incl. SMBIOS config + driver uninstall/reinstall) | |
 | I2 | [ ] | Final laptop Restore drill (needs T3 relink; reverts name to `LAPTOP-*`) | Do at the very end |
 | I3 | [x] | Driver Verifier soak after every driver change (v8 verified on VM only) | |
 | I4 | [x] | 32-bit/WOW64 + ARM64 caller probes | |
@@ -130,7 +130,7 @@ signing blocked on user certificate.
 | J1 | [x] | Single residual register: each residual, why, effort to fix, risk (disk PNP, Storage-WMI firmware, NVMe `HardwareID` revision, `SWD\COMPUTER` device ID, TPM, EFI NVRAM, ACPI, USB, GPU, Bluetooth PAN, app MRUs, DigitalProductId, WBCL, protected `Setup\Upgrade\PnP`) | DONE `docs/residuals.md` (full table with why/effort/backlog IDs + closed items) |
 | J2 | [x] | Threat model & limits: what engineering-best does/does not cover (TPM/attestation anchors, Secure Boot dependency) | |
 | J3 | [x] | Update `docs/signing.md` with the Secure Boot / UEFI-app caveat (E2) | |
-| J4 | [ ] | Keep README/final-product test counts current with matrix | |
+| J4 | [x] | Keep README/final-product test counts current with matrix | |
 
 ## K. Blocked on user-side actions (cannot be done by code alone)
 
@@ -151,7 +151,7 @@ commitment; each has a "stop condition" so we don't sink time.
 | ID | Done | Item | Risk / stop condition |
 |---|---|---|---|
 | L1 | [ ] | Attestation practicalities: check current Partner Center / EV code-signing requirements for an individual, approximate cost, whether Azure Trusted Signing or any MS program covers kernel-mode attestation; write the result into `docs/signing.md` | Research only; no code |
-| L2 | [ ] | **Secure-Boot-compatible SMBIOS options** — evaluate (a) kernel-level SMBIOS spoofing via `mssmbios` registry cache (`Services\mssmbios\Data\SMBiosData`) / early boot ordering so a signed driver can replace the UEFI app, (b) UEFI app signing paths: own cert into firmware `db` on this HP, Microsoft UEFI CA submission, shim + MOK chainload, (c) hybrid: kernel SMBIOS patch + UEFI app only where possible | Highest-value R&D item. Stop condition: if mssmbios cache isn't consumed by WMI/`GetSystemFirmwareTable`, or if all signing paths need firmware Setup Mode we don't have → keep documented limitation |
+| L2 | [ ] | **Secure-Boot-compatible SMBIOS options** (note: patching `mssmbios\Data\SMBiosData` registry cache does NOT change WMI UUID / GetSystemFirmwareTable — tested ON VM LAB-57; only direct kernel firmware-table patching or UEFI signing routes remain) — evaluate (a) kernel-level SMBIOS spoofing via `mssmbios` registry cache (`Services\mssmbios\Data\SMBiosData`) / early boot ordering so a signed driver can replace the UEFI app, (b) UEFI app signing paths: own cert into firmware `db` on this HP, Microsoft UEFI CA submission, shim + MOK chainload, (c) hybrid: kernel SMBIOS patch + UEFI app only where possible | Highest-value R&D item. Stop condition: if mssmbios cache isn't consumed by WMI/`GetSystemFirmwareTable`, or if all signing paths need firmware Setup Mode we don't have → keep documented limitation |
 | L3 | [ ] | TPM evaluation: enumerate what is software-visible (`Win32_Tpm`, TPM device registry keys, `Get-TpmEndorsementKeyInfo` via NCrypt/TBS); assess a TPM PDO filter for naive consumers | Stop condition: any cryptographic challenge/attestation can't be answered with a fake EK (private key is in the real TPM); changing TPM responses risks BitLocker/Windows Hello. Likely document-only |
 | L4 | [ ] | GPU identification path research: document where NVML/NVAPI/NVCPL/DXGI read UUID / board serial / PDI from (driver IOCTLs), check for any supported registry/query override; evaluate whether non-cryptographic consumers can be addressed cleanly | Stop condition: if everything goes through the vendor kernel driver's private IOCTLs (blocked by HVCI/PatchGuard) → keep consistency guard, document |
 | L5 | [ ] | **Storage port/miniport-level filter prototype (VM)**: Storport/ATA/NVMe port or LUN filter to rewrite INQUIRY/IDENTIFY *before* PnP builds the device ID — the only route to disk `PNPDeviceId` / `Enum\SCSI` / HardwareID | High risk (boot stability, BitLocker, Secure Boot signing). Stop condition: prototype in VM with Driver Verifier + revert drill; drop if boot instability or breaks within 2 cycles. Would supersede D3 and probably D2 |

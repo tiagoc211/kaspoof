@@ -26,13 +26,10 @@ public static class UefiAudit
     [DllImport("advapi32.dll", SetLastError = true)]
     static extern bool OpenProcessToken(IntPtr h, uint access, out IntPtr tok);
     [DllImport("advapi32.dll", SetLastError = true)]
-    static extern bool AdjustTokenPrivileges(IntPtr tok, bool disable, ref LUID_AND_ATTRIBUTES newState, uint len, IntPtr prev, IntPtr retLen);
+    static extern bool AdjustTokenPrivileges(IntPtr tok, bool disable, IntPtr newState, uint len, IntPtr prev, IntPtr retLen);
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     static extern bool LookupPrivilegeValueW(string sys, string name, out long luid);
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    struct LUID_AND_ATTRIBUTES { public long Luid; public uint Attr; }
 
     public static bool EnablePriv()
     {
@@ -40,15 +37,31 @@ public static class UefiAudit
         if (!OpenProcessToken(GetCurrentProcess(), 0x28, out tok)) return false;
         long luid;
         if (!LookupPrivilegeValueW(null, "SeSystemEnvironmentPrivilege", out luid)) return false;
-        LUID_AND_ATTRIBUTES la = new LUID_AND_ATTRIBUTES(); la.Luid = luid; la.Attr = 2;
-        return AdjustTokenPrivileges(tok, false, ref la, 0, IntPtr.Zero, IntPtr.Zero);
+        // TOKEN_PRIVILEGES: ULONG count, LUID_AND_ATTRIBUTES { LUID (8), DWORD attr } - 16 bytes
+        IntPtr p = Marshal.AllocHGlobal(16);
+        try
+        {
+            Marshal.WriteInt32(p, 0, 1);
+            Marshal.WriteInt64(p, 4, luid);
+            Marshal.WriteInt32(p, 12, 2);
+            return AdjustTokenPrivileges(tok, false, p, 0, IntPtr.Zero, IntPtr.Zero);
+        }
+        finally { Marshal.FreeHGlobal(p); }
     }
 
     public static int FwVarLen(string name)
     {
         byte[] buf = new byte[4096];
-        if (!GetFirmwareEnvironmentVariableW(name, "{00000000-0000-0000-0000-000000000000}", buf, (uint)buf.Length)) return -1;
+        if (!GetFirmwareEnvironmentVariableW(name, "{8be4df61-93ca-11d2-aa0d-00e098032b8c}", buf, (uint)buf.Length)) return -1;
         return (int)buf.Length;
+    }
+
+    // -1 absent/error; otherwise the first byte of the variable value.
+    public static int FwVarFirstByte(string name, string guid)
+    {
+        byte[] buf = new byte[4096];
+        if (!GetFirmwareEnvironmentVariableW(name, guid, buf, (uint)buf.Length)) return -1;
+        return buf[0];
     }
 
     public static string AcpiTables()
@@ -245,9 +258,15 @@ Write-Output ("acpi=" + [UefiAudit]::AcpiTables())
 
 # UEFI variables (presence/length only; needs SeSystemEnvironmentPrivilege)
 [void][UefiAudit]::EnablePriv()
-foreach ($v in @('BootOrder', 'BootCurrent', 'SystemUuid', 'SystemUUID', 'system-uuid', 'UUID', 'SystemSerialNumber', 'SerialNumber', 'MSDM', 'MSDM_Key', 'SecureBoot', 'PK', 'KEK', 'db', 'dbx')) {
+foreach ($v in @('BootOrder', 'BootCurrent', 'SecureBoot', 'PK')) {
     $len = [UefiAudit]::FwVarLen($v)
-    Write-Output ("uefivar " + $v + " present=" + ($len -ge 0) + $(if ($len -gt 0) { " len=" + $len } else { '' }))
+    Write-Output ("uefivar " + $v + " present=" + ($len -ge 0))
+}
+$sbVal = [UefiAudit]::FwVarFirstByte('SecureBoot', '{8be4df61-93ca-11d2-aa0d-00e098032b8c}')
+Write-Output ("uefivar SecureBoot.value=" + $(if ($sbVal -ge 0) { [string]$sbVal } else { 'absent' }))
+foreach ($v in @('KEK', 'db', 'dbx')) {
+    $b = [UefiAudit]::FwVarFirstByte($v, '{d719b2cb-3d3a-4596-a3bc-dad00e67656f}')
+    Write-Output ("uefivar " + $v + " present=" + ($b -ge 0))
 }
 
 # CHID check

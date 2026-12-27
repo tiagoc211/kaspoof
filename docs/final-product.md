@@ -140,8 +140,8 @@ Delivered since this plan was written:
 - Guided app `lab/final/HwidLab.ps1` (GUI + CLI `status | new-identity |
   restore | deep-clean`), unified master seed across SMBIOS/HwidDisk/HwidCtl/
   MAC, obfuscated v2 journals, artifact cleanup.
-- Coverage now **44 spoofed identifier paths** vs clean (48 diff fields incl.
-  2 volatile IPv4 + 2 OS-update): 9 SMBIOS, 2 computer-name, 4 registry
+- Coverage now **43 spoofed identifier paths** vs clean (47 diff fields incl.
+  2 volatile IPv4 + 2 OS-update): 8 SMBIOS (chassis placeholder kept), 2 computer-name, 4 registry
   (MachineGuid, HwProfileGuid, telemetry id, ProductId), InstallDate,
   6 volumes, 20 disk (incl. realistic vendor/model tokens via HwidDisk v7 +
   HwidCtl), 2 MAC. + HP/Hewlett-Packard OEM property copies, ProductId copies,

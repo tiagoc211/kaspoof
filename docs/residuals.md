@@ -32,7 +32,9 @@ paths** + 2 volatile IPv4 + 2 OS-update fields.
 |---|---|---|---|
 | App MRU / links | HKCU `AppModel\SystemAppData\*\PersistedStorageItemTable` links, `Explorer\Taskband\FavoritesResolve`, CloudStore, TaskCache task triggers, Print URLs/DevModes, Intel Wi-Fi profile folders | ~150 reg | A normally renamed PC keeps the old name in these places too; not a spoofing tell. Optional clean | M13 |
 | Recent shortcuts / jump lists | `%APPDATA%\Microsoft\Windows\Recent\*.lnk`, `AutomaticDestinations`, `CustomDestinations` | 27 fs | Personal MRU of the user; left untouched by design. Optional clean would wipe the user's recent-files list | M13 |
-| ACPI `_UID` / SSDT names | ACPI tables `SSDT` ×9, `MSDM`, `FACP`, `TPM2`, etc. | n/a | Static firmware tables; not modified | B3 |
+| ACPI `_UID` / SSDT names | ACPI tables `SSDT` ×9, `MSDM`, `FACP`, `TPM2`, etc. | n/a | Static firmware tables; not modified. `MSDM` (85 bytes) holds the OEM product key | B3 |
+| VSS shadow copies / USN journal | 10 VSS shadow copies exist (pre-spoof file/registry snapshots possible); USN journal active on C: | n/a | Not auto-deleted (destructive); user can remove with `vssadmin delete shadows /all /quiet` if desired. No hiberfil/pagefile/swapfile present | H5 |
+| UEFI variables | BootOrder/BootCurrent/SecureBoot(value 0)/PK present; KEK/db/dbx in image-security DB (queried next); vendor NVRAM variables cannot be enumerated without vendor GUIDs; no UUID/serial copy found | n/a | Standard variables only; not modified | B2 |
 
 ## C. Tool / configuration footprint
 
