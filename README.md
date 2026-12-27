@@ -343,6 +343,15 @@ returned `STORAGE_DEVICE_DESCRIPTOR` in place with a stable derived token:
   soaks passed (10/10 Verifier + 20/20 plain cycles). ARP is per-boot and off
   by default in the persistent layer. Undo NIC MAC: `lab/mac-spoof.ps1 -Action
   revert`; restarting Wi-Fi drops a T3 session carried over Wi-Fi ~10–20 s.
+- Stealth hygiene (v2 journals): `hwidctl-journal.tsv` and `mac-journal.json`
+  are XOR-obfuscated + base64 (originals no longer plain text); lab logs,
+  scripts, build leftovers and `C:\hwid-lab\runs\realhw` were removed from
+  the laptop. Remaining traces: driver/service name `HwidDisk`, test-signed
+  driver + testsigning, test cert/pfx, `C:\hwid-lab` repo, uniform-random
+  token shapes; residual leaks: `pnpDeviceId`, GPU driver version/date/
+  VideoProcessor/PNPDeviceID, Bluetooth PAN MAC, NVMe protocol-specific
+  Identify (unsupported by stack); `HwidLab` Restore wrapper not yet run
+  end-to-end.
 - Undo: `hwidctl.exe restore` (user-mode journal) + reboot; remove `HwidDisk`
   from `UpperFilters` with `install-hwiddisk.ps1 -Action uninstall` + reboot;
   `lab/laptop/phase3-realhw.ps1 -Step bootorder -Move after-bootmgr` + reboot
