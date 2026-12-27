@@ -1073,15 +1073,16 @@ std::string DiskProductToken(const std::string& seed, const std::string& origRaw
         "Samsung SSD 970 EVO Plus 2TB",
         "Samsung SSD 980 PRO 500GB", "Samsung SSD 980 PRO 1TB", "Samsung SSD 860 EVO 500GB",
         "Samsung SSD 870 QVO 1TB", "Samsung SSD 980 500GB",
+        "SAMSUNG MZVLW256HEHP-000H1", "SAMSUNG MZVLB256HAHQ-000L7", "Micron_2200V_MTFDHBA256TCK",
         "WDC PC SN730 SDBQNTY-256G-1001", "WDC PC SN530 SDBPNPZ-512G-1002", "WDC PC SN520 SDAPNUW-256G-1006",
         "WD Blue SN550 500GB", "WD Blue SN570 1TB",
-        "KINGSTON SA2000M8500G", "KINGSTON SNVS/500G", "KINGSTON SNV2S/1000G", "KINGSTON SUV400S37240G",
-        "CT500MX500SSD1", "CT1000MX500SSD1", "CT500P1SSD8", "CT1000P3PSSD8",
-        "SK hynix PC601 HFS512GD9TNG-L2A0A", "SK hynix BC501 HFM256GDJTNG-8310A", "SK hynix PC711 HFS001TDE9X081N",
+        "KINGSTON SA2000M8500G", "KINGSTON SNVS/500G", "KINGSTON SNVS/256G", "KINGSTON SNV2S/1000G", "KINGSTON SUV400S37240G",
+        "CT500MX500SSD1", "CT1000MX500SSD1", "CT500P1SSD8", "CT1000P3PSSD8", "CT256MX100SSD1",
+        "SK hynix PC601 HFS512GD9TNG-L2A0A", "SK hynix BC501 HFM256GDJTNG-8310A", "SK hynix PC711 HFS001TDE9X081N", "SK hynix PC601 HFS256GD9TNG-L2A0A",
         "INTEL SSDPEKNW512G8", "INTEL SSDPEKKW256G7", "INTEL SSDSC2KW512G8",
         "Micron_2200V_MTFDHBA512TCK", "Micron_2450_MTFDKBA512TFK",
         "SanDisk SDSSDH3 500G", "SanDisk SDSSDA240G",
-        "TOSHIBA THNSN5256GPUK", "TOSHIBA XG6 KXG60ZNV512G"};
+        "TOSHIBA THNSN5256GPUK", "TOSHIBA XG6 KXG60ZNV512G", "TOSHIBA XG5 KXG50ZNV256G"};
     static const char *const kBrands[10] = {"Samsung", "WDC", "Seagate", "Toshiba", "Kingston",
                                             "Crucial", "Intel", "SK hynix", "Micron", "SanDisk"};
     static const char *const kHddMarkers[] = {
@@ -1089,6 +1090,48 @@ std::string DiskProductToken(const std::string& seed, const std::string& origRaw
         "st1000", "st2000", "st500", "st400", "st3000", "st4000", "st8000", "seagate",
         "toshiba hdw", "toshiba dt", "toshiba mq", "barracuda", "hitachi"};
     static const char kAlphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+    auto capClass = [](const std::string& t) -> int {
+        for (size_t i = 0; i < t.size();) {
+            if (t[i] >= '0' && t[i] <= '9') {
+                unsigned v = 0; size_t st = i;
+                while (i < t.size() && t[i] >= '0' && t[i] <= '9' && i - st < 6) { v = v * 10 + (unsigned)(t[i] - '0'); ++i; }
+                if (v >= 120 && v <= 128) return 128;
+                if (v >= 240 && v <= 256) return 256;
+                if (v >= 480 && v <= 512) return 512;
+                if (v == 1000 || v == 1024) return 1024;
+                if (v == 2000 || v == 2048) return 2048;
+                if (v == 4000 || v == 4096) return 4096;
+                if (v == 8000 || v == 8192) return 8192;
+                continue;
+            }
+            ++i;
+        }
+        if (ContainsFold(t, "1TB")) return 1024;
+        if (ContainsFold(t, "2TB")) return 2048;
+        if (ContainsFold(t, "4TB")) return 4096;
+        if (ContainsFold(t, "8TB")) return 8192;
+        if (ContainsFold(t, "wd10") || ContainsFold(t, "st1000") || ContainsFold(t, "hdwd110") ||
+            ContainsFold(t, "dt01aca100") || ContainsFold(t, "mq04abf100") ||
+            ContainsFold(t, "hts721010") || ContainsFold(t, "hts541010")) return 1024;
+        if (ContainsFold(t, "wd20") || ContainsFold(t, "st2000") || ContainsFold(t, "hdwd120") ||
+            ContainsFold(t, "dt01aca200")) return 2048;
+        if (ContainsFold(t, "wd5000") || ContainsFold(t, "wd50") || ContainsFold(t, "st500") ||
+            ContainsFold(t, "hts725050") || ContainsFold(t, "hts545050")) return 512;
+        if (ContainsFold(t, "st4000") || ContainsFold(t, "wd40")) return 4096;
+        if (ContainsFold(t, "st8000") || ContainsFold(t, "wd80")) return 8192;
+        return 0;
+    };
+    auto sameCI = [](const std::string& a, const char* b) -> bool {
+        size_t i = 0;
+        for (; i < a.size() && b[i]; ++i) {
+            char x = a[i], y = b[i];
+            if (x >= 'A' && x <= 'Z') x = (char)(x - 'A' + 'a');
+            if (y >= 'A' && y <= 'Z') y = (char)(y - 'A' + 'a');
+            if (x != y) return false;
+        }
+        return i == a.size() && b[i] == 0;
+    };
 
     std::string orig = origRaw;
     while (!orig.empty() && (orig.back() == ' ' || orig.back() == '\0')) orig.pop_back();
@@ -1100,22 +1143,28 @@ std::string DiskProductToken(const std::string& seed, const std::string& origRaw
     const char *const *catalog = isHdd ? kHddModels : kSsdModels;
     size_t count = isHdd ? sizeof(kHddModels) / sizeof(kHddModels[0]) : sizeof(kSsdModels) / sizeof(kSsdModels[0]);
     Hash32 cur = Sha256("hwidlab/disk-model/v2/" + seed + ":" + orig);
+    int origCap = capClass(orig);
+    auto candidate = [&](size_t k, int pass) -> bool {
+        size_t l = strlen(catalog[k]);
+        if (l > orig.size() || l == 0) return false;
+        if (pass == 0 && l != orig.size()) return false;
+        if (origCap != 0 && capClass(catalog[k]) != origCap) return false;
+        if (sameCI(orig, catalog[k])) return false;
+        return true;
+    };
     size_t matches = 0;
-    for (size_t k = 0; k < count; ++k) {
-        if (strlen(catalog[k]) == orig.size()) matches++;
-    }
-    std::string out(origRaw.size(), ' ');
+    for (int pass = 0; pass < 2 && matches == 0; ++pass)
+        for (size_t k = 0; k < count; ++k) if (candidate(k, pass)) matches++;
     if (matches > 0) {
         size_t pick = cur[0] % matches;
-        for (size_t k = 0; k < count; ++k) {
-            if (strlen(catalog[k]) != orig.size()) continue;
-            if (pick == 0) {
-                for (size_t i = 0; i < orig.size(); ++i) out[i] = catalog[k][i];
-                return out;
+        for (int pass = 0; pass < 2; ++pass)
+            for (size_t k = 0; k < count; ++k) {
+                if (!candidate(k, pass)) continue;
+                if (pick == 0) return std::string(catalog[k]);
+                pick--;
             }
-            pick--;
-        }
     }
+    std::string out(orig.size(), ' ');
     size_t pos = 0, idx = 1;
     for (const char *p = kBrands[cur[0] % 10]; *p && pos < orig.size(); ++p) out[pos++] = *p;
     if (pos < orig.size()) out[pos++] = ' ';

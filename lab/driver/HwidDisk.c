@@ -299,15 +299,16 @@ static const char *const kSsdModels[] = {
     "Samsung SSD 970 EVO Plus 2TB",
     "Samsung SSD 980 PRO 500GB", "Samsung SSD 980 PRO 1TB", "Samsung SSD 860 EVO 500GB",
     "Samsung SSD 870 QVO 1TB", "Samsung SSD 980 500GB",
+    "SAMSUNG MZVLW256HEHP-000H1", "SAMSUNG MZVLB256HAHQ-000L7", "Micron_2200V_MTFDHBA256TCK",
     "WDC PC SN730 SDBQNTY-256G-1001", "WDC PC SN530 SDBPNPZ-512G-1002", "WDC PC SN520 SDAPNUW-256G-1006",
     "WD Blue SN550 500GB", "WD Blue SN570 1TB",
-    "KINGSTON SA2000M8500G", "KINGSTON SNVS/500G", "KINGSTON SNV2S/1000G", "KINGSTON SUV400S37240G",
-    "CT500MX500SSD1", "CT1000MX500SSD1", "CT500P1SSD8", "CT1000P3PSSD8",
-    "SK hynix PC601 HFS512GD9TNG-L2A0A", "SK hynix BC501 HFM256GDJTNG-8310A", "SK hynix PC711 HFS001TDE9X081N",
+    "KINGSTON SA2000M8500G", "KINGSTON SNVS/500G", "KINGSTON SNVS/256G", "KINGSTON SNV2S/1000G", "KINGSTON SUV400S37240G",
+    "CT500MX500SSD1", "CT1000MX500SSD1", "CT500P1SSD8", "CT1000P3PSSD8", "CT256MX100SSD1",
+    "SK hynix PC601 HFS512GD9TNG-L2A0A", "SK hynix BC501 HFM256GDJTNG-8310A", "SK hynix PC711 HFS001TDE9X081N", "SK hynix PC601 HFS256GD9TNG-L2A0A",
     "INTEL SSDPEKNW512G8", "INTEL SSDPEKKW256G7", "INTEL SSDSC2KW512G8",
     "Micron_2200V_MTFDHBA512TCK", "Micron_2450_MTFDKBA512TFK",
     "SanDisk SDSSDH3 500G", "SanDisk SDSSDA240G",
-    "TOSHIBA THNSN5256GPUK", "TOSHIBA XG6 KXG60ZNV512G"
+    "TOSHIBA THNSN5256GPUK", "TOSHIBA XG6 KXG60ZNV512G", "TOSHIBA XG5 KXG50ZNV256G"
 };
 static const char *const kDiskBrands[10] = {
     "Samsung", "WDC", "Seagate", "Toshiba", "Kingston",
@@ -324,6 +325,45 @@ static int HwidDiskIsHddModel(const char *orig)
     for (size_t i = 0; i < sizeof(kHddMarkers) / sizeof(kHddMarkers[0]); ++i) {
         if (HwidDiskContainsCI(orig, kHddMarkers[i])) return 1;
     }
+    return 0;
+}
+
+/* Coarse capacity class of a disk model string: 128/256/512/1024/2048/4096/8192,
+ * or 0 when unknown. Used to keep catalog models consistent with the drive's
+ * real capacity (avoid e.g. a 512GB-labelled SSD on a 256GB disk). */
+static int HwidDiskCapClass(const char *s)
+{
+    size_t i = 0;
+    while (s[i]) {
+        if (s[i] >= '0' && s[i] <= '9') {
+            unsigned v = 0;
+            size_t st = i;
+            while (s[i] >= '0' && s[i] <= '9' && i - st < 6) { v = v * 10 + (unsigned)(s[i] - '0'); ++i; }
+            if (v >= 120 && v <= 128) return 128;
+            if (v >= 240 && v <= 256) return 256;
+            if (v >= 480 && v <= 512) return 512;
+            if (v == 1000 || v == 1024) return 1024;
+            if (v == 2000 || v == 2048) return 2048;
+            if (v == 4000 || v == 4096) return 4096;
+            if (v == 8000 || v == 8192) return 8192;
+            continue;
+        }
+        ++i;
+    }
+    if (HwidDiskContainsCI(s, "1TB")) return 1024;
+    if (HwidDiskContainsCI(s, "2TB")) return 2048;
+    if (HwidDiskContainsCI(s, "4TB")) return 4096;
+    if (HwidDiskContainsCI(s, "8TB")) return 8192;
+    /* HDD family codes that do not spell the capacity as a standalone number */
+    if (HwidDiskContainsCI(s, "wd10") || HwidDiskContainsCI(s, "st1000") || HwidDiskContainsCI(s, "hdwd110") ||
+        HwidDiskContainsCI(s, "dt01aca100") || HwidDiskContainsCI(s, "mq04abf100") ||
+        HwidDiskContainsCI(s, "hts721010") || HwidDiskContainsCI(s, "hts541010")) return 1024;
+    if (HwidDiskContainsCI(s, "wd20") || HwidDiskContainsCI(s, "st2000") || HwidDiskContainsCI(s, "hdwd120") ||
+        HwidDiskContainsCI(s, "dt01aca200")) return 2048;
+    if (HwidDiskContainsCI(s, "wd5000") || HwidDiskContainsCI(s, "wd50") || HwidDiskContainsCI(s, "st500") ||
+        HwidDiskContainsCI(s, "hts725050") || HwidDiskContainsCI(s, "hts545050")) return 512;
+    if (HwidDiskContainsCI(s, "st4000") || HwidDiskContainsCI(s, "wd40")) return 4096;
+    if (HwidDiskContainsCI(s, "st8000") || HwidDiskContainsCI(s, "wd80")) return 8192;
     return 0;
 }
 
@@ -356,22 +396,62 @@ static void HwidDiskDeriveModel(const char *orig, ULONG origLen, char *out, ULON
     catalog = isHdd ? kHddModels : kSsdModels;
     catalogCount = isHdd ? sizeof(kHddModels) / sizeof(kHddModels[0])
                          : sizeof(kSsdModels) / sizeof(kSsdModels[0]);
-    for (k = 0; k < catalogCount; ++k) {
-        size_t l = 0;
-        while (catalog[k][l]) ++l;
-        if (l == outLen) matches++;
+    /* Candidates: catalog models in the same media class whose length fits the
+     * field (<= trimmed original length) and, when the original reveals its
+     * capacity, carry the same capacity class. Entries identical to the
+     * original or longer than outLen are skipped. Prefer exact-length matches;
+     * otherwise allow shorter models (padded by the caller). */
+    {
+        int origCap = HwidDiskCapClass(orig);
+        int pass;
+        for (pass = 0; pass < 2 && matches == 0; ++pass) {
+            for (k = 0; k < catalogCount; ++k) {
+                size_t l = 0;
+                while (catalog[k][l]) ++l;
+                if (l > outLen || l == 0) continue;
+                if (pass == 0 && l != outLen) continue;
+                if (origCap != 0 && HwidDiskCapClass(catalog[k]) != origCap) continue;
+                {
+                    size_t q; int same = (l == origLen);
+                    for (q = 0; same && q < l; ++q) {
+                        char a = catalog[k][q], b = orig[q];
+                        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+                        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+                        if (a != b) same = 0;
+                    }
+                    if (same) continue;
+                }
+                matches++;
+            }
+        }
     }
     if (matches > 0) {
+        int origCap = HwidDiskCapClass(orig);
+        int pass;
         pick = cur[0] % matches;
-        for (k = 0; k < catalogCount; ++k) {
-            size_t l = 0;
-            while (catalog[k][l]) ++l;
-            if (l != outLen) continue;
-            if (pick == 0) {
-                for (i = 0; i < outLen; ++i) out[i] = catalog[k][i];
-                return;
+        for (pass = 0; pass < 2; ++pass) {
+            for (k = 0; k < catalogCount; ++k) {
+                size_t l = 0;
+                while (catalog[k][l]) ++l;
+                if (l > outLen || l == 0) continue;
+                if (pass == 0 && l != outLen) continue;
+                if (origCap != 0 && HwidDiskCapClass(catalog[k]) != origCap) continue;
+                {
+                    size_t q; int same = (l == origLen);
+                    for (q = 0; same && q < l; ++q) {
+                        char a = catalog[k][q], b = orig[q];
+                        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+                        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+                        if (a != b) same = 0;
+                    }
+                    if (same) continue;
+                }
+                if (pick == 0) {
+                    for (i = 0; i < l; ++i) out[i] = catalog[k][i];
+                    return;
+                }
+                pick--;
             }
-            pick--;
         }
     }
     /* Fallback (no catalog model of this exact length): brand + derived code. */
@@ -389,17 +469,28 @@ static void HwidDiskDeriveModel(const char *orig, ULONG origLen, char *out, ULON
     }
 }
 
-/* Replace a fixed-width field with a realistic derived model string. */
-static void HwidDiskPatchModelField(char *s, ULONG len)
+/* Replace a fixed-width field with a realistic derived model string.
+ * nulPad=1: NUL-terminated string field (StorageDeviceProperty ProductId) -
+ *   a shorter catalog model is NUL-padded and the rest of the region zeroed.
+ * nulPad=0: fixed space-padded field (SCSI INQUIRY product). */
+static void HwidDiskPatchModelField(char *s, ULONG len, int nulPad)
 {
     char out[64];
     ULONG off;
     if (len == 0) return;
     for (off = 0; off < len; off += 64) {
-        ULONG chunk = len - off;
+        ULONG chunk = len - off, k, mlen;
         if (chunk > 64) chunk = 64;
         HwidDiskDeriveModel(s + off, chunk, out, chunk);
-        RtlCopyMemory(s + off, out, chunk);
+        if (nulPad) {
+            mlen = chunk;
+            while (mlen > 0 && out[mlen - 1] == ' ') mlen--;
+            for (k = 0; k < mlen; ++k) s[off + k] = out[k];
+            s[off + mlen] = 0;
+            for (k = mlen + 1; k < chunk; ++k) s[off + k] = 0;
+        } else {
+            RtlCopyMemory(s + off, out, chunk);
+        }
     }
 }
 
@@ -557,7 +648,7 @@ static void HwidDiskPatchDescriptor(PVOID Buffer, ULONG Length)
         char *ps = (char *)Buffer + desc->ProductIdOffset;
         ULONG pmax = Length - desc->ProductIdOffset;
         ULONG plen = HwidDiskStrLen(ps, pmax);
-        HwidDiskPatchModelField(ps, plen);
+        HwidDiskPatchModelField(ps, plen, 1);
     }
     if (desc->ProductRevisionOffset != 0 && desc->ProductRevisionOffset < Length) {
         char *rp = (char *)Buffer + desc->ProductRevisionOffset;
@@ -685,7 +776,12 @@ static void HwidDiskPatchFirmwareInfo(PVOID Buffer, ULONG Length)
     for (i = 0; i < count; ++i) {
         ULONG off = 24 + i * 32;
         if (off + 32 > Length) break;
-        HwidDiskPatchRevisionField((char *)b + off + 16, 16);
+        {
+            char *rev = (char *)b + off + 16;
+            ULONG k;
+            HwidDiskPatchRevisionField(rev, 16);
+            for (k = 16; k > 0 && rev[k - 1] == ' '; --k) rev[k - 1] = 0;
+        }
     }
 }
 
@@ -726,7 +822,7 @@ static void HwidDiskPatchScsiInquiry(PVOID Data, ULONG Length, PUCHAR Cdb, UCHAR
     if ((Cdb[1] & 1) == 0) {
         /* Standard INQUIRY: vendor 8, product 16, revision 4 (space padded). */
         HwidDiskPatchFixedField((char *)d + 8, 8, "scsi-vendor");
-        HwidDiskPatchModelField((char *)d + 16, 16);
+        HwidDiskPatchModelField((char *)d + 16, 16, 0);
         HwidDiskPatchFixedField((char *)d + 32, 4, "scsi-revision");
         return;
     }

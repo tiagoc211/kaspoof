@@ -17,19 +17,19 @@ signing blocked on user certificate.
 
 | ID | Done | Item | Notes |
 |---|---|---|---|
-| A1 | [ ] | Remove `HLAB-` prefixes from all derived tokens (systemFamily, SKU, memory part, anything else branded) | Quick win, highest visible impact; keep OEM-style lengths/patterns |
-| A2 | [ ] | Catalog-based disk models matched to media type (HDD vs SSD/NVMe), capacity and interface | No `Kingston` HDDs, no `Samsung -6BY...` codes; real per-vendor model lists |
-| A3 | [ ] | Vendor-shaped disk serials and firmware from the same model family | Length/charset/prefix per vendor (Samsung NVMe, HGST, WD...); fix `ata-fw`/revision where relevant |
+| A1 | [x] | Remove `HLAB-` prefixes from all derived tokens (systemFamily, SKU, memory part, anything else branded) | DONE LAB-50 (SMBIOS pattern-preserving v2; no HLAB anywhere; `docs/token-formats.md`) |
+| A2 | [~] | Catalog-based disk models matched to media type (HDD vs SSD/NVMe), capacity and interface | v9 catalog live (`WDC WD10SPZX-21Z10T0`); v9b adds capacity-class matching + shorter-model NUL padding; laptop verify pending |
+| A3 | [~] | Vendor-shaped disk serials and firmware from the same model family | pattern-preserving serial/firmware live (same length/classes as original); serial prefix not re-mapped to the new catalog vendor yet |
 | A4 | [ ] | Decide MAC strategy: keep `02:` locally-administered vs real OUI + changed last 3 bytes | Decision only; no code until chosen |
-| A5 | [ ] | SMBIOS value realism review (UUID v4 OK, serial grammar, no serial reused across types 1/2/3, no all-0/FF sentinels) | Verify + document |
-| A6 | [ ] | Computer-name realism check (`DESKTOP-XXXXXXX`; Crockford already avoids ambiguous chars) | Verify only |
-| A7 | [ ] | Document token-format rules in one place (pattern every derived token must follow) | Prevents regressions |
+| A5 | [x] | SMBIOS value realism review (UUID v4 OK, serial grammar, no serial reused across types 1/2/3, no all-0/FF sentinels) | verified LAB-50 (UUID v4, serial lengths, placeholders kept e.g. chassis; DIMM 8-hex serial) |
+| A6 | [x] | Computer-name realism check (`DESKTOP-XXXXXXX`; Crockford already avoids ambiguous chars) | verified (DESKTOP-XXXXXXX unchanged) |
+| A7 | [x] | Document token-format rules in one place (pattern every derived token must follow) | DONE `docs/token-formats.md` |
 
 ## B. New identifier surfaces / coverage
 
 | ID | Done | Item | Notes |
 |---|---|---|---|
-| B1 | [ ] | Audit + patch extra SMBIOS types: Type 4 CPU records, Type 11 OEM strings, Type 39 power supply, Type 43 TPM device, batteries | Only where identifiers actually exist |
+| B1 | [~] | Audit + patch extra SMBIOS types: Type 4 CPU records, Type 11 OEM strings, Type 39 power supply, Type 43 TPM device, batteries | audit done: T4 serial/asset/part empty; T22 battery serial empty; T0 static; T11 13 OEM strings (incl 64/21/16-char) left as-is unless reviewed; T43 TPM vendor/fw only; T4/T0 hashes in uefi-audit smbios.extra |
 | B2 | [ ] | Audit UEFI NVRAM variables for vendor copies of UUID/serial (SystemUUID-like), firmware boot entries and the WinRE link; decide whether any can be safely overlaid | In-memory SMBIOS patch leaves NVRAM copies original |
 | B3 | [ ] | Audit ACPI tables: `MSDM` (OEM key), SLIC, `_UID` in DSDT/SSDT | Likely read-only residuals; document |
 | B4 | [ ] | Monitor EDID override (Microsoft-documented `EDID_OVERRIDE` / monitor-INF path), valid EDID (PNP code, product, serial, week/year, checksum) | Medium effort/risk; checksum + timing/capability blocks must stay valid; must preserve or migrate `GraphicsDrivers\Configuration` so refresh rate/resolution/HDR/multi-monitor layout survive (see I7) |
@@ -38,7 +38,7 @@ signing blocked on user certificate.
 | B7 | [ ] | GPT disk/partition GUIDs (currently original) | Rewriting GPT is risky; likely document only |
 | B8 | [ ] | USB device serials / Container IDs (needs USB filter driver) | Decide whether ever in scope |
 | B9 | [ ] | GPU UUID / NVML / board serial | No validated method; keep consistency guard, document |
-| B10 | [ ] | CHID verification: `ComputerHardwareIds` (WDK) before/after seed change; never missing/duplicated | Verification item |
+| B10 | [x] | CHID verification: `ComputerHardwareIds` (WDK) before/after seed change; never missing/duplicated | verified: 15 CHIDs; 9/15 rotated when SMBIOS serial/family/SKU changed; 6 unchanged (fields unchanged) |
 | B11 | [ ] | Bluetooth PAN MAC / Bluetooth radio address (`Ligação de Rede Bluetooth 2` currently untouched; keyword ignored by PAN driver — LAB-37) | Project residual; also in HWIDChecker's BLUETOOTH ADAPTERS section |
 | B12 | [ ] | Other Windows/advertising install IDs: Advertising ID, MSA Device PUID (GDID), WU `DPId4`, `SusClientIdValidation`, `WppRecorder_TraceGuid` | From HWIDChecker/Windows-Identifiers list; decide scope |
 | B13 | [ ] | CPU identity (CPUID leaf, `Win32_Processor.ProcessorId`, any serial): silicon-bound; only SMBIOS Type 4 records are patchable (B1) | Decide: document residual (no CPUID spoofing without hypervisor) |
@@ -48,10 +48,10 @@ signing blocked on user certificate.
 
 | ID | Done | Item | Notes |
 |---|---|---|---|
-| C1 | [ ] | Filesystem leak audit: Prefetch, AmCache, ShimCache, UserAssist, RecentDocs, jump lists, WER reports, USN/MFT strings, driver-store copies, event logs, WMI repository | Extends `lab/leak-audit.ps1` beyond registry |
-| C2 | [ ] | UEFI/ACPI/SMBIOS audit: raw SMBIOS vs Windows cache, UEFI variables, ACPI tables, current CHIDs | Read-only |
+| C1 | [~] | Filesystem leak audit: Prefetch, AmCache, ShimCache, UserAssist, RecentDocs, jump lists, WER reports, USN/MFT strings, driver-store copies, event logs, WMI repository | script `lab/fs-leak-audit.ps1` (ASCII+UTF-16+filename, safe dir walk); VM test ok; laptop full run pending |
+| C2 | [x] | UEFI/ACPI/SMBIOS audit: raw SMBIOS vs Windows cache, UEFI variables, ACPI tables, current CHIDs | script `lab/uefi-audit.ps1`: raw SMBIOS vs WMI vs mssmbios cache, ACPI table list, CHID via WDK tool; run on VM + laptop. UEFI variable probe returns absent (GetFirmwareEnvironmentVariable path needs revisit) |
 | C3 | [ ] | Cross-check with a third-party read-only inventory (HWIDChecker-style) before/after | Discover fields we have not thought of |
-| C4 | [ ] | Automated cross-view consistency harness (raw IOCTL vs WMI vs registry vs Get-Disk/Get-PhysicalDisk per domain) | Would have caught the serial/firmware issues automatically |
+| C4 | [~] | Automated cross-view consistency harness (raw IOCTL vs WMI vs registry vs Get-Disk/Get-PhysicalDisk per domain) | script `lab/consistency-check.ps1`: laptop 55/4 (pre) -> 57/2 (firmware trailing-space) -> trim+NUL-pad fix pending v9b verify |
 | C5 | [ ] | Leak-audit baseline snapshots stored per release | Measurable regressions |
 | C6 | [ ] | Add needles for firmware/OEM/catalog values to the audit list | Covers newly spoofed surfaces |
 | C7 | [ ] | WMI repository / stale WMI cache and registry-cache audit: check whether old identifiers persist, evaluate rebuild/clean | WMI repository already listed under C1; this is the explicit follow-up/repair item |
@@ -60,7 +60,7 @@ signing blocked on user certificate.
 
 | ID | Done | Item | Notes |
 |---|---|---|---|
-| D1 | [ ] | FirmwareVersion via Storage WMI (LAB-49): try intercepting `IOCTL_STORAGE_FIRMWARE_GET_INFO` (`STORAGE_HW_FIRMWARE_INFO.Slot[].Revision[16]`) in HwidDisk | Align `Get-Disk`/`Get-PhysicalDisk.FirmwareVersion`; structure-level patch, needs VM + laptop verification |
+| D1 | [~] | FirmwareVersion via Storage WMI (LAB-49): try intercepting `IOCTL_STORAGE_FIRMWARE_GET_INFO` (`STORAGE_HW_FIRMWARE_INFO.Slot[].Revision[16]`) in HwidDisk | v9/v9b patches STORAGE_HW_FIRMWARE_INFO Revision[16] (NUL padded); VM `fwinfo slot=[6.0]` matches; laptop pending v9b verify |
 | D2 | [ ] | NVMe `Enum\SCSI\...\HardwareID` revision copy of original firmware | PnP-owned; likely document only |
 | D3 | [ ] | Port/miniport-level disk PNP id | Large/high risk; likely out of scope, keep documented |
 | D4 | [ ] | USBSTOR / SD-card / NVMe-multi-namespace coverage tests for HwidDisk + hwidctl | Does behavior hold outside SATA/NVMe single-disk? |

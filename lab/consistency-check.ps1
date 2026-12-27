@@ -107,8 +107,8 @@ function Sha8([string]$s) {
     return ([BitConverter]::ToString($h) -replace '-', '').Substring(0, 8).ToLower() + '/len' + $s.Length
 }
 function Check([string]$name, [string]$a, [string]$b) {
-    $x = if ($null -eq $a) { '' } else { $a.Trim() }
-    $y = if ($null -eq $b) { '' } else { $b.Trim() }
+    $x = if ($null -eq $a) { '' } else { ([string]$a).Trim().Trim([char]0) }
+    $y = if ($null -eq $b) { '' } else { ([string]$b).Trim().Trim([char]0) }
     if ($x -ceq $y) {
         $script:pass++
         if ($Verbose2) { Write-Output ("PASS " + $name + " = " + $(if ($x.Length -gt 40) { $x.Substring(0, 40) + '...' } else { $x })) }
