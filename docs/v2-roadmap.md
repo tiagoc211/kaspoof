@@ -83,6 +83,17 @@
     `Network-*`, both signatures rematched, active connection profile shows the derived
     name with internet + gateway ping; restore → reboot verified 78/0 original profiles;
     reapply → reboot 70/0 active. Failed-apply rollback also restores keytree records.
+  - [x] Volatile DHCP cache scrubber: CfgCtl `scrub-net` (idempotent) rewrites
+    `DhcpGatewayHardware` and `DhcpDomain`/`DhcpDomainSearchList` to match the
+    NetworkList signature values; `OemCfgNetScrub` scheduled task runs at startup/logon
+    and every 2 minutes as SYSTEM; removed by restore/uninstall and no-ops when no seed/
+    journal exists. Verified on VM: after reboot DHCP cache matches signature gateway
+    MAC + DNS suffix and ping works; manual re-run reports 0 updates; restore removes the
+    task and ORIGINAL state/DHCP values return. consistency-check validates DHCP cache
+    values against NetworkList signatures. Verified on real x64 DESKTOP 2.1.2: task
+    present with 3 triggers and ran after boot (LastTaskResult=0), DHCP cache matches
+    active unmanaged signature by ProfileGuid + gateway MAC + DNS suffix, `verify`
+    84 pass / 0 fail, internet gateway ping OK.
   - [x] Connection/network profile names (covered by the above; `Get-NetConnectionProfile`
     name matches the registry `ProfileName`)
   - [ ] Adapter `NetCfgInstanceId` / interface GUIDs — attempted on fresh ARM64 VM

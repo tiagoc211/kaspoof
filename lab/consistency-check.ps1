@@ -318,6 +318,8 @@ try {
         Check ("netprof.profile[" + $profiles.Count + "].dateOrder") $orderOk $true
     }
     $sigIndex = 0
+    $sigGateMacs = @()
+    $sigSuffixes = @()
     foreach ($kind in 'Unmanaged', 'Managed') {
         foreach ($sk in @(Get-ChildItem (Join-Path $nlBase ("Signatures\" + $kind)) -ErrorAction SilentlyContinue | Sort-Object PSChildName)) {
             $sigIndex++
@@ -330,6 +332,36 @@ try {
             if ($null -ne $linked) {
                 if ($null -ne $sp.Description) { Check ("netprof.sig[" + $sigIndex + "].desc==profileName") ([string]$sp.Description) ([string]$linked.ProfileName) }
                 if ($null -ne $sp.FirstNetwork) { Check ("netprof.sig[" + $sigIndex + "].firstNetwork==profileName") ([string]$sp.FirstNetwork) ([string]$linked.ProfileName) }
+            }
+            if ($sp.DefaultGatewayMac -is [byte[]] -and $sp.DefaultGatewayMac.Length -eq 6) {
+                $sigGateMacs += (($sp.DefaultGatewayMac | ForEach-Object { $_.ToString('x2') }) -join '')
+            }
+            if ($null -ne $sp.DnsSuffix -and ([string]$sp.DnsSuffix).Length -gt 0) {
+                $sigSuffixes += ([string]$sp.DnsSuffix).ToLower()
+            }
+        }
+    }
+    # DHCP cache should agree with the NetworkList signature values (original or
+    # scrubbed); the boot-time scrub task keeps it aligned after DHCP rewrites it.
+    $tcpIfRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces'
+    $tcpIndex = 0
+    foreach ($ik in @(Get-ChildItem -LiteralPath $tcpIfRoot -ErrorAction SilentlyContinue | Sort-Object PSChildName)) {
+        $ip = Get-ItemProperty -LiteralPath $ik.PSPath -ErrorAction SilentlyContinue
+        if ($null -eq $ip) { continue }
+        $tcpIndex++
+        if ($ip.DhcpGatewayHardware -is [byte[]] -and $ip.DhcpGatewayHardware.Length -ge 6) {
+            $gwHex = (($ip.DhcpGatewayHardware[($ip.DhcpGatewayHardware.Length - 6)..($ip.DhcpGatewayHardware.Length - 1)] | ForEach-Object { $_.ToString('x2') }) -join '')
+            Check ("netprof.dhcpGateway[" + $tcpIndex + "].inSignatures") ($sigGateMacs -contains $gwHex) $true
+        }
+        foreach ($dn in 'DhcpDomain', 'DhcpDomainSearchList') {
+            $dv = $ip.PSObject.Properties[$dn]
+            if ($null -eq $dv -or $null -eq $dv.Value) { continue }
+            $items = @()
+            if ($dv.Value -is [string[]]) { $items = @($dv.Value) } elseif ($dv.Value -is [string]) { $items = @([string]$dv.Value) }
+            foreach ($item in $items) {
+                $t = ([string]$item).Trim()
+                if ($t.Length -eq 0) { continue }
+                Check ("netprof.dhcpSuffix[" + $tcpIndex + "].inSignatures") ($sigSuffixes -contains $t.ToLower()) $true
             }
         }
     }

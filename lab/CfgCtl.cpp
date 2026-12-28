@@ -39,6 +39,7 @@
 //   apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-arp]
 //   restore
 //   status [--json]
+//   scrub-net [--quiet]   (boot-time cache scrubber: DHCP gateway MAC/suffix)
 //   selftest
 //   version | help
 //
@@ -2434,6 +2435,104 @@ int CmdRestore() {
 }
 
 // ---------------------------------------------------------------------------
+// scrub-net: keep volatile DHCP cache values aligned with the active spoof.
+// Windows DHCP rewrites DhcpGatewayHardware/DhcpDomain/DhcpDomainSearchList on
+// every boot/lease, reintroducing the hardware gateway MAC and original DNS
+// suffix. This command is idempotent and run by a scheduled task at boot/logon
+// (and periodically); it is a no-op unless the spoof service/seed and journal
+// are present. Values are not journaled: DHCP cache is volatile and restored
+// naturally when the task is removed and DHCP renews/reboots.
+// ---------------------------------------------------------------------------
+bool IsDerivedDnsSuffix(const std::wstring& s) {
+    if (s.size() != 15) return false;
+    if (s.compare(0, 5, L"home-") != 0) return false;
+    if (s.compare(11, 4, L".lan") != 0) return false;
+    for (size_t i = 5; i < 11; ++i) {
+        wchar_t c = s[i];
+        if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return false;
+    }
+    return true;
+}
+
+std::wstring ScrubDnsSuffix(const std::string& seedUtf8, const std::wstring& old) {
+    if (old.empty() || IsDerivedDnsSuffix(old)) return old;
+    return DeriveDnsSuffix(seedUtf8, LowerAscii(old));
+}
+
+int CmdScrubNet(bool quiet) {
+    RegValue sv = RegQueryValue(L"SYSTEM\\CurrentControlSet\\Services\\OemCfgFilter\\Parameters", L"Seed");
+    if (!sv.exists || sv.type != REG_SZ) return 0;
+    const std::wstring seed = RegStringFromBytes(sv.data);
+    if (seed.empty()) return 0;
+    if (!FileExists(kJournalPath)) return 0;
+    const std::string seedUtf8 = WideToUtf8(seed);
+    const Mac6 spoofGw = DeriveMac(seedUtf8);
+
+    int interfaces = 0, gwUpdated = 0, domUpdated = 0;
+    const std::wstring base = L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces";
+    for (const std::wstring& iface : RegEnumSubkeys(base)) {
+        interfaces++;
+        const std::wstring path = base + L"\\" + iface;
+        RegValue gwh = RegQueryValue(path, L"DhcpGatewayHardware");
+        if (gwh.exists && gwh.type == REG_BINARY && gwh.data.size() >= 6) {
+            Mac6 cur{};
+            std::copy(gwh.data.end() - 6, gwh.data.end(), cur.begin());
+            if (cur != spoofGw) {
+                Bytes data = gwh.data;
+                std::copy(spoofGw.begin(), spoofGw.end(), data.end() - 6);
+                RegSetValueData(path, L"DhcpGatewayHardware", REG_BINARY, data);
+                gwUpdated++;
+            }
+        }
+        for (const wchar_t* name : {L"DhcpDomain", L"DhcpDomainSearchList"}) {
+            RegValue v = RegQueryValue(path, name);
+            if (!v.exists) continue;
+            if (v.type == REG_SZ) {
+                const std::wstring old = RegStringFromBytes(v.data);
+                const std::wstring repl = ScrubDnsSuffix(seedUtf8, old);
+                if (repl != old) {
+                    RegSetValueData(path, name, REG_SZ, RegStringBytes(repl));
+                    domUpdated++;
+                }
+            } else if (v.type == REG_MULTI_SZ) {
+                const std::wstring text = BytesToWString(v.data);
+                std::vector<std::wstring> items;
+                size_t pos = 0;
+                bool changed = false;
+                while (pos < text.size()) {
+                    size_t end = text.find(L'\0', pos);
+                    if (end == std::wstring::npos) end = text.size();
+                    const std::wstring item = text.substr(pos, end - pos);
+                    if (!item.empty()) {
+                        const std::wstring repl = ScrubDnsSuffix(seedUtf8, item);
+                        if (repl != item) changed = true;
+                        items.push_back(repl);
+                    }
+                    pos = end + 1;
+                }
+                if (changed) {
+                    Bytes data;
+                    for (const auto& item : items) {
+                        Bytes b = WStringToBytes(item);
+                        data.insert(data.end(), b.begin(), b.end());
+                        data.push_back(0); data.push_back(0);
+                    }
+                    data.push_back(0); data.push_back(0);
+                    RegSetValueData(path, name, REG_MULTI_SZ, data);
+                    domUpdated++;
+                }
+            }
+        }
+    }
+    if (!quiet) {
+        Print(L"scrub-net: interfaces=" + std::to_wstring(interfaces) +
+              L" gateway_mac_updated=" + std::to_wstring(gwUpdated) +
+              L" domain_updated=" + std::to_wstring(domUpdated));
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
 // status (read-only)
 // ---------------------------------------------------------------------------
 
@@ -2752,6 +2851,11 @@ int CmdSelftest() {
                   suffix == DeriveDnsSuffix("seed-a", L"home") &&
                   suffix != DeriveDnsSuffix("seed-b", L"home"),
               "net dns suffix derived");
+        check(IsDerivedDnsSuffix(suffix) && !IsDerivedDnsSuffix(L"home") &&
+                  !IsDerivedDnsSuffix(L"home-zzzzzz.lan") &&
+                  ScrubDnsSuffix("seed-a", suffix) == suffix &&
+                  ScrubDnsSuffix("seed-a", L"home") == suffix,
+              "net dns suffix scrub idempotent");
 
         RegTree tree;
         RegTreeValue v;
@@ -2914,6 +3018,8 @@ void PrintHelp() {
     Print(L"      Undo values recorded in the journal (no-op when no journal exists).");
     Print(L"  CfgCtl.exe status [--json]");
     Print(L"      Read-only report of current identifiers, journal and gateway neighbor.");
+    Print(L"  CfgCtl.exe scrub-net [--quiet]");
+    Print(L"      Idempotently align DHCP gateway MAC/DNS suffix cache with the active seed.");
     Print(L"  CfgCtl.exe selftest");
     Print(L"  CfgCtl.exe version | help");
     Print(L"");
@@ -2972,6 +3078,13 @@ int wmain(int argc, wchar_t** argv) {
         } else if (args[0] == L"restore") {
             if (args.size() != 1) throw AppError("restore takes no arguments", 2);
             exitCode = CmdRestore();
+        } else if (args[0] == L"scrub-net") {
+            bool quiet = false;
+            for (size_t i = 1; i < args.size(); ++i) {
+                if (args[i] == L"--quiet") quiet = true;
+                else throw AppError("unknown scrub-net argument: " + WideToUtf8(args[i]), 2);
+            }
+            exitCode = CmdScrubNet(quiet);
         } else {
             throw AppError("unknown command: " + WideToUtf8(args[0]) + " (run CfgCtl.exe help)", 2);
         }

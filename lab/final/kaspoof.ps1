@@ -394,6 +394,9 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
         $rbTail = (($rb -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' | '
         throw ("cfgctl apply failed (staged layers rolled back to originals): " + (($r -split "`r?`n" | Select-Object -Last 2) -join ' ') + ' | rollback: ' + $rbTail)
     }
+    $scrubTask = Ensure-NetScrubTask
+    $log.Add('[net-scrub] task registered=' + $scrubTask)
+    if ($scrubTask) { $null = & $Hwidctl scrub-net --quiet 2>&1 | Out-String }
 
     # 4) MACs (no adapter restart here: the Restart activates them, avoids dropping the network mid-apply)
     # Auto-detect physical adapters unless -Adapters was supplied. NOTE:
@@ -495,6 +498,8 @@ function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
         $r = & $Hwidctl restore 2>&1 | Out-String
         $log.Add('[cfgctl restore] rc=' + $LASTEXITCODE + ' ' + (($r -split "`r?`n" | Select-Object -Last 1)))
     } else { $log.Add('[cfgctl restore] no journal - nothing to undo') }
+    $scrubRemoved = Remove-NetScrubTask
+    $log.Add('[net-scrub] task removed=' + $scrubRemoved)
     if (Test-Path -LiteralPath $MacSpoof) {
         $revertAdapters = @(Get-RestoreAdapterNames)
         if ($revertAdapters.Count -gt 0) {
@@ -719,6 +724,27 @@ function Clear-DeepTraces {
     return ($done -join [Environment]::NewLine)
 }
 
+function Ensure-NetScrubTask {
+    $name = 'OemCfgNetScrub'
+    try {
+        $action = New-ScheduledTaskAction -Execute $Hwidctl -Argument 'scrub-net --quiet'
+        $tStart = New-ScheduledTaskTrigger -AtStartup
+        $tLogon = New-ScheduledTaskTrigger -AtLogOn
+        $tRep = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) -RepetitionInterval (New-TimeSpan -Minutes 2)
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName $name -Action $action -Trigger @($tStart, $tLogon, $tRep) -User 'SYSTEM' -RunLevel Highest -Force -ErrorAction Stop | Out-Null
+        return $true
+    } catch { return $false }
+}
+function Remove-NetScrubTask {
+    $name = 'OemCfgNetScrub'
+    try {
+        $t = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+        if ($t) { Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction Stop }
+        return (-not [bool](Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue))
+    } catch { return $false }
+}
+
 function Get-FwBootState {
     $r = @{ entryId = ''; entryPath = ''; order = @(); oursInOrder = $false; oursFirst = $false; ok = $false }
     try {
@@ -890,6 +916,9 @@ function Invoke-Repair {
             if ($r -match 'override_written=True') { $needReboot = $true }
         }
     }
+    $scrubTask = Ensure-NetScrubTask
+    $L.Add('[net-scrub] task registered=' + $scrubTask)
+    if ($scrubTask) { $null = & $Hwidctl scrub-net --quiet 2>&1 | Out-String }
     $st = Get-StatusReport
     $L.Add('unified_after=' + [bool]($st -match 'unified  : YES'))
     $L.Add('reboot_required=' + $needReboot)

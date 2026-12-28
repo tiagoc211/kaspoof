@@ -59,6 +59,11 @@ then restart), Memory Integrity/VBS/HVCI OFF, BitLocker OFF or suspended.
      uninstall): `kaspoof -Mode deep-clean -PurgeVss -PurgeUsn` or the Restore-tab
      **Purge VSS + USN traces** button; deletes all VSS shadow copies and fixed-NTFS
      USN journals. Test only on a disposable VM.
+   - Volatile network cache: after reboot confirm `Tcpip\Parameters\Interfaces\*`
+     `DhcpGatewayHardware` / `DhcpDomain` / `DhcpDomainSearchList` match the NetworkList
+     signature values, the scheduled task `OemCfgNetScrub` is present and has run
+     (LastTaskResult=0), and `verify` passes the `netprof.dhcp*` checks (DESKTOP 2.1.2:
+     84 pass / 0 fail). Restore must remove the task (`[net-scrub] task removed=True`).
 
 ## Release checklist
 
