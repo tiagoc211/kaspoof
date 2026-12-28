@@ -224,6 +224,57 @@ if ($gpu) {
     Write-Output ("INFO gpu.pci=" + $pci + " name=" + $gpu.Name + " compat=" + $gpu.AdapterCompatibility)
 }
 
+# ---------- monitors / EDID identity ----------
+try {
+    $hasEdidJournal = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\edid-journal.dat'
+    $monIndex = 0
+    $dispRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum\DISPLAY'
+    foreach ($dk in @(Get-ChildItem -LiteralPath $dispRoot -ErrorAction SilentlyContinue | Sort-Object PSChildName)) {
+        foreach ($ik in @(Get-ChildItem -LiteralPath $dk.PSPath -ErrorAction SilentlyContinue | Sort-Object PSChildName)) {
+            $dpKey = Join-Path $ik.PSPath 'Device Parameters'
+            $edid = $null
+            try { $edid = (Get-ItemProperty -LiteralPath $dpKey -Name EDID -ErrorAction Stop).EDID } catch { }
+            if (-not ($edid -is [byte[]]) -or $edid.Length -lt 128) { continue }
+            $monIndex++
+            $hdrOk = $true
+            $hdr = @(0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00)
+            for ($i = 0; $i -lt 8; $i++) { if ($edid[$i] -ne $hdr[$i]) { $hdrOk = $false; break } }
+            $sum = 0; for ($i = 0; $i -lt 128; $i++) { $sum += [int]$edid[$i] }
+            $chkOk = (($sum % 256) -eq 0)
+            $v = ([int]$edid[8] -shl 8) -bor [int]$edid[9]
+            $mfg = '' + [char](64 + (($v -shr 10) -band 0x1F)) + [char](64 + (($v -shr 5) -band 0x1F)) + [char](64 + ($v -band 0x1F))
+            $mfgOk = ($mfg -match '^[A-Z]{3}$')
+            $week = [int]$edid[16]; $year = 1990 + [int]$edid[17]
+            $dateOk = ($week -le 54 -and $year -ge 2000 -and $year -le 2100)
+            Check ("monitor[" + $monIndex + "].edid.header") $hdrOk $true
+            Check ("monitor[" + $monIndex + "].edid.checksum") $chkOk $true
+            Check ("monitor[" + $monIndex + "].edid.mfgValid") $mfgOk $true
+            Check ("monitor[" + $monIndex + "].edid.dateValid") $dateOk $true
+            $ov = $null
+            $ovPaths = @((Join-Path $ik.PSPath 'EDID_OVERRIDE'))
+            $drv = ''
+            try { $drv = [string](Get-ItemProperty -LiteralPath $ik.PSPath -Name Driver -ErrorAction Stop).Driver } catch { }
+            if ($drv) { $ovPaths += (Join-Path ('HKLM:\SYSTEM\CurrentControlSet\Control\Class\' + $drv) 'EDID_OVERRIDE') }
+            foreach ($ovp in $ovPaths) {
+                try {
+                    $cand = (Get-ItemProperty -LiteralPath $ovp -Name 0 -ErrorAction Stop).'0'
+                    if ($cand -is [byte[]] -and $cand.Length -eq 128) { $ov = $cand; break }
+                } catch { }
+            }
+            if ($ov) {
+                $ovSum = 0; for ($i = 0; $i -lt 128; $i++) { $ovSum += [int]$ov[$i] }
+                $same = ([Convert]::ToBase64String($ov) -eq [Convert]::ToBase64String([byte[]]$edid[0..127]))
+                Check ("monitor[" + $monIndex + "].overrideChecksum") (($ovSum % 256) -eq 0) $true
+                Check ("monitor[" + $monIndex + "].overrideMatchesEdid") $same $true
+            } elseif ($hasEdidJournal) {
+                Check ("monitor[" + $monIndex + "].overridePresentWithJournal") $false $true
+            }
+        }
+    }
+} catch {
+    Write-Output ("monitor.check.error=" + $_.Exception.Message)
+}
+
 # ---------- network ----------
 foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -or $_.Name -like 'Wi-Fi*' -or $_.Name -like 'Ethernet*' })) {
     $mac = ($na.MacAddress -replace '[^0-9A-Fa-f]', '').ToUpper()

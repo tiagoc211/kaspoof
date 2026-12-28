@@ -21,6 +21,7 @@
 #        -Adapters <names> override auto-detected physical network adapters
 #        -DryRun (with new-identity: show plan, change nothing)
 #        -Json (with status/verify) / -NoReboot (CLI: do not schedule Restart)
+#        -PurgeVss / -PurgeUsn (with deep-clean: destructive opt-in trace cleanup)
 param(
     [ValidateSet('gui', 'status', 'verify', 'audit', 'new-identity', 'restore', 'uninstall', 'deep-clean', 'preflight', 'repair', 'backup-seed', 'restore-seed', 'profile-save', 'profile-list', 'profile-apply', 'profile-delete')]
     [string]$Mode = 'gui',
@@ -30,7 +31,9 @@ param(
     [string[]]$Adapters = @(),
     [switch]$DryRun,
     [switch]$Json,
-    [switch]$NoReboot
+    [switch]$NoReboot,
+    [switch]$PurgeVss,
+    [switch]$PurgeUsn
 )
 
 $ErrorActionPreference = 'Stop'
@@ -554,13 +557,40 @@ function Clear-Artifacts {
 }
 
 function Clear-DeepTraces {
+    param([switch]$PurgeVss, [switch]$PurgeUsn)
     # Deeper OS-artifact cleanup: event logs, SetupAPI logs, crash dumps, prefetch,
     # PowerShell history, temp files plus our own leftovers. Does not touch
-    # installed programs or game/anti-cheat data.
+    # installed programs or game/anti-cheat data. -PurgeVss / -PurgeUsn are
+    # destructive opt-ins for shadow copies and NTFS USN journals.
     $done = New-Object System.Collections.Generic.List[string]
     foreach ($l in @('Setup', 'System', 'Application')) {
         & wevtutil.exe cl $l *> $null
         $done.Add('eventlog ' + $l + ' cleared=' + ($LASTEXITCODE -eq 0))
+    }
+    if ($PurgeVss) {
+        $vout = & vssadmin.exe delete shadows /all /quiet 2>&1 | Out-String
+        $vrc = $LASTEXITCODE
+        $lout = & vssadmin.exe list shadows 2>&1 | Out-String
+        $vleft = @($lout -split "`r?`n" | Where-Object { $_ -match 'Shadow Copy ID:' }).Count
+        $done.Add('vss_shadows delete_rc=' + $vrc + ' remaining=' + $vleft + ' purged=' + ($vleft -eq 0))
+    }
+    if ($PurgeUsn) {
+        $usnDrives = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue |
+            Where-Object { [string]$_.FileSystem -eq 'NTFS' } | ForEach-Object { [string]$_.DeviceID })
+        foreach ($d in $usnDrives) {
+            $root = $d + '\'
+            & fsutil.exe usn queryjournal $root *> $null
+            $had = ($LASTEXITCODE -eq 0)
+            if ($had) {
+                & fsutil.exe usn deletejournal /D $d *> $null
+                $drc = $LASTEXITCODE
+                & fsutil.exe usn queryjournal $root *> $null
+                $gone = ($LASTEXITCODE -ne 0)
+                $done.Add('usn_journal ' + $d + ' existed=True deleted=' + $gone + ' rc=' + $drc)
+            } else {
+                $done.Add('usn_journal ' + $d + ' existed=False')
+            }
+        }
     }
     foreach ($f in @('C:\Windows\INF\setupapi.dev.log', 'C:\Windows\INF\setupapi.setup.log', 'C:\Windows\INF\setupapi.app.log', 'C:\Windows\MEMORY.DMP')) {
         if (Test-Path -LiteralPath $f) {
@@ -1181,7 +1211,7 @@ if ($Mode -eq 'profile-delete') {
     exit 0
 }
 if ($Mode -eq 'deep-clean') {
-    try { Write-Output (Clear-DeepTraces) } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+    try { Write-Output (Clear-DeepTraces -PurgeVss:$PurgeVss -PurgeUsn:$PurgeUsn) } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
     exit 0
 }
 if ($Mode -eq 'restore') {
@@ -1243,6 +1273,12 @@ $script:Str = @{
     lbl_restore        = 'Undo every layer: cfgctl restore, MAC revert, SMBIOS app -> probe mode, EDID override revert, OemCfgFilter uninstall.'
     btn_restore_go     = 'Restore originals'
     btn_uninstall      = 'Uninstall kaspoof'
+    btn_purge_traces   = 'Purge VSS + USN traces'
+    msg_purge_traces   = 'Delete all VSS shadow copies and NTFS USN change journals? This is destructive and cannot be undone. Continue?'
+    cap_purge_traces   = 'kaspoof - Purge traces'
+    st_purging_traces  = 'Purging VSS/USN traces...'
+    st_purge_done      = 'Trace purge finished '
+    st_purge_failed    = 'Trace purge failed: '
     msg_uninstall      = 'Restore all originals, remove the filter/UEFI loader, shortcuts, certificates and runtime files, then restart? Continue?'
     st_uninstalling    = 'Uninstalling kaspoof...'
     st_uninstall_staged= 'Uninstall staged - restart the computer to finish.'
@@ -1458,6 +1494,21 @@ $btnUninstall.Add_Click({
     }
 })
 $tabRestore.Controls.Add($btnUninstall)
+$btnPurgeTraces = New-Button (T 'btn_purge_traces') 244 468 220
+$btnPurgeTraces.Add_Click({
+    $ans = [System.Windows.Forms.MessageBox]::Show((T 'msg_purge_traces'), (T 'cap_purge_traces'), 'YesNo', 'Warning')
+    if ($ans -ne 'Yes') { return }
+    $statusLine.Text = (T 'st_purging_traces')
+    [System.Windows.Forms.Application]::DoEvents()
+    try {
+        $txtRestoreLog.Text = (Clear-DeepTraces -PurgeVss -PurgeUsn) + [Environment]::NewLine + [Environment]::NewLine + (Get-StatusReport)
+        $statusLine.Text = (T 'st_purge_done') + (Get-Date -Format HH:mm:ss)
+    } catch {
+        $txtRestoreLog.Text = 'ERROR: ' + $_.Exception.Message
+        $statusLine.Text = (T 'st_purge_failed') + $_.Exception.Message
+    }
+})
+$tabRestore.Controls.Add($btnPurgeTraces)
 $tabs.TabPages.Add($tabRestore)
 
 # ---- Tab 4: Processes (procctl layer)

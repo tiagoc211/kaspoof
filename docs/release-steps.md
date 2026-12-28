@@ -55,6 +55,10 @@ then restart), Memory Integrity/VBS/HVCI OFF, BitLocker OFF or suspended.
    - Rollback test: run `new-identity` with `$env:CFGCTL_FAIL_AFTER='5'`;
      it must exit nonzero, roll back staged layers to `STATE: ORIGINAL`, and a
      normal `new-identity` + restart must recover.
+   - Optional destructive trace cleanup (only when intended; not part of normal
+     uninstall): `kaspoof -Mode deep-clean -PurgeVss -PurgeUsn` or the Restore-tab
+     **Purge VSS + USN traces** button; deletes all VSS shadow copies and fixed-NTFS
+     USN journals. Test only on a disposable VM.
 
 ## Release checklist
 
