@@ -1,11 +1,11 @@
-# sign-filter.ps1 - sign the KMDF driver with a local self-signed test
-# certificate and trust it on this machine only (disposable VM / test laptop).
+# sign-filter.ps1 - sign the OemCfgFilter driver with a local self-signed test
+# certificate and trust it on this machine only (disposable VM / test machine).
 # With testsigning on and Secure Boot off, Windows then loads the driver.
 # Creates (once): Cert:\LocalMachine\My code-signing cert "CN=OEM Configuration Filter",
 # installs the public part in LocalMachine\Root and LocalMachine\TrustedPublisher,
 # exports a PFX for repeated signing (stay on the local machine; never commit).
 param(
-    [string]$Sys = 'C:\ProgramData\OemCfg\driver\CfgEcho.sys',
+    [string]$Sys = 'C:\ProgramData\OemCfg\driver\OemCfgFilter.sys',
     [string]$Subject = 'CN=OEM Configuration Filter',
     [string]$Pfx = 'C:\ProgramData\OemCfg\driver\oemcfg-filter.pfx',
     [string]$Cer = 'C:\ProgramData\OemCfg\driver\oemcfg-filter.cer',
