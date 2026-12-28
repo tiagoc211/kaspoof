@@ -1074,7 +1074,9 @@ $iconPath = Join-Path $Repo 'lab\final\kaspoof.ico'
 if (Test-Path -LiteralPath $iconPath) {
     try { $form.Icon = New-Object System.Drawing.Icon($iconPath) } catch { }
 }
-$form.Size = New-Object System.Drawing.Size(820, 620)
+$form.Size = New-Object System.Drawing.Size(900, 700)
+$form.FormBorderStyle = 'FixedSingle'
+$form.MaximizeBox = $false
 $form.StartPosition = 'CenterScreen'
 $form.BackColor = [System.Drawing.Color]::FromArgb(24, 26, 32)
 $form.ForeColor = [System.Drawing.Color]::FromArgb(230, 232, 236)
@@ -1097,7 +1099,7 @@ $form.Controls.Add($sub)
 
 $tabs = New-Object System.Windows.Forms.TabControl
 $tabs.Location = New-Object System.Drawing.Point(16, 54)
-$tabs.Size = New-Object System.Drawing.Size(772, 470)
+$tabs.Size = New-Object System.Drawing.Size(852, 566)
 $form.Controls.Add($tabs)
 
 function New-TabPage([string]$name) {
@@ -1134,17 +1136,17 @@ function New-TextBox([int]$x, [int]$y, [int]$w, [int]$h) {
 
 # ---- Tab 1: Status
 $tabStatus = New-TabPage (T 'tab_status')
-$txtStatus = New-TextBox 12 12 740 360
+$txtStatus = New-TextBox 12 12 820 420
 $tabStatus.Controls.Add($txtStatus)
-$btnRefresh = New-Button (T 'btn_refresh') 12 382 160
+$btnRefresh = New-Button (T 'btn_refresh') 12 444 194
 $tabStatus.Controls.Add($btnRefresh)
-$btnNewTab = New-Button (T 'btn_new') 184 382 160
+$btnNewTab = New-Button (T 'btn_new') 218 444 194
 $btnNewTab.Add_Click({ $tabs.SelectedTab = $tabNew })
 $tabStatus.Controls.Add($btnNewTab)
-$btnRestoreTab = New-Button (T 'btn_restore_tab') 356 382 180
+$btnRestoreTab = New-Button (T 'btn_restore_tab') 424 444 194
 $btnRestoreTab.Add_Click({ $tabs.SelectedTab = $tabRestore })
 $tabStatus.Controls.Add($btnRestoreTab)
-$btnDeepClean = New-Button (T 'btn_deep_clean') 548 382 180
+$btnDeepClean = New-Button (T 'btn_deep_clean') 630 444 194
 $btnDeepClean.Add_Click({
     $statusLine.Text = (T 'st_deep_cleaning')
     [System.Windows.Forms.Application]::DoEvents()
@@ -1152,7 +1154,7 @@ $btnDeepClean.Add_Click({
     catch { $statusLine.Text = (T 'st_deep_failed') + $_.Exception.Message }
 })
 $tabStatus.Controls.Add($btnDeepClean)
-$btnPreflight = New-Button (T 'btn_preflight') 12 422 180
+$btnPreflight = New-Button (T 'btn_preflight') 12 486 194
 $btnPreflight.Add_Click({
     try {
         $txtStatus.Text = (Invoke-Preflight) + [Environment]::NewLine + [Environment]::NewLine + (Get-StatusReport)
@@ -1160,7 +1162,7 @@ $btnPreflight.Add_Click({
     } catch { $statusLine.Text = (T 'st_preflight_failed') + $_.Exception.Message }
 })
 $tabStatus.Controls.Add($btnPreflight)
-$btnRepair = New-Button (T 'btn_repair') 206 422 180
+$btnRepair = New-Button (T 'btn_repair') 218 486 194
 $btnRepair.Add_Click({
     $ans = [System.Windows.Forms.MessageBox]::Show((T 'msg_repair'), (T 'cap_repair'), 'YesNo', 'Question')
     if ($ans -ne 'Yes') { return }
@@ -1172,7 +1174,7 @@ $btnRepair.Add_Click({
     } catch { $statusLine.Text = (T 'st_repair_failed') + $_.Exception.Message }
 })
 $tabStatus.Controls.Add($btnRepair)
-$btnBackupSeed = New-Button (T 'btn_backup') 400 422 180
+$btnBackupSeed = New-Button (T 'btn_backup') 424 486 194
 $btnBackupSeed.Add_Click({
     $dlg = New-Object System.Windows.Forms.SaveFileDialog
     $dlg.FileName = 'oemcfg-seed-backup.txt'
@@ -1183,7 +1185,7 @@ $btnBackupSeed.Add_Click({
     }
 })
 $tabStatus.Controls.Add($btnBackupSeed)
-$btnVerify = New-Button (T 'btn_verify') 594 422 160
+$btnVerify = New-Button (T 'btn_verify') 630 486 194
 $btnVerify.Add_Click({
     try {
         $txtStatus.Text = (Invoke-Verify) + [Environment]::NewLine + [Environment]::NewLine + (Get-StatusReport)
@@ -1220,7 +1222,7 @@ $btnRestart = New-Button (T 'btn_restart') 244 78 140
 $btnRestart.Enabled = $false
 $btnRestart.Add_Click({ Start-Restart })
 $tabNew.Controls.Add($btnRestart)
-$txtNewLog = New-TextBox 12 122 740 320
+$txtNewLog = New-TextBox 12 122 820 404
 $tabNew.Controls.Add($txtNewLog)
 $tabs.TabPages.Add($tabNew)
 
@@ -1237,7 +1239,7 @@ $btnRestart2 = New-Button (T 'btn_restart') 244 46 140
 $btnRestart2.Enabled = $false
 $btnRestart2.Add_Click({ Start-Restart })
 $tabRestore.Controls.Add($btnRestart2)
-$txtRestoreLog = New-TextBox 12 92 740 350
+$txtRestoreLog = New-TextBox 12 92 820 430
 $tabRestore.Controls.Add($txtRestoreLog)
 $tabs.TabPages.Add($tabRestore)
 
@@ -1245,7 +1247,7 @@ $tabs.TabPages.Add($tabRestore)
 $tabProcess = New-TabPage (T 'tab_process')
 $procList = New-Object System.Windows.Forms.ListView
 $procList.Location = New-Object System.Drawing.Point(12, 12)
-$procList.Size = New-Object System.Drawing.Size(390, 336)
+$procList.Size = New-Object System.Drawing.Size(440, 430)
 $procList.View = 'Details'
 $procList.FullRowSelect = $true
 $procList.HideSelection = $false
@@ -1257,39 +1259,39 @@ $procList.ForeColor = [System.Drawing.Color]::FromArgb(200, 230, 205)
 [void]$procList.Columns.Add('IMAGE', 256)
 $tabProcess.Controls.Add($procList)
 
-$btnProcRefresh = New-Button (T 'btn_proc_refresh') 414 12 155 30
+$btnProcRefresh = New-Button (T 'btn_proc_refresh') 470 12 172 30
 $tabProcess.Controls.Add($btnProcRefresh)
-$btnProcSuspend = New-Button (T 'btn_proc_suspend') 577 12 165 30
+$btnProcSuspend = New-Button (T 'btn_proc_suspend') 652 12 180 30
 $tabProcess.Controls.Add($btnProcSuspend)
-$btnProcResume = New-Button (T 'btn_proc_resume') 414 48 155 30
+$btnProcResume = New-Button (T 'btn_proc_resume') 470 46 172 30
 $tabProcess.Controls.Add($btnProcResume)
-$btnProcThreads = New-Button (T 'btn_proc_threads') 577 48 165 30
+$btnProcThreads = New-Button (T 'btn_proc_threads') 652 46 180 30
 $tabProcess.Controls.Add($btnProcThreads)
-$btnProcModules = New-Button (T 'btn_proc_modules') 414 84 155 30
+$btnProcModules = New-Button (T 'btn_proc_modules') 470 80 172 30
 $tabProcess.Controls.Add($btnProcModules)
-$btnProcRegions = New-Button (T 'btn_proc_regions') 577 84 165 30
+$btnProcRegions = New-Button (T 'btn_proc_regions') 652 80 180 30
 $tabProcess.Controls.Add($btnProcRegions)
-$btnProcRestore = New-Button (T 'btn_proc_restore') 414 120 328 30
+$btnProcRestore = New-Button (T 'btn_proc_restore') 470 114 362 30
 $tabProcess.Controls.Add($btnProcRestore)
 
 $lblProcAddr = New-Object System.Windows.Forms.Label
 $lblProcAddr.Text = (T 'lbl_proc_addr')
-$lblProcAddr.Location = New-Object System.Drawing.Point(414, 158)
+$lblProcAddr.Location = New-Object System.Drawing.Point(470, 154)
 $lblProcAddr.AutoSize = $true
 $tabProcess.Controls.Add($lblProcAddr)
 $txtProcAddr = New-Object System.Windows.Forms.TextBox
-$txtProcAddr.Location = New-Object System.Drawing.Point(414, 178)
+$txtProcAddr.Location = New-Object System.Drawing.Point(470, 176)
 $txtProcAddr.Size = New-Object System.Drawing.Size(150, 24)
 $txtProcAddr.BackColor = [System.Drawing.Color]::FromArgb(18, 20, 25)
 $txtProcAddr.ForeColor = [System.Drawing.Color]::FromArgb(230, 232, 236)
 $tabProcess.Controls.Add($txtProcAddr)
 $lblProcLen = New-Object System.Windows.Forms.Label
 $lblProcLen.Text = (T 'lbl_proc_len')
-$lblProcLen.Location = New-Object System.Drawing.Point(574, 158)
+$lblProcLen.Location = New-Object System.Drawing.Point(630, 154)
 $lblProcLen.AutoSize = $true
 $tabProcess.Controls.Add($lblProcLen)
 $txtProcLen = New-Object System.Windows.Forms.TextBox
-$txtProcLen.Location = New-Object System.Drawing.Point(574, 178)
+$txtProcLen.Location = New-Object System.Drawing.Point(630, 176)
 $txtProcLen.Size = New-Object System.Drawing.Size(76, 24)
 $txtProcLen.Text = '64'
 $txtProcLen.BackColor = [System.Drawing.Color]::FromArgb(18, 20, 25)
@@ -1297,20 +1299,20 @@ $txtProcLen.ForeColor = [System.Drawing.Color]::FromArgb(230, 232, 236)
 $tabProcess.Controls.Add($txtProcLen)
 $lblProcHex = New-Object System.Windows.Forms.Label
 $lblProcHex.Text = (T 'lbl_proc_hex')
-$lblProcHex.Location = New-Object System.Drawing.Point(414, 208)
+$lblProcHex.Location = New-Object System.Drawing.Point(470, 208)
 $lblProcHex.AutoSize = $true
 $tabProcess.Controls.Add($lblProcHex)
 $txtProcHex = New-Object System.Windows.Forms.TextBox
-$txtProcHex.Location = New-Object System.Drawing.Point(414, 228)
-$txtProcHex.Size = New-Object System.Drawing.Size(328, 24)
+$txtProcHex.Location = New-Object System.Drawing.Point(470, 228)
+$txtProcHex.Size = New-Object System.Drawing.Size(362, 24)
 $txtProcHex.BackColor = [System.Drawing.Color]::FromArgb(18, 20, 25)
 $txtProcHex.ForeColor = [System.Drawing.Color]::FromArgb(230, 232, 236)
 $tabProcess.Controls.Add($txtProcHex)
-$btnProcRead = New-Button (T 'btn_proc_read') 414 260 155 30
+$btnProcRead = New-Button (T 'btn_proc_read') 470 260 172 30
 $tabProcess.Controls.Add($btnProcRead)
-$btnProcPatch = New-Button (T 'btn_proc_patch') 577 260 165 30
+$btnProcPatch = New-Button (T 'btn_proc_patch') 652 260 180 30
 $tabProcess.Controls.Add($btnProcPatch)
-$txtProcLog = New-TextBox 12 356 730 62
+$txtProcLog = New-TextBox 12 450 820 76
 $tabProcess.Controls.Add($txtProcLog)
 $tabs.TabPages.Add($tabProcess)
 
@@ -1386,8 +1388,8 @@ $btnProcPatch.Add_Click({
 })
 
 $statusLine = New-Object System.Windows.Forms.Label
-$statusLine.Location = New-Object System.Drawing.Point(18, 536)
-$statusLine.Size = New-Object System.Drawing.Size(780, 24)
+$statusLine.Location = New-Object System.Drawing.Point(18, 628)
+$statusLine.Size = New-Object System.Drawing.Size(852, 24)
 $statusLine.ForeColor = [System.Drawing.Color]::FromArgb(150, 156, 168)
 $form.Controls.Add($statusLine)
 
