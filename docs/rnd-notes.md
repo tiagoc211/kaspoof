@@ -154,7 +154,7 @@ design target for anything excluded by D-09/D-16.
 | TPM-backed identity | Untouched | Cannot forge EK/EKcert/Quote; `tbs.dll` imports in a client are most likely HWID/licence reads |
 | Windows registry machine IDs / computer name | Yes (MachineGuid, HwProfileGuid, telemetry, ProductId, InstallDate, name, HP keys, DUID, SusClientId, profiles) | Journaled |
 | Service/driver management | Only our own filter service install/uninstall | — |
-| Process anti-debug / anti-cheat handling (RPM/WPM, thread control) | None — out of scope (D-09) | Would not build |
+| Process anti-debug / anti-cheat handling (RPM/WPM, thread control) | No — out of scope for the product (D-09); generic lab-only `ProcCtl` tool (LAB-76, `docs/procctl.md`) only exercises enumeration/read/freeze/journaled patch-restore against its own child, does not target games/anti-cheat | Not built into the product |
 | Temp staging / cleanup, PS history wipe | deep-clean (temp, WER, Panther, PSReadLine history, event logs) | No staging dirs |
 | Persistence | Persistent across reboots until `restore` | Their "IDs last until reboot" is a session-only model; an optional ephemeral mode is a possible v2 UX idea, not a requirement |
 | Licence key/trial + HWID-bound auth (client) | Not applicable (no commercial licensing) | — |
@@ -166,6 +166,25 @@ identity at the source** — exactly what VMiniport 2b targets. Feature-count is
 not the same as engineering quality: our differentiators stay determinism,
 59-view consistency, realistic tokens, journaled reversibility, leak audits and
 documented residuals.
+
+## Process memory + thread control lab tool (ProcCtl, LAB-76, 2026-12-28)
+
+`lab/ProcCtl.cpp` (+ `lab/build-procctl.ps1`) implements the generic mechanics
+behind that competitor capability as a **lab-only** tool, isolated from the
+product layers: process/module/thread/region enumeration, module+RVA address
+resolution, protected memory read/write with page-protection save/restore,
+thread freeze/resume (including spawned-thread passes), and a DPAPI
+machine-scope journal that records original/patched bytes and process identity
+before a write, verifies after write, rolls back on failure, and restores in
+reverse order (PID-reuse safe; stale records dropped). Guards refuse the current
+process and core system images; protected/PPL processes are unsupported.
+
+`procctl.exe selftest` spawns a benign child target and passes **43 checks** on
+arm64 (work VM, `runs/20261228T032422Z-build-procctl-arm64/`) and x64 (dedicated
+laptop, temporary folder removed, `runs/realhw/phase3/procctl-x64-log2.txt`).
+Design, commands and limitations: `docs/procctl.md`. It is a testable
+building-block reference, not a game/anti-cheat-targeting or evasion feature,
+and is not wired into `OemCfg.ps1`/release.
 
 ## Residual prototype ideas (not needed for product, tracked in backlog notes)
 
