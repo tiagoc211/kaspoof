@@ -12,20 +12,22 @@
 #   Restore      : cfgctl restore, mac-spoof revert, SMBIOS config -> probe,
 #                  OemCfgFilter uninstall -> prompt Restart (originals return).
 #
-# Modes: -Mode gui (default) | status | new-identity | restore | deep-clean |
-#        preflight | repair | backup-seed | restore-seed |
+# Modes: -Mode gui (default) | status | verify | new-identity | restore |
+#        deep-clean | preflight | repair | backup-seed | restore-seed |
 #        profile-save | profile-list | profile-apply | profile-delete
 #        -Seed <hex> for new-identity (default: random 16-byte hex)
 #        -Path <file> for backup-seed / restore-seed
 #        -Name <profile> for profile-* modes
+#        -Adapters <names> override auto-detected physical network adapters
 #        -DryRun (with new-identity: show plan, change nothing)
-#        -Json (with status) / -NoReboot (CLI: do not schedule Restart)
+#        -Json (with status/verify) / -NoReboot (CLI: do not schedule Restart)
 param(
-    [ValidateSet('gui', 'status', 'new-identity', 'restore', 'deep-clean', 'preflight', 'repair', 'backup-seed', 'restore-seed', 'profile-save', 'profile-list', 'profile-apply', 'profile-delete')]
+    [ValidateSet('gui', 'status', 'verify', 'new-identity', 'restore', 'deep-clean', 'preflight', 'repair', 'backup-seed', 'restore-seed', 'profile-save', 'profile-list', 'profile-apply', 'profile-delete')]
     [string]$Mode = 'gui',
     [string]$Seed = '',
     [string]$Path = '',
     [string]$Name = '',
+    [string[]]$Adapters = @(),
     [switch]$DryRun,
     [switch]$Json,
     [switch]$NoReboot,
@@ -46,7 +48,6 @@ $EdidJournal = 'C:\ProgramData\OemCfg\edid-journal.dat'
 $ProcJournal = 'C:\ProgramData\OemCfg\procctl-journal.dat'
 $ProcCtl = 'C:\ProgramData\OemCfg\procctl.exe'
 $EdidScript = Join-Path $Repo 'lab\edid-override.ps1'
-$Adapters = @('Wi-Fi 2', 'Ethernet 2')
 $SavedSmbios = 'C:\ProgramData\OemCfg\config.original.txt'
 
 function Test-Admin {
@@ -164,8 +165,38 @@ function Get-MacSeed {
 function Get-MacEntries {
     return @(Get-MacJournalEntries)
 }
-function Get-EdidSeed {
-    if (-not (Test-Path -LiteralPath $EdidJournal) -or -not (Test-Path -LiteralPath $EdidScript)) { return '' }
+function Get-PhysicalAdapterNames {
+    $phys = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notmatch 'Bluetooth' -and [string]$_.InterfaceDescription -notmatch 'Bluetooth' } |
+        Sort-Object ifIndex)
+    if ($phys.Count -eq 0) {
+        $phys = @(Get-NetAdapter -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch 'Bluetooth' -and [string]$_.InterfaceDescription -notmatch 'Bluetooth' } |
+            Sort-Object ifIndex)
+    }
+    return @($phys | ForEach-Object { [string]$_.Name })
+}
+function Get-SpoofAdapterNames {
+    if ($Adapters -and @($Adapters).Count -gt 0) {
+        $list = @()
+        foreach ($a in @($Adapters)) {
+            $list += @(($a -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        }
+        return @($list)
+    }
+    return @(Get-PhysicalAdapterNames)
+}
+function Get-RestoreAdapterNames {
+    $list = @()
+    try {
+        foreach ($e in @(Get-MacJournalEntries)) { if ($e.name) { $list += [string]$e.name } }
+    } catch { }
+    $list = @($list | Select-Object -Unique)
+    if ($list.Count -eq 0) { $list = @(Get-PhysicalAdapterNames) }
+    return @($list)
+}
+
+function Get-EdidSeed {    if (-not (Test-Path -LiteralPath $EdidJournal) -or -not (Test-Path -LiteralPath $EdidScript)) { return '' }
     try {
         $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action status -Journal $EdidJournal 2>$null
         foreach ($l in @($out)) { if ([string]$l -match '^journal=present seed=(.*)$') { return $Matches[1].Trim() } }
@@ -310,11 +341,17 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     if ($rc -ne 0) { throw ("cfgctl apply failed: " + $r) }
 
     # 4) MACs (no adapter restart here: the Restart activates them, avoids dropping the network mid-apply)
-    # NOTE: -Adapter must be one comma-joined token for powershell.exe -File;
+    # Auto-detect physical adapters unless -Adapters was supplied. NOTE:
+    # -Adapter must be one comma-joined token for powershell.exe -File;
     # mac-spoof re-derives from its journaled originals (never from a spoofed MAC).
-    $adapterArg = ($Adapters -join ',')
-    $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action apply -Seed $newSeed -Adapter $adapterArg -NoRestart 2>&1 | Out-String
-    $log.Add('[mac-spoof apply] ' + (($r -split "`r?`n" | Where-Object { $_ -match '^adapter=' } | ForEach-Object { $_.Trim() }) -join ' | '))
+    $spoofAdapters = @(Get-SpoofAdapterNames)
+    if ($spoofAdapters.Count -gt 0) {
+        $adapterArg = ($spoofAdapters -join ',')
+        $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action apply -Seed $newSeed -Adapter $adapterArg -NoRestart 2>&1 | Out-String
+        $log.Add('[mac-spoof apply] ' + (($r -split "`r?`n" | Where-Object { $_ -match '^adapter=' } | ForEach-Object { $_.Trim() }) -join ' | '))
+    } else {
+        $log.Add('[mac-spoof apply] no physical adapters found; skipped')
+    }
 
     # 4b) monitor EDID override (block 0 identity fields; timing descriptors untouched)
     if (Test-Path -LiteralPath $EdidScript) {
@@ -347,9 +384,14 @@ function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
         $r = & $Hwidctl restore 2>&1 | Out-String
         $log.Add('[cfgctl restore] rc=' + $LASTEXITCODE + ' ' + (($r -split "`r?`n" | Select-Object -Last 1)))
     } else { $log.Add('[cfgctl restore] no journal - nothing to undo') }
-    if ((Test-Path -LiteralPath $MacSpoof)) {
-        $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action revert -Adapter ($Adapters -join ',') -NoRestart 2>&1 | Out-String
-        $log.Add('[mac-spoof revert] ' + (($r -split "`r?`n" | Where-Object { $_ -match '^adapter=' } | ForEach-Object { $_.Trim() }) -join ' | '))
+    if (Test-Path -LiteralPath $MacSpoof) {
+        $revertAdapters = @(Get-RestoreAdapterNames)
+        if ($revertAdapters.Count -gt 0) {
+            $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action revert -Adapter ($revertAdapters -join ',') -NoRestart 2>&1 | Out-String
+            $log.Add('[mac-spoof revert] ' + (($r -split "`r?`n" | Where-Object { $_ -match '^adapter=' } | ForEach-Object { $_.Trim() }) -join ' | '))
+        } else {
+            $log.Add('[mac-spoof revert] no adapters found; skipped')
+        }
     }
     if (Test-Path -LiteralPath $EdidScript) {
         $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action revert -Journal $EdidJournal 2>&1 | Out-String
@@ -695,11 +737,11 @@ function Invoke-Repair {
         & $Hwidctl apply --seed $expected --skip-arp *> $null
         $L.Add('[cfgctl] journal missing -> applied expected seed (rc=' + $LASTEXITCODE + ')')
     }
-    $present = @($Adapters | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
+    $present = @(Get-SpoofAdapterNames | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
     if ((Test-Path -LiteralPath $MacSpoof) -and $present.Count -gt 0) {
         if ($ms -eq $expected) { $L.Add('[mac] ok (journal seed matches)') }
         else {
-            $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action apply -Seed $expected -Adapter ($Adapters -join ',') -NoRestart 2>&1 | Out-String
+            $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action apply -Seed $expected -Adapter ($present -join ',') -NoRestart 2>&1 | Out-String
             $L.Add('[mac] applied expected seed: ' + (($r -split "`r?`n" | Where-Object { $_ -match '^adapter=' }) -join ' | '))
         }
     } else { $L.Add('[mac] adapters not present on this machine; skipped') }
@@ -773,6 +815,31 @@ function Get-StatusJson {
         report = $text
     }
     return ($obj | ConvertTo-Json -Depth 5)
+}
+
+function Invoke-Verify {
+    $check = Join-Path $Repo 'lab\consistency-check.ps1'
+    if (-not (Test-Path -LiteralPath $check)) { throw ('consistency-check.ps1 not found: ' + $check) }
+    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check 2>&1 | Out-String
+    $rc = $LASTEXITCODE
+    $script:VerifyExitCode = $rc
+    $lines = @($out -split "`r?`n")
+    $summary = @($lines | Where-Object { $_ -match '^SUMMARY ' } | Select-Object -Last 1)
+    $fails = @($lines | Where-Object { $_ -match '^FAIL ' })
+    if ($Json) {
+        $obj = [ordered]@{
+            format = 'oemcfg-verify-v1'
+            timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            exit_code = $rc
+            ok = ($rc -eq 0)
+            summary = $(if ($summary.Count) { [string]$summary[0] } else { '' })
+            fail_count = $fails.Count
+            failures = $fails
+            output = $out
+        }
+        return ($obj | ConvertTo-Json -Depth 5)
+    }
+    return $out
 }
 
 $ProfileDir = 'C:\ProgramData\OemCfg\profiles'
@@ -852,7 +919,7 @@ function Get-NewIdentityPlan([string]$SeedIn) {
     $L.Add('plan_3=cfgctl apply --seed ' + $useSeed + ' --skip-arp')
     $L.Add('plan_4=SMBIOS ESP config -> mode=patch seed=' + $useSeed + ' (active after restart)')
     $L.Add('plan_5=' + $(if (Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue) { 'OemCfgFilter Parameters\Seed -> ' + $useSeed + ' (active after restart)' } else { 'OemCfgFilter service absent: install driver first' }))
-    $ap = @($Adapters | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
+    $ap = @(Get-SpoofAdapterNames | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
     $L.Add('plan_6=mac-spoof apply on adapters=' + $(if ($ap.Count) { $ap -join ',' } else { '(none present)' }))
     $L.Add('plan_7=EDID override (monitor identity, block 0) seed=' + $useSeed)
     $L.Add('reboot_required=True')
@@ -869,6 +936,11 @@ function Start-Restart {
 if ($Mode -eq 'status') {
     if ($Json) { Write-Output (Get-StatusJson) } else { Write-Output (Get-StatusReport) }
     exit 0
+}
+if ($Mode -eq 'verify') {
+    try { $txt = Invoke-Verify; Write-Output $txt }
+    catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+    exit $(if ($script:VerifyExitCode -eq 0) { 0 } else { 1 })
 }
 if ($Mode -eq 'preflight') {
     try { Write-Output (Invoke-Preflight) } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
@@ -966,6 +1038,9 @@ $script:Str = @{
     st_repair_done     = @{ en = 'Repair finished '; 'pt-BR' = 'Reparo concluído ' }
     st_repair_failed   = @{ en = 'Repair failed: '; 'pt-BR' = 'Falha no reparo: ' }
     btn_backup         = @{ en = 'Backup seed...'; 'pt-BR' = 'Backup da seed...' }
+    btn_verify         = @{ en = 'Verify consistency'; 'pt-BR' = 'Verificar consistência' }
+    st_verify_done     = @{ en = 'Consistency check done '; 'pt-BR' = 'Verificação de consistência concluída ' }
+    st_verify_failed   = @{ en = 'Verification failed: '; 'pt-BR' = 'Falha na verificação: ' }
     dlg_backup_title   = @{ en = 'Save DPAPI-protected seed backup (current user)'; 'pt-BR' = 'Salvar backup da seed protegido por DPAPI (usuário atual)' }
     st_backup_failed   = @{ en = 'Backup failed: '; 'pt-BR' = 'Falha no backup: ' }
     lbl_seed           = @{ en = 'Master seed (leave empty to generate a random one):'; 'pt-BR' = 'Seed mestre (deixe vazio para gerar uma aleatória):' }
@@ -1109,6 +1184,14 @@ $btnBackupSeed.Add_Click({
     }
 })
 $tabStatus.Controls.Add($btnBackupSeed)
+$btnVerify = New-Button (T 'btn_verify') 594 422 160
+$btnVerify.Add_Click({
+    try {
+        $txtStatus.Text = (Invoke-Verify) + [Environment]::NewLine + [Environment]::NewLine + (Get-StatusReport)
+        $statusLine.Text = (T 'st_verify_done') + (Get-Date -Format HH:mm:ss)
+    } catch { $statusLine.Text = (T 'st_verify_failed') + $_.Exception.Message }
+})
+$tabStatus.Controls.Add($btnVerify)
 $tabs.TabPages.Add($tabStatus)
 
 # ---- Tab 2: New identity
