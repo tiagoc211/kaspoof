@@ -13,15 +13,20 @@
 #                  HwidDisk uninstall -> prompt Restart (originals return).
 #
 # Modes: -Mode gui (default) | status | new-identity | restore | deep-clean |
-#        preflight | repair | backup-seed | restore-seed
+#        preflight | repair | backup-seed | restore-seed |
+#        profile-save | profile-list | profile-apply | profile-delete
 #        -Seed <hex> for new-identity (default: random 16-byte hex)
 #        -Path <file> for backup-seed / restore-seed
+#        -Name <profile> for profile-* modes
+#        -DryRun (with new-identity: show plan, change nothing)
 #        -Json (with status) / -NoReboot (CLI: do not schedule Restart)
 param(
-    [ValidateSet('gui', 'status', 'new-identity', 'restore', 'deep-clean', 'preflight', 'repair', 'backup-seed', 'restore-seed')]
+    [ValidateSet('gui', 'status', 'new-identity', 'restore', 'deep-clean', 'preflight', 'repair', 'backup-seed', 'restore-seed', 'profile-save', 'profile-list', 'profile-apply', 'profile-delete')]
     [string]$Mode = 'gui',
     [string]$Seed = '',
     [string]$Path = '',
+    [string]$Name = '',
+    [switch]$DryRun,
     [switch]$Json,
     [switch]$NoReboot
 )
@@ -513,7 +518,7 @@ function Invoke-Preflight {
         $L.Add('testsigning=' + $tsv)
     } catch { $L.Add('testsigning=unknown') }
     try {
-        $tc = @(Get-ChildItem 'Cert:\LocalMachine\TrustedPublisher', 'Cert:\LocalMachine\Root' -ErrorAction SilentlyContinue | Where-Object { $_.Subject -eq 'CN=HWID Lab Test Signing' })
+        $tc = @(Get-ChildItem 'Cert:\LocalMachine\TrustedPublisher', 'Cert:\LocalMachine\Root' -ErrorAction SilentlyContinue | Where-Object { $_.Subject -eq 'CN=OEM Configuration Filter' })
         $L.Add('test_cert_trusted=' + ($tc.Count -gt 0))
     } catch { $L.Add('test_cert_trusted=unknown') }
     $seeds = @()
@@ -659,6 +664,88 @@ function Get-StatusJson {
     return ($obj | ConvertTo-Json -Depth 5)
 }
 
+$ProfileDir = 'C:\ProgramData\hwidlab\profiles'
+function Get-ProfilePath([string]$ProfileName) {
+    if (-not $ProfileName -or $ProfileName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$') { throw 'profile name must match [A-Za-z0-9][A-Za-z0-9._-]{0,39}' }
+    return (Join-Path $ProfileDir ($ProfileName + '.seed'))
+}
+function Protect-WithEntropy([string]$text, [string]$entropyText) {
+    Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
+    $bytes = [Text.Encoding]::UTF8.GetBytes($text)
+    $ent = [Text.Encoding]::UTF8.GetBytes($entropyText)
+    $enc = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $ent, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+    return [Convert]::ToBase64String($enc)
+}
+function Unprotect-WithEntropy([string]$b64, [string]$entropyText) {
+    Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
+    $enc = [Convert]::FromBase64String($b64)
+    $ent = [Text.Encoding]::UTF8.GetBytes($entropyText)
+    $bytes = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $ent, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+    return [Text.Encoding]::UTF8.GetString($bytes)
+}
+function Invoke-ProfileSave([string]$ProfileName) {
+    $path = Get-ProfilePath $ProfileName
+    $seed = Get-CurrentSeed
+    if (-not $seed) { throw 'no active seed found to save' }
+    if (-not (Test-Path -LiteralPath $ProfileDir)) { New-Item -ItemType Directory -Force -Path $ProfileDir | Out-Null }
+    $obj = [ordered]@{ format = 'hwidlab-profile-v1'; name = $ProfileName; seed = $seed; savedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+    $blob = Protect-WithEntropy ($obj | ConvertTo-Json -Compress) 'hwidlab-profile-v1'
+    Set-Content -LiteralPath $path -Value @('HWIDLAB-PROFILE-V1', $blob) -Encoding ASCII
+    return ('profile_saved=True name=' + $ProfileName + ' bytes=' + (Get-Item -LiteralPath $path).Length + ' protection=dpapi-current-user')
+}
+function Read-ProfileSeed([string]$ProfileName) {
+    $path = Get-ProfilePath $ProfileName
+    if (-not (Test-Path -LiteralPath $path)) { throw ('profile not found: ' + $ProfileName) }
+    $lines = @(Get-Content -LiteralPath $path | Where-Object { $_ -and $_.Trim() })
+    if ($lines.Count -lt 2 -or $lines[0].Trim() -ne 'HWIDLAB-PROFILE-V1') { throw 'not a hwidlab profile file' }
+    return ((Unprotect-WithEntropy $lines[1].Trim() 'hwidlab-profile-v1') | ConvertFrom-Json)
+}
+function Invoke-ProfileList {
+    if (-not (Test-Path -LiteralPath $ProfileDir)) { return 'profiles=none' }
+    $cur = Get-CurrentSeed
+    $lines = New-Object System.Collections.Generic.List[string]
+    $n = 0
+    Get-ChildItem -LiteralPath $ProfileDir -Filter '*.seed' -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object {
+        $nm = $_.BaseName
+        try {
+            $obj = Read-ProfileSeed $nm
+            $sd = [string]$obj.seed
+            $h = ([BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash([Text.Encoding]::UTF8.GetBytes($sd))) -replace '-', '').ToLower()
+            $lines.Add('profile=' + $nm + ' saved=' + $obj.savedAt + ' seed_hash10=' + $h.Substring(0, 10) + ' active=' + ($sd -eq $cur))
+            $n++
+        } catch { $lines.Add('profile=' + $nm + ' error=unreadable') }
+    }
+    if ($n -eq 0 -and $lines.Count -eq 0) { return 'profiles=none' }
+    return ($lines -join [Environment]::NewLine)
+}
+function Invoke-ProfileApply([string]$ProfileName, [switch]$NoRebootFlag) {
+    $obj = Read-ProfileSeed $ProfileName
+    $seed = [string]$obj.seed
+    if (-not $seed) { throw 'profile has no seed' }
+    return (Invoke-NewIdentity -newSeed $seed -NoRebootFlag:$NoRebootFlag)
+}
+function Invoke-ProfileDelete([string]$ProfileName) {
+    $path = Get-ProfilePath $ProfileName
+    if (-not (Test-Path -LiteralPath $path)) { throw ('profile not found: ' + $ProfileName) }
+    Remove-Item -LiteralPath $path -Force
+    return ('profile_deleted=True name=' + $ProfileName)
+}
+function Get-NewIdentityPlan([string]$SeedIn) {
+    $useSeed = if ($SeedIn) { $SeedIn } else { 'master-<random 8 bytes>' }
+    $L = New-Object System.Collections.Generic.List[string]
+    $L.Add('dry_run=True (no changes made)')
+    $L.Add('requested_seed=' + $useSeed)
+    $L.Add('current_seed=' + (Get-CurrentSeed))
+    $L.Add('plan_1=hwidctl restore (if a journal exists)')
+    $L.Add('plan_2=hwidctl apply --seed ' + $useSeed + ' --skip-arp')
+    $L.Add('plan_3=SMBIOS ESP config -> mode=patch seed=' + $useSeed + ' (active after restart)')
+    $L.Add('plan_4=' + $(if (Get-Service -Name HwidDisk -ErrorAction SilentlyContinue) { 'HwidDisk Parameters\Seed -> ' + $useSeed + ' (active after restart)' } else { 'HwidDisk service absent: install driver first' }))
+    $ap = @($Adapters | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
+    $L.Add('plan_5=mac-spoof apply on adapters=' + $(if ($ap.Count) { $ap -join ',' } else { '(none present)' }))
+    $L.Add('reboot_required=True')
+    return ($L -join [Environment]::NewLine)
+}
+
 function Start-Restart {
     & shutdown.exe /r /t 5 /c "HWID Lab: restarting to apply changes" | Out-Null
 }
@@ -691,9 +778,27 @@ if ($Mode -eq 'restore-seed') {
     exit 0
 }
 if ($Mode -eq 'new-identity') {
+    if ($DryRun) { Write-Output (Get-NewIdentityPlan -SeedIn $Seed); exit 0 }
     try { $txt = Invoke-NewIdentity -newSeed $Seed -NoRebootFlag:$NoReboot; Write-Output $txt }
     catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
     if (-not $NoReboot) { Start-Restart }
+    exit 0
+}
+if ($Mode -eq 'profile-save') {
+    try { Write-Output (Invoke-ProfileSave $Name) } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+    exit 0
+}
+if ($Mode -eq 'profile-list') {
+    try { Write-Output (Invoke-ProfileList) } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+    exit 0
+}
+if ($Mode -eq 'profile-apply') {
+    try { $txt = Invoke-ProfileApply $Name -NoRebootFlag:$NoReboot; Write-Output $txt } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+    if (-not $NoReboot) { Start-Restart }
+    exit 0
+}
+if ($Mode -eq 'profile-delete') {
+    try { Write-Output (Invoke-ProfileDelete $Name) } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
     exit 0
 }
 if ($Mode -eq 'deep-clean') {
