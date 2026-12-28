@@ -40,7 +40,11 @@ then restart), Memory Integrity/VBS/HVCI OFF, BitLocker OFF or suspended.
    - **Restart now** (blocked if boot readiness fails)
 3. After restart and sign-in:
    - `kaspoof -Mode status` → `unified : YES`
-   - `kaspoof -Mode verify` → `SUMMARY pass=N fail=0`
+   - `kaspoof -Mode verify` → `SUMMARY pass=N fail=0` (includes `netprof.*`
+     checks: profile key GUIDs, names/descriptions, dates, signature→profile
+     references, and active connection profile name matching the registry)
+   - Confirm `Get-NetConnectionProfile` shows the derived profile name and
+     internet connectivity still works after the network profile layer is applied
    - `kaspoof -Mode audit` → runs registry + filesystem leak audits if
      `C:\ProgramData\OemCfg\audit-needles.txt` is present
 4. Test recovery:
@@ -55,8 +59,8 @@ then restart), Memory Integrity/VBS/HVCI OFF, BitLocker OFF or suspended.
 ## Release checklist
 
 - [ ] `build-release.ps1` succeeds with 0 build errors; record `MANIFEST.txt` and `SOURCE-HASHES.txt`.
-- [x] VM lifecycle (ARM64, 2.0.7-arm64): fresh install → apply → reboot → verify → restore → reboot → verify → reapply → upgrade install with seed/journals preserved. Note: on the VM the VirtIO GPU driver resets `HardwareInformation.AdapterString` on every boot, so post-boot verify reports 39 pass / 1 fail (that GPU-only check); `-Mode repair` refreshes it live to 40/0. Real x64 DESKTOP reports 53/0.
-- [x] Real x64 hardware lifecycle (DESKTOP, 2.0.7): in-place upgrade preserved seed/journals; restore → reboot verified `STATE: ORIGINAL` (61 pass / 0 fail, original name/MACs); reapply same seed → reboot verified 53 pass / 0 fail, `preflight boot_ready=True`; no Automatic Repair.
+- [x] VM lifecycle (ARM64, 2.1.0-arm64 with `netprof`): fresh install → apply → reboot → verify → restore → reboot → verify → reapply → upgrade install with seed/journals preserved. Post-reboot verify reports 48 pass / 1 fail (only the VM VirtIO GPU `HardwareInformation.AdapterString` reset); `-Mode repair` refreshes it live to 49/0. Restore returns the original NetworkList profile `Network` and NLA/internet work; failed-apply rollback restores profile keytree records too. Real x64 DESKTOP 2.1.0: apply/repair → reboot verify 70/0 (both profiles/signatures renamed, active connection profile `Network-*`, internet + gateway ping OK); restore → reboot verify 78/0 (`STATE: ORIGINAL`); reapply → reboot verify 70/0 with `preflight boot_ready=True`.
+- [x] Real x64 hardware lifecycle (DESKTOP, 2.0.7 + 2.1.0): in-place upgrade preserved seed/journals; restore → reboot verified `STATE: ORIGINAL` (78 pass / 0 fail on 2.1.0 with netprof, original name/MACs/profiles); reapply same seed → reboot verified 70 pass / 0 fail, `preflight boot_ready=True`; no Automatic Repair.
 - [ ] `consistency-check.ps1` reports 0 failures.
 - [ ] `leak-audit.ps1` / `fs-leak-audit.ps1` run with local needles; review residuals.
 - [ ] `ioctl-fuzz.ps1` + Driver Verifier pass after any driver change.

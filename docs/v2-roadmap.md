@@ -71,11 +71,27 @@
     deferred and documented as residual.
 
 - [ ] **Network profile / interface GUIDs**
-  - [ ] `NetworkList\Profiles\*` and `Signatures\*`
-  - [ ] Adapter `NetCfgInstanceId` / interface GUIDs
-  - [ ] Connection/network profile names
-  - [ ] Deferred: changing interface GUIDs/bindings can break connectivity/remote
-    access; needs dedicated VM test harness before enabling
+  - [x] `NetworkList\Profiles\*` and `Signatures\*` (CfgCtl `netprof` layer):
+    renames profile keys to derived UUIDv4s, rewrites signature `ProfileGuid`
+    references, derives `ProfileName`/`Description`/`FirstNetwork`,
+    `DateCreated`/`DateLastConnected`, signature `DefaultGatewayMac` (matching the
+    ARP spoof for the active gateway, deterministic locally administered MACs for
+    historical networks) and `DnsSuffix`. Journaled as full registry-tree
+    snapshots (`keytree` records) so restore puts original profile keys/values back.
+    Verified on ARM64 VM (48/1 → repair 49/0 → restore original → reapply 48/1) and
+    real x64 DESKTOP 2.1.0: post-reboot verify 70/0, both profiles renamed to
+    `Network-*`, both signatures rematched, active connection profile shows the derived
+    name with internet + gateway ping; restore → reboot verified 78/0 original profiles;
+    reapply → reboot 70/0 active. Failed-apply rollback also restores keytree records.
+  - [x] Connection/network profile names (covered by the above; `Get-NetConnectionProfile`
+    name matches the registry `ProfileName`)
+  - [ ] Adapter `NetCfgInstanceId` / interface GUIDs — attempted on fresh ARM64 VM
+    with a full reference sweep (class `NetCfgInstanceId`/Linkage, Control\Network,
+    Tcpip/Tcpip6 Interfaces+Adapters+IpConfig, NetBT, NdisCap/Psched/WFPLWFS,
+    DeviceClasses, Linkage Export/Bind/Route, WcmSvc CMPOL, NetworkCards); after
+    reboot the miniport fails with `CM_PROB_FAILED_ADD` (problem 31, status
+    0xC0000001) and the adapter disappears. Kept deferred/not enabled; needs
+    deeper NDIS/miniport-level work.
 
 - [x] **Windows Update / user IDs**
   - [x] Delete `SusClientIdValidation` (journaled) so it is reissued
@@ -124,5 +140,6 @@
 - [ ] `DigitalProductId` / Windows activation blobs
 - [ ] Server-side identities (MSA PUID/GDID, activation, remote service registrations)
 - [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` (hardware-backed; LWF OID interception confirmed ineffective — NDIS/CIM cache)
+- [ ] Adapter interface GUIDs / `NetCfgInstanceId` (renaming breaks NDIS miniport add in VM test; not enabled)
 - [ ] Disk `PNPDeviceID` / Enum\SCSI path (port/miniport-level)
 - [ ] USB serials / Container IDs, Bluetooth radio, display-miniport EDID fields

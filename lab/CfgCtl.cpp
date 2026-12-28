@@ -22,6 +22,11 @@
 //             NTFS volume (all drive letters: C:, D:, E:, ...), patched through
 //             \\.\X: (full 512-byte sector write, flushed); the mounted
 //             filesystem shows it after the next reboot.
+//   netprof   NetworkList profiles + signatures: rename profile keys to
+//             derived UUIDs, rewrite ProfileGuid references, profile names,
+//             created/last-connected dates, signature gateway MAC (matching the
+//             ARP spoof for the active gateway) and DNS suffix. Journaled via
+//             full registry-tree snapshots (keytree records).
 //   arp       flush the IPv4 neighbor cache and add a static spoofed neighbor
 //             entry for the default gateway on the active virtual NIC.
 //             Neighbor cache state is volatile: a reboot clears it.
@@ -64,6 +69,7 @@
 #include <cstring>
 #include <cwchar>
 #include <functional>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -492,6 +498,244 @@ std::vector<std::wstring> RegEnumSubkeys(const std::wstring& subkey) {
 }
 
 // ---------------------------------------------------------------------------
+// Registry subtree snapshot/restore (used for NetworkList profile key renames
+// and interface GUID key moves). Serialized binary is journaled (DPAPI/XOR).
+// ---------------------------------------------------------------------------
+
+struct RegTreeValue {
+    std::wstring name;
+    DWORD type = REG_NONE;
+    Bytes data;
+};
+
+struct RegTree {
+    std::vector<RegTreeValue> values;
+    std::vector<std::pair<std::wstring, RegTree>> subkeys;
+};
+
+bool RegKeyExists(const std::wstring& subkey) {
+    HKEY key = nullptr;
+    LONG rc = OpenHklm(&key, subkey, KEY_QUERY_VALUE);
+    if (rc == ERROR_FILE_NOT_FOUND) return false;
+    if (rc != ERROR_SUCCESS) {
+        throw AppError(WideToUtf8(Win32ErrorText(L"open HKLM\\" + subkey, static_cast<DWORD>(rc))));
+    }
+    RegCloseKey(key);
+    return true;
+}
+
+RegTree ReadRegTreeRecursive(const std::wstring& subkey, HKEY key) {
+    RegTree tree;
+    DWORD valueCount = 0, subkeyCount = 0, maxValueName = 0, maxValueData = 0, maxSubkeyName = 0;
+    LONG rc = RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, &subkeyCount, &maxSubkeyName, nullptr,
+                               &valueCount, &maxValueName, &maxValueData, nullptr, nullptr);
+    if (rc != ERROR_SUCCESS) {
+        throw AppError(WideToUtf8(Win32ErrorText(L"query info HKLM\\" + subkey, static_cast<DWORD>(rc))));
+    }
+    for (DWORD i = 0; i < valueCount; ++i) {
+        std::wstring name(maxValueName + 2, L'\0');
+        DWORD nameLen = static_cast<DWORD>(name.size());
+        DWORD type = 0;
+        DWORD dataSize = maxValueData + 4;
+        Bytes data(dataSize);
+        rc = RegEnumValueW(key, i, &name[0], &nameLen, nullptr, &type,
+                           data.empty() ? nullptr : data.data(), &dataSize);
+        if (rc != ERROR_SUCCESS) {
+            throw AppError(WideToUtf8(Win32ErrorText(L"enumerate value HKLM\\" + subkey,
+                                                     static_cast<DWORD>(rc))));
+        }
+        name.resize(nameLen);
+        data.resize(dataSize);
+        RegTreeValue v;
+        v.name = std::move(name);
+        v.type = type;
+        v.data = std::move(data);
+        tree.values.push_back(std::move(v));
+    }
+    for (DWORD i = 0; i < subkeyCount; ++i) {
+        std::wstring child(maxSubkeyName + 2, L'\0');
+        DWORD len = static_cast<DWORD>(child.size());
+        rc = RegEnumKeyExW(key, i, &child[0], &len, nullptr, nullptr, nullptr, nullptr);
+        if (rc != ERROR_SUCCESS) {
+            throw AppError(WideToUtf8(Win32ErrorText(L"enumerate subkey HKLM\\" + subkey,
+                                                     static_cast<DWORD>(rc))));
+        }
+        child.resize(len);
+        const std::wstring childPath = subkey + L"\\" + child;
+        HKEY childKey = nullptr;
+        rc = OpenHklm(&childKey, childPath, KEY_READ);
+        if (rc != ERROR_SUCCESS) {
+            throw AppError(WideToUtf8(Win32ErrorText(L"open HKLM\\" + childPath, static_cast<DWORD>(rc))));
+        }
+        RegTree sub = ReadRegTreeRecursive(childPath, childKey);
+        RegCloseKey(childKey);
+        tree.subkeys.emplace_back(child, std::move(sub));
+    }
+    return tree;
+}
+
+RegTree ReadRegTree(const std::wstring& subkey) {
+    HKEY key = nullptr;
+    LONG rc = OpenHklm(&key, subkey, KEY_READ);
+    if (rc != ERROR_SUCCESS) {
+        throw AppError(WideToUtf8(Win32ErrorText(L"open HKLM\\" + subkey, static_cast<DWORD>(rc))));
+    }
+    RegTree tree = ReadRegTreeRecursive(subkey, key);
+    RegCloseKey(key);
+    return tree;
+}
+
+void WriteRegTreeRecursive(const std::wstring& subkey, const RegTree& tree) {
+    HKEY key = nullptr;
+    LONG rc = OpenHklm(&key, subkey, KEY_WRITE, true);
+    if (rc != ERROR_SUCCESS) {
+        throw AppError(WideToUtf8(Win32ErrorText(L"create HKLM\\" + subkey, static_cast<DWORD>(rc))));
+    }
+    for (const RegTreeValue& v : tree.values) {
+        rc = RegSetValueExW(key, v.name.c_str(), 0, v.type, v.data.empty() ? nullptr : v.data.data(),
+                            static_cast<DWORD>(v.data.size()));
+        if (rc != ERROR_SUCCESS) {
+            RegCloseKey(key);
+            throw AppError(WideToUtf8(Win32ErrorText(L"set value HKLM\\" + subkey + L"\\" + v.name,
+                                                     static_cast<DWORD>(rc))));
+        }
+    }
+    RegCloseKey(key);
+    for (const auto& child : tree.subkeys) {
+        WriteRegTreeRecursive(subkey + L"\\" + child.first, child.second);
+    }
+}
+
+void DeleteRegKeyTree(const std::wstring& subkey) {
+    LONG rc = RegDeleteTreeW(HKEY_LOCAL_MACHINE, subkey.c_str());
+    if (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND) return;
+    if (rc != ERROR_SUCCESS) {
+        HKEY probe = nullptr;
+        LONG open = RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &probe);
+        if (open == ERROR_FILE_NOT_FOUND) return;
+        if (probe != nullptr) RegCloseKey(probe);
+        throw AppError(WideToUtf8(Win32ErrorText(L"delete tree HKLM\\" + subkey, static_cast<DWORD>(rc))));
+    }
+    rc = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, subkey.c_str(), KEY_WOW64_64KEY, 0);
+    if (rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND) {
+        throw AppError(WideToUtf8(Win32ErrorText(L"delete key HKLM\\" + subkey, static_cast<DWORD>(rc))));
+    }
+}
+
+void PutU32(Bytes& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFF));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+}
+
+uint32_t GetU32(const Bytes& in, size_t& pos) {
+    if (pos + 4 > in.size()) throw AppError("registry tree blob truncated", 1);
+    uint32_t v = static_cast<uint32_t>(in[pos]) | (static_cast<uint32_t>(in[pos + 1]) << 8) |
+                 (static_cast<uint32_t>(in[pos + 2]) << 16) | (static_cast<uint32_t>(in[pos + 3]) << 24);
+    pos += 4;
+    return v;
+}
+
+void PutStr(Bytes& out, const std::wstring& text) {
+    const std::string u = WideToUtf8(text);
+    PutU32(out, static_cast<uint32_t>(u.size()));
+    out.insert(out.end(), u.begin(), u.end());
+}
+
+std::wstring GetStr(const Bytes& in, size_t& pos) {
+    uint32_t len = GetU32(in, pos);
+    if (pos + len > in.size()) throw AppError("registry tree blob truncated", 1);
+    std::string u(reinterpret_cast<const char*>(in.data() + pos), len);
+    pos += len;
+    return Utf8ToWide(u);
+}
+
+void PutBytes(Bytes& out, const Bytes& data) {
+    PutU32(out, static_cast<uint32_t>(data.size()));
+    out.insert(out.end(), data.begin(), data.end());
+}
+
+Bytes GetBytes(const Bytes& in, size_t& pos) {
+    uint32_t len = GetU32(in, pos);
+    if (pos + len > in.size()) throw AppError("registry tree blob truncated", 1);
+    Bytes out(in.begin() + static_cast<std::ptrdiff_t>(pos),
+              in.begin() + static_cast<std::ptrdiff_t>(pos + len));
+    pos += len;
+    return out;
+}
+
+void SerializeRegTreeInto(const RegTree& tree, Bytes& out) {
+    PutU32(out, static_cast<uint32_t>(tree.values.size()));
+    for (const RegTreeValue& v : tree.values) {
+        PutStr(out, v.name);
+        PutU32(out, v.type);
+        PutBytes(out, v.data);
+    }
+    PutU32(out, static_cast<uint32_t>(tree.subkeys.size()));
+    for (const auto& child : tree.subkeys) {
+        PutStr(out, child.first);
+        SerializeRegTreeInto(child.second, out);
+    }
+}
+
+Bytes SerializeRegTree(const RegTree& tree) {
+    Bytes out;
+    SerializeRegTreeInto(tree, out);
+    return out;
+}
+
+RegTree DeserializeRegTreeFrom(const Bytes& in, size_t& pos, int depth = 0) {
+    if (depth > 16) throw AppError("registry tree too deep", 1);
+    RegTree tree;
+    uint32_t valueCount = GetU32(in, pos);
+    if (valueCount > 100000) throw AppError("registry tree value count out of range", 1);
+    for (uint32_t i = 0; i < valueCount; ++i) {
+        RegTreeValue v;
+        v.name = GetStr(in, pos);
+        v.type = GetU32(in, pos);
+        v.data = GetBytes(in, pos);
+        tree.values.push_back(std::move(v));
+    }
+    uint32_t subkeyCount = GetU32(in, pos);
+    if (subkeyCount > 100000) throw AppError("registry tree subkey count out of range", 1);
+    for (uint32_t i = 0; i < subkeyCount; ++i) {
+        std::wstring name = GetStr(in, pos);
+        RegTree sub = DeserializeRegTreeFrom(in, pos, depth + 1);
+        tree.subkeys.emplace_back(std::move(name), std::move(sub));
+    }
+    return tree;
+}
+
+RegTree DeserializeRegTree(const Bytes& in) {
+    size_t pos = 0;
+    RegTree tree = DeserializeRegTreeFrom(in, pos);
+    if (pos != in.size()) throw AppError("registry tree blob has trailing bytes", 1);
+    return tree;
+}
+
+RegTreeValue* FindTreeValue(RegTree& tree, const std::wstring& name) {
+    for (RegTreeValue& v : tree.values) {
+        if (_wcsicmp(v.name.c_str(), name.c_str()) == 0) return &v;
+    }
+    return nullptr;
+}
+
+const RegTreeValue* FindTreeValue(const RegTree& tree, const std::wstring& name) {
+    for (const RegTreeValue& v : tree.values) {
+        if (_wcsicmp(v.name.c_str(), name.c_str()) == 0) return &v;
+    }
+    return nullptr;
+}
+
+void TreeSetString(RegTree& tree, const std::wstring& name, const std::wstring& value) {
+    RegTreeValue* v = FindTreeValue(tree, name);
+    if (v == nullptr) return;
+    if (v->type != REG_SZ && v->type != REG_EXPAND_SZ) return;
+    v->data = RegStringBytes(value);
+}
+
+// ---------------------------------------------------------------------------
 // Volume helpers: NTFS VBR serial at offset 0x48 through \\.\X:
 // ---------------------------------------------------------------------------
 
@@ -749,7 +993,7 @@ void RemoveStaticGatewayNeighbor(uint32_t ifIndex, const std::wstring& gateway, 
 // Journal (tab-separated, hex-encoded original data)
 // ---------------------------------------------------------------------------
 
-enum class RecKind { Reg, Volume, Arp };
+enum class RecKind { Reg, Volume, Arp, KeyTree };
 
 struct JournalRec {
     RecKind kind = RecKind::Reg;
@@ -866,6 +1110,7 @@ std::string JournalEncode(const std::wstring& seed, const std::vector<JournalRec
         const char* kind = "reg";
         if (rec.kind == RecKind::Volume) kind = "volume";
         if (rec.kind == RecKind::Arp) kind = "arp";
+        if (rec.kind == RecKind::KeyTree) kind = "keytree";
         body += kind;
         body += "\t" + CheckedField(rec.a);
         body += "\t" + CheckedField(rec.b);
@@ -934,6 +1179,8 @@ JournalFile JournalDecodeV1(const std::string& text) {
             rec.kind = RecKind::Volume;
         } else if (f[0] == "arp") {
             rec.kind = RecKind::Arp;
+        } else if (f[0] == "keytree") {
+            rec.kind = RecKind::KeyTree;
         } else {
             throw AppError("journal record has an unknown kind", 1);
         }
@@ -1387,7 +1634,16 @@ std::string DerivedProductId(const std::string& seed, const std::string& orig) {
     return std::string(buf);
 }
 
+struct KeyOp {
+    std::wstring oldPath;
+    std::wstring newPath;
+    bool oldExists = false;
+    RegTree oldTree;
+    RegTree newTree;
+};
+
 struct Plan {
+    std::vector<KeyOp> keyOps;
     std::vector<RegChange> regs;
     std::vector<VolumeChange> volumes;
     ArpChange arp;
@@ -1399,6 +1655,7 @@ struct ApplyOptions {
     bool skipGpu = false;
     bool skipDiskPnp = false;
     bool skipArp = false;
+    bool skipNetProf = false;
     std::wstring seed;
     bool seedGiven = false;
 };
@@ -1463,9 +1720,234 @@ void AddRegDwordPlan(Plan& plan, const std::wstring& subkey, const std::wstring&
     plan.regs.push_back(std::move(change));
 }
 
+const wchar_t* const kNetworkListKey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList";
+
+std::wstring LowerAscii(std::wstring s) {
+    for (wchar_t& c : s) {
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+    }
+    return s;
+}
+
+std::wstring AsciiToWide(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+
+bool TreeValueString(const RegTree& tree, const std::wstring& name, std::wstring& out) {
+    const RegTreeValue* v = FindTreeValue(tree, name);
+    if (v == nullptr || (v->type != REG_SZ && v->type != REG_EXPAND_SZ)) return false;
+    out = RegStringFromBytes(v->data);
+    return true;
+}
+
+void TreeSetSystemTime(RegTree& tree, const std::wstring& name, const Bytes& bytes) {
+    RegTreeValue* v = FindTreeValue(tree, name);
+    if (v != nullptr) {
+        if (v->type != REG_BINARY || v->data.size() != 16) return;
+        v->data = bytes;
+        return;
+    }
+    RegTreeValue nv;
+    nv.name = name;
+    nv.type = REG_BINARY;
+    nv.data = bytes;
+    tree.values.push_back(std::move(nv));
+}
+
+Bytes SystemTimeToBytes(const SYSTEMTIME& st) {
+    const WORD fields[8] = {st.wYear, st.wMonth, st.wDayOfWeek, st.wDay,
+                            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds};
+    Bytes out(16, 0);
+    for (size_t i = 0; i < 8; ++i) {
+        out[i * 2] = static_cast<uint8_t>(fields[i] & 0xFF);
+        out[i * 2 + 1] = static_cast<uint8_t>((fields[i] >> 8) & 0xFF);
+    }
+    return out;
+}
+
+Bytes MakeSyntheticSystemTime(uint32_t daysSinceEpoch, uint32_t secOfDay, uint16_t millis) {
+    const uint64_t secs = 11644473600ULL + static_cast<uint64_t>(daysSinceEpoch) * 86400ULL + secOfDay;
+    const uint64_t ticks = secs * 10000000ULL + static_cast<uint64_t>(millis) * 10000ULL;
+    FILETIME ft{};
+    ft.dwLowDateTime = static_cast<DWORD>(ticks & 0xFFFFFFFFULL);
+    ft.dwHighDateTime = static_cast<DWORD>(ticks >> 32);
+    SYSTEMTIME st{};
+    if (!FileTimeToSystemTime(&ft, &st)) throw AppError("FileTimeToSystemTime failed", 1);
+    return SystemTimeToBytes(st);
+}
+
+void DeriveProfileDates(const std::string& seed, const std::wstring& oldGuidLower, Bytes& created, Bytes& last) {
+    const std::string base = "hwidlab/net-profile-date:" + seed + ":" + WideToUtf8(oldGuidLower);
+    Hash32 h = Sha256(base);
+    uint32_t days = ((static_cast<uint32_t>(h[0]) << 16) | (static_cast<uint32_t>(h[1]) << 8) | h[2]) % 1750;
+    days += 18628;  // 2021-01-01 + up to ~4.8 years
+    uint32_t sec = ((static_cast<uint32_t>(h[3]) << 16) | (static_cast<uint32_t>(h[4]) << 8) | h[5]) % 86400;
+    uint16_t ms = static_cast<uint16_t>(((static_cast<uint16_t>(h[6]) << 8) | h[7]) % 1000);
+    uint32_t addDays = 1 + (((static_cast<uint32_t>(h[8]) << 16) | (static_cast<uint32_t>(h[9]) << 8) | h[10]) % 20);
+    uint32_t lastSec = ((static_cast<uint32_t>(h[11]) << 16) | (static_cast<uint32_t>(h[12]) << 8) | h[13]) % 86400;
+    uint16_t lastMs = static_cast<uint16_t>(((static_cast<uint16_t>(h[14]) << 8) | h[15]) % 1000);
+    created = MakeSyntheticSystemTime(days, sec, ms);
+    last = MakeSyntheticSystemTime(days + addDays, lastSec, lastMs);
+}
+
+std::wstring DeriveNetProfileName(const std::string& seed, const std::wstring& oldGuidLower) {
+    Hash32 h = Sha256("hwidlab/net-profile-name:" + seed + ":" + WideToUtf8(oldGuidLower));
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "Network-%02X%02X%02X", h[0], h[1], h[2]);
+    return AsciiToWide(buf);
+}
+
+std::wstring DeriveDnsSuffix(const std::string& seed, const std::wstring& oldSuffixLower) {
+    Hash32 h = Sha256("hwidlab/net-dns-suffix:" + seed + ":" + WideToUtf8(oldSuffixLower));
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "home-%02x%02x%02x.lan", h[0], h[1], h[2]);
+    return AsciiToWide(buf);
+}
+
+Mac6 DeriveGatewayMac(const std::string& seed, const Mac6& orig) {
+    const std::string hex = HexEncode(Bytes(orig.begin(), orig.end()));
+    Bytes raw = Derive(seed, "net-gateway:" + hex, 6);
+    Mac6 mac{};
+    std::copy(raw.begin(), raw.end(), mac.begin());
+    mac[0] = static_cast<uint8_t>((mac[0] & 0xFC) | 0x02);
+    return mac;
+}
+
+bool ResolveGatewayMac(const RouteInfo& route, Mac6& out) {
+    if (!route.found) return false;
+    NeighborInfo n = QueryNeighbor(route.ifIndex, route.gateway);
+    if (n.found) {
+        out = n.mac;
+        return true;
+    }
+    ULONG macBuf[2] = {0, 0};
+    ULONG len = 6;
+    DWORD rc = SendARP(static_cast<ULONG>(IpToNetwork(route.gateway)), 0, macBuf, &len);
+    if (rc == NO_ERROR && len == 6) {
+        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(macBuf);
+        std::memcpy(out.data(), bytes, 6);
+        return true;
+    }
+    return false;
+}
+
+struct ProfileMapEntry {
+    std::wstring oldGuidLower;
+    std::wstring newGuid;
+    std::wstring newName;
+};
+
+void AddNetProfilePlan(Plan& plan, const std::string& seedUtf8, const Mac6& arpSpoofMac) {
+    const std::wstring profilesKey = std::wstring(kNetworkListKey) + L"\\Profiles";
+    std::vector<ProfileMapEntry> map;
+    std::vector<std::wstring> usedNewGuids;
+    const std::vector<std::wstring> profileSubkeys = RegEnumSubkeys(profilesKey);
+    for (const std::wstring& oldGuid : profileSubkeys) {
+        if (oldGuid.size() < 3 || oldGuid.front() != L'{' || oldGuid.back() != L'}') continue;
+        const std::wstring oldPath = profilesKey + L"\\" + oldGuid;
+        RegTree oldTree = ReadRegTree(oldPath);
+        const std::wstring oldLower = LowerAscii(oldGuid);
+        std::wstring newGuid;
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            const std::string domain = "net-profile:" + WideToUtf8(oldLower) +
+                                       (attempt == 0 ? std::string() : ":" + std::to_string(attempt));
+            newGuid = AsciiToWide(FormatUuid(DeriveUuid(seedUtf8, domain), true, true, true));
+            const std::wstring newPath = profilesKey + L"\\" + newGuid;
+            bool used = false;
+            for (const auto& u : usedNewGuids) if (_wcsicmp(u.c_str(), newGuid.c_str()) == 0) used = true;
+            if (!used && !RegKeyExists(newPath)) break;
+            newGuid.clear();
+        }
+        if (newGuid.empty()) throw AppError("could not derive a unique network profile GUID", 1);
+        usedNewGuids.push_back(newGuid);
+        const std::wstring newPath = profilesKey + L"\\" + newGuid;
+        const std::wstring newName = DeriveNetProfileName(seedUtf8, oldLower);
+        RegTree newTree = oldTree;
+        TreeSetString(newTree, L"ProfileName", newName);
+        TreeSetString(newTree, L"Description", newName);
+        Bytes created, last;
+        DeriveProfileDates(seedUtf8, oldLower, created, last);
+        TreeSetSystemTime(newTree, L"DateCreated", created);
+        TreeSetSystemTime(newTree, L"DateLastConnected", last);
+        KeyOp op;
+        op.oldPath = oldPath;
+        op.newPath = newPath;
+        op.oldExists = true;
+        op.oldTree = std::move(oldTree);
+        op.newTree = std::move(newTree);
+        plan.keyOps.push_back(std::move(op));
+        ProfileMapEntry entry;
+        entry.oldGuidLower = oldLower;
+        entry.newGuid = newGuid;
+        entry.newName = newName;
+        map.push_back(std::move(entry));
+    }
+
+    RouteInfo route;
+    bool gatewayResolved = false;
+    Mac6 gatewayOrig{};
+    try {
+        route = FindDefaultRoute();
+        if (route.found) gatewayResolved = ResolveGatewayMac(route, gatewayOrig);
+    } catch (const std::exception&) {
+        gatewayResolved = false;
+    }
+
+    for (const wchar_t* kind : {L"Unmanaged", L"Managed"}) {
+        const std::wstring sigRoot = std::wstring(kNetworkListKey) + L"\\Signatures\\" + kind;
+        for (const std::wstring& sigKey : RegEnumSubkeys(sigRoot)) {
+            const std::wstring sigPath = sigRoot + L"\\" + sigKey;
+            RegValue pg = RegQueryValue(sigPath, L"ProfileGuid");
+            std::wstring pgText = (pg.exists && pg.type == REG_SZ) ? RegStringFromBytes(pg.data) : std::wstring();
+            const std::wstring pgLower = LowerAscii(pgText);
+            const ProfileMapEntry* entry = nullptr;
+            for (const auto& e : map) {
+                if (e.oldGuidLower == pgLower) { entry = &e; break; }
+            }
+            if (entry != nullptr) {
+                if (WideToUtf8(pgText) != WideToUtf8(entry->newGuid)) {
+                    AddRegPlan(plan, sigPath, L"ProfileGuid", WideToUtf8(entry->newGuid));
+                }
+                for (const wchar_t* name : {L"Description", L"FirstNetwork"}) {
+                    RegValue v = RegQueryValue(sigPath, name);
+                    if (v.exists && v.type == REG_SZ) {
+                        if (WideToUtf8(RegStringFromBytes(v.data)) != WideToUtf8(entry->newName)) {
+                            AddRegPlan(plan, sigPath, name, WideToUtf8(entry->newName));
+                        }
+                    }
+                }
+            }
+            RegValue gw = RegQueryValue(sigPath, L"DefaultGatewayMac");
+            if (gw.exists && gw.type == REG_BINARY && gw.data.size() == 6) {
+                Mac6 orig{};
+                std::copy(gw.data.begin(), gw.data.end(), orig.begin());
+                Mac6 replacement = arpSpoofMac;
+                if (!(gatewayResolved && orig == gatewayOrig)) replacement = DeriveGatewayMac(seedUtf8, orig);
+                if (replacement != orig) {
+                    AddRegBinaryPlan(plan, sigPath, L"DefaultGatewayMac",
+                                     Bytes(replacement.begin(), replacement.end()));
+                }
+            }
+            RegValue dns = RegQueryValue(sigPath, L"DnsSuffix");
+            if (dns.exists && dns.type == REG_SZ) {
+                std::wstring oldSuffix = RegStringFromBytes(dns.data);
+                if (!oldSuffix.empty()) {
+                    std::wstring newSuffix = DeriveDnsSuffix(seedUtf8, LowerAscii(oldSuffix));
+                    if (newSuffix != oldSuffix) AddRegPlan(plan, sigPath, L"DnsSuffix", WideToUtf8(newSuffix));
+                }
+            }
+        }
+    }
+
+
+}
+
 Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
     Plan plan;
     const std::string seedUtf8 = WideToUtf8(seed);
+    const Mac6 arpSpoofMac = DeriveMac(seedUtf8);
+
+    if (!options.skipRegistry && !options.skipNetProf) {
+        AddNetProfilePlan(plan, seedUtf8, arpSpoofMac);
+    }
 
     if (!options.skipRegistry) {
         AddRegPlan(plan, kMachineGuidKey, kMachineGuidName,
@@ -1689,13 +2171,29 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
             plan.arp.oldState = current.state;
             plan.arp.oldMac = current.mac;
         }
-        plan.arp.newMac = DeriveMac(seedUtf8);
+        plan.arp.newMac = arpSpoofMac;
     }
     return plan;
 }
 
 std::vector<JournalRec> PlanToRecords(const Plan& plan) {
     std::vector<JournalRec> recs;
+    for (const KeyOp& op : plan.keyOps) {
+        if (op.oldPath == op.newPath) continue;
+        JournalRec oldRec;
+        oldRec.kind = RecKind::KeyTree;
+        oldRec.a = op.oldPath;
+        oldRec.b = L"old";
+        oldRec.c = op.oldExists ? L"PRESENT" : L"ABSENT";
+        if (op.oldExists) oldRec.data = SerializeRegTree(op.oldTree);
+        recs.push_back(std::move(oldRec));
+        JournalRec newRec;
+        newRec.kind = RecKind::KeyTree;
+        newRec.a = op.newPath;
+        newRec.b = L"new";
+        newRec.c = L"ABSENT";
+        recs.push_back(std::move(newRec));
+    }
     for (const RegChange& change : plan.regs) {
         JournalRec rec;
         rec.kind = RecKind::Reg;
@@ -1746,6 +2244,16 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                     // Original value is restored silently: never echo it to logs.
                     Print(L"restore registry: HKLM\\" + rec.a + L"\\" + rec.b + L" = ok (original restored)");
                 }
+            } else if (rec.kind == RecKind::KeyTree) {
+                if (rec.c == L"ABSENT") {
+                    DeleteRegKeyTree(rec.a);
+                    Print(L"restore keytree: HKLM\\" + rec.a + L" deleted (key was absent before apply)");
+                } else {
+                    DeleteRegKeyTree(rec.a);
+                    RegTree tree = DeserializeRegTree(rec.data);
+                    WriteRegTreeRecursive(rec.a, tree);
+                    Print(L"restore keytree: HKLM\\" + rec.a + L" = ok (original tree restored)");
+                }
             } else if (rec.kind == RecKind::Volume) {
                 uint64_t offset = ParseUint64(rec.b);
                 uint64_t length = ParseUint64(rec.c);
@@ -1787,8 +2295,9 @@ int CmdApply(const ApplyOptions& options) {
                            ": run `CfgCtl.exe restore` first, or rebuild the work VM with vmctl reset",
                        3);
     }
-    if (options.skipRegistry && options.skipVolume && options.skipGpu && options.skipDiskPnp && options.skipArp) {
-        throw AppError("all layers skipped (--skip-registry --skip-volume --skip-gpu --skip-diskpnp --skip-arp); nothing to do", 2);
+    if (options.skipRegistry && options.skipVolume && options.skipGpu && options.skipDiskPnp && options.skipArp &&
+        options.skipNetProf) {
+        throw AppError("all layers skipped; nothing to do", 2);
     }
     const std::wstring seed = options.seedGiven ? options.seed : RandomSeed();
     Plan plan = BuildPlan(options, seed);
@@ -1825,6 +2334,16 @@ int CmdApply(const ApplyOptions& options) {
     bool failed = false;
     std::wstring failure;
     try {
+        for (const KeyOp& op : plan.keyOps) {
+            if (RegKeyExists(op.newPath) && op.oldPath != op.newPath) {
+                throw AppError("key target already exists", 3);
+            }
+            if (op.oldPath != op.newPath) DeleteRegKeyTree(op.oldPath);
+            else DeleteRegKeyTree(op.newPath);
+            WriteRegTreeRecursive(op.newPath, op.newTree);
+            Print(L"registry keytree: key moved/replaced (opaque)");
+            tick();
+        }
         for (const RegChange& change : plan.regs) {
             std::wstring shownNew;
             if (change.remove) {
@@ -1893,6 +2412,7 @@ int CmdApply(const ApplyOptions& options) {
     if (options.skipGpu) Print(L"skipped: gpu");
     if (options.skipDiskPnp) Print(L"skipped: diskpnp");
     if (options.skipArp) Print(L"skipped: arp");
+    if (options.skipNetProf) Print(L"skipped: netprof");
     Print(L"apply ok");
     return 0;
 }
@@ -2213,6 +2733,53 @@ int CmdSelftest() {
     expectThrow([] { ParseMac(L"FE-B2-14-35-BF"); }, "mac short");
     expectThrow([] { ParseMac(L"FE-B2-14-35-BF-GG"); }, "mac bad digit");
 
+    // NetworkList derivation helpers + registry tree serialization.
+    {
+        const std::wstring pn1 = DeriveNetProfileName("seed-a", L"{11111111-2222-3333-4444-555555555555}");
+        const std::wstring pn2 = DeriveNetProfileName("seed-b", L"{11111111-2222-3333-4444-555555555555}");
+        check(pn1.rfind(L"Network-", 0) == 0 && pn1.size() == 14 && pn1 ==
+                  DeriveNetProfileName("seed-a", L"{11111111-2222-3333-4444-555555555555}"),
+              "net profile name deterministic");
+        check(pn1 != pn2, "net profile name seed separated");
+        const Mac6 og{0xFE, 0xB2, 0x14, 0x35, 0xBF, 0x64};
+        const Mac6 gm1 = DeriveGatewayMac("seed-a", og);
+        const Mac6 gm2 = DeriveGatewayMac("seed-b", og);
+        check((gm1[0] & 0x03) == 0x02 && gm1 == DeriveGatewayMac("seed-a", og) && gm1 != gm2 &&
+                  gm1 != og,
+              "net gateway mac derived locally administered");
+        const std::wstring suffix = DeriveDnsSuffix("seed-a", L"home");
+        check(suffix.rfind(L"home-", 0) == 0 && suffix.size() == 15 &&
+                  suffix == DeriveDnsSuffix("seed-a", L"home") &&
+                  suffix != DeriveDnsSuffix("seed-b", L"home"),
+              "net dns suffix derived");
+
+        RegTree tree;
+        RegTreeValue v;
+        v.name = L"";
+        v.type = REG_SZ;
+        v.data = RegStringBytes(L"default-value");
+        tree.values.push_back(v);
+        v.name = L"Binary";
+        v.type = REG_BINARY;
+        v.data = Bytes{0x00, 0xff, 0x10};
+        tree.values.push_back(v);
+        RegTree child;
+        v.name = L"ProfileGuid";
+        v.type = REG_SZ;
+        v.data = RegStringBytes(L"{22222222-3333-4444-8555-666666666666}");
+        child.values.push_back(v);
+        tree.subkeys.emplace_back(L"Connection", child);
+        const Bytes blob = SerializeRegTree(tree);
+        const RegTree back = DeserializeRegTree(blob);
+        check(back.values.size() == 2 && back.values[0].name.empty() && back.values[1].data == Bytes({0x00, 0xff, 0x10}) &&
+                  back.subkeys.size() == 1 && back.subkeys[0].first == L"Connection" &&
+                  back.subkeys[0].second.values.size() == 1 &&
+                  back.subkeys[0].second.values[0].name == L"ProfileGuid",
+              "regtree serialize roundtrip");
+        Bytes truncated(blob.begin(), blob.end() - 1);
+        expectThrow([&] { DeserializeRegTree(truncated); }, "regtree truncated");
+    }
+
     // Journal encode/decode round trip, including binary data with NULs.
     std::vector<JournalRec> recs;
     JournalRec reg;
@@ -2235,6 +2802,13 @@ int CmdSelftest() {
     arp.b = L"192.168.64.1";
     arp.c = L"02-00-00-00-00-99";
     recs.push_back(arp);
+    JournalRec keyrec;
+    keyrec.kind = RecKind::KeyTree;
+    keyrec.a = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList\\Profiles\\{TEST}";
+    keyrec.b = L"old";
+    keyrec.c = L"PRESENT";
+    keyrec.data = SerializeRegTree(RegTree{});
+    recs.push_back(keyrec);
     const std::wstring journalSeed = L"OEMCFG-A4C1E7A9";  // Master seed that looks like real OEM catalog code
     const std::string encoded = JournalEncode(journalSeed, recs);
     check(encoded.rfind("# cfgctl journal v3\n", 0) == 0, "journal v3 magic (DPAPI)");
@@ -2328,9 +2902,10 @@ void PrintHelp() {
     Print(L"CfgCtl " + std::wstring(kVersion) + L" - OemCfg Phase 2 user-mode identifier layer");
     Print(L"");
     Print(L"usage:");
-    Print(L"  CfgCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-arp]");
+    Print(L"  CfgCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-arp] [--skip-netprof]");
     Print(L"      Journal original values, then set MachineGuid, hardware profile GUID(s),");
-    Print(L"      SQMClient MachineId, display consistency (DeviceDesc/Mfg/DriverDesc/ChipType),");
+    Print(L"      SQMClient MachineId, NetworkList profile/signature GUIDs/names/dates/");
+    Print(L"      gateway MAC/DNS suffix, display consistency (DeviceDesc/Mfg/DriverDesc/ChipType),");
     Print(L"      disk PnP FriendlyName, every fixed NTFS volume's");
     Print(L"      boot-sector serial and the default");
     Print(L"      gateway's ARP neighbor to values derived from the seed. Without --seed");
@@ -2387,6 +2962,8 @@ int wmain(int argc, wchar_t** argv) {
                     options.skipDiskPnp = true;
                 } else if (arg == L"--skip-arp") {
                     options.skipArp = true;
+                } else if (arg == L"--skip-netprof") {
+                    options.skipNetProf = true;
                 } else {
                     throw AppError("unknown apply argument: " + WideToUtf8(arg), 2);
                 }

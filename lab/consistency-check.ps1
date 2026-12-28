@@ -236,6 +236,62 @@ foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { 
     }
 }
 
+# ---------- NetworkList profiles / signatures ----------
+try {
+    $nlBase = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList'
+    $profiles = @{}
+    $profileList = @()
+    foreach ($pk in @(Get-ChildItem (Join-Path $nlBase 'Profiles') -ErrorAction SilentlyContinue | Sort-Object PSChildName)) {
+        $p = Get-ItemProperty $pk.PSPath -ErrorAction SilentlyContinue
+        if ($null -eq $p) { continue }
+        $key = [string]$pk.PSChildName
+        $name = [string]$p.ProfileName
+        $profiles[$key.ToLower()] = $p
+        $profileList += $p
+        Check ("netprof.profile[" + $profiles.Count + "].guidFormat") ($key -match '^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$') $true
+        if ($null -ne $p.Description) { Check ("netprof.profile[" + $profiles.Count + "].name==desc") $name ([string]$p.Description) }
+        $createdOk = $false; $lastOk = $false; $orderOk = $false
+        if ($p.DateCreated -is [byte[]] -and $p.DateCreated.Length -eq 16) {
+            $cy = [BitConverter]::ToUInt16($p.DateCreated, 0); $cm = [BitConverter]::ToUInt16($p.DateCreated, 2); $cd = [BitConverter]::ToUInt16($p.DateCreated, 6)
+            $createdOk = ($cy -ge 2000 -and $cy -le 2100 -and $cm -ge 1 -and $cm -le 12 -and $cd -ge 1 -and $cd -le 31)
+            if ($p.DateLastConnected -is [byte[]] -and $p.DateLastConnected.Length -eq 16) {
+                $ly = [BitConverter]::ToUInt16($p.DateLastConnected, 0); $lm = [BitConverter]::ToUInt16($p.DateLastConnected, 2); $ld = [BitConverter]::ToUInt16($p.DateLastConnected, 6)
+                $lastOk = ($ly -ge 2000 -and $ly -le 2100 -and $lm -ge 1 -and $lm -le 12 -and $ld -ge 1 -and $ld -le 31)
+                $cnum = $cy * 10000 + $cm * 100 + $cd
+                $lnum = $ly * 10000 + $lm * 100 + $ld
+                $orderOk = ($lnum -ge $cnum)
+            }
+        }
+        Check ("netprof.profile[" + $profiles.Count + "].dateCreatedValid") $createdOk $true
+        Check ("netprof.profile[" + $profiles.Count + "].dateLastValid") $lastOk $true
+        Check ("netprof.profile[" + $profiles.Count + "].dateOrder") $orderOk $true
+    }
+    $sigIndex = 0
+    foreach ($kind in 'Unmanaged', 'Managed') {
+        foreach ($sk in @(Get-ChildItem (Join-Path $nlBase ("Signatures\" + $kind)) -ErrorAction SilentlyContinue | Sort-Object PSChildName)) {
+            $sigIndex++
+            $sp = Get-ItemProperty $sk.PSPath -ErrorAction SilentlyContinue
+            if ($null -eq $sp) { continue }
+            $pg = [string]$sp.ProfileGuid
+            $linked = $null
+            if ($pg -and $profiles.ContainsKey($pg.ToLower())) { $linked = $profiles[$pg.ToLower()] }
+            Check ("netprof.sig[" + $sigIndex + "].profileExists") ($null -ne $linked) $true
+            if ($null -ne $linked) {
+                if ($null -ne $sp.Description) { Check ("netprof.sig[" + $sigIndex + "].desc==profileName") ([string]$sp.Description) ([string]$linked.ProfileName) }
+                if ($null -ne $sp.FirstNetwork) { Check ("netprof.sig[" + $sigIndex + "].firstNetwork==profileName") ([string]$sp.FirstNetwork) ([string]$linked.ProfileName) }
+            }
+        }
+    }
+    $cps = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue)
+    foreach ($cp in $cps) {
+        $found = $false
+        foreach ($p in $profileList) { if ([string]$p.ProfileName -eq [string]$cp.Name) { $found = $true; break } }
+        Check ("netprof.connectionProfile[" + $cp.InterfaceAlias + "].nameInRegistry") $found $true
+    }
+} catch {
+    Write-Output ("netprof.check.error=" + $_.Exception.Message)
+}
+
 # ---------- NIC permanent address leak info (not pass/fail) ----------
 try {
     foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Present' })) {
