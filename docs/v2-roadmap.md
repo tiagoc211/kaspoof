@@ -2,13 +2,30 @@
 
 ## Phase 1 — Product hardening
 
-- [ ] **Automated boot/lifecycle test**
+- [x] **Automated boot/lifecycle test**
   - [x] VM apply → reboot → verify (seed `vm-e2e-20261228-1`, 40 pass / 0 fail)
   - [x] Real x64 DESKTOP apply → reboot → verify (53 pass / 0 fail; preflight boot_ready=True)
-  - [ ] Scripted clean machine → `kaspoof-Setup.exe` → apply → reboot → verify
-  - [ ] Scripted upgrade from previous install → reboot → verify
-  - [ ] Scripted `Restore originals` → reboot → verify clean → reapply
-  - [ ] Scripted failed-apply rollback and recovery
+  - [x] Scripted clean machine → `kaspoof-Setup-2.0.7-arm64.exe` → apply → reboot → verify
+    (fresh reset, seed `lifecycle-vm-fresh1`; 39 pass / 1 fail — the single diff is the
+    VM-only VirtIO `gpu.name==class.AdapterString` reset after boot; `-Mode repair` heals
+    it live to 40/0. Disk, registry, MAC/journal and seed layers all pass.)
+  - [x] Scripted upgrade from previous install → reboot → verify
+    (re-ran setup while active; `existing_install=True`, seed/journal preserved, 39/1
+    same VM GPU quirk, disk/MAC fine)
+  - [x] Scripted `Restore originals` → reboot → verify clean → reapply
+    (after restore: `STATE: ORIGINAL`, service/UpperFilters/sys removed, computer name and
+    hardware MAC restored, NetworkAddress and created Ndi default removed. Re-apply
+    re-installs the filter via `Invoke-NewIdentity` and patches disks after reboot.)
+  - [x] Scripted failed-apply rollback and recovery
+    (`CFGCTL_FAIL_AFTER=5` with `new-identity`: cfgctl rolls back its journal and
+    `Invoke-NewIdentity` reverts the staged UEFI/filter/MAC layers to `STATE: ORIGINAL`;
+    fixed Windows PowerShell 5.1 native-stderr termination that skipped the rollback.
+    Recovery: normal `new-identity` → reboot → verify 39/1 VM GPU quirk, disk/MAC/seed pass.)
+  - [x] Fixed lifecycle bugs found during the run:
+    - `Invoke-NewIdentity` now reinstalls `OemCfgFilter` when restore/uninstall removed it
+    - `netcfg.ps1` keeps `Ndi\Params\NetworkAddress\default` synced to the current seed
+      spoof (and journals/restores the pre-existing default)
+    - `netcfg.ps1` writes journal as a JSON array even with one adapter; status shows entries
 
 - [x] **Installer / preflight guards**
   - [x] Verify `OemCfgFilter` service exists and is `BOOT_START`
@@ -39,8 +56,15 @@
   - [x] Probed: `Get-NetAdapter PermanentAddress` still reports hardware MAC
     (`Win32_NetworkAdapter.PermanentAddress` is empty on tested DESKTOP)
   - [x] Added `INFO nic.permanent_differs` to `consistency-check.ps1`
-  - [ ] Fix: requires NDIS LWF intercepting `OID_802_3_PERMANENT_ADDRESS`
-    (old OemCfgNet lab artifact was negative on the previous approach); deferred
+  - [x] Tried NDIS 6.30 LWF fix (resurrected OemCfgNet, intercept only
+    `OID_802_3_PERMANENT_ADDRESS`, answer with the adapter's current netcfg-derived MAC):
+    driver installed, bound and attached on ARM64 VM, data path/current MAC intact, but
+    `Get-NetAdapter PermanentAddress` and CIM `MSFT_NetAdapter` still returned the hardware
+    MAC. Instrumented counters showed zero `OID_802_3_PERMANENT_ADDRESS` /
+    `OID_802_3_CURRENT_ADDRESS` queries reached the filter after boot: NDIS/NetAdapterCim
+    read the miniport's cached permanent address, not a live OID. The LWF was removed.
+  - [ ] Remaining fix would need a non-LWF approach (miniport-level or WMI provider);
+    deferred and documented as residual.
 
 - [ ] **Network profile / interface GUIDs**
   - [ ] `NetworkList\Profiles\*` and `Signatures\*`
@@ -95,6 +119,6 @@
 - [ ] ACPI tables / `MSDM` / firmware NVRAM copies
 - [ ] `DigitalProductId` / Windows activation blobs
 - [ ] Server-side identities (MSA PUID/GDID, activation, remote service registrations)
-- [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` (hardware-backed)
+- [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` (hardware-backed; LWF OID interception confirmed ineffective — NDIS/CIM cache)
 - [ ] Disk `PNPDeviceID` / Enum\SCSI path (port/miniport-level)
 - [ ] USB serials / Container IDs, Bluetooth radio, display-miniport EDID fields

@@ -18,6 +18,7 @@ param(
     [string]$Source = $PSScriptRoot,
     [string]$Repo = 'C:\OemCfgLab',
     [string]$Pd = 'C:\ProgramData\OemCfg',
+    [ValidateSet('auto', 'x64', 'arm64')][string]$Arch = 'auto',
     [switch]$NoInstall,
     [switch]$SkipSign
 )
@@ -29,6 +30,16 @@ Say ("admin=" + $isAdmin)
 if (-not $isAdmin) { throw 'run install-release.ps1 from an elevated PowerShell' }
 if (-not (Test-Path -LiteralPath (Join-Path $Source 'OemCfgLab\lab\final\kaspoof.ps1'))) { throw ('release payload not found under ' + $Source) }
 if (-not (Test-Path -LiteralPath (Join-Path $Source 'OemCfgData\cfgctl.exe'))) { throw 'release payload incomplete (OemCfgData\cfgctl.exe missing)' }
+$arch = if ($Arch -eq 'auto') {
+    $pa = $env:PROCESSOR_ARCHITECTURE
+    try { $pa = [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name PROCESSOR_ARCHITECTURE -ErrorAction Stop).PROCESSOR_ARCHITECTURE } catch { }
+    if ($pa -match 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -match 'ARM64') { 'arm64' } else { 'x64' }
+} else { $Arch }
+$driverLeaf = 'OemCfgFilter-' + $arch + '.sys'
+$uefiLeaf = 'oemcfg-' + $arch + '.efi'
+if (-not (Test-Path -LiteralPath (Join-Path $Source ('OemCfgData\driver\' + $driverLeaf)))) { throw ('release payload missing driver\' + $driverLeaf) }
+if (-not (Test-Path -LiteralPath (Join-Path $Source ('OemCfgData\uefi\' + $uefiLeaf)))) { throw ('release payload missing uefi\' + $uefiLeaf) }
+Say ('arch=' + $arch)
 if (-not (Test-Path -LiteralPath (Join-Path $Source 'OemCfgData\procctl.exe'))) { Say 'warning: OemCfgData\procctl.exe missing (process memory/thread-control layer will be unavailable)' }
 
 # 0) environment preconditions (required before installing a test-signed driver)
@@ -52,11 +63,11 @@ if ((Test-Path -LiteralPath (Join-Path $Pd 'cfg-journal.dat')) -or (Get-Service 
 foreach ($d in $Repo, $Pd, (Join-Path $Pd 'driver'), (Join-Path $Pd 'uefi'), (Join-Path $Pd 'profiles')) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
 Copy-Item -Path (Join-Path $Source 'OemCfgLab\*') -Destination $Repo -Recurse -Force
 Copy-Item -Path (Join-Path $Source 'OemCfgData\*') -Destination $Pd -Recurse -Force
-Copy-Item -LiteralPath (Join-Path $Pd 'uefi\oemcfg-x64.efi') -Destination (Join-Path $Pd 'uefi\oemcfg.efi') -Force
+Copy-Item -LiteralPath (Join-Path $Pd ('uefi\' + $uefiLeaf)) -Destination (Join-Path $Pd 'uefi\oemcfg.efi') -Force
 Say ("repo_files=" + @(Get-ChildItem -LiteralPath $Repo -Recurse -File).Count + " pd_files=" + ((Get-ChildItem -LiteralPath $Pd | ForEach-Object Name) -join ','))
 
 # 2) sign the x64 filter driver with a fresh local test certificate
-$unsigned = Join-Path $Pd 'driver\OemCfgFilter-x64.sys'
+$unsigned = Join-Path $Pd ('driver\' + $driverLeaf)
 $signed = Join-Path $Pd 'driver\OemCfgFilter.sys'
 if (-not $SkipSign) {
     $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Repo 'lab\driver\sign-filter.ps1') -Sys $unsigned -Pfx (Join-Path $Pd 'driver\oemcfg-filter.pfx') -Cer (Join-Path $Pd 'driver\oemcfg-filter.cer') 2>&1 | Out-String

@@ -22,7 +22,8 @@
 #
 # The package is test-signed by design (Secure Boot off + testsigning on).
 param(
-    [string]$Version = '2.0.6',
+    [string]$Version = '2.0.7',
+    [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
     [string]$Cfgctl = '',
@@ -34,7 +35,8 @@ param(
     [string]$NotesFile = ''
 )
 $ErrorActionPreference = 'Stop'
-$name = 'kaspoof-' + $Version
+$suffix = if ($Arch -eq 'x64') { '' } else { '-' + $Arch }
+$name = 'kaspoof-' + $Version + $suffix
 
 function Require-File([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) { throw "missing input: $path" }
@@ -43,8 +45,8 @@ function Require-File([string]$path) {
 if ($UsePrebuilt) {
     if (-not $Cfgctl) { $Cfgctl = 'C:\ProgramData\OemCfg\cfgctl.exe' }
     if (-not $Procctl) { $Procctl = 'C:\ProgramData\OemCfg\procctl.exe' }
-    if (-not $DriverX64) { $DriverX64 = 'C:\ProgramData\OemCfg\driver\OemCfgFilter-x64.sys' }
-    if (-not $UefiX64) { $UefiX64 = 'C:\ProgramData\OemCfg\uefi\oemcfg-x64.efi' }
+    if (-not $DriverX64) { $DriverX64 = 'C:\ProgramData\OemCfg\driver\OemCfgFilter-' + $Arch + '.sys' }
+    if (-not $UefiX64) { $UefiX64 = 'C:\ProgramData\OemCfg\uefi\oemcfg-' + $Arch + '.efi' }
     foreach ($p in @($Cfgctl, $Procctl, $DriverX64, $UefiX64)) { Require-File $p }
 } else {
     $srcCfgCtl = Join-Path $Repo 'lab\CfgCtl.cpp'
@@ -73,15 +75,17 @@ if ($UsePrebuilt) {
         Write-Output ("build[" + $label + "]: " + $(if ($last.Count) { $last[0].Trim() } else { 'ok' }))
     }
 
-    Invoke-BuildStep 'cfgctl' (Join-Path $Repo 'lab\build-cfgctl.ps1') @('-Arch', 'x64', '-Root', $BuildDir)
-    Invoke-BuildStep 'procctl' (Join-Path $Repo 'lab\build-procctl.ps1') @('-Arch', 'x64', '-Root', $BuildDir)
-    Invoke-BuildStep 'driver' (Join-Path $Repo 'lab\driver\build-filter.ps1') @('-Arch', 'x64', '-Src', (Join-Path $BuildDir 'driver\OemCfgFilter.c'), '-Out', (Join-Path $BuildDir 'OemCfgFilter-x64.sys'))
-    Invoke-BuildStep 'uefi' (Join-Path $Repo 'lab\uefi\build-uefi.ps1') @('-Arch', 'x64', '-Src', (Join-Path $BuildDir 'uefi\OemCfgUefi.c'), '-Out', (Join-Path $BuildDir 'oemcfg-x64.efi'))
+    $driverOutName = 'OemCfgFilter-' + $Arch + '.sys'
+    $uefiOutName = 'oemcfg-' + $Arch + '.efi'
+    Invoke-BuildStep 'cfgctl' (Join-Path $Repo 'lab\build-cfgctl.ps1') @('-Arch', $Arch, '-Root', $BuildDir)
+    Invoke-BuildStep 'procctl' (Join-Path $Repo 'lab\build-procctl.ps1') @('-Arch', $Arch, '-Root', $BuildDir)
+    Invoke-BuildStep 'driver' (Join-Path $Repo 'lab\driver\build-filter.ps1') @('-Arch', $Arch, '-Src', (Join-Path $BuildDir 'driver\OemCfgFilter.c'), '-Out', (Join-Path $BuildDir $driverOutName))
+    Invoke-BuildStep 'uefi' (Join-Path $Repo 'lab\uefi\build-uefi.ps1') @('-Arch', $Arch, '-Src', (Join-Path $BuildDir 'uefi\OemCfgUefi.c'), '-Out', (Join-Path $BuildDir $uefiOutName))
 
     $Cfgctl = Join-Path $BuildDir 'cfgctl.exe'
     $Procctl = Join-Path $BuildDir 'procctl.exe'
-    $DriverX64 = Join-Path $BuildDir 'OemCfgFilter-x64.sys'
-    $UefiX64 = Join-Path $BuildDir 'oemcfg-x64.efi'
+    $DriverX64 = Join-Path $BuildDir ('OemCfgFilter-' + $Arch + '.sys')
+    $UefiX64 = Join-Path $BuildDir ('oemcfg-' + $Arch + '.efi')
     foreach ($p in @($Cfgctl, $Procctl, $DriverX64, $UefiX64)) { Require-File $p }
 }
 
@@ -115,8 +119,8 @@ foreach ($t in 'stage-uefi.ps1', 'collect-uefi.ps1') {
 # binaries (x64)
 Copy-Into $Cfgctl 'OemCfgData\cfgctl.exe'
 Copy-Into $Procctl 'OemCfgData\procctl.exe'
-Copy-Into $DriverX64 'OemCfgData\driver\OemCfgFilter-x64.sys'
-Copy-Into $UefiX64 'OemCfgData\uefi\oemcfg-x64.efi'
+Copy-Into $DriverX64 ('OemCfgData\driver\OemCfgFilter-' + $Arch + '.sys')
+Copy-Into $UefiX64 ('OemCfgData\uefi\oemcfg-' + $Arch + '.efi')
 $iconFile = Join-Path $Repo 'lab\final\kaspoof.ico'
 Require-File $iconFile
 Copy-Into $iconFile 'OemCfgLab\lab\final\kaspoof.ico'
@@ -206,7 +210,7 @@ $setupSrc = Join-Path $Repo 'lab\final\KaspoofSetup.cs'
 $setupManifest = Join-Path $Repo 'lab\final\KaspoofSetup.manifest'
 Require-File $setupSrc
 Require-File $setupManifest
-$setupExe = Join-Path $OutDir ('kaspoof-Setup-' + $Version + '.exe')
+$setupExe = Join-Path $OutDir ('kaspoof-Setup-' + $Version + $suffix + '.exe')
 if (Test-Path -LiteralPath $setupExe) { Remove-Item -LiteralPath $setupExe -Force }
 $sout = & $csc /nologo /target:winexe /optimize+ "/win32manifest:$setupManifest" "/win32icon:$iconFile" /r:System.Windows.Forms.dll /r:System.IO.Compression.FileSystem.dll "/resource:$zip,KaspoofPayload.zip" "/out:$setupExe" $setupSrc 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $setupExe)) {
@@ -223,5 +227,5 @@ Write-Output ('setup_sha256=' + $setupHash)
 Write-Output ('files=' + ((Get-ChildItem -LiteralPath $stage -Recurse -File | ForEach-Object { $_.FullName.Substring($stage.Length).TrimStart('\') }) -join ','))
 Write-Output ('manifest_lines=' + $manifest.Count)
 Write-Output ('docs_copied=' + $docCount)
-Write-Output ('driver_sha256=' + (Get-FileHash -LiteralPath (Join-Path $stage 'OemCfgData\driver\OemCfgFilter-x64.sys') -Algorithm SHA256).Hash.ToLower())
-Write-Output ('uefi_sha256=' + (Get-FileHash -LiteralPath (Join-Path $stage 'OemCfgData\uefi\oemcfg-x64.efi') -Algorithm SHA256).Hash.ToLower())
+Write-Output ('driver_sha256=' + (Get-FileHash -LiteralPath (Join-Path $stage ('OemCfgData\driver\OemCfgFilter-' + $Arch + '.sys')) -Algorithm SHA256).Hash.ToLower())
+Write-Output ('uefi_sha256=' + (Get-FileHash -LiteralPath (Join-Path $stage ('OemCfgData\uefi\oemcfg-' + $Arch + '.efi')) -Algorithm SHA256).Hash.ToLower())

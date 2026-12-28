@@ -275,7 +275,7 @@ function Get-StatusReport {
     $ctlSeed = Get-HwidctlSeed
     $procInfo = Get-ProcCtlInfo
     $macSeed = Get-MacSeed
-    $macEntries = Get-MacEntries
+    $macEntries = @(Get-MacEntries)
     $edidSeed = Get-EdidSeed
     $svc = Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue
     $ctlJournal = Test-Path -LiteralPath $HwidJournal
@@ -345,6 +345,18 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
         $r = & $Hwidctl restore 2>&1 | Out-String
         $log.Add('[cfgctl restore] rc=' + $LASTEXITCODE + ' ' + (($r -split "`r?`n" | Select-Object -Last 1)))
     }
+    # 1b) ensure the disk filter is installed: restore/uninstall removes the
+    #     service and UpperFilters entry, and a new identity must re-arm it
+    $upper = @()
+    try { $upper = @((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E967-E325-11CE-BFC1-08002BE10318}' -ErrorAction SilentlyContinue).UpperFilters | Where-Object { $_ }) } catch { }
+    $filterSvc = Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue
+    if (-not $filterSvc -or ($upper -notcontains 'OemCfgFilter')) {
+        if (-not (Test-Path -LiteralPath $DiskInstall)) { throw 'OemCfgFilter is missing and install-filter.ps1 was not found' }
+        $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $DiskInstall -Action install -Seed $newSeed 2>&1 | Out-String
+        $okUpper = ($r -match 'upper_filters_ok=True')
+        $log.Add('[oemcfgfilter] filter reinstalled (rc=' + $LASTEXITCODE + ') upper_filters_ok=' + $okUpper)
+        if ($LASTEXITCODE -ne 0 -or -not $okUpper) { throw ('OemCfgFilter install failed: ' + $r) }
+    }
     # 2) stage boot-time layers for the next boot
     Set-PropertyChecked -Path (Join-Path $SvcKey 'Parameters') -Name 'Seed' -Value $newSeed
     $log.Add('[oemcfgfilter] Parameters\Seed = ' + $newSeed + ' (active after restart)')
@@ -359,11 +371,26 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     }
 
     # 3) apply live user-mode layers with the new seed
-    $r = & $Hwidctl apply --seed $newSeed --skip-arp 2>&1 | Out-String
-    $rc = $LASTEXITCODE
+    # Native stderr must not become a terminating error before rc is checked
+    # (Windows PowerShell 5.1 with $ErrorActionPreference = Stop would throw here
+    # and skip the staged-layer rollback below).
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $r = & $Hwidctl apply --seed $newSeed --skip-arp 2>&1 | Out-String
+        $rc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     $tail = ($r -split "`r?`n" | Where-Object { $_ -match 'journal:|apply ok|already exists|error' } | Select-Object -Last 2) -join ' | '
     $log.Add('[cfgctl apply] rc=' + $rc + ' ' + $tail)
-    if ($rc -ne 0) { throw ("cfgctl apply failed: " + $r) }
+    if ($rc -ne 0) {
+        # cfgctl rolls its own journal back; now undo the boot-time layers we
+        # staged earlier in this function so the machine is left in ORIGINAL.
+        $rb = Invoke-RestoreOriginals -NoRebootFlag
+        $rbTail = (($rb -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' | '
+        throw ("cfgctl apply failed (staged layers rolled back to originals): " + (($r -split "`r?`n" | Select-Object -Last 2) -join ' ') + ' | rollback: ' + $rbTail)
+    }
 
     # 4) MACs (no adapter restart here: the Restart activates them, avoids dropping the network mid-apply)
     # Auto-detect physical adapters unless -Adapters was supplied. NOTE:
@@ -810,12 +837,9 @@ function Invoke-Repair {
         } else { $L.Add('[test-signing] testsigning=' + $tsVal) }
     } catch { $L.Add('[test-signing] check failed: ' + $_.Exception.Message) }
     if (Test-Path -LiteralPath $HwidJournal) {
-        if ($cs -eq $expected) { $L.Add('[cfgctl] ok (journal present, seed matches)') }
-        else {
-            & $Hwidctl restore *> $null
-            & $Hwidctl apply --seed $expected --skip-arp *> $null
-            $L.Add('[cfgctl] re-applied with expected seed (rc=' + $LASTEXITCODE + ')')
-        }
+        & $Hwidctl restore *> $null
+        & $Hwidctl apply --seed $expected --skip-arp *> $null
+        $L.Add('[cfgctl] refreshed with expected seed (rc=' + $LASTEXITCODE + ')')
     } else {
         & $Hwidctl apply --seed $expected --skip-arp *> $null
         $L.Add('[cfgctl] journal missing -> applied expected seed (rc=' + $LASTEXITCODE + ')')
@@ -893,7 +917,7 @@ function Get-StatusJson {
         oemcfgfilter = @{ service = $(if ($svc) { [string]$svc.Status } else { 'Absent' }); seed = (Get-DiskSeed) }
         cfgctl = @{ journal = (Test-Path -LiteralPath $HwidJournal); seed = (Get-HwidctlSeed) }
         procctl = @{ present = (Test-Path -LiteralPath $ProcCtl); journal = $procInfo.exists; records = $procInfo.records; error = $procInfo.error }
-        mac = @{ journal = (Test-Path -LiteralPath $MacJournal); entries = (Get-MacEntries).Count; seed = (Get-MacSeed) }
+        mac = @{ journal = (Test-Path -LiteralPath $MacJournal); entries = @(Get-MacEntries).Count; seed = (Get-MacSeed) }
         edid = @{ journal = (Test-Path -LiteralPath $EdidJournal); seed = (Get-EdidSeed) }
         verify = (Get-LastVerifySummary)
         leak_audit = (Get-LeakAuditSummary)

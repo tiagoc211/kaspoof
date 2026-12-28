@@ -96,7 +96,10 @@ function Save-Journal($entries) {
     $arr = @($entries)
     $seed = ''
     if ($arr.Count -gt 0 -and $arr[0].seed) { $seed = [string]$arr[0].seed }
-    $json = ConvertTo-Json -InputObject $arr -Depth 5
+    # Serialize as a JSON array even when only one adapter is journaled
+    # (Windows PowerShell 5.1 ConvertTo-Json unrolls single-element arrays).
+    $items = @($arr | ForEach-Object { $_ | ConvertTo-Json -Depth 5 -Compress })
+    $json = '[' + ($items -join ',') + ']'
     $bytes = [Text.Encoding]::UTF8.GetBytes($json)
     $enc = Convert-JournalXor $seed $bytes
     $seedHex = (([Text.Encoding]::UTF8.GetBytes($seed)) | ForEach-Object { $_.ToString('x2') }) -join ''
@@ -128,19 +131,16 @@ function Get-DerivedMac([string]$seed, [string]$orig12) {
 function Get-Mac12($a) { return (($a.MacAddress -replace '[^0-9A-Fa-f]', '').ToLower()) }
 
 # Create the Ndi\Params\NetworkAddress keyword definition when missing.
-# The "default" placeholder must hold the spoofed MAC, never the original one
-# (it is world-readable in the registry). If the subkey already exists and its
-# default still equals the original MAC, rewrite it to the spoofed MAC.
+# The "default" placeholder must hold the current spoofed MAC, never the
+# original one or a stale value from an earlier seed (it is world-readable in
+# the registry). If the subkey already exists, always sync default to spoof.
 # Returns $true when this call created the subkey.
-function Ensure-ParamKey([string]$classPath, [string]$orig12, [string]$spoof12) {
+function Ensure-ParamKey([string]$classPath, [string]$spoof12) {
     $p = Join-Path $classPath 'Ndi\Params\NetworkAddress'
     if (Test-Path -LiteralPath $p) {
-        try {
-            $cur = [string](Get-ItemProperty -LiteralPath $p -Name 'default' -ErrorAction Stop).default
-            if ([string]::IsNullOrEmpty($cur) -or $cur.ToLower() -eq $orig12.ToLower()) {
-                New-ItemProperty -LiteralPath $p -Name 'default' -Value $spoof12.ToUpper() -PropertyType String -Force | Out-Null
-            }
-        } catch {
+        $cur = ''
+        try { $cur = [string](Get-ItemProperty -LiteralPath $p -Name 'default' -ErrorAction Stop).default } catch { }
+        if ($cur.ToUpper() -ne $spoof12.ToUpper()) {
             New-ItemProperty -LiteralPath $p -Name 'default' -Value $spoof12.ToUpper() -PropertyType String -Force | Out-Null
         }
         return $false
@@ -198,17 +198,41 @@ if ($Action -eq 'apply') {
         if (-not $ck) { Out ("adapter=$name class_key_found=False"); continue }
         $cur = Get-Mac12 $a
         $j = $entries | Where-Object { $_.guid -eq $a.InterfaceGuid } | Select-Object -First 1
+        $paramPath = Join-Path $ck.Path 'Ndi\Params\NetworkAddress'
+        $keyNow = Test-Path -LiteralPath $paramPath
+        $hadDefaultNow = $false
+        $defaultNow = ''
+        if ($keyNow) {
+            try {
+                $dp = Get-ItemProperty -LiteralPath $paramPath -Name 'default' -ErrorAction Stop
+                $hadDefaultNow = $true
+                $defaultNow = [string]$dp.default
+            } catch { }
+        }
+        $hasMeta = ($j -and ($j.PSObject.Properties.Name -contains 'paramKeyExisted'))
         if ($j) {
             $orig = [string]$j.original
             $createdParam = [bool]$j.createdParamKey
             $hadValue = [bool]$j.hadValue
+            if ($hasMeta) {
+                $paramKeyExisted = [bool]$j.paramKeyExisted
+                $hadDefault = [bool]$j.hadDefault
+                $origDefault = [string]$j.origDefault
+            } else {
+                $paramKeyExisted = $keyNow
+                $hadDefault = $hadDefaultNow
+                $origDefault = $defaultNow
+            }
         } else {
             $orig = $cur
             $createdParam = $false
             $hadValue = ($null -ne $ck.Props.NetworkAddress)
+            $paramKeyExisted = $keyNow
+            $hadDefault = $hadDefaultNow
+            $origDefault = $defaultNow
         }
         $spoof = Get-DerivedMac $Seed $orig
-        $madeParam = Ensure-ParamKey $ck.Path $orig $spoof
+        $madeParam = Ensure-ParamKey $ck.Path $spoof
         if ($madeParam) { $createdParam = $true }
         New-ItemProperty -LiteralPath $ck.Path -Name 'NetworkAddress' -Value $spoof.ToUpper() -PropertyType String -Force | Out-Null
 
@@ -221,6 +245,9 @@ if ($Action -eq 'apply') {
             seed            = $Seed
             createdParamKey = $createdParam
             hadValue        = $hadValue
+            paramKeyExisted = $paramKeyExisted
+            hadDefault      = $hadDefault
+            origDefault     = $origDefault
         }
         $entries = @($entries | Where-Object { $_.guid -ne $a.InterfaceGuid }) + @($rec)
         Save-Journal $entries
@@ -252,11 +279,19 @@ if ($Action -eq 'revert') {
             $removedValue = $true
         }
         $removedParam = $false
+        $p = Join-Path $ck.Path 'Ndi\Params\NetworkAddress'
         if ($j -and $j.createdParamKey -eq $true) {
-            $p = Join-Path $ck.Path 'Ndi\Params\NetworkAddress'
             if (Test-Path -LiteralPath $p) {
                 Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
                 $removedParam = $true
+            }
+        } elseif ($j -and ($j.PSObject.Properties.Name -contains 'paramKeyExisted') -and $j.paramKeyExisted -eq $true) {
+            if (Test-Path -LiteralPath $p) {
+                if ($j.hadDefault -eq $true -and $j.origDefault) {
+                    New-ItemProperty -LiteralPath $p -Name 'default' -Value ([string]$j.origDefault) -PropertyType String -Force | Out-Null
+                } elseif ($j.hadDefault -ne $true) {
+                    Remove-ItemProperty -LiteralPath $p -Name 'default' -ErrorAction SilentlyContinue
+                }
             }
         }
         if ($j) { $entries = @($entries | Where-Object { $_.guid -ne $a.InterfaceGuid }); Save-Journal $entries }

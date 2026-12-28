@@ -10,6 +10,13 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
+        bool noLaunch = false;
+        bool quiet = false;
+        foreach (string a in args)
+        {
+            if (a == "--no-launch" || a == "-NoLaunch") noLaunch = true;
+            if (a == "--quiet" || a == "-Quiet") quiet = true;
+        }
         string tempDir = Path.Combine(Path.GetTempPath(), "KaspoofSetup-" + Guid.NewGuid().ToString("N"));
         try
         {
@@ -44,7 +51,7 @@ static class Program
                 p.WaitForExit();
                 if (p.ExitCode != 0)
                 {
-                    MessageBox.Show("Installation failed (exit code " + p.ExitCode + ").", "kaspoof Setup",
+                    if (!quiet) MessageBox.Show("Installation failed (exit code " + p.ExitCode + ").", "kaspoof Setup",
                         MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return p.ExitCode;
                 }
@@ -53,11 +60,15 @@ static class Program
             try { Directory.Delete(tempDir, true); } catch { }
 
             string exe = Path.Combine(@"C:\OemCfgLab", "kaspoof.exe");
+            if (noLaunch)
+            {
+                return 0;
+            }
             if (File.Exists(exe))
             {
                 Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true });
             }
-            else
+            else if (!quiet)
             {
                 MessageBox.Show("Installed. Launch C:\\OemCfgLab\\kaspoof.exe", "kaspoof Setup",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -67,7 +78,7 @@ static class Program
         catch (Exception ex)
         {
             try { Directory.Delete(tempDir, true); } catch { }
-            MessageBox.Show("Setup failed:\n" + ex.Message, "kaspoof Setup",
+            if (!quiet) MessageBox.Show("Setup failed:\n" + ex.Message, "kaspoof Setup",
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
