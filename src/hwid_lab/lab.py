@@ -102,6 +102,9 @@ class SensorGhost:
       files are metadata only; they are not consumed by Windows.
     """
 
+    # Probe notes: TSC_Frequency is Win32_Processor MaxClockSpeed (nominal,
+    # not a raw TSC measurement); Cache_Line is the best-effort L1 installed
+    # size in KB from Win32_CacheMemory (often unavailable in VMs).
     _SENSOR_SPECS: dict[str, tuple[str, str]] = {
         "CPU_Threads": (
             "cpu_threads",
@@ -109,13 +112,27 @@ class SensorGhost:
         ),
         "NVMe_Model": (
             "nvme_model",
-            "(Get-PhysicalDisk -MediaType SSD | Sort-Object DeviceId | Select-Object -First 1).Model",
+            "$d = Get-PhysicalDisk -ErrorAction SilentlyContinue | "
+            "Where-Object { [string]$_.BusType -eq 'NVMe' } | Sort-Object DeviceId | Select-Object -First 1; "
+            "if (-not $d) { $d = Get-PhysicalDisk -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.MediaType -eq 'SSD' } | Sort-Object DeviceId | Select-Object -First 1 }; "
+            "$d.Model",
         ),
         "MAC_Address": (
             "mac_address",
-            "(Get-NetAdapter | Where-Object { $_.MacAddress } | Sort-Object ifIndex | Select-Object -First 1).MacAddress",
+            "$n = Get-NetAdapter -Physical -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.MacAddress } | Sort-Object ifIndex | Select-Object -First 1; "
+            "if (-not $n) { $n = Get-NetAdapter -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.MacAddress } | Sort-Object ifIndex | Select-Object -First 1 }; "
+            "$n.MacAddress",
         ),
-        "Serial_Number": ("serial", "(Get-CimInstance Win32_ComputerSystem).SerialNumber"),
+        "Serial_Number": (
+            "serial",
+            "$v = @((Get-CimInstance Win32_BIOS).SerialNumber, "
+            "(Get-CimInstance Win32_ComputerSystemProduct).IdentifyingNumber, "
+            "(Get-CimInstance Win32_ComputerSystem).SerialNumber) | "
+            "Where-Object { $_ } | Select-Object -First 1; $v",
+        ),
         "DMI_System_ID": ("dmi_system_id", "(Get-CimInstance Win32_ComputerSystem).Model"),
         "Cache_Line": (
             "cache_line_size",
