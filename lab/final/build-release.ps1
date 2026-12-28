@@ -22,7 +22,7 @@
 #
 # The package is test-signed by design (Secure Boot off + testsigning on).
 param(
-    [string]$Version = '2.0.0',
+    [string]$Version = '2.0.2',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
     [string]$Cfgctl = '',
@@ -118,6 +118,26 @@ Copy-Into $Procctl 'OemCfgData\procctl.exe'
 Copy-Into $DriverX64 'OemCfgData\driver\OemCfgFilter-x64.sys'
 Copy-Into $UefiX64 'OemCfgData\uefi\oemcfg-x64.efi'
 
+# normal-app launcher (WinExe, requireAdministrator, no console)
+$csc = $null
+foreach ($cand in @(
+    (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
+    (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
+)) {
+    if (Test-Path -LiteralPath $cand) { $csc = $cand; break }
+}
+if (-not $csc) { throw 'csc.exe (.NET Framework 4.x) not found; cannot build OemCfg.exe launcher' }
+$launcherSrc = Join-Path $Repo 'lab\final\OemCfgLauncher.cs'
+$launcherManifest = Join-Path $Repo 'lab\final\OemCfgLauncher.manifest'
+Require-File $launcherSrc
+Require-File $launcherManifest
+$launcherExe = Join-Path $stage 'OemCfgLab\OemCfg.exe'
+$cout = & $csc /nologo /target:winexe /optimize+ "/win32manifest:$launcherManifest" /r:System.Windows.Forms.dll "/out:$launcherExe" $launcherSrc 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $launcherExe)) {
+    throw ("launcher build failed: " + $cout.Trim())
+}
+Write-Output ("built_launcher=" + $launcherExe)
+
 # optional docs (copied only when present)
 $docCount = 0
 foreach ($d in @('README.md', 'docs\decisions.md', 'docs\residuals.md', 'docs\threat-model.md', 'docs\token-formats.md', 'docs\signing.md', 'docs\rename-plan.md', 'docs\rnd-notes.md', 'docs\v2-plan.md')) {
@@ -178,9 +198,25 @@ Compress-Archive -Path $stage -DestinationPath $zip -Force
 $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
 Set-Content -LiteralPath ($zip + '.sha256') -Value ($zipHash + '  ' + $name + '.zip') -Encoding ASCII
 
+# single-file self-extracting installer (embeds the release zip)
+$setupSrc = Join-Path $Repo 'lab\final\OemCfgSetup.cs'
+$setupManifest = Join-Path $Repo 'lab\final\OemCfgSetup.manifest'
+Require-File $setupSrc
+Require-File $setupManifest
+$setupExe = Join-Path $OutDir ('OemCfg-Setup-' + $Version + '.exe')
+if (Test-Path -LiteralPath $setupExe) { Remove-Item -LiteralPath $setupExe -Force }
+$sout = & $csc /nologo /target:winexe /optimize+ "/win32manifest:$setupManifest" /r:System.Windows.Forms.dll /r:System.IO.Compression.FileSystem.dll "/resource:$zip,OemCfgPayload.zip" "/out:$setupExe" $setupSrc 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $setupExe)) {
+    throw ("setup build failed: " + $sout.Trim())
+}
+$setupHash = (Get-FileHash -LiteralPath $setupExe -Algorithm SHA256).Hash.ToLower()
+Set-Content -LiteralPath ($setupExe + '.sha256') -Value ($setupHash + '  ' + (Split-Path -Leaf $setupExe)) -Encoding ASCII
+
 Write-Output ('release=' + $name)
 Write-Output ('zip=' + $zip + ' bytes=' + (Get-Item -LiteralPath $zip).Length)
 Write-Output ('zip_sha256=' + $zipHash)
+Write-Output ('setup=' + $setupExe + ' bytes=' + (Get-Item -LiteralPath $setupExe).Length)
+Write-Output ('setup_sha256=' + $setupHash)
 Write-Output ('files=' + ((Get-ChildItem -LiteralPath $stage -Recurse -File | ForEach-Object { $_.FullName.Substring($stage.Length).TrimStart('\') }) -join ','))
 Write-Output ('manifest_lines=' + $manifest.Count)
 Write-Output ('docs_copied=' + $docCount)

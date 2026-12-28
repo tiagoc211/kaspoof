@@ -64,9 +64,35 @@ if (-not $NoInstall) {
     $out2 = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Repo 'lab\driver\install-filter.ps1') -Action install -Built $signed 2>&1 | Out-String
     ($out2 -split "`r?`n" | Where-Object { $_ -match '^(isAdmin|service_existed|service_created|sc_create_rc|sc_config_rc|sys_swap|seed_preserved|upper_filters_after|upper_filters_ok|sys_file_after|reboot_required)' } | ForEach-Object { Say ('  ' + $_.Trim()) })
     if ($out2 -notmatch 'upper_filters_ok=True') { throw 'filter install failed (see output above)' }
-    Say 'next: open C:\OemCfgLab\lab\final\OemCfg.ps1 (GUI) -> New identity -> Apply -> Restart now'
+    Say 'next: open OemCfg.exe (OEM Configuration) -> New identity -> Apply -> Restart now'
     Say '      or CLI: powershell -File C:\OemCfgLab\lab\final\OemCfg.ps1 -Mode new-identity'
 } else {
     Say 'no_install=True (files copied/signed only)'
+}
+
+# normal-app shortcut (double-click OemCfg.exe or Start Menu shortcut)
+$appExe = Join-Path $Repo 'OemCfg.exe'
+if (Test-Path -LiteralPath $appExe) {
+    $shortcutCount = 0
+    try {
+        $wsh = New-Object -ComObject WScript.Shell
+        $dirs = @(
+            [Environment]::GetFolderPath('CommonDesktopDirectory'),
+            [Environment]::GetFolderPath('CommonPrograms')
+        )
+        foreach ($d in $dirs) {
+            if (-not $d -or -not (Test-Path -LiteralPath $d)) { continue }
+            $lnk = $wsh.CreateShortcut((Join-Path $d 'OEM Configuration.lnk'))
+            $lnk.TargetPath = $appExe
+            $lnk.WorkingDirectory = $Repo
+            $lnk.Description = 'OEM Configuration'
+            $lnk.IconLocation = "$env:SystemRoot\System32\shell32.dll,21"
+            $lnk.Save()
+            $shortcutCount++
+        }
+    } catch { Say ('shortcut_error=' + $_.Exception.Message) }
+    Say ("app_exe=" + $appExe + " shortcuts_created=" + $shortcutCount)
+} else {
+    Say 'app_exe_missing=True'
 }
 Say 'install_done=True'
