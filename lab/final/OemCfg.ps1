@@ -43,6 +43,8 @@ $SvcKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\OemCfgFilter'
 $HwidJournal = 'C:\ProgramData\OemCfg\cfg-journal.dat'
 $MacJournal = 'C:\ProgramData\OemCfg\netcfg-journal.dat'
 $EdidJournal = 'C:\ProgramData\OemCfg\edid-journal.dat'
+$ProcJournal = 'C:\ProgramData\OemCfg\procctl-journal.dat'
+$ProcCtl = 'C:\ProgramData\OemCfg\procctl.exe'
 $EdidScript = Join-Path $Repo 'lab\edid-override.ps1'
 $Adapters = @('Wi-Fi 2', 'Ethernet 2')
 $SavedSmbios = 'C:\ProgramData\OemCfg\config.original.txt'
@@ -171,6 +173,37 @@ function Get-EdidSeed {
     return ''
 }
 
+function Get-ProcCtlInfo {
+    $info = @{ exists = (Test-Path -LiteralPath $ProcJournal); records = 0; error = '' }
+    if (-not $info.exists) { return $info }
+    if (-not (Test-Path -LiteralPath $ProcCtl)) { $info.error = 'procctl.exe missing'; return $info }
+    try {
+        $out = & $ProcCtl status --journal $ProcJournal --json 2>$null | Out-String
+        if ($LASTEXITCODE -eq 0 -and $out.Trim().Length -gt 0) {
+            $j = $out | ConvertFrom-Json
+            $info.records = [int]$j.records
+            if ($j.error) { $info.error = [string]$j.error }
+        } else {
+            $info.error = 'journal unreadable'
+        }
+    } catch { $info.error = $_.Exception.Message }
+    return $info
+}
+
+function Add-ProcCtlRestoreLog([System.Collections.Generic.List[string]]$Log) {
+    if (-not (Test-Path -LiteralPath $ProcJournal)) {
+        $Log.Add('[procctl restore] no journal - nothing to undo')
+        return
+    }
+    if (-not (Test-Path -LiteralPath $ProcCtl)) {
+        $Log.Add('[procctl restore] journal present but procctl.exe missing')
+        return
+    }
+    $r = & $ProcCtl restore --journal $ProcJournal 2>&1 | Out-String
+    $tail = ($r -split "`r?`n" | Where-Object { $_ -match '^(restore|error)' } | Select-Object -Last 1)
+    $Log.Add('[procctl restore] rc=' + $LASTEXITCODE + ' ' + (($tail + '').Trim()))
+}
+
 function Get-DerivedNetMac([string]$seed, [string]$orig12) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
@@ -186,6 +219,7 @@ function Get-StatusReport {
     $smbMode = if ($smb) { $smb.mode } else { '(no config)' }
     $diskSeed = Get-DiskSeed
     $ctlSeed = Get-HwidctlSeed
+    $procInfo = Get-ProcCtlInfo
     $macSeed = Get-MacSeed
     $macEntries = Get-MacEntries
     $edidSeed = Get-EdidSeed
@@ -198,6 +232,7 @@ function Get-StatusReport {
     $L.Add('smbios   : mode=' + $smbMode + ' seed=' + $(if ($smbSeed) { $smbSeed } else { '<none>' }))
     $L.Add('oemcfgfilter : service=' + $(if ($svc) { [string]$svc.Status } else { 'Absent' }) + ' seed=' + $(if ($diskSeed) { $diskSeed } else { '<none>' }))
     $L.Add('cfgctl  : journal=' + $(if ($ctlJournal) { 'present' } else { 'absent' }) + ' seed=' + $(if ($ctlSeed) { $ctlSeed } else { '<none>' }))
+    $L.Add('proc    : journal=' + $(if ($procInfo.exists) { 'present' } else { 'absent' }) + ' patches=' + $(if ($procInfo.exists) { [string]$procInfo.records } else { '0' }) + $(if ($procInfo.error) { ' error=' + $procInfo.error } else { '' }))
     $L.Add('mac      : journal=' + $(if (Test-Path -LiteralPath $MacJournal) { 'present' } else { 'absent' }) + ' entries=' + $macEntries.Count + ' seed=' + $(if ($macSeed) { $macSeed } else { '<none>' }))
     $L.Add('edid     : journal=' + $(if (Test-Path -LiteralPath $EdidJournal) { 'present' } else { 'absent' }) + ' seed=' + $(if ($edidSeed) { $edidSeed } else { '<none>' }))
     $L.Add('unified  : ' + $(if ($unified) { 'YES' } else { 'NO' }))
@@ -249,6 +284,7 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     $log.Add('New master seed: ' + $newSeed)
 
     # 1) undo any existing spoof (originals become the baseline again)
+    Add-ProcCtlRestoreLog $log
     if (Test-Path -LiteralPath $HwidJournal) {
         $r = & $Hwidctl restore 2>&1 | Out-String
         $log.Add('[cfgctl restore] rc=' + $LASTEXITCODE + ' ' + (($r -split "`r?`n" | Select-Object -Last 1)))
@@ -306,6 +342,7 @@ function Set-PropertyChecked([string]$Path, [string]$Name, $Value) {
 function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
     $log = New-Object System.Collections.Generic.List[string]
     if (-not (Test-Admin)) { throw 'Administrator rights are required.' }
+    Add-ProcCtlRestoreLog $log
     if (Test-Path -LiteralPath $HwidJournal) {
         $r = & $Hwidctl restore 2>&1 | Out-String
         $log.Add('[cfgctl restore] rc=' + $LASTEXITCODE + ' ' + (($r -split "`r?`n" | Select-Object -Last 1)))
@@ -352,7 +389,8 @@ function Clear-Artifacts {
         'C:\ProgramData\OemCfg\j.log', 'C:\ProgramData\OemCfg\config.original.txt',
         'C:\ProgramData\OemCfg\mac-revert.log', 'C:\ProgramData\OemCfg\mac-apply.log',
         'C:\ProgramData\OemCfg\OemCfg.ps1', 'C:\ProgramData\OemCfg\netcfg.ps1',
-        'C:\ProgramData\OemCfg\CfgCtl.cpp', 'C:\ProgramData\OemCfg\OemCfgNet.c', 'C:\ProgramData\OemCfg\OemCfgNet.inf',
+        'C:\ProgramData\OemCfg\CfgCtl.cpp', 'C:\ProgramData\OemCfg\ProcCtl.cpp', 'C:\ProgramData\OemCfg\procctl.obj',
+        'C:\ProgramData\OemCfg\procctl-journal.dat.tmp', 'C:\ProgramData\OemCfg\OemCfgNet.c', 'C:\ProgramData\OemCfg\OemCfgNet.inf',
         'C:\ProgramData\OemCfg\OemCfgFilter.c', 'C:\ProgramData\OemCfg\OemCfgNet.sys', 'C:\ProgramData\OemCfg\OemCfgNet.cat',
         'C:\ProgramData\OemCfg\CfgEcho.sys', 'C:\ProgramData\OemCfg\disk-probe.ps1', 'C:\ProgramData\OemCfg\nvme_variants.ps1',
         'C:\ProgramData\OemCfg\mac-apply-run.ps1', 'C:\ProgramData\OemCfg\mac-apply.log',
@@ -588,6 +626,8 @@ function Invoke-Preflight {
     $uniq = @($seeds | Sort-Object -Unique)
     $L.Add('seed_layers=' + $seeds.Count + ' distinct=' + $uniq.Count + ' unified=' + (($seeds.Count -ge 2) -and ($uniq.Count -eq 1)))
     $L.Add('cfgctl_journal=' + (Test-Path -LiteralPath $HwidJournal))
+    $L.Add('procctl_present=' + (Test-Path -LiteralPath $ProcCtl))
+    $L.Add('procctl_journal=' + (Test-Path -LiteralPath $ProcJournal))
     $L.Add('mac_journal=' + (Test-Path -LiteralPath $MacJournal))
     $L.Add('edid_journal=' + (Test-Path -LiteralPath $EdidJournal))
     try { $bl = (Get-BitLockerVolume -MountPoint 'C:' -ErrorAction Stop).ProtectionStatus; $L.Add('bitlocker_c=' + [string]$bl) } catch { $L.Add('bitlocker_c=unknown_or_unavailable') }
@@ -717,6 +757,7 @@ function Get-StatusJson {
     $smb = Get-SmbiosConfig
     $svc = Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue
     $state = (($text -split "`r?`n" | Where-Object { $_ -match '^STATE:' } | Select-Object -First 1) + '')
+    $procInfo = Get-ProcCtlInfo
     $obj = [ordered]@{
         format = 'oemcfg-status-v1'
         timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -726,6 +767,7 @@ function Get-StatusJson {
         smbios = @{ mode = $(if ($smb) { $smb.mode } else { '' }); seed = $(if ($smb) { [string]$smb.seed } else { '' }) }
         oemcfgfilter = @{ service = $(if ($svc) { [string]$svc.Status } else { 'Absent' }); seed = (Get-DiskSeed) }
         cfgctl = @{ journal = (Test-Path -LiteralPath $HwidJournal); seed = (Get-HwidctlSeed) }
+        procctl = @{ present = (Test-Path -LiteralPath $ProcCtl); journal = $procInfo.exists; records = $procInfo.records; error = $procInfo.error }
         mac = @{ journal = (Test-Path -LiteralPath $MacJournal); entries = (Get-MacEntries).Count; seed = (Get-MacSeed) }
         edid = @{ journal = (Test-Path -LiteralPath $EdidJournal); seed = (Get-EdidSeed) }
         report = $text
@@ -805,13 +847,14 @@ function Get-NewIdentityPlan([string]$SeedIn) {
     $L.Add('dry_run=True (no changes made)')
     $L.Add('requested_seed=' + $useSeed)
     $L.Add('current_seed=' + (Get-CurrentSeed))
-    $L.Add('plan_1=cfgctl restore (if a journal exists)')
-    $L.Add('plan_2=cfgctl apply --seed ' + $useSeed + ' --skip-arp')
-    $L.Add('plan_3=SMBIOS ESP config -> mode=patch seed=' + $useSeed + ' (active after restart)')
-    $L.Add('plan_4=' + $(if (Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue) { 'OemCfgFilter Parameters\Seed -> ' + $useSeed + ' (active after restart)' } else { 'OemCfgFilter service absent: install driver first' }))
+    $L.Add('plan_1=procctl restore (if a journal exists)')
+    $L.Add('plan_2=cfgctl restore (if a journal exists)')
+    $L.Add('plan_3=cfgctl apply --seed ' + $useSeed + ' --skip-arp')
+    $L.Add('plan_4=SMBIOS ESP config -> mode=patch seed=' + $useSeed + ' (active after restart)')
+    $L.Add('plan_5=' + $(if (Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue) { 'OemCfgFilter Parameters\Seed -> ' + $useSeed + ' (active after restart)' } else { 'OemCfgFilter service absent: install driver first' }))
     $ap = @($Adapters | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
-    $L.Add('plan_5=mac-spoof apply on adapters=' + $(if ($ap.Count) { $ap -join ',' } else { '(none present)' }))
-    $L.Add('plan_6=EDID override (monitor identity, block 0) seed=' + $useSeed)
+    $L.Add('plan_6=mac-spoof apply on adapters=' + $(if ($ap.Count) { $ap -join ',' } else { '(none present)' }))
+    $L.Add('plan_7=EDID override (monitor identity, block 0) seed=' + $useSeed)
     $L.Add('reboot_required=True')
     return ($L -join [Environment]::NewLine)
 }
@@ -890,6 +933,22 @@ $script:Str = @{
     tab_status         = @{ en = 'Status'; 'pt-BR' = 'Status' }
     tab_new            = @{ en = 'New identity'; 'pt-BR' = 'Nova identidade' }
     tab_restore        = @{ en = 'Restore originals'; 'pt-BR' = 'Restaurar originais' }
+    tab_process        = @{ en = 'Processes'; 'pt-BR' = 'Processos' }
+    btn_proc_refresh   = @{ en = 'Refresh list'; 'pt-BR' = 'Atualizar lista' }
+    btn_proc_suspend   = @{ en = 'Suspend threads'; 'pt-BR' = 'Suspender threads' }
+    btn_proc_resume    = @{ en = 'Resume threads'; 'pt-BR' = 'Retomar threads' }
+    btn_proc_threads   = @{ en = 'Threads'; 'pt-BR' = 'Threads' }
+    btn_proc_modules   = @{ en = 'Modules'; 'pt-BR' = 'Módulos' }
+    btn_proc_regions   = @{ en = 'Regions'; 'pt-BR' = 'Regiões' }
+    btn_proc_restore   = @{ en = 'Restore all patches'; 'pt-BR' = 'Restaurar patches' }
+    lbl_proc_addr      = @{ en = 'Address (hex)'; 'pt-BR' = 'Endereço (hex)' }
+    lbl_proc_len       = @{ en = 'Length'; 'pt-BR' = 'Tamanho' }
+    lbl_proc_hex       = @{ en = 'Patch bytes (hex)'; 'pt-BR' = 'Bytes do patch (hex)' }
+    btn_proc_read      = @{ en = 'Read memory'; 'pt-BR' = 'Ler memória' }
+    btn_proc_patch     = @{ en = 'Patch memory'; 'pt-BR' = 'Aplicar patch' }
+    proc_no_sel        = @{ en = 'Select a process first.'; 'pt-BR' = 'Selecione um processo primeiro.' }
+    proc_missing       = @{ en = 'procctl.exe not found at '; 'pt-BR' = 'procctl.exe não encontrado em ' }
+    proc_confirm_patch = @{ en = 'Apply a journaled memory patch to the selected process?'; 'pt-BR' = 'Aplicar um patch de memória (com journal) no processo selecionado?' }
     btn_refresh        = @{ en = 'Refresh status'; 'pt-BR' = 'Atualizar status' }
     btn_new            = @{ en = 'New identity...'; 'pt-BR' = 'Nova identidade...' }
     btn_restore_tab    = @{ en = 'Restore originals...'; 'pt-BR' = 'Restaurar originais...' }
@@ -1100,6 +1159,150 @@ $txtRestoreLog = New-TextBox 12 92 740 350
 $tabRestore.Controls.Add($txtRestoreLog)
 $tabs.TabPages.Add($tabRestore)
 
+# ---- Tab 4: Processes (procctl layer)
+$tabProcess = New-TabPage (T 'tab_process')
+$procList = New-Object System.Windows.Forms.ListView
+$procList.Location = New-Object System.Drawing.Point(12, 12)
+$procList.Size = New-Object System.Drawing.Size(390, 336)
+$procList.View = 'Details'
+$procList.FullRowSelect = $true
+$procList.HideSelection = $false
+$procList.MultiSelect = $false
+$procList.BackColor = [System.Drawing.Color]::FromArgb(18, 20, 25)
+$procList.ForeColor = [System.Drawing.Color]::FromArgb(200, 230, 205)
+[void]$procList.Columns.Add('PID', 64)
+[void]$procList.Columns.Add('THR', 48)
+[void]$procList.Columns.Add('IMAGE', 256)
+$tabProcess.Controls.Add($procList)
+
+$btnProcRefresh = New-Button (T 'btn_proc_refresh') 414 12 155 30
+$tabProcess.Controls.Add($btnProcRefresh)
+$btnProcSuspend = New-Button (T 'btn_proc_suspend') 577 12 165 30
+$tabProcess.Controls.Add($btnProcSuspend)
+$btnProcResume = New-Button (T 'btn_proc_resume') 414 48 155 30
+$tabProcess.Controls.Add($btnProcResume)
+$btnProcThreads = New-Button (T 'btn_proc_threads') 577 48 165 30
+$tabProcess.Controls.Add($btnProcThreads)
+$btnProcModules = New-Button (T 'btn_proc_modules') 414 84 155 30
+$tabProcess.Controls.Add($btnProcModules)
+$btnProcRegions = New-Button (T 'btn_proc_regions') 577 84 165 30
+$tabProcess.Controls.Add($btnProcRegions)
+$btnProcRestore = New-Button (T 'btn_proc_restore') 414 120 328 30
+$tabProcess.Controls.Add($btnProcRestore)
+
+$lblProcAddr = New-Object System.Windows.Forms.Label
+$lblProcAddr.Text = (T 'lbl_proc_addr')
+$lblProcAddr.Location = New-Object System.Drawing.Point(414, 158)
+$lblProcAddr.AutoSize = $true
+$tabProcess.Controls.Add($lblProcAddr)
+$txtProcAddr = New-Object System.Windows.Forms.TextBox
+$txtProcAddr.Location = New-Object System.Drawing.Point(414, 178)
+$txtProcAddr.Size = New-Object System.Drawing.Size(150, 24)
+$txtProcAddr.BackColor = [System.Drawing.Color]::FromArgb(18, 20, 25)
+$txtProcAddr.ForeColor = [System.Drawing.Color]::FromArgb(230, 232, 236)
+$tabProcess.Controls.Add($txtProcAddr)
+$lblProcLen = New-Object System.Windows.Forms.Label
+$lblProcLen.Text = (T 'lbl_proc_len')
+$lblProcLen.Location = New-Object System.Drawing.Point(574, 158)
+$lblProcLen.AutoSize = $true
+$tabProcess.Controls.Add($lblProcLen)
+$txtProcLen = New-Object System.Windows.Forms.TextBox
+$txtProcLen.Location = New-Object System.Drawing.Point(574, 178)
+$txtProcLen.Size = New-Object System.Drawing.Size(76, 24)
+$txtProcLen.Text = '64'
+$txtProcLen.BackColor = [System.Drawing.Color]::FromArgb(18, 20, 25)
+$txtProcLen.ForeColor = [System.Drawing.Color]::FromArgb(230, 232, 236)
+$tabProcess.Controls.Add($txtProcLen)
+$lblProcHex = New-Object System.Windows.Forms.Label
+$lblProcHex.Text = (T 'lbl_proc_hex')
+$lblProcHex.Location = New-Object System.Drawing.Point(414, 208)
+$lblProcHex.AutoSize = $true
+$tabProcess.Controls.Add($lblProcHex)
+$txtProcHex = New-Object System.Windows.Forms.TextBox
+$txtProcHex.Location = New-Object System.Drawing.Point(414, 228)
+$txtProcHex.Size = New-Object System.Drawing.Size(328, 24)
+$txtProcHex.BackColor = [System.Drawing.Color]::FromArgb(18, 20, 25)
+$txtProcHex.ForeColor = [System.Drawing.Color]::FromArgb(230, 232, 236)
+$tabProcess.Controls.Add($txtProcHex)
+$btnProcRead = New-Button (T 'btn_proc_read') 414 260 155 30
+$tabProcess.Controls.Add($btnProcRead)
+$btnProcPatch = New-Button (T 'btn_proc_patch') 577 260 165 30
+$tabProcess.Controls.Add($btnProcPatch)
+$txtProcLog = New-TextBox 12 356 730 62
+$tabProcess.Controls.Add($txtProcLog)
+$tabs.TabPages.Add($tabProcess)
+
+function Invoke-ProcCtl([string[]]$ProcArgs) {
+    if (-not (Test-Path -LiteralPath $ProcCtl)) {
+        return @{ rc = 127; text = ((T 'proc_missing') + $ProcCtl) }
+    }
+    $out = & $ProcCtl @ProcArgs 2>&1 | Out-String
+    $rc = $LASTEXITCODE
+    return @{ rc = $rc; text = $out.Trim() }
+}
+function Update-ProcessList {
+    $procList.Items.Clear()
+    if (-not (Test-Path -LiteralPath $ProcCtl)) { $txtProcLog.Text = (T 'proc_missing') + $ProcCtl; return }
+    $res = Invoke-ProcCtl -ProcArgs @('list')
+    $count = 0
+    foreach ($line in ($res.text -split "`r?`n")) {
+        if ([string]$line -match '^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+?)\s*$') {
+            $item = New-Object System.Windows.Forms.ListViewItem($Matches[1])
+            [void]$item.SubItems.Add($Matches[3])
+            [void]$item.SubItems.Add($Matches[4])
+            $item.Tag = [int]$Matches[1]
+            [void]$procList.Items.Add($item)
+            $count++
+        }
+    }
+    $txtProcLog.Text = 'processes=' + $count
+}
+function Get-ProcSelectedPid {
+    if ($procList.SelectedItems.Count -eq 0) { $txtProcLog.Text = (T 'proc_no_sel'); return 0 }
+    return [int]$procList.SelectedItems[0].Tag
+}
+function Show-ProcResult([string]$label, $res) {
+    $txtProcLog.Text = '[' + $label + '] rc=' + $res.rc + [Environment]::NewLine + $res.text
+}
+$btnProcRefresh.Add_Click({ Update-ProcessList })
+$btnProcSuspend.Add_Click({
+    $pid0 = Get-ProcSelectedPid; if ($pid0 -le 0) { return }
+    Show-ProcResult 'suspend' (Invoke-ProcCtl -ProcArgs @('suspend', '--pid', [string]$pid0))
+})
+$btnProcResume.Add_Click({
+    $pid0 = Get-ProcSelectedPid; if ($pid0 -le 0) { return }
+    Show-ProcResult 'resume' (Invoke-ProcCtl -ProcArgs @('resume', '--pid', [string]$pid0))
+})
+$btnProcThreads.Add_Click({
+    $pid0 = Get-ProcSelectedPid; if ($pid0 -le 0) { return }
+    Show-ProcResult 'threads' (Invoke-ProcCtl -ProcArgs @('threads', '--pid', [string]$pid0))
+})
+$btnProcModules.Add_Click({
+    $pid0 = Get-ProcSelectedPid; if ($pid0 -le 0) { return }
+    Show-ProcResult 'modules' (Invoke-ProcCtl -ProcArgs @('modules', '--pid', [string]$pid0))
+})
+$btnProcRegions.Add_Click({
+    $pid0 = Get-ProcSelectedPid; if ($pid0 -le 0) { return }
+    Show-ProcResult 'regions' (Invoke-ProcCtl -ProcArgs @('regions', '--pid', [string]$pid0))
+})
+$btnProcRestore.Add_Click({
+    Show-ProcResult 'restore' (Invoke-ProcCtl -ProcArgs @('restore', '--journal', $ProcJournal))
+})
+$btnProcRead.Add_Click({
+    $pid0 = Get-ProcSelectedPid; if ($pid0 -le 0) { return }
+    $addr = $txtProcAddr.Text.Trim(); $len = $txtProcLen.Text.Trim()
+    if (-not $addr -or -not $len) { $txtProcLog.Text = 'address and length are required'; return }
+    Show-ProcResult 'read' (Invoke-ProcCtl -ProcArgs @('read', '--pid', [string]$pid0, '--address', $addr, '--length', $len))
+})
+$btnProcPatch.Add_Click({
+    $pid0 = Get-ProcSelectedPid; if ($pid0 -le 0) { return }
+    $addr = $txtProcAddr.Text.Trim(); $hex = $txtProcHex.Text.Trim()
+    if (-not $addr -or -not $hex) { $txtProcLog.Text = 'address and patch hex are required'; return }
+    $ans = [System.Windows.Forms.MessageBox]::Show((T 'proc_confirm_patch'), $AppTitle, 'YesNo', 'Warning')
+    if ($ans -ne 'Yes') { return }
+    Show-ProcResult 'patch' (Invoke-ProcCtl -ProcArgs @('patch', '--pid', [string]$pid0, '--address', $addr, '--hex', $hex, '--journal', $ProcJournal))
+})
+
 $statusLine = New-Object System.Windows.Forms.Label
 $statusLine.Location = New-Object System.Drawing.Point(18, 536)
 $statusLine.Size = New-Object System.Drawing.Size(780, 24)
@@ -1144,5 +1347,5 @@ $btnRestoreGo.Add_Click({
     $btnRestoreGo.Enabled = $true
 })
 
-$form.Add_Shown({ Refresh-Status })
+$form.Add_Shown({ Refresh-Status; Update-ProcessList })
 [void]$form.ShowDialog()

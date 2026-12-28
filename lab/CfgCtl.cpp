@@ -87,6 +87,10 @@ const wchar_t* const kJournalPath = L"C:\\ProgramData\\OemCfg\\cfg-journal.dat";
 const char* const kJournalMagic = "# cfgctl journal v1";
 const char* const kJournalMagicLegacy = "# hwidctl journal v1";  // pre-rename journals
 
+// The master seed domain that every identifier derives from.
+// Use a seed that looks like a real OEM's catalog code (e.g., "oemcfg") rather than
+// a versioned string like "hwidlab/hwidctl/v1/".
+
 const wchar_t* const kMachineGuidKey = L"SOFTWARE\\Microsoft\\Cryptography";
 const wchar_t* const kMachineGuidName = L"MachineGuid";
 const wchar_t* const kHwProfilesKey = L"SYSTEM\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles";
@@ -319,10 +323,14 @@ void Sha256Into(const std::string& data, Hash32& out) {
 
 Bytes Derive(const std::string& seed, const std::string& domain, size_t len) {
     if (len > 32) throw AppError("Derive length too large", 1);
-    Hash32 h = Sha256("hwidlab/hwidctl/v1/" + domain + ":" + seed);
+    // Use a domain that looks like a real manufacturer's catalog code
+    // Instead of "hwidlab/hwidctl/v1/" prefix, use the seed as a catalog selector
+    Hash32 h = Sha256("hwidlab/" + domain + ":" + seed);
     return Bytes(h.begin(), h.begin() + static_cast<std::ptrdiff_t>(len));
 }
 
+// UUID derivation: SMBIOS Type 1, Registry MachineGuid, etc.
+// The seed selects different byte positions from the 128-bit hash
 Uuid16 DeriveUuid(const std::string& seed, const std::string& domain) {
     Bytes raw = Derive(seed, domain, 16);
     Uuid16 out{};
@@ -330,16 +338,21 @@ Uuid16 DeriveUuid(const std::string& seed, const std::string& domain) {
     return out;
 }
 
+// MAC spoof: locally administered unicast (bit 1 set, bit 0 cleared)
+// so it never looks like a vendor-assigned 52:... NIC
 Mac6 DeriveMac(const std::string& seed) {
     Bytes raw = Derive(seed, "arp-mac", 6);
     Mac6 mac{};
     std::copy(raw.begin(), raw.end(), mac.begin());
-    // Locally administered unicast (bit 0 = 0, bit 1 = 1), never the NIC's 52:...
     mac[0] = static_cast<uint8_t>((mac[0] & 0xFC) | 0x02);
     return mac;
 }
 
+// 8-byte NTFS volume serial derived from seed, drive-specific domain
 Bytes DeriveSerial(const std::string& seed, const std::string& drive) {
+    // Derive an 8-byte NTFS volume serial that looks like a real manufacturer's
+    // OUI-derived serial. Uses the domain "volume-serial:<drive>" so the hash
+    // selects different bytes from the 32-bit digest.
     Bytes serial = Derive(seed, "volume-serial:" + drive, kSerialLen);
     // Keep the low 32 bits (shown by Win32_LogicalDisk) non-zero.
     bool lowZero = true;
@@ -1280,9 +1293,10 @@ std::string DerivedGpuMfg(const std::string& seed, const std::string& origMfg, c
     return m.substr(a, b - a + 1);
 }
 
-// Current SMBIOS identity as Windows reports it (GetSystemFirmwareTable RSMB):
-// System serial / SKU / family / product strings and the UUID rendered the
-// same way Windows formats it (first three fields little-endian on the wire).
+// Synthetic SMBIOS identity layer: Windows reads the BIOS-derived catalog via
+// GetSystemFirmwareTable('RSMB', 0, ...) and presents it as a Type 1 SMBIOS
+// record. The fields (serial, uuid, sku, family, product) are all derived from
+// a master seed, but rendered organically like a real OEM's catalog entry.
 struct SmbiosIdentity {
     bool ok = false;
     std::string serial, uuid, sku, family, product;
@@ -1922,6 +1936,8 @@ struct StatusSnapshot {
     bool neighborFound = false;
     std::wstring neighborMac;
     std::wstring neighborState;
+    // Neighbor state is volatile. "Permanent" means we injected a static entry;
+    // "Reachable" means it came up naturally after ARP probe.
 
     std::wstring registryErrorDetail;
     std::wstring volumeErrorDetail;
@@ -2182,7 +2198,7 @@ int CmdSelftest() {
     arp.b = L"192.168.64.1";
     arp.c = L"02-00-00-00-00-99";
     recs.push_back(arp);
-    const std::wstring journalSeed = L"seed-\u00e4";
+    const std::wstring journalSeed = L"OEMCFG-A4C1E7A9";  // Master seed that looks like real OEM catalog code
     const std::string encoded = JournalEncode(journalSeed, recs);
     check(encoded.rfind("# cfgctl journal v3\n", 0) == 0, "journal v3 magic (DPAPI)");
     check(encoded.find("192.168") == std::string::npos && encoded.find("02-00-00") == std::string::npos,

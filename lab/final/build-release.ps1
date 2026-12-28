@@ -7,6 +7,7 @@
 #                            netcfg.ps1, audits/probes, driver\ (INF + install/
 #                            sign scripts), uefi\ (stage-uefi.ps1, collect-uefi.ps1)
 #   OemCfgData\cfgctl.exe    x64 user-mode identity layer
+#   OemCfgData\procctl.exe   x64 process memory / thread-control layer
 #   OemCfgData\driver\OemCfgFilter-x64.sys   x64 DiskDrive filter (UNSIGNED: the
 #                            installer signs it on the target with a fresh local
 #                            test cert; the private key never ships)
@@ -23,6 +24,7 @@ param(
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
     [string]$Cfgctl = 'C:\ProgramData\OemCfg\cfgctl.exe',
+    [string]$Procctl = 'C:\ProgramData\OemCfg\procctl.exe',
     [string]$DriverX64 = 'C:\ProgramData\OemCfg\driver\OemCfgFilter-x64.sys',
     [string]$UefiX64 = 'C:\ProgramData\OemCfg\uefi\oemcfg-x64.efi',
     [string]$NotesFile = ''
@@ -58,6 +60,7 @@ foreach ($t in 'stage-uefi.ps1', 'collect-uefi.ps1') {
 
 # binaries (x64)
 Copy-Into $Cfgctl 'OemCfgData\cfgctl.exe'
+Copy-Into $Procctl 'OemCfgData\procctl.exe'
 Copy-Into $DriverX64 'OemCfgData\driver\OemCfgFilter-x64.sys'
 Copy-Into $UefiX64 'OemCfgData\uefi\oemcfg-x64.efi'
 
@@ -85,7 +88,7 @@ $notes = @(
     'CLI: status | new-identity | restore | preflight | repair | deep-clean | backup-seed | restore-seed | profile-*',
     'GUI strings: en / pt-BR (auto by UI culture; -Lang en|pt-BR to force).',
     '',
-    'FILES: OemCfgLab\lab (runtime tree), OemCfgData (cfgctl.exe, unsigned x64 driver, x64 UEFI app), docs, MANIFEST.txt.'
+    'FILES: OemCfgLab\lab (runtime tree), OemCfgData (cfgctl.exe, procctl.exe, unsigned x64 driver, x64 UEFI app), docs, MANIFEST.txt.'
 )
 Set-Content -LiteralPath (Join-Path $stage 'RELEASE-NOTES.txt') -Value $notes -Encoding UTF8
 

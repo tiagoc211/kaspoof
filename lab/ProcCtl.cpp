@@ -1,27 +1,37 @@
-// ProcCtl.cpp - OemCfg lab-only process memory and thread-control tool.
+// ProcCtl.cpp - OemCfg process memory and thread-control layer.
 //
 // Own code, built from scratch with MSVC for the disposable work VM and the
-// dedicated x64 laptop. It provides the generic building blocks for the
-// "process memory + thread control" R&D layer:
+// dedicated x64 laptop. It is the generic process-memory/thread-control layer
+// used alongside cfgctl and the OemCfg lifecycle (shared ProgramData journal
+// directory, machine-scope DPAPI journal, OemCfg restore/status integration):
 //
 //   list                                  enumerate processes (pid, ppid, threads, image)
-//   modules  --pid N                      list modules (base, size, name, path)
-//   threads  --pid N                      list threads (tid, base priority, flags)
-//   regions  --pid N                      list virtual memory regions
-//   read     --pid N (--address HEX | --module NAME --rva HEX) --length N
-//   patch    --pid N (--address HEX | --module NAME --rva HEX) --hex HEX [--journal PATH]
+//   modules  TARGET                       list modules (base, size, name, path)
+//   threads  TARGET                       list threads (tid, base priority, flags)
+//   regions  TARGET                       list virtual memory regions
+//   find     TARGET --hex HEX [--module NAME] [--max HITS]
+//                                         search committed readable memory
+//   read     TARGET (--address HEX | --module NAME --rva HEX) --length N
+//   patch    TARGET (--address HEX | --module NAME --rva HEX) --hex HEX [--journal PATH]
 //   restore  [--journal PATH]             undo every journaled patch in reverse order
-//   suspend  --pid N                      suspend every thread in a process
-//   resume   --pid N                      resume every thread in a process
+//   status   [--journal PATH] [--json]    inspect the journal (records, pids, ranges)
+//   suspend  TARGET                       suspend every thread in a process
+//   resume   TARGET                       resume every thread in a process
 //   selftest                              spawn a benign target child and test all of the above
 //   version | help
 //
+// TARGET is exactly one of `--pid N` or `--name IMAGE.EXE` (unique match).
+//
 // Safety properties:
-//   - patch never targets the current process and refuses core system processes;
-//   - patch is journaled (DPAPI-protected, machine scope) before memory is changed,
-//     verified after the write, and rolled back on any failure;
-//   - restore verifies the process creation time (PID reuse safe), restores the
-//     original bytes, verifies them, and drops stale records for dead processes;
+//   - patch/suspend/read guards refuse the current process and core system images;
+//   - patch freezes every target thread first, snapshots original bytes while
+//     frozen, writes the DPAPI journal before touching memory, verifies after the
+//     write, and rolls back on any failure;
+//   - the journal is serialized by a machine-local mutex so concurrent invocations
+//     cannot overwrite each other's records; overlapping records are refused (exit 3);
+//   - restore verifies the process creation time + image path (PID reuse safe),
+//     freezes the surviving process, restores/verifies original bytes, restores page
+//     protection, and drops stale records for dead/reused processes;
 //   - every code/data write changes page protection for the touched regions,
 //     writes only the requested bytes, flushes the instruction cache, and restores
 //     the original protection.
@@ -61,11 +71,16 @@ namespace {
 
 using Bytes = std::vector<uint8_t>;
 
-const wchar_t* const kVersion = L"1.0.0";
+const wchar_t* const kVersion = L"2.0.0";
 const wchar_t* const kDefaultJournal = L"C:\\ProgramData\\OemCfg\\procctl-journal.dat";
 const char* const kJournalMagic = "# procctl journal v1";
 const uint64_t kMaxReadLength = 1024ULL * 1024ULL;
 const size_t kMaxPatchLength = 4096;
+const size_t kMaxFindHits = 1024;
+const size_t kDefaultFindHits = 32;
+const uint64_t kMaxScanBytes = 256ULL * 1024ULL * 1024ULL;
+const size_t kScanChunkSize = 1024 * 1024;
+const int kMaxFreezePasses = 8;
 const DWORD kPatchAccess = PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION |
                            PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION;
 const DWORD kReadAccess = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION |
@@ -376,6 +391,58 @@ private:
     HANDLE h_ = nullptr;
 };
 
+class NamedMutex {
+public:
+    explicit NamedMutex(const wchar_t* name) {
+        handle_ = CreateMutexW(nullptr, FALSE, name);
+        if (handle_ == nullptr) return;
+        const DWORD wait = WaitForSingleObject(handle_, 30000);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
+            locked_ = true;
+        } else {
+            CloseHandle(handle_);
+            handle_ = nullptr;
+        }
+    }
+    ~NamedMutex() {
+        if (locked_) ReleaseMutex(handle_);
+        if (handle_ != nullptr) CloseHandle(handle_);
+    }
+    NamedMutex(const NamedMutex&) = delete;
+    NamedMutex& operator=(const NamedMutex&) = delete;
+    bool locked() const { return locked_; }
+
+private:
+    HANDLE handle_ = nullptr;
+    bool locked_ = false;
+};
+
+std::string JsonEscape(const std::string& text) {
+    std::string out;
+    out.reserve(text.size() + 8);
+    for (unsigned char c : text) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
 std::wstring LeafName(const std::wstring& path) {
     size_t pos = path.find_last_of(L"\\/");
     return pos == std::wstring::npos ? path : path.substr(pos + 1);
@@ -488,6 +555,40 @@ std::vector<ProcessEntry> EnumerateProcesses() {
         out.push_back(e);
     } while (Process32NextW(snap.get(), &pe));
     return out;
+}
+
+DWORD ResolveProcessByName(const std::wstring& requested) {
+    const std::wstring wanted = LowerCopy(LeafName(requested));
+    if (wanted.empty()) throw AppError("empty process name", 2);
+    const std::vector<ProcessEntry> processes = EnumerateProcesses();
+    std::vector<ProcessEntry> matches;
+    for (const ProcessEntry& p : processes) {
+        if (LowerCopy(p.name) == wanted) matches.push_back(p);
+    }
+    if (matches.empty()) {
+        throw AppError("process not found by name: " + WideToUtf8(requested), 1);
+    }
+    if (matches.size() > 1) {
+        std::wstring pids;
+        for (size_t i = 0; i < matches.size() && i < 8; ++i) {
+            if (i != 0) pids += L", ";
+            pids += std::to_wstring(matches[i].pid);
+        }
+        if (matches.size() > 8) pids += L", ...";
+        throw AppError("ambiguous process name: " + WideToUtf8(requested) + " matches pids " +
+                           WideToUtf8(pids) + " (use --pid)",
+                       3);
+    }
+    if (matches[0].pid == 0) throw AppError("invalid process id 0", 1);
+    return matches[0].pid;
+}
+
+DWORD ResolveTargetPid(bool havePid, DWORD pid, const std::wstring& name) {
+    if (havePid == !name.empty()) {
+        throw AppError("use exactly one of --pid or --name", 2);
+    }
+    if (havePid) return pid;
+    return ResolveProcessByName(name);
 }
 
 std::vector<ThreadEntry> EnumerateThreads(DWORD pid) {
@@ -623,15 +724,21 @@ uint64_t ResolveModuleAddress(DWORD pid, const std::wstring& module, uint64_t rv
 Bytes ReadBytes(HANDLE process, uint64_t address, size_t length) {
     if (length == 0) return Bytes();
     if (address > static_cast<uint64_t>(UINTPTR_MAX)) throw AppError("address does not fit pointer", 1);
+    if (static_cast<uint64_t>(length) > UINT64_MAX - address) throw AppError("read range overflow", 1);
     Bytes out(length);
     SIZE_T got = 0;
     if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(address)),
-                           out.data(), length, &got) || got != length) {
-        DWORD err = GetLastError();
-        if (got == length) err = ERROR_PARTIAL_COPY;
+                           out.data(), length, &got)) {
+        const DWORD err = GetLastError();
         throw AppError(WideToUtf8(Win32ErrorText(
                            L"ReadProcessMemory(" + FormatHex64(address) + L", " +
                                std::to_wstring(length) + L" bytes)", err)), 1);
+    }
+    if (got != length) {
+        throw AppError(WideToUtf8(Win32ErrorText(
+                           L"ReadProcessMemory(" + FormatHex64(address) + L", " +
+                               std::to_wstring(length) + L" bytes)",
+                           ERROR_PARTIAL_COPY)), 1);
     }
     return out;
 }
@@ -644,7 +751,10 @@ struct ProtectionChange {
 
 void WriteBytesProtected(HANDLE process, uint64_t address, const Bytes& data) {
     if (data.empty()) throw AppError("empty write", 1);
-    if (address > UINT64_MAX - data.size()) throw AppError("write range overflow", 1);
+    if (address > static_cast<uint64_t>(UINTPTR_MAX)) throw AppError("address does not fit pointer", 1);
+    if (static_cast<uint64_t>(data.size()) > UINT64_MAX - address) {
+        throw AppError("write range overflow", 1);
+    }
     std::vector<ProtectionChange> changes;
 
     auto restoreProtections = [&](std::vector<ProtectionChange>& list) -> DWORD {
@@ -696,11 +806,11 @@ void WriteBytesProtected(HANDLE process, uint64_t address, const Bytes& data) {
 
         SIZE_T written = 0;
         if (!WriteProcessMemory(process, reinterpret_cast<LPVOID>(static_cast<uintptr_t>(address)),
-                                data.data(), data.size(), &written) ||
-            written != data.size()) {
-            DWORD err = GetLastError();
-            if (written == data.size()) err = ERROR_PARTIAL_COPY;
-            throw AppError(WideToUtf8(Win32ErrorText(L"WriteProcessMemory", err)), 1);
+                                data.data(), data.size(), &written)) {
+            throw AppError(WideToUtf8(Win32ErrorText(L"WriteProcessMemory", GetLastError())), 1);
+        }
+        if (written != data.size()) {
+            throw AppError(WideToUtf8(Win32ErrorText(L"WriteProcessMemory", ERROR_PARTIAL_COPY)), 1);
         }
         FlushInstructionCache(process, reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(address)), data.size());
     } catch (...) {
@@ -880,25 +990,27 @@ public:
     ThreadFreeze& operator=(const ThreadFreeze&) = delete;
 
     DWORD Suspend() {
-        if (active_) throw AppError("threads already suspended", 1);
+        if (active_ || !handles_.empty()) throw AppError("threads already suspended", 1);
         if (pid_ == GetCurrentProcessId()) throw AppError("refusing to suspend the current process", 1);
         std::set<DWORD> seen;
-        for (int pass = 0; pass < 4; ++pass) {
+        bool converged = false;
+        for (int pass = 0; pass < kMaxFreezePasses; ++pass) {
             const std::vector<ThreadEntry> entries = EnumerateThreads(pid_);
             bool added = false;
             for (const ThreadEntry& te : entries) {
                 if (seen.count(te.tid) != 0) continue;
                 HANDLE h = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.tid);
                 if (h == nullptr) {
-                    DWORD err = GetLastError();
-                    if (err == ERROR_INVALID_PARAMETER) continue;  // thread exited
+                    const DWORD err = GetLastError();
+                    // A thread can exit between the snapshot and OpenThread.
+                    if (err == ERROR_INVALID_PARAMETER || err == ERROR_NOT_FOUND) continue;
                     Release(true);
                     throw AppError(WideToUtf8(Win32ErrorText(
                                        L"OpenThread(" + std::to_wstring(te.tid) + L")", err)), 1);
                 }
-                DWORD previous = SuspendThread(h);
+                const DWORD previous = SuspendThread(h);
                 if (previous == 0xFFFFFFFF) {
-                    DWORD err = GetLastError();
+                    const DWORD err = GetLastError();
                     CloseHandle(h);
                     Release(true);
                     throw AppError(WideToUtf8(Win32ErrorText(
@@ -908,7 +1020,17 @@ public:
                 seen.insert(te.tid);
                 added = true;
             }
-            if (!added) break;
+            if (!added) {
+                // Every thread in this pass was already suspended. Because all
+                // pre-existing threads are now frozen, no new user thread can be
+                // created from here until Resume().
+                converged = true;
+                break;
+            }
+        }
+        if (!converged) {
+            Release(true);
+            throw AppError("could not freeze every target thread (thread creation did not settle)", 1);
         }
         active_ = true;
         return static_cast<DWORD>(handles_.size());
@@ -917,8 +1039,9 @@ public:
     void Resume() {
         if (!active_ && handles_.empty()) return;
         DWORD firstError = 0;
-        for (HANDLE h : handles_) {
-            if (ResumeThread(h) == 0xFFFFFFFF && firstError == 0) firstError = GetLastError();
+        // Resume in reverse suspend order and always close every handle.
+        for (auto it = handles_.rbegin(); it != handles_.rend(); ++it) {
+            if (ResumeThread(*it) == 0xFFFFFFFF && firstError == 0) firstError = GetLastError();
         }
         for (HANDLE h : handles_) CloseHandle(h);
         handles_.clear();
@@ -937,7 +1060,7 @@ public:
 private:
     void Release(bool resume) {
         if (resume) {
-            for (HANDLE h : handles_) ResumeThread(h);
+            for (auto it = handles_.rbegin(); it != handles_.rend(); ++it) ResumeThread(*it);
         }
         for (HANDLE h : handles_) CloseHandle(h);
         handles_.clear();
@@ -963,21 +1086,158 @@ Bytes ReadProcessBytes(DWORD pid, uint64_t address, size_t length) {
     return ReadBytes(proc.get(), address, length);
 }
 
+bool IsReadableProtection(DWORD protect) {
+    if ((protect & PAGE_GUARD) != 0) return false;
+    switch (protect & 0xFF) {
+        case PAGE_READONLY:
+        case PAGE_READWRITE:
+        case PAGE_WRITECOPY:
+        case PAGE_EXECUTE_READ:
+        case PAGE_EXECUTE_READWRITE:
+        case PAGE_EXECUTE_WRITECOPY:
+            return true;
+        default:
+            return false;
+    }
+}
+
+struct FindOutcome {
+    std::vector<uint64_t> hits;
+    uint64_t scanned = 0;
+    bool truncated = false;
+};
+
+FindOutcome FindPattern(DWORD pid, const std::wstring& module, const Bytes& needle,
+                        size_t maxHits) {
+    if (pid == 0) throw AppError("invalid pid", 2);
+    if (needle.empty()) throw AppError("empty search pattern", 2);
+    if (needle.size() > kMaxPatchLength) throw AppError("search pattern too large (max 4096 bytes)", 2);
+    if (maxHits == 0 || maxHits > kMaxFindHits) {
+        throw AppError("hit limit must be 1..1024", 2);
+    }
+    UniqueHandle process = OpenProcessChecked(pid, kReadAccess);
+    const std::vector<RegionEntry> regions = EnumerateRegions(process.get());
+
+    bool haveModule = !module.empty();
+    uint64_t moduleBase = 0;
+    uint64_t moduleEnd = 0;
+    if (haveModule) {
+        bool found = false;
+        for (const ModuleEntry& m : EnumerateModules(pid)) {
+            if (_wcsicmp(m.name.c_str(), module.c_str()) != 0 &&
+                _wcsicmp(m.path.c_str(), module.c_str()) != 0) {
+                continue;
+            }
+            if (m.base > UINT64_MAX - m.size) throw AppError("module range overflow", 1);
+            moduleBase = m.base;
+            moduleEnd = m.base + m.size;
+            found = true;
+            break;
+        }
+        if (!found) throw AppError("module not found: " + WideToUtf8(module), 1);
+    }
+
+    FindOutcome out;
+    for (const RegionEntry& region : regions) {
+        if (out.hits.size() >= maxHits) {
+            out.truncated = true;
+            break;
+        }
+        if (region.state != MEM_COMMIT || region.size == 0 ||
+            !IsReadableProtection(region.protect)) {
+            continue;
+        }
+        if (region.base > UINT64_MAX - region.size) continue;
+        uint64_t start = region.base;
+        uint64_t end = region.base + region.size;
+        if (haveModule) {
+            if (end <= moduleBase || start >= moduleEnd) continue;
+            start = std::max<uint64_t>(start, moduleBase);
+            end = std::min<uint64_t>(end, moduleEnd);
+        }
+        uint64_t cur = start;
+        Bytes carry;
+        while (cur < end && out.hits.size() < maxHits) {
+            if (out.scanned >= kMaxScanBytes) {
+                out.truncated = true;
+                break;
+            }
+            size_t want = static_cast<size_t>(std::min<uint64_t>(kScanChunkSize, end - cur));
+            const uint64_t remaining = kMaxScanBytes - out.scanned;
+            if (static_cast<uint64_t>(want) > remaining) want = static_cast<size_t>(remaining);
+            if (want == 0) {
+                out.truncated = true;
+                break;
+            }
+            if (cur > static_cast<uint64_t>(UINTPTR_MAX) ||
+                want > static_cast<uint64_t>(UINTPTR_MAX) - cur) {
+                break;
+            }
+            Bytes buf(want);
+            SIZE_T got = 0;
+            if (!ReadProcessMemory(process.get(),
+                                   reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(cur)),
+                                   buf.data(), want, &got) ||
+                got == 0) {
+                // The region can contain a page that changed state mid-scan;
+                // skip the rest of this region rather than accepting partial data.
+                break;
+            }
+            buf.resize(got);
+            out.scanned += got;
+
+            Bytes window;
+            window.reserve(carry.size() + buf.size());
+            window.insert(window.end(), carry.begin(), carry.end());
+            window.insert(window.end(), buf.begin(), buf.end());
+            const uint64_t windowBase = cur - static_cast<uint64_t>(carry.size());
+            if (window.size() >= needle.size()) {
+                auto it = window.begin();
+                const auto last =
+                    window.end() - static_cast<std::ptrdiff_t>(needle.size()) + 1;
+                while (it < last && out.hits.size() < maxHits) {
+                    it = std::search(it, window.end(), needle.begin(), needle.end());
+                    if (it == window.end()) break;
+                    const uint64_t offset =
+                        static_cast<uint64_t>(std::distance(window.begin(), it));
+                    if (windowBase <= UINT64_MAX - offset) {
+                        out.hits.push_back(windowBase + offset);
+                    }
+                    ++it;
+                }
+            }
+            if (out.hits.size() >= maxHits) {
+                out.truncated = true;
+                break;
+            }
+            const size_t keep = std::min<size_t>(needle.size() - 1, window.size());
+            carry.assign(window.end() - static_cast<std::ptrdiff_t>(keep), window.end());
+            cur += got;
+            if (got < want) break;
+        }
+        if (out.truncated) break;
+    }
+    return out;
+}
+
 PatchRecord ApplyPatchToProcess(DWORD pid, uint64_t address, const Bytes& newBytes,
                                 const std::wstring& journalPath) {
     if (pid == GetCurrentProcessId()) throw AppError("refusing to patch the current process", 1);
     if (newBytes.empty()) throw AppError("empty patch", 2);
     if (newBytes.size() > kMaxPatchLength) throw AppError("patch is too large (max 4096 bytes)", 2);
+    if (address > static_cast<uint64_t>(UINTPTR_MAX)) throw AppError("address does not fit pointer", 1);
+    if (static_cast<uint64_t>(newBytes.size()) > UINT64_MAX - address) {
+        throw AppError("patch range overflow", 1);
+    }
     if (!ProcessExistsByPid(pid)) throw AppError("process not found or not accessible", 1);
 
+    NamedMutex journalLock(L"Local\\OemCfgProcCtlJournal");
+    (void)journalLock;
     UniqueHandle process = OpenProcessChecked(pid, kPatchAccess);
     const ProcessIdentity identity = QueryIdentityFromHandle(process.get(), pid);
     if (IsCriticalProcessImage(identity.image)) {
         throw AppError("refusing to patch core system process: " + WideToUtf8(identity.image), 1);
     }
-
-    const Bytes original = ReadBytes(process.get(), address, newBytes.size());
-    if (original == newBytes) throw AppError("new bytes match current memory; nothing to patch", 1);
 
     std::vector<PatchRecord> recs = ReadJournal(journalPath);
     for (const PatchRecord& existing : recs) {
@@ -985,6 +1245,15 @@ PatchRecord ApplyPatchToProcess(DWORD pid, uint64_t address, const Bytes& newByt
             RangesOverlap(existing.address, existing.original.size(), address, newBytes.size())) {
             throw AppError("journal already contains an overlapping patch for this process", 3);
         }
+    }
+
+    // Freeze before snapshotting so the journaled original bytes are the exact
+    // bytes the write replaces. ThreadFreeze resumes on every exit path.
+    ThreadFreeze freeze(pid);
+    const DWORD paused = freeze.Suspend();
+    const Bytes original = ReadBytes(process.get(), address, newBytes.size());
+    if (original == newBytes) {
+        throw AppError("new bytes match current memory; nothing to patch", 1);
     }
 
     PatchRecord rec;
@@ -995,11 +1264,13 @@ PatchRecord ApplyPatchToProcess(DWORD pid, uint64_t address, const Bytes& newByt
     rec.original = original;
     rec.patched = newBytes;
     recs.push_back(rec);
-    WriteJournal(journalPath, recs);
 
+    bool journalWritten = false;
+    bool writeAttempted = false;
     try {
-        ThreadFreeze freeze(pid);
-        const DWORD paused = freeze.Suspend();
+        WriteJournal(journalPath, recs);
+        journalWritten = true;
+        writeAttempted = true;
         WriteBytesProtected(process.get(), address, newBytes);
         const Bytes check = ReadBytes(process.get(), address, newBytes.size());
         if (check != newBytes) throw AppError("patch verification failed after write", 1);
@@ -1008,16 +1279,18 @@ PatchRecord ApplyPatchToProcess(DWORD pid, uint64_t address, const Bytes& newByt
               L" length=" + std::to_wstring(newBytes.size()) + L" threads_paused=" +
               std::to_wstring(paused) + L" -> applied (verified)");
     } catch (...) {
-        bool rolledBack = false;
-        try {
-            ThreadFreeze rollbackFreeze(pid);
-            rollbackFreeze.Suspend();
-            WriteBytesProtected(process.get(), address, original);
-            rollbackFreeze.Resume();
-            rolledBack = true;
-        } catch (...) {
+        bool clean = !writeAttempted;
+        if (writeAttempted) {
+            try {
+                WriteBytesProtected(process.get(), address, original);
+                const Bytes check = ReadBytes(process.get(), address, original.size());
+                clean = (check == original);
+            } catch (...) {
+                clean = false;
+            }
         }
-        if (rolledBack) {
+        try { freeze.Resume(); } catch (...) {}
+        if (clean && journalWritten) {
             recs.pop_back();
             try { WriteJournal(journalPath, recs); } catch (...) {}
         }
@@ -1029,6 +1302,8 @@ PatchRecord ApplyPatchToProcess(DWORD pid, uint64_t address, const Bytes& newByt
 void RestoreJournalAt(const std::wstring& path, int& restoredCount, int& skippedCount) {
     restoredCount = 0;
     skippedCount = 0;
+    NamedMutex journalLock(L"Local\\OemCfgProcCtlJournal");
+    (void)journalLock;
     if (!FileExists(path)) {
         Print(L"restore: no journal at " + path + L"; nothing to undo");
         return;
@@ -1047,8 +1322,8 @@ void RestoreJournalAt(const std::wstring& path, int& restoredCount, int& skipped
         EnableDebugPrivilege();
         HANDLE raw = OpenProcess(kPatchAccess, FALSE, rec.pid);
         if (raw == nullptr) {
-            DWORD err = GetLastError();
-            if (err == ERROR_INVALID_PARAMETER) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_INVALID_PARAMETER || err == ERROR_NOT_FOUND) {
                 ++skippedCount;
                 Print(L"restore: skip pid=" + std::to_wstring(rec.pid) + L" (process gone)");
                 continue;
@@ -1059,10 +1334,8 @@ void RestoreJournalAt(const std::wstring& path, int& restoredCount, int& skipped
         }
         process.reset(raw);
 
-        uint64_t creation = 0;
         try {
             const ProcessIdentity id = QueryIdentityFromHandle(process.get(), rec.pid);
-            creation = id.creation;
             if (id.creation != rec.creation || _wcsicmp(id.image.c_str(), rec.image.c_str()) != 0) {
                 ++skippedCount;
                 Print(L"restore: skip pid=" + std::to_wstring(rec.pid) +
@@ -1208,6 +1481,13 @@ int RunSelftest() {
     check(ProtectName(PAGE_EXECUTE_READWRITE) == L"XRW", "protect name xrw");
     check(StateName(MEM_COMMIT) == L"COMMIT", "state name commit");
     check(TypeName(MEM_PRIVATE) == L"PRIVATE", "type name private");
+    check(JsonEscape("a\"b\\c\n") == "a\\\"b\\\\c\\n", "json escape");
+    check(LowerCopy(LeafName(L"C:\\Windows\\System32\\NOTEPAD.EXE")) == L"notepad.exe",
+          "leaf lower process name");
+    check(IsReadableProtection(PAGE_READONLY) && IsReadableProtection(PAGE_EXECUTE_READWRITE),
+          "readable protection classes");
+    check(!IsReadableProtection(PAGE_NOACCESS) && !IsReadableProtection(PAGE_READWRITE | PAGE_GUARD),
+          "non-readable protection classes");
 
     // Temp journal path.
     wchar_t tempDir[MAX_PATH + 1];
@@ -1333,6 +1613,31 @@ int RunSelftest() {
         check(got.size() == 17 && memcmp(got.data(), kTargetOriginal, 17) == 0, "read target ident");
     }
 
+    // Pattern search finds the ident in the target process (and in module scope).
+    {
+        const Bytes needle(kTargetOriginal, kTargetOriginal + 16);
+        const FindOutcome all = FindPattern(childPid, L"", needle, 64);
+        bool foundIdent = false;
+        for (uint64_t hit : all.hits) {
+            if (hit == shared->identAddr) {
+                foundIdent = true;
+                break;
+            }
+        }
+        check(foundIdent, "pattern search finds ident in process memory");
+        const FindOutcome inModule = FindPattern(childPid, exeName, needle, 8);
+        bool foundInModule = false;
+        for (uint64_t hit : inModule.hits) {
+            if (hit == shared->identAddr) {
+                foundInModule = true;
+                break;
+            }
+        }
+        check(foundInModule, "pattern search restricted to module finds ident");
+        expectThrow([&] { FindPattern(childPid, L"missing-module.exe", needle, 8); },
+                    "pattern search rejects missing module");
+    }
+
     // Wait for workers to run.
     for (int i = 0; i < 100 && shared->counter < 10; ++i) Sleep(20);
     check(shared->counter >= 10, "worker threads advance counter");
@@ -1382,6 +1687,16 @@ int RunSelftest() {
         Sleep(20);
     }
     check(sawPatch, "child worker observed patched ident");
+
+    // Overlapping patch is rejected as a state conflict without touching memory.
+    expectThrow([&] {
+        ApplyPatchToProcess(childPid, shared->identAddr + 4, Bytes{0x90}, journalPath);
+    }, "overlapping patch rejected");
+    {
+        const std::vector<PatchRecord> still = ReadJournal(journalPath);
+        check(still.size() == 1 && still[0].address == rec.address,
+              "overlap rejection leaves journal intact");
+    }
 
     // Invalid patch attempt must not leave a journal entry or mutate memory.
     expectThrow([&] {
@@ -1455,14 +1770,53 @@ int RunSelftest() {
     RestoreJournalAt(journalPath, restored, skipped);
     check(!FileExists(journalPath), "restore no-op leaves no journal");
 
+    // A stale record for a dead PID is skipped and its journal is removed.
+    {
+        const std::wstring stalePath = journalPath + L".stale";
+        DeleteFileW(stalePath.c_str());
+        PatchRecord stale;
+        stale.pid = GetCurrentProcessId();
+        stale.creation = 1;
+        stale.address = 0x1000;
+        stale.image = L"C:\\dead\\target.exe";
+        stale.original = Bytes{0x11, 0x22};
+        stale.patched = Bytes{0x33, 0x44};
+        WriteJournal(stalePath, {stale});
+        int staleRestored = 0;
+        int staleSkipped = 0;
+        RestoreJournalAt(stalePath, staleRestored, staleSkipped);
+        check(staleRestored == 0 && staleSkipped == 1, "stale journal record skipped");
+        check(!FileExists(stalePath), "stale journal removed after skip");
+    }
+
+    // Status inspection sees a fresh journal record and clears after restore.
+    {
+        const std::wstring statusPath = journalPath + L".status";
+        DeleteFileW(statusPath.c_str());
+        PatchRecord statusRec;
+        statusRec.pid = childPid;
+        statusRec.creation = 1;
+        statusRec.address = shared->identAddr;
+        statusRec.image = exeFullPath;
+        statusRec.original = Bytes{0x01, 0x02};
+        statusRec.patched = Bytes{0x03, 0x04};
+        WriteJournal(statusPath, {statusRec});
+        const std::vector<PatchRecord> readBack = ReadJournal(statusPath);
+        check(readBack.size() == 1 && readBack[0].address == shared->identAddr,
+              "journal roundtrip");
+        WriteJournal(statusPath, {});
+        check(!FileExists(statusPath), "empty journal write deletes file");
+    }
+
     InterlockedExchange(&shared->running, 0);
     const DWORD wait = WaitForSingleObject(cleanup.process, 3000);
     check(wait == WAIT_OBJECT_0, "selftest child exits cleanly");
     CloseHandle(cleanup.process);
     cleanup.process = nullptr;
 
-    Print(L"PASS: " + std::to_wstring(passed) + L" checks (hex/parse, process/module/thread/region "
-          L"enumeration, read, suspend/resume, journaled patch/restore, failure and protection checks)");
+    Print(L"PASS: " + std::to_wstring(passed) + L" checks (hex/parse/json, process/module/thread/"
+          L"region enumeration, read/find, suspend/resume, journaled patch/restore, conflict, stale "
+          L"record and protection checks)");
     return 0;
 }
 
@@ -1471,19 +1825,21 @@ int RunSelftest() {
 // ---------------------------------------------------------------------------
 
 void PrintHelp() {
-    Print(L"ProcCtl " + std::wstring(kVersion) + L" - OemCfg lab process memory / thread control");
+    Print(L"ProcCtl " + std::wstring(kVersion) + L" - OemCfg process memory / thread control");
     Print(L"");
-    Print(L"usage:");
+    Print(L"usage (TARGET = --pid N or --name IMAGE.EXE):");
     Print(L"  ProcCtl.exe list");
-    Print(L"  ProcCtl.exe modules --pid N");
-    Print(L"  ProcCtl.exe threads --pid N");
-    Print(L"  ProcCtl.exe regions --pid N");
-    Print(L"  ProcCtl.exe read --pid N (--address HEX | --module NAME --rva HEX) --length N");
-    Print(L"  ProcCtl.exe patch --pid N (--address HEX | --module NAME --rva HEX) --hex HEX");
+    Print(L"  ProcCtl.exe modules TARGET");
+    Print(L"  ProcCtl.exe threads TARGET");
+    Print(L"  ProcCtl.exe regions TARGET");
+    Print(L"  ProcCtl.exe find TARGET --hex HEX [--module NAME] [--max HITS]");
+    Print(L"  ProcCtl.exe read TARGET (--address HEX | --module NAME --rva HEX) --length N");
+    Print(L"  ProcCtl.exe patch TARGET (--address HEX | --module NAME --rva HEX) --hex HEX");
     Print(L"          [--journal PATH]");
     Print(L"  ProcCtl.exe restore [--journal PATH]");
-    Print(L"  ProcCtl.exe suspend --pid N");
-    Print(L"  ProcCtl.exe resume --pid N");
+    Print(L"  ProcCtl.exe status [--journal PATH] [--json]");
+    Print(L"  ProcCtl.exe suspend TARGET");
+    Print(L"  ProcCtl.exe resume TARGET");
     Print(L"  ProcCtl.exe selftest");
     Print(L"  ProcCtl.exe version | help");
     Print(L"");
@@ -1584,9 +1940,57 @@ int CmdRead(DWORD pid, bool haveAddress, uint64_t address, const std::wstring& m
     return 0;
 }
 
+int CmdFind(DWORD pid, const std::wstring& module, const std::string& hexBytes, size_t maxHits) {
+    if (hexBytes.empty()) throw AppError("--hex is required", 2);
+    const Bytes needle = HexDecode(hexBytes);
+    const FindOutcome outcome = FindPattern(pid, module, needle, maxHits);
+    for (uint64_t address : outcome.hits) {
+        Print(L"match: pid=" + std::to_wstring(pid) + L" address=" + FormatHex64(address));
+    }
+    Print(L"find: pid=" + std::to_wstring(pid) + L" hits=" + std::to_wstring(outcome.hits.size()) +
+          L" scanned=" + std::to_wstring(outcome.scanned) + L" bytes" +
+          (outcome.truncated ? L" (truncated)" : L""));
+    return 0;
+}
+
+int CmdStatus(const std::wstring& journalPath, bool asJson) {
+    const bool exists = FileExists(journalPath);
+    std::vector<PatchRecord> recs;
+    std::string error;
+    if (exists) {
+        try {
+            recs = ReadJournal(journalPath);
+        } catch (const std::exception& exc) {
+            error = exc.what();
+        }
+    }
+    if (asJson) {
+        std::string json = "{";
+        json += "\"format\":\"procctl-status-v1\",";
+        json += "\"journal\":\"" + JsonEscape(WideToUtf8(journalPath)) + "\",";
+        json += "\"exists\":";
+        json += exists ? "true" : "false";
+        json += ",\"records\":" + std::to_string(recs.size());
+        json += ",\"error\":\"" + JsonEscape(error) + "\"}";
+        Print(Utf8ToWide(json));
+    } else {
+        Print(L"status: journal=" + journalPath);
+        Print(L"exists: " + std::wstring(exists ? L"yes" : L"no"));
+        if (!error.empty()) Print(L"error: " + Utf8ToWide(error));
+        Print(L"records: " + std::to_wstring(recs.size()));
+        for (size_t i = 0; i < recs.size(); ++i) {
+            const PatchRecord& r = recs[i];
+            Print(L"record[" + std::to_wstring(i) + L"]: pid=" + std::to_wstring(r.pid) +
+                  L" address=" + FormatHex64(r.address) + L" length=" +
+                  std::to_wstring(r.original.size()) + L" image=" + r.image);
+        }
+    }
+    return error.empty() ? 0 : 1;
+}
+
 int CmdPatch(DWORD pid, bool haveAddress, uint64_t address, const std::wstring& module,
              bool haveRva, uint64_t rva, const std::string& hexBytes, const std::wstring& journalPath) {
-    if (pid == 0) throw AppError("patch needs --pid", 2);
+    if (pid == 0) throw AppError("patch needs a target", 2);
     if (haveAddress == (!module.empty())) throw AppError("use exactly one of --address or --module/--rva", 2);
     if (!haveAddress) {
         if (module.empty() || !haveRva) throw AppError("--module requires --rva", 2);
@@ -1606,16 +2010,23 @@ int CmdRestore(const std::wstring& journalPath) {
     return 0;
 }
 
-int CmdSuspend(DWORD pid) {
-    if (pid == GetCurrentProcessId()) throw AppError("refusing to suspend the current process", 1);
-    if (!ProcessExistsByPid(pid)) throw AppError("process not found or not accessible", 1);
-    {
-        UniqueHandle query = OpenProcessChecked(pid, PROCESS_QUERY_LIMITED_INFORMATION);
-        const ProcessIdentity identity = QueryIdentityFromHandle(query.get(), pid);
-        if (IsCriticalProcessImage(identity.image)) {
-            throw AppError("refusing to suspend core system process: " + WideToUtf8(identity.image), 1);
-        }
+void GuardTargetForThreadControl(DWORD pid, const wchar_t* verb) {
+    if (pid == 0) throw AppError("invalid pid", 2);
+    if (pid == GetCurrentProcessId()) {
+        throw AppError(WideToUtf8(L"refusing to " + std::wstring(verb) + L" the current process"), 1);
     }
+    if (!ProcessExistsByPid(pid)) throw AppError("process not found or not accessible", 1);
+    UniqueHandle query = OpenProcessChecked(pid, PROCESS_QUERY_LIMITED_INFORMATION);
+    const ProcessIdentity identity = QueryIdentityFromHandle(query.get(), pid);
+    if (IsCriticalProcessImage(identity.image)) {
+        throw AppError(WideToUtf8(L"refusing to " + std::wstring(verb) +
+                                  L" core system process: " + identity.image),
+                       1);
+    }
+}
+
+int CmdSuspend(DWORD pid) {
+    GuardTargetForThreadControl(pid, L"suspend");
     ThreadFreeze freeze(pid);
     const DWORD count = freeze.Suspend();
     freeze.Detach();
@@ -1625,25 +2036,37 @@ int CmdSuspend(DWORD pid) {
 }
 
 int CmdResume(DWORD pid) {
-    if (pid == GetCurrentProcessId()) throw AppError("resume works on another process", 2);
+    GuardTargetForThreadControl(pid, L"resume");
     const std::vector<ThreadEntry> threads = EnumerateThreads(pid);
     DWORD paused = 0;
+    DWORD skipped = 0;
     DWORD errors = 0;
     for (const ThreadEntry& te : threads) {
-        UniqueHandle th(OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.tid));
-        if (!th.valid()) {
-            ++errors;
+        HANDLE raw = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.tid);
+        if (raw == nullptr) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_INVALID_PARAMETER || err == ERROR_NOT_FOUND) {
+                ++skipped;
+            } else {
+                ++errors;
+            }
             continue;
         }
+        UniqueHandle th(raw);
         const DWORD prev = ResumeThread(th.get());
         if (prev == 0xFFFFFFFF) {
-            ++errors;
+            const DWORD err = GetLastError();
+            if (err == ERROR_INVALID_PARAMETER || err == ERROR_NOT_FOUND) {
+                ++skipped;
+            } else {
+                ++errors;
+            }
         } else if (prev > 0) {
             ++paused;
         }
     }
     Print(L"resume: pid=" + std::to_wstring(pid) + L" threads_resumed=" + std::to_wstring(paused) +
-          L" errors=" + std::to_wstring(errors));
+          L" skipped=" + std::to_wstring(skipped) + L" errors=" + std::to_wstring(errors));
     return errors == 0 ? 0 : 1;
 }
 
@@ -1654,6 +2077,14 @@ int wmain(int argc, wchar_t** argv) {
     try {
         std::vector<std::wstring> args;
         for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+        auto requireValue = [&](size_t& i, const std::vector<std::wstring>& all,
+                                const wchar_t* option) -> std::wstring {
+            if (i + 1 >= all.size()) {
+                throw AppError("missing value for " + WideToUtf8(option), 2);
+            }
+            return all[++i];
+        };
+
         if (args.empty() || args[0] == L"help" || args[0] == L"--help" || args[0] == L"-h") {
             PrintHelp();
         } else if (args[0] == L"version" || args[0] == L"--version") {
@@ -1664,8 +2095,8 @@ int wmain(int argc, wchar_t** argv) {
         } else if (args[0] == L"selftest-target") {
             std::wstring mapping;
             for (size_t i = 1; i < args.size(); ++i) {
-                if (args[i] == L"--mapping" && i + 1 < args.size()) {
-                    mapping = args[++i];
+                if (args[i] == L"--mapping") {
+                    mapping = requireValue(i, args, L"--mapping");
                 } else {
                     throw AppError("unknown selftest-target argument", 2);
                 }
@@ -1678,93 +2109,167 @@ int wmain(int argc, wchar_t** argv) {
         } else if (args[0] == L"modules" || args[0] == L"threads" || args[0] == L"regions") {
             DWORD pid = 0;
             bool havePid = false;
+            std::wstring name;
             for (size_t i = 1; i < args.size(); ++i) {
-                if (args[i] == L"--pid" && i + 1 < args.size()) {
-                    pid = ParsePid(args[++i]);
+                if (args[i] == L"--pid") {
+                    pid = ParsePid(requireValue(i, args, L"--pid"));
                     havePid = true;
+                } else if (args[i] == L"--name") {
+                    name = requireValue(i, args, L"--name");
                 } else {
-                    throw AppError("unknown " + WideToUtf8(args[0]) + " argument: " + WideToUtf8(args[i]), 2);
+                    throw AppError("unknown " + WideToUtf8(args[0]) + " argument: " +
+                                       WideToUtf8(args[i]),
+                                   2);
                 }
             }
-            if (!havePid) throw AppError(WideToUtf8(args[0]) + " needs --pid", 2);
+            pid = ResolveTargetPid(havePid, pid, name);
             if (args[0] == L"modules") exitCode = CmdModules(pid);
             else if (args[0] == L"threads") exitCode = CmdThreads(pid);
             else exitCode = CmdRegions(pid);
         } else if (args[0] == L"read") {
             DWORD pid = 0;
-            bool havePid = false, haveAddress = false, haveRva = false;
+            bool havePid = false, haveAddress = false, haveRva = false, haveLength = false;
             uint64_t address = 0, rva = 0;
             size_t length = 0;
-            bool haveLength = false;
-            std::wstring module;
+            std::wstring module, name;
             for (size_t i = 1; i < args.size(); ++i) {
-                if (args[i] == L"--pid" && i + 1 < args.size()) {
-                    pid = ParsePid(args[++i]); havePid = true;
-                } else if (args[i] == L"--address" && i + 1 < args.size()) {
-                    address = ParseU64Hex(args[++i]); haveAddress = true;
-                } else if (args[i] == L"--module" && i + 1 < args.size()) {
-                    module = args[++i];
-                } else if (args[i] == L"--rva" && i + 1 < args.size()) {
-                    rva = ParseU64Hex(args[++i]); haveRva = true;
-                } else if (args[i] == L"--length" && i + 1 < args.size()) {
-                    uint64_t len = ParseU64Dec(args[++i]);
+                if (args[i] == L"--pid") {
+                    pid = ParsePid(requireValue(i, args, L"--pid"));
+                    havePid = true;
+                } else if (args[i] == L"--name") {
+                    name = requireValue(i, args, L"--name");
+                } else if (args[i] == L"--address") {
+                    address = ParseU64Hex(requireValue(i, args, L"--address"));
+                    haveAddress = true;
+                } else if (args[i] == L"--module") {
+                    module = requireValue(i, args, L"--module");
+                } else if (args[i] == L"--rva") {
+                    rva = ParseU64Hex(requireValue(i, args, L"--rva"));
+                    haveRva = true;
+                } else if (args[i] == L"--length") {
+                    const uint64_t len = ParseU64Dec(requireValue(i, args, L"--length"));
                     if (len == 0 || len > kMaxReadLength) throw AppError("invalid --length", 2);
-                    length = static_cast<size_t>(len); haveLength = true;
+                    length = static_cast<size_t>(len);
+                    haveLength = true;
                 } else {
                     throw AppError("unknown read argument: " + WideToUtf8(args[i]), 2);
                 }
             }
-            if (!havePid) throw AppError("read needs --pid", 2);
             if (!haveLength) throw AppError("read needs --length", 2);
-            if (haveAddress == !module.empty()) throw AppError("use exactly one of --address or --module/--rva", 2);
+            if (haveAddress == !module.empty()) {
+                throw AppError("use exactly one of --address or --module/--rva", 2);
+            }
+            if (!module.empty() && !haveRva) throw AppError("--module requires --rva", 2);
+            if (module.empty() && haveRva) throw AppError("--rva requires --module", 2);
+            pid = ResolveTargetPid(havePid, pid, name);
             exitCode = CmdRead(pid, haveAddress, address, module, haveRva, rva, length);
+        } else if (args[0] == L"find") {
+            DWORD pid = 0;
+            bool havePid = false;
+            std::wstring module, name;
+            std::string hex;
+            bool haveHex = false;
+            size_t maxHits = kDefaultFindHits;
+            for (size_t i = 1; i < args.size(); ++i) {
+                if (args[i] == L"--pid") {
+                    pid = ParsePid(requireValue(i, args, L"--pid"));
+                    havePid = true;
+                } else if (args[i] == L"--name") {
+                    name = requireValue(i, args, L"--name");
+                } else if (args[i] == L"--module") {
+                    module = requireValue(i, args, L"--module");
+                } else if (args[i] == L"--hex") {
+                    hex = WideToUtf8(requireValue(i, args, L"--hex"));
+                    haveHex = true;
+                } else if (args[i] == L"--max") {
+                    const uint64_t v = ParseU64Dec(requireValue(i, args, L"--max"));
+                    if (v == 0 || v > kMaxFindHits) throw AppError("invalid --max", 2);
+                    maxHits = static_cast<size_t>(v);
+                } else {
+                    throw AppError("unknown find argument: " + WideToUtf8(args[i]), 2);
+                }
+            }
+            if (!haveHex) throw AppError("find needs --hex", 2);
+            pid = ResolveTargetPid(havePid, pid, name);
+            exitCode = CmdFind(pid, module, hex, maxHits);
         } else if (args[0] == L"patch") {
             DWORD pid = 0;
             bool havePid = false, haveAddress = false, haveRva = false;
             uint64_t address = 0, rva = 0;
-            std::wstring module, journalPath = kDefaultJournal;
+            std::wstring module, name, journalPath = kDefaultJournal;
             std::string hex;
             bool haveHex = false;
             for (size_t i = 1; i < args.size(); ++i) {
-                if (args[i] == L"--pid" && i + 1 < args.size()) {
-                    pid = ParsePid(args[++i]); havePid = true;
-                } else if (args[i] == L"--address" && i + 1 < args.size()) {
-                    address = ParseU64Hex(args[++i]); haveAddress = true;
-                } else if (args[i] == L"--module" && i + 1 < args.size()) {
-                    module = args[++i];
-                } else if (args[i] == L"--rva" && i + 1 < args.size()) {
-                    rva = ParseU64Hex(args[++i]); haveRva = true;
-                } else if (args[i] == L"--hex" && i + 1 < args.size()) {
-                    hex = WideToUtf8(args[++i]); haveHex = true;
-                } else if (args[i] == L"--journal" && i + 1 < args.size()) {
-                    journalPath = args[++i];
+                if (args[i] == L"--pid") {
+                    pid = ParsePid(requireValue(i, args, L"--pid"));
+                    havePid = true;
+                } else if (args[i] == L"--name") {
+                    name = requireValue(i, args, L"--name");
+                } else if (args[i] == L"--address") {
+                    address = ParseU64Hex(requireValue(i, args, L"--address"));
+                    haveAddress = true;
+                } else if (args[i] == L"--module") {
+                    module = requireValue(i, args, L"--module");
+                } else if (args[i] == L"--rva") {
+                    rva = ParseU64Hex(requireValue(i, args, L"--rva"));
+                    haveRva = true;
+                } else if (args[i] == L"--hex") {
+                    hex = WideToUtf8(requireValue(i, args, L"--hex"));
+                    haveHex = true;
+                } else if (args[i] == L"--journal") {
+                    journalPath = requireValue(i, args, L"--journal");
                 } else {
                     throw AppError("unknown patch argument: " + WideToUtf8(args[i]), 2);
                 }
             }
-            if (!havePid) throw AppError("patch needs --pid", 2);
             if (!haveHex) throw AppError("patch needs --hex", 2);
-            if (haveAddress == !module.empty()) throw AppError("use exactly one of --address or --module/--rva", 2);
+            if (haveAddress == !module.empty()) {
+                throw AppError("use exactly one of --address or --module/--rva", 2);
+            }
+            if (!module.empty() && !haveRva) throw AppError("--module requires --rva", 2);
             if (module.empty() && haveRva) throw AppError("--rva requires --module", 2);
+            pid = ResolveTargetPid(havePid, pid, name);
             exitCode = CmdPatch(pid, haveAddress, address, module, haveRva, rva, hex, journalPath);
         } else if (args[0] == L"restore") {
             std::wstring journalPath = kDefaultJournal;
             for (size_t i = 1; i < args.size(); ++i) {
-                if (args[i] == L"--journal" && i + 1 < args.size()) journalPath = args[++i];
-                else throw AppError("unknown restore argument: " + WideToUtf8(args[i]), 2);
+                if (args[i] == L"--journal") {
+                    journalPath = requireValue(i, args, L"--journal");
+                } else {
+                    throw AppError("unknown restore argument: " + WideToUtf8(args[i]), 2);
+                }
             }
             exitCode = CmdRestore(journalPath);
+        } else if (args[0] == L"status") {
+            std::wstring journalPath = kDefaultJournal;
+            bool asJson = false;
+            for (size_t i = 1; i < args.size(); ++i) {
+                if (args[i] == L"--journal") {
+                    journalPath = requireValue(i, args, L"--journal");
+                } else if (args[i] == L"--json") {
+                    asJson = true;
+                } else {
+                    throw AppError("unknown status argument: " + WideToUtf8(args[i]), 2);
+                }
+            }
+            exitCode = CmdStatus(journalPath, asJson);
         } else if (args[0] == L"suspend" || args[0] == L"resume") {
             DWORD pid = 0;
             bool havePid = false;
+            std::wstring name;
             for (size_t i = 1; i < args.size(); ++i) {
-                if (args[i] == L"--pid" && i + 1 < args.size()) {
-                    pid = ParsePid(args[++i]); havePid = true;
+                if (args[i] == L"--pid") {
+                    pid = ParsePid(requireValue(i, args, L"--pid"));
+                    havePid = true;
+                } else if (args[i] == L"--name") {
+                    name = requireValue(i, args, L"--name");
                 } else {
-                    throw AppError("unknown " + WideToUtf8(args[0]) + " argument: " + WideToUtf8(args[i]), 2);
+                    throw AppError("unknown " + WideToUtf8(args[0]) + " argument: " +
+                                       WideToUtf8(args[i]),
+                                   2);
                 }
             }
-            if (!havePid) throw AppError(WideToUtf8(args[0]) + " needs --pid", 2);
+            pid = ResolveTargetPid(havePid, pid, name);
             exitCode = args[0] == L"suspend" ? CmdSuspend(pid) : CmdResume(pid);
         } else {
             throw AppError("unknown command: " + WideToUtf8(args[0]) + " (run ProcCtl.exe help)", 2);

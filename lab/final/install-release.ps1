@@ -29,6 +29,7 @@ Say ("admin=" + $isAdmin)
 if (-not $isAdmin) { throw 'run install-release.ps1 from an elevated PowerShell' }
 if (-not (Test-Path -LiteralPath (Join-Path $Source 'OemCfgLab\lab\final\OemCfg.ps1'))) { throw ('release payload not found under ' + $Source) }
 if (-not (Test-Path -LiteralPath (Join-Path $Source 'OemCfgData\cfgctl.exe'))) { throw 'release payload incomplete (OemCfgData\cfgctl.exe missing)' }
+if (-not (Test-Path -LiteralPath (Join-Path $Source 'OemCfgData\procctl.exe'))) { Say 'warning: OemCfgData\procctl.exe missing (process memory/thread-control layer will be unavailable)' }
 
 # 0) environment facts (reported, not changed)
 try {
