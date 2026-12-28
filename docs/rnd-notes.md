@@ -135,6 +135,38 @@ not stress-tested. Product shape: optional identity layer for a **data** disk
 (`OemCfgFilter` keeps covering the boot disk), identity derived from the same
 master seed + catalog rules.
 
+## External reference: competitor feature profile (Saturn — owner's static analysis, 2026-12-28)
+
+Not verified by us; based on imports/strings of a packed client ("saturn-auth")
+analysed by the owner. Recorded as a comparison baseline for v2, **not** as a
+design target for anything excluded by D-09/D-16.
+
+| Competitor feature (claimed/likely from imports) | Our v1.0.0 | Notes |
+|---|---|---|
+| Disk/physical-drive serials, raw device access, SetupAPI storage enum | Yes — `OemCfgFilter.sys` patches IOCTL replies (no raw-device patching needed) | Their driver likely patches at kernel level too; our identity is response-level until VMiniport 2b |
+| Disk model / firmware / ATA-SMART-NVMe identity | Yes (catalog models, VPD/INQUIRY/IDENTIFY/SMART/firmware-info) | — |
+| Volume serial / volume identity | NTFS volumes (VBR patch, journaled) | Non-NTFS not covered |
+| SMBIOS / BIOS serial / UUID / SKU / baseboard / DIMM | Yes — pre-boot UEFI table replacement (all processes/kernel see it) | Their imports (`GetSystemFirmwareTable`, `GetFirmwareEnvironmentVariableW`) are user-mode reads — could be HWID scan for licensing, not spoofing |
+| UEFI variables / firmware-backed IDs | Not changed; audited (no identity-bearing vars found) | Residual (B2/M4) |
+| MAC / network adapter | `NetworkAddress` keyword, Wi-Fi + Ethernet | BT radio untouched |
+| ARP / gateway neighbour entry | Gateway ARP entry journaled + patched (`cfgctl`, `--skip-arp` exists) | Broader neighbour table not touched |
+| GPU identity | Consistency guard only (name matches real PCI ID) | D-03; DXGI/vendor paths not faked |
+| TPM-backed identity | Untouched | Cannot forge EK/EKcert/Quote; `tbs.dll` imports in a client are most likely HWID/licence reads |
+| Windows registry machine IDs / computer name | Yes (MachineGuid, HwProfileGuid, telemetry, ProductId, InstallDate, name, HP keys, DUID, SusClientId, profiles) | Journaled |
+| Service/driver management | Only our own filter service install/uninstall | — |
+| Process anti-debug / anti-cheat handling (RPM/WPM, thread control) | None — out of scope (D-09) | Would not build |
+| Temp staging / cleanup, PS history wipe | deep-clean (temp, WER, Panther, PSReadLine history, event logs) | No staging dirs |
+| Persistence | Persistent across reboots until `restore` | Their "IDs last until reboot" is a session-only model; an optional ephemeral mode is a possible v2 UX idea, not a requirement |
+| Licence key/trial + HWID-bound auth (client) | Not applicable (no commercial licensing) | — |
+
+Takeaways for v2: breadth over ours is mostly in domains we deliberately keep
+as residuals (TPM, GPU, UEFI vars) or in out-of-scope kernel hooking/surface;
+the one legitimate gap where their kernel help likely wins is **storage PnP
+identity at the source** — exactly what VMiniport 2b targets. Feature-count is
+not the same as engineering quality: our differentiators stay determinism,
+59-view consistency, realistic tokens, journaled reversibility, leak audits and
+documented residuals.
+
 ## Residual prototype ideas (not needed for product, tracked in backlog notes)
 
 None of the evaluated prototypes above has a positive expected value under the
