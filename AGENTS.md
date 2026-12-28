@@ -406,7 +406,7 @@ Rules for VM experiments:
   D-02 cert/service rename before release; D-03 GPU consistency guard;
   D-04 token rules; D-05 MAC `02:`; D-06 seed/journal storage; D-07 no
   auto-delete of user MRU/VSS; D-09 scope boundary).
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-65`:
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-68`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
   UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
   `LAB-27` Phase 4 disk-serial filter, `LAB-28` NIC MAC NetworkAddress
@@ -945,6 +945,18 @@ Rules for VM experiments:
   Repair drift / Backup seed buttons and a Restore confirmation dialog.
   `lab/final/build-release.ps1` builds the versioned zip + manifest (VM test
   0.1.0-test, zip sha 1d75bfff..., 12 files).
+- **Backlog sweep (2026-12-28, LAB-66..68):** G2 DPAPI seed profiles
+  (`profile-save/list/apply/delete`), G3 `new-identity -DryRun`, B6/B12 decided
+  (DUID/SusClientId done; Advertising ID/profile/interface/BCD GUIDs/machine SID
+  documented residuals), F2/F6/I7/D2/D3/E5/E7/M11/M12/M13 closed with evidence,
+  all L2-L7 / M1-M15 evaluated in `docs/rnd-notes.md`. D-02 cert subject
+  neutralised end-to-end: new cert `CN=OEM Configuration Filter` (valid to
+  2029-12-28) in My/Root/TrustedPublisher, staged driver re-signed + hot-swapped
+  + rebooted, old `CN=HWID Lab Test Signing` cert/pfx + `HwidDisk.sys.oldsig`
+  removed; preflight `driver_signature=Valid`, `test_cert_trusted=True`,
+  `testsigning=Yes`, dry-run + profiles + repair + consistency 59/0 verified on
+  laptop. `docs/rename-plan.md` holds the pending service/driver/folder rename
+  (H2/M14 partial).
 - Remaining residuals / accepted traces (after LAB-46 deep-clean, 218 registry
   hits): **disk PNP device path** (original vendor/product in `Enum\SCSI`,
   `Services\disk|partmgr|EhStorClass\Enum`, `DeviceClasses`, `DeviceContainers`,
