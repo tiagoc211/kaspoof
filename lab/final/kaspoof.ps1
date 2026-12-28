@@ -1070,6 +1070,10 @@ Add-Type -AssemblyName System.Drawing
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = $AppTitle
+$iconPath = Join-Path $Repo 'lab\final\kaspoof.ico'
+if (Test-Path -LiteralPath $iconPath) {
+    try { $form.Icon = New-Object System.Drawing.Icon($iconPath) } catch { }
+}
 $form.Size = New-Object System.Drawing.Size(820, 620)
 $form.StartPosition = 'CenterScreen'
 $form.BackColor = [System.Drawing.Color]::FromArgb(24, 26, 32)

@@ -22,7 +22,7 @@
 #
 # The package is test-signed by design (Secure Boot off + testsigning on).
 param(
-    [string]$Version = '2.0.2',
+    [string]$Version = '2.0.4',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
     [string]$Cfgctl = '',
@@ -117,6 +117,9 @@ Copy-Into $Cfgctl 'OemCfgData\cfgctl.exe'
 Copy-Into $Procctl 'OemCfgData\procctl.exe'
 Copy-Into $DriverX64 'OemCfgData\driver\OemCfgFilter-x64.sys'
 Copy-Into $UefiX64 'OemCfgData\uefi\oemcfg-x64.efi'
+$iconFile = Join-Path $Repo 'lab\final\kaspoof.ico'
+Require-File $iconFile
+Copy-Into $iconFile 'OemCfgLab\lab\final\kaspoof.ico'
 
 # normal-app launcher (WinExe, requireAdministrator, no console)
 $csc = $null
@@ -132,7 +135,7 @@ $launcherManifest = Join-Path $Repo 'lab\final\KaspoofLauncher.manifest'
 Require-File $launcherSrc
 Require-File $launcherManifest
 $launcherExe = Join-Path $stage 'OemCfgLab\kaspoof.exe'
-$cout = & $csc /nologo /target:winexe /optimize+ "/win32manifest:$launcherManifest" /r:System.Windows.Forms.dll "/out:$launcherExe" $launcherSrc 2>&1 | Out-String
+$cout = & $csc /nologo /target:winexe /optimize+ "/win32manifest:$launcherManifest" "/win32icon:$iconFile" /r:System.Windows.Forms.dll "/out:$launcherExe" $launcherSrc 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $launcherExe)) {
     throw ("launcher build failed: " + $cout.Trim())
 }
@@ -151,7 +154,7 @@ foreach ($d in @('README.md', 'docs\decisions.md', 'docs\residuals.md', 'docs\th
 if ($NotesFile -and (Test-Path -LiteralPath $NotesFile)) { Copy-Into $NotesFile 'RELEASE-NOTES.md' }
 
 $sourceHashLines = @()
-foreach ($s in @('lab\CfgCtl.cpp', 'lab\ProcCtl.cpp', 'lab\driver\OemCfgFilter.c', 'lab\uefi\OemCfgUefi.c', 'lab\final\kaspoof.ps1', 'lab\netcfg.ps1', 'lab\edid-override.ps1', 'lab\consistency-check.ps1')) {
+foreach ($s in @('lab\CfgCtl.cpp', 'lab\ProcCtl.cpp', 'lab\driver\OemCfgFilter.c', 'lab\uefi\OemCfgUefi.c', 'lab\final\kaspoof.ps1', 'lab\final\kaspoof.ico', 'lab\netcfg.ps1', 'lab\edid-override.ps1', 'lab\consistency-check.ps1')) {
     $sp = Join-Path $Repo $s
     if (Test-Path -LiteralPath $sp) {
         $h = (Get-FileHash -LiteralPath $sp -Algorithm SHA256).Hash.ToLower()
@@ -205,7 +208,7 @@ Require-File $setupSrc
 Require-File $setupManifest
 $setupExe = Join-Path $OutDir ('kaspoof-Setup-' + $Version + '.exe')
 if (Test-Path -LiteralPath $setupExe) { Remove-Item -LiteralPath $setupExe -Force }
-$sout = & $csc /nologo /target:winexe /optimize+ "/win32manifest:$setupManifest" /r:System.Windows.Forms.dll /r:System.IO.Compression.FileSystem.dll "/resource:$zip,KaspoofPayload.zip" "/out:$setupExe" $setupSrc 2>&1 | Out-String
+$sout = & $csc /nologo /target:winexe /optimize+ "/win32manifest:$setupManifest" "/win32icon:$iconFile" /r:System.Windows.Forms.dll /r:System.IO.Compression.FileSystem.dll "/resource:$zip,KaspoofPayload.zip" "/out:$setupExe" $setupSrc 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $setupExe)) {
     throw ("setup build failed: " + $sout.Trim())
 }

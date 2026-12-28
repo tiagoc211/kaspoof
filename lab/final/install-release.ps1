@@ -86,7 +86,7 @@ if (Test-Path -LiteralPath $appExe) {
             $lnk.TargetPath = $appExe
             $lnk.WorkingDirectory = $Repo
             $lnk.Description = 'kaspoof'
-            $lnk.IconLocation = "$env:SystemRoot\System32\shell32.dll,21"
+            $lnk.IconLocation = ($appExe + ',0')
             $lnk.Save()
             $shortcutCount++
         }
