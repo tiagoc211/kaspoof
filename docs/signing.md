@@ -14,6 +14,32 @@ Everything that can be prepared without them is done:
   Windows 11; the legacy `DefaultInstall` path is recognised but silently
   refused by Windows 11 for this INF.
 
+## PRODUCT DECISION (2026-12-28): no certificate purchase — stay test-signed
+
+The product requirement is **Secure Boot off**. The owner will not buy an EV
+certificate. Best option therefore: **free self-signed test signing**, which is
+what the lab already runs.
+
+- Self-signed code-signing cert `CN=HWID Lab Test Signing` (`New-SelfSignedCertificate`,
+  3-year validity) in `Cert:\LocalMachine\My`, public part trusted in
+  `LocalMachine\Root` and `LocalMachine\TrustedPublisher`;
+  `bcdedit /set testsigning on`; `HwidDisk.sys` signed with it
+  (`sign-hwidecho.ps1`), pfx kept at `C:\ProgramData\hwidlab\driver\hwidlab-test.pfx`
+  for future hot-swaps.
+- Why not self-signed with testsigning off: x64 Windows kernel-mode code signing
+  does not accept self-signed chains for kernel drivers without test mode (or
+  per-boot F7 DSE disable); Microsoft attestation is the only normal-boot route
+  and requires a purchased EV cert (see L1 below).
+- Consequences (accepted requirement, documented in `docs/threat-model.md`):
+  `testsigning` flag on, test cert in stores, driver shows a test signature.
+  Secure Boot stays off (also lets the unsigned UEFI SMBIOS app run).
+  HVCI/VBS stays off (test-signed drivers are not HVCI-compatible).
+- Mitigations kept: neutral-looking footprint (rename H2/M14), no
+  anti-cheat-specific hiding, preflight/repair verify `testsigning=Yes` and the
+  test cert trust (auto-re-enables `testsigning on` if an update disables it).
+- The EV / Partner Center flow below is kept as **reference** in case the
+  decision changes; E1/E2 are closed as "not pursued".
+
 ## What the user has to provide / do (cannot be automated)
 
 1. **Code-signing certificate + Partner Center**

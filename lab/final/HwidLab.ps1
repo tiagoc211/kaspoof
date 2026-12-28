@@ -506,6 +506,16 @@ function Invoke-Preflight {
         $sig = Get-AuthenticodeSignature -LiteralPath $drv -ErrorAction SilentlyContinue
         $L.Add('driver_signature=' + $(if ($sig) { [string]$sig.Status } else { 'unknown' }))
     }
+    try {
+        $cur = @(& bcdedit.exe /enum '{current}' 2>$null)
+        $tsline = @($cur | Where-Object { [string]$_ -match '^\s*testsigning\s+(\S+)' } | Select-Object -First 1)
+        $tsv = if ($tsline.Count -and ([string]$tsline[0] -match '^\s*testsigning\s+(\S+)')) { $Matches[1] } else { 'not_set' }
+        $L.Add('testsigning=' + $tsv)
+    } catch { $L.Add('testsigning=unknown') }
+    try {
+        $tc = @(Get-ChildItem 'Cert:\LocalMachine\TrustedPublisher', 'Cert:\LocalMachine\Root' -ErrorAction SilentlyContinue | Where-Object { $_.Subject -eq 'CN=HWID Lab Test Signing' })
+        $L.Add('test_cert_trusted=' + ($tc.Count -gt 0))
+    } catch { $L.Add('test_cert_trusted=unknown') }
     $seeds = @()
     if ($smb -and $smb.seed -and $smb.mode -eq 'patch') { $seeds += [string]$smb.seed }
     $ds = Get-DiskSeed; if ($ds) { $seeds += $ds }
@@ -559,6 +569,16 @@ function Invoke-Repair {
         $L.Add('[hwiddisk] Parameters\Seed aligned to expected (active after restart)')
         $needReboot = $true
     } else { $L.Add('[hwiddisk] ok (service present, seed matches)') }
+    try {
+        $cur = @(& bcdedit.exe /enum '{current}' 2>$null)
+        $tsline = @($cur | Where-Object { [string]$_ -match '^\s*testsigning\s+(\S+)' } | Select-Object -First 1)
+        $tsVal = if ($tsline.Count -and ([string]$tsline[0] -match '^\s*testsigning\s+(\S+)')) { $Matches[1] } else { 'not_set' }
+        if (@('Yes', 'Sim') -notcontains $tsVal) {
+            & bcdedit.exe /set testsigning on *> $null
+            $L.Add('[test-signing] testsigning was ' + $tsVal + ' -> enabled (takes effect after restart)')
+            $needReboot = $true
+        } else { $L.Add('[test-signing] testsigning=' + $tsVal) }
+    } catch { $L.Add('[test-signing] check failed: ' + $_.Exception.Message) }
     if (Test-Path -LiteralPath $HwidJournal) {
         if ($cs -eq $expected) { $L.Add('[hwidctl] ok (journal present, seed matches)') }
         else {

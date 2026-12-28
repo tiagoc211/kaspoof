@@ -920,6 +920,13 @@ Rules for VM experiments:
   SID, SusClientIdValidation). L1 attestation practicalities written in
   docs/signing.md (EV cert mandatory — Sole Proprietor EV ~US$349–972/yr; Azure
   Trusted Signing non-EV not accepted).
+- **Signing decision (2026-12-28):** product requirement is Secure Boot off;
+  owner will not buy an EV certificate. Stay on free self-signed **test
+  signing** (cert `CN=HWID Lab Test Signing` in My + Root/TrustedPublisher,
+  `testsigning on`, pfx for hot-swaps); E1/E2/E3/E4 closed as decided; EV flow
+  kept in `docs/signing.md` as reference. `HwidLab -Mode preflight/repair` now
+  checks `testsigning=Yes` + `test_cert_trusted` (repair re-enables testsigning
+  if missing). HVCI/VBS must stay off with test-signed drivers.
 - Remaining residuals / accepted traces (after LAB-46 deep-clean, 218 registry
   hits): **disk PNP device path** (original vendor/product in `Enum\SCSI`,
   `Services\disk|partmgr|EhStorClass\Enum`, `DeviceClasses`, `DeviceContainers`,

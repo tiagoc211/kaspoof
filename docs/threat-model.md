@@ -47,8 +47,10 @@ some things are out of reach by design.
    NVRAM vendor copies, ACPI tables (`MSDM`, `_UID`), and the TPM still hold
    the original platform identity. Any checker correlating them with SMBIOS
    can spot rotation. Closing this is not possible from Windows.
-3. **Secure Boot vs our UEFI SMBIOS app.** `smbios.efi` is chainloaded by a
-   firmware boot entry and is unsigned. With Secure Boot enabled the firmware
+3. **Secure Boot vs our UEFI SMBIOS app.** **Product requirement: Secure Boot off**
+   (and testsigning on, driver test-signed with a free self-signed cert). Under
+   this requirement `smbios.efi` runs because it is chainloaded by a firmware boot
+   entry; it is unsigned. With Secure Boot enabled the firmware
    refuses to run it (only `db`-trusted images execute). Re-enabling Secure
    Boot therefore needs one of: Microsoft UEFI CA signing of the app, enrolling
    our cert/hash in firmware `db` (BIOS access, may be locked), shim/MOK, or
@@ -72,7 +74,9 @@ some things are out of reach by design.
 ## Trust boundaries / prerequisites
 
 - Administrator / SYSTEM rights (driver + registry + VSS-free raw volume writes).
-- Test-signing enabled + Secure Boot off *or* signed driver; BitLocker off.
+- **Requirements:** Secure Boot off, test signing on (self-signed cert), VBS/HVCI
+  off, BitLocker off. Test-signed driver + test cert in stores are accepted
+  footprint (no certificate purchase).
 - Physical access for BIOS changes and the final Restore drill (T3 relink).
 - The user owns the machine and accepts the lab configuration risk (test certs,
   firmware boot entry, test-signed driver).

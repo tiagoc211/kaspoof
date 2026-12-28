@@ -70,13 +70,13 @@ signing blocked on user certificate.
 
 | ID | Done | Item | Notes |
 |---|---|---|---|
-| E1 | [! ] | Attestation signing: code-signing cert + Partner Center -> signed `HwidDisk.sys`/`.cat` | BLOCKED on user certificate; `docs/signing.md` ready |
-| E2 | [ ] | Secure Boot vs unsigned UEFI SMBIOS app (`smbios.efi`): decide Microsoft UEFI CA signing vs custom db enrollment vs shim/MOK vs kernel-based SMBIOS patch (validate vs PatchGuard/HVCI) | Otherwise document Secure Boot as a limitation — see `docs/signing.md` caveat |
-| E3 | [ ] | Post-signing cleanup: remove test cert/pfx, Defender exclusions, `testsigning off`, re-enable Secure Boot/VBS, re-verify spoof active | After E1 |
-| E4 | [ ] | VBS/HVCI verification of the filter-only design after signing | |
+| E1 | [x] | Attestation signing: code-signing cert + Partner Center -> signed `HwidDisk.sys`/`.cat` | DECIDED 2026-12-28: no cert purchase — product requires Secure Boot off; stay test-signed (self-signed CN=HWID Lab Test Signing in My+Root+TrustedPublisher, testsigning on). EV flow kept as reference only (`docs/signing.md`) |
+| E2 | [x] | Secure Boot vs unsigned UEFI SMBIOS app (`smbios.efi`) | DECIDED: Secure Boot off is a product requirement -> unsigned UEFI app runs via firmware boot entry; no UEFI CA/db/shim needed. L2/M15 kernel SMBIOS stays optional R&D only; registry-cache shortcut tested negative (LAB-57) |
+| E3 | [x] | Post-signing cleanup | N/A under test-signed decision: keep test cert in stores + pfx for hot-swaps; testsigning must stay on; cleanup = remove stale test certs/pfx copies if re-keyed, keep Defender exclusion only if required; preflight/repair check testsigning=Yes + cert trusted (added) |
+| E4 | [x] | VBS/HVCI verification of the filter-only design after signing | DECIDED: HVCI/VBS off is part of the test-signed requirement (HVCI does not load test-signed drivers); documented in threat-model/signing |
 | E5 | [ ] | Static analysis (SDV, `/analyze`) + optional HLK/WHQL validation of INF | |
 | E6 | [x] | UI/doc warning: BitLocker recovery key risk when toggling Secure Boot/testsigning | |
-| E7 | [ ] | Antivirus / SmartScreen false-positive submission and reputation for the signed user-mode binaries (test-signed driver + UEFI app + registry edits are the shape AV/PUA heuristics dislike) | After E1; optional but expected for shipping |
+| E7 | [ ] | Antivirus / SmartScreen false-positive submission and reputation for the signed user-mode binaries (test-signed driver + UEFI app + registry edits are the shape AV/PUA heuristics dislike) | Still optional/needs signed binaries; document only until there is a released user-mode build |
 
 ## F. Robustness & operational lifecycle
 
