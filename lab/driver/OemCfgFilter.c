@@ -37,16 +37,49 @@
 // seed = HKLM\SYSTEM\CurrentControlSet\Services\OemCfgFilter\Parameters\Seed
 // (REG_SZ; default "oemcfg-default").
 
+#ifdef OEMCFG_HOST_TEST
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint8_t UCHAR;
+typedef uint8_t BOOLEAN;
+typedef uint16_t USHORT;
+typedef uint32_t ULONG;
+typedef UCHAR *PUCHAR;
+typedef void VOID;
+typedef void *PVOID;
+#define RtlCopyMemory(dst, src, len) memcpy((dst), (src), (len))
+#define RtlZeroMemory(dst, len) memset((dst), 0, (len))
+#define UNREFERENCED_PARAMETER(p) ((void)(p))
+/* Minimal layout-compatible subset of STORAGE_DEVICE_DESCRIPTOR for host tests. */
+typedef struct _STORAGE_DEVICE_DESCRIPTOR {
+    ULONG Version;
+    ULONG Size;
+    UCHAR DeviceType;
+    UCHAR DeviceTypeModifier;
+    BOOLEAN RemovableMedia;
+    BOOLEAN CommandQueueing;
+    ULONG VendorIdOffset;
+    ULONG ProductIdOffset;
+    ULONG ProductRevisionOffset;
+    ULONG SerialNumberOffset;
+    ULONG BusType;
+    ULONG RawPropertiesLength;
+    UCHAR RawDeviceProperties[1];
+} STORAGE_DEVICE_DESCRIPTOR, *PSTORAGE_DEVICE_DESCRIPTOR;
+#else
 #include <ntddk.h>
 #include <ntddstor.h>
 #include <ntddscsi.h>
 #include <ntdddisk.h>
+#endif
 
 #define OEMCFG_SEED_MAX   96
 #define OEMCFG_TOKEN_LEN  12
 #define OEMCFG_HASH_MAX   512
 #define OEMCFG_PATCH_MAX  0x10000
 
+#ifndef OEMCFG_HOST_TEST
 typedef struct _DEVICE_EXTENSION {
     PDEVICE_OBJECT LowerDeviceObject;
 } DEVICE_EXTENSION, *PDEVICE_EXTENSION;
@@ -81,6 +114,7 @@ typedef struct _OEMCFG_PATCH_CTX {
 
 DRIVER_INITIALIZE DriverEntry;
 DRIVER_ADD_DEVICE OemCfgFilterAddDevice;
+#endif
 
 static char g_Seed[OEMCFG_SEED_MAX] = "oemcfg-default";
 
@@ -167,6 +201,7 @@ static void Sha256(const u8 *data, u32 len, u8 out[32])
 // ---------------------------------------------------------------------------
 // Seed + derivation helpers
 // ---------------------------------------------------------------------------
+#ifndef OEMCFG_HOST_TEST
 static void OemCfgFilterReadSeed(VOID)
 {
     UNICODE_STRING keyName;
@@ -201,6 +236,38 @@ static void OemCfgFilterReadSeed(VOID)
     while (g_Seed[l] != 0) ++l;
     DbgPrint("[OemCfgFilter] seed loaded (len=%u)\n", l);
 }
+#endif
+
+static ULONG OemCfgFilterStrLen(const char *s, ULONG maxLen)
+{
+    ULONG n = 0;
+    while (n < maxLen && s[n] != 0) n++;
+    return n;
+}
+
+/* Shared digest builder. Preimage layout:
+ *   prefix + (domain ? domain + ":" : "") + seed + ":" + orig[0..origLen)
+ * The prefix and optional domain keep field derivations separated while
+ * preserving the exact byte-for-byte preimages used by existing surfaces and
+ * the CfgCtl model mirror. */
+static void OemCfgFilterBuildDigest(const char *prefix, const char *domain,
+                                    const char *seed, const char *orig, ULONG origLen,
+                                    u8 digest[32])
+{
+    u8 buf[OEMCFG_HASH_MAX];
+    u32 m = 0, i;
+    const char *p;
+
+    for (p = prefix; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
+    if (domain != NULL) {
+        for (p = domain; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
+        if (m < sizeof(buf) - 1) buf[m++] = ':';
+    }
+    for (p = seed; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
+    if (m < sizeof(buf) - 1) buf[m++] = ':';
+    for (i = 0; i < origLen && m < sizeof(buf) - 1; ++i) buf[m++] = (u8)orig[i];
+    Sha256(buf, m, digest);
+}
 
 static const char kCrockford[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -229,19 +296,12 @@ static int OemCfgFilterContainsCI(const char *hay, const char *needle)
 static void OemCfgFilterDerivePattern(const char *domain, const char *orig, char *out)
 {
     static const char kPrefix[] = "hwidlab/disk-pattern/v1/";
-    u8 buf[OEMCFG_HASH_MAX];
     u8 digest[32];
     u8 tmp[32];
-    u32 m = 0, i, idx = 0;
-    const char *p;
+    u32 i, idx = 0;
 
-    for (p = kPrefix; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
-    for (p = domain; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
-    if (m < sizeof(buf) - 1) buf[m++] = ':';
-    for (p = g_Seed; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
-    if (m < sizeof(buf) - 1) buf[m++] = ':';
-    for (p = orig; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
-    Sha256(buf, m, digest);
+    OemCfgFilterBuildDigest(kPrefix, domain, g_Seed, orig,
+                            OemCfgFilterStrLen(orig, OEMCFG_HASH_MAX), digest);
 
     for (i = 0; orig[i] != 0; ++i) {
         char c = orig[i];
@@ -262,20 +322,11 @@ static void OemCfgFilterDerivePattern(const char *domain, const char *orig, char
 static void OemCfgFilterFillDerived(const char *salt, const char *orig, ULONG origLen, char *out, ULONG n)
 {
     static const char kPrefix[] = "hwidlab/disk-field/v1/";
-    u8 buf[OEMCFG_HASH_MAX];
     u8 digest[32];
     u8 tmp[32];
-    u32 m = 0, i;
-    const char *p;
+    u32 i;
 
-    for (p = kPrefix; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
-    for (p = salt; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
-    if (m < sizeof(buf) - 1) buf[m++] = ':';
-    for (p = g_Seed; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
-    if (m < sizeof(buf) - 1) buf[m++] = ':';
-    for (i = 0; i < origLen && m < sizeof(buf) - 1; ++i) buf[m++] = (u8)orig[i];
-
-    Sha256(buf, m, digest);
+    OemCfgFilterBuildDigest(kPrefix, salt, g_Seed, orig, origLen, digest);
     for (i = 0; i < n; ++i) {
         if (i > 0 && (i % 32) == 0) {
             RtlCopyMemory(tmp, digest, sizeof(tmp));
@@ -370,9 +421,8 @@ static int OemCfgFilterCapClass(const char *s)
 static void OemCfgFilterDeriveModel(const char *orig, ULONG origLen, char *out, ULONG n)
 {
     static const char kPrefix[] = "hwidlab/disk-model/v2/";
-    u8 buf[OEMCFG_HASH_MAX];
     u8 cur[32];
-    u32 m = 0, i, pos = 0, idx = 1, outLen;
+    u32 i, pos = 0, idx = 1, outLen;
     const char *p;
     const char *const *catalog;
     size_t catalogCount, k, matches = 0, pick;
@@ -386,11 +436,7 @@ static void OemCfgFilterDeriveModel(const char *orig, ULONG origLen, char *out, 
     for (i = 0; i < n; ++i) out[i] = ' ';
     if (outLen == 0) return;
 
-    for (p = kPrefix; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
-    for (p = g_Seed; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
-    if (m < sizeof(buf) - 1) buf[m++] = ':';
-    for (i = 0; i < origLen && m < sizeof(buf) - 1; ++i) buf[m++] = (u8)orig[i];
-    Sha256(buf, m, cur);
+    OemCfgFilterBuildDigest(kPrefix, NULL, g_Seed, orig, origLen, cur);
 
     isHdd = OemCfgFilterIsHddModel(orig);
     catalog = isHdd ? kHddModels : kSsdModels;
@@ -498,18 +544,10 @@ static void OemCfgFilterPatchModelField(char *s, ULONG len, int nulPad)
 static void OemCfgFilterFillBytes(const char *salt, const char *orig, ULONG origLen, u8 *out, ULONG n)
 {
     static const char kPrefix[] = "hwidlab/disk-bytes/v1/";
-    u8 buf[OEMCFG_HASH_MAX];
     u8 digest[32];
-    u32 m = 0, i, done = 0;
-    const char *p;
+    u32 i, done = 0;
 
-    for (p = kPrefix; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
-    for (p = salt; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
-    if (m < sizeof(buf) - 1) buf[m++] = ':';
-    for (p = g_Seed; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
-    if (m < sizeof(buf) - 1) buf[m++] = ':';
-    for (i = 0; i < origLen && m < sizeof(buf) - 1; ++i) buf[m++] = (u8)orig[i];
-    Sha256(buf, m, digest);
+    OemCfgFilterBuildDigest(kPrefix, salt, g_Seed, orig, origLen, digest);
     while (done < n) {
         for (i = 0; i < 32 && done < n; ++i, ++done) out[done] = digest[i];
         if (done < n) {
@@ -518,13 +556,6 @@ static void OemCfgFilterFillBytes(const char *salt, const char *orig, ULONG orig
             Sha256(prev, 32, digest);
         }
     }
-}
-
-static ULONG OemCfgFilterStrLen(const char *s, ULONG maxLen)
-{
-    ULONG n = 0;
-    while (n < maxLen && s[n] != 0) n++;
-    return n;
 }
 
 /* Replace a NUL-terminated text field in place with same-length derived token. */
@@ -889,9 +920,11 @@ static void OemCfgFilterPatchAtaIdentify(PVOID Data, ULONG Length)
 
     if (d == NULL || Length < 512) return;
 
-    /* Serial words 10..19 -> bytes 20..39 (20 bytes): format-preserving. */
+    /* Serial words 10..19 -> bytes 20..39 (20 bytes): format-preserving,
+     * written back in ATA 16-bit word byte order like model/firmware. */
     OemCfgFilterAtaReadField(d + 20, 20, orig);
-    OemCfgFilterWriteSerialField((char *)d + 20, 20, orig, 20);
+    OemCfgFilterWriteSerialField(field, 20, orig, 20);
+    OemCfgFilterAtaWriteField(d + 20, 20, field, 20);
 
     /* Firmware words 23..26 -> bytes 46..53 (8 bytes). "revision" pattern. */
     OemCfgFilterAtaReadField(d + 46, 8, orig);
@@ -911,6 +944,7 @@ static void OemCfgFilterPatchAtaIdentify(PVOID Data, ULONG Length)
 // ---------------------------------------------------------------------------
 // Dispatch
 // ---------------------------------------------------------------------------
+#ifndef OEMCFG_HOST_TEST
 static POEMCFG_PATCH_CTX OemCfgFilterPrepareBuffered(OEMCFG_PATCH_KIND kind, PVOID data, ULONG len,
                                                    PUCHAR cdb, UCHAR cdbLen)
 {
@@ -1187,3 +1221,4 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     DriverObject->MajorFunction[IRP_MJ_POWER] = OemCfgFilterDispatchPower;
     return STATUS_SUCCESS;
 }
+#endif /* OEMCFG_HOST_TEST */
