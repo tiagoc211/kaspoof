@@ -1,4 +1,4 @@
-﻿# OemCfg.ps1 - OemCfg "final" desktop app (WinForms UI + CLI core).
+﻿# kaspoof.ps1 - kaspoof desktop app (WinForms UI + CLI core).
 #
 # Flow (all layers share one master seed):
 #   New identity : generate random seed -> revert old -> stage SMBIOS ESP seed,
@@ -30,13 +30,11 @@ param(
     [string[]]$Adapters = @(),
     [switch]$DryRun,
     [switch]$Json,
-    [switch]$NoReboot,
-    [ValidateSet('auto', 'en', 'pt-BR')]
-    [string]$Lang = 'auto'
+    [switch]$NoReboot
 )
 
 $ErrorActionPreference = 'Stop'
-$AppTitle = 'OEM Configuration - Final'
+$AppTitle = 'kaspoof'
 $Repo = 'C:\OemCfgLab'
 $Hwidctl = 'C:\ProgramData\OemCfg\cfgctl.exe'
 $MacSpoof = Join-Path $Repo 'lab\netcfg.ps1'
@@ -430,7 +428,7 @@ function Clear-Artifacts {
         'C:\ProgramData\OemCfg\rebuild-mac-journal.ps1', 'C:\ProgramData\OemCfg\idtest.log',
         'C:\ProgramData\OemCfg\j.log', 'C:\ProgramData\OemCfg\config.original.txt',
         'C:\ProgramData\OemCfg\mac-revert.log', 'C:\ProgramData\OemCfg\mac-apply.log',
-        'C:\ProgramData\OemCfg\OemCfg.ps1', 'C:\ProgramData\OemCfg\netcfg.ps1',
+        'C:\ProgramData\OemCfg\OemCfg.ps1', 'C:\ProgramData\OemCfg\kaspoof.ps1', 'C:\ProgramData\OemCfg\netcfg.ps1',
         'C:\ProgramData\OemCfg\CfgCtl.cpp', 'C:\ProgramData\OemCfg\ProcCtl.cpp', 'C:\ProgramData\OemCfg\procctl.obj',
         'C:\ProgramData\OemCfg\procctl-journal.dat.tmp', 'C:\ProgramData\OemCfg\OemCfgNet.c', 'C:\ProgramData\OemCfg\OemCfgNet.inf',
         'C:\ProgramData\OemCfg\OemCfgFilter.c', 'C:\ProgramData\OemCfg\OemCfgNet.sys', 'C:\ProgramData\OemCfg\OemCfgNet.cat',
@@ -927,7 +925,7 @@ function Get-NewIdentityPlan([string]$SeedIn) {
 }
 
 function Start-Restart {
-    & shutdown.exe /r /t 5 /c "OEM Configuration: restarting to apply changes" | Out-Null
+    & shutdown.exe /r /t 5 /c "kaspoof: restarting to apply changes" | Out-Null
 }
 
 # ---------------------------------------------------------------------------
@@ -998,73 +996,70 @@ if ($Mode -eq 'restore') {
 }
 
 # ---------------------------------------------------------------------------
-# ---- Localization (G5): GUI strings in English / pt-BR (auto follows the UI culture)
-$script:GuiLang = if ($Lang -eq 'auto') { if (([Globalization.CultureInfo]::CurrentUICulture.Name) -like 'pt*') { 'pt-BR' } else { 'en' } } else { $Lang }
+# GUI strings (English)
 $script:Str = @{
-    subtitle           = @{ en = 'Hardware identity workshop - all layers derive from one master seed'; 'pt-BR' = 'Oficina de identidade de hardware - todas as camadas derivam de uma seed mestre' }
-    tab_status         = @{ en = 'Status'; 'pt-BR' = 'Status' }
-    tab_new            = @{ en = 'New identity'; 'pt-BR' = 'Nova identidade' }
-    tab_restore        = @{ en = 'Restore originals'; 'pt-BR' = 'Restaurar originais' }
-    tab_process        = @{ en = 'Processes'; 'pt-BR' = 'Processos' }
-    btn_proc_refresh   = @{ en = 'Refresh list'; 'pt-BR' = 'Atualizar lista' }
-    btn_proc_suspend   = @{ en = 'Suspend threads'; 'pt-BR' = 'Suspender threads' }
-    btn_proc_resume    = @{ en = 'Resume threads'; 'pt-BR' = 'Retomar threads' }
-    btn_proc_threads   = @{ en = 'Threads'; 'pt-BR' = 'Threads' }
-    btn_proc_modules   = @{ en = 'Modules'; 'pt-BR' = 'Módulos' }
-    btn_proc_regions   = @{ en = 'Regions'; 'pt-BR' = 'Regiões' }
-    btn_proc_restore   = @{ en = 'Restore all patches'; 'pt-BR' = 'Restaurar patches' }
-    lbl_proc_addr      = @{ en = 'Address (hex)'; 'pt-BR' = 'Endereço (hex)' }
-    lbl_proc_len       = @{ en = 'Length'; 'pt-BR' = 'Tamanho' }
-    lbl_proc_hex       = @{ en = 'Patch bytes (hex)'; 'pt-BR' = 'Bytes do patch (hex)' }
-    btn_proc_read      = @{ en = 'Read memory'; 'pt-BR' = 'Ler memória' }
-    btn_proc_patch     = @{ en = 'Patch memory'; 'pt-BR' = 'Aplicar patch' }
-    proc_no_sel        = @{ en = 'Select a process first.'; 'pt-BR' = 'Selecione um processo primeiro.' }
-    proc_missing       = @{ en = 'procctl.exe not found at '; 'pt-BR' = 'procctl.exe não encontrado em ' }
-    proc_confirm_patch = @{ en = 'Apply a journaled memory patch to the selected process?'; 'pt-BR' = 'Aplicar um patch de memória (com journal) no processo selecionado?' }
-    btn_refresh        = @{ en = 'Refresh status'; 'pt-BR' = 'Atualizar status' }
-    btn_new            = @{ en = 'New identity...'; 'pt-BR' = 'Nova identidade...' }
-    btn_restore_tab    = @{ en = 'Restore originals...'; 'pt-BR' = 'Restaurar originais...' }
-    btn_deep_clean     = @{ en = 'Deep clean traces'; 'pt-BR' = 'Limpar rastros (deep clean)' }
-    st_deep_cleaning   = @{ en = 'Deep cleaning artifact traces...'; 'pt-BR' = 'Limpando rastros de artefatos...' }
-    st_deep_done       = @{ en = 'Deep clean finished '; 'pt-BR' = 'Limpeza concluída ' }
-    st_deep_failed     = @{ en = 'Deep clean failed: '; 'pt-BR' = 'Falha na limpeza: ' }
-    btn_preflight      = @{ en = 'Preflight checks'; 'pt-BR' = 'Verificações prévias' }
-    st_preflight_done  = @{ en = 'Preflight finished '; 'pt-BR' = 'Verificação concluída ' }
-    st_preflight_failed= @{ en = 'Preflight failed: '; 'pt-BR' = 'Falha na verificação: ' }
-    btn_repair         = @{ en = 'Repair drift'; 'pt-BR' = 'Reparar desvio' }
-    msg_repair         = @{ en = 'Check every layer against the master seed and repair drift (may rewrite SMBIOS config / boot entry / journals; can require a restart). Continue?'; 'pt-BR' = 'Verificar todas as camadas em relação à seed mestre e reparar desvios (pode reescrever a config SMBIOS / entrada de boot / journals; pode exigir reinicialização). Continuar?' }
-    cap_repair         = @{ en = 'OEM Configuration - Repair'; 'pt-BR' = 'OEM Configuration - Reparar' }
-    st_repairing       = @{ en = 'Repairing drift...'; 'pt-BR' = 'Reparando desvio...' }
-    st_repair_done     = @{ en = 'Repair finished '; 'pt-BR' = 'Reparo concluído ' }
-    st_repair_failed   = @{ en = 'Repair failed: '; 'pt-BR' = 'Falha no reparo: ' }
-    btn_backup         = @{ en = 'Backup seed...'; 'pt-BR' = 'Backup da seed...' }
-    btn_verify         = @{ en = 'Verify consistency'; 'pt-BR' = 'Verificar consistência' }
-    st_verify_done     = @{ en = 'Consistency check done '; 'pt-BR' = 'Verificação de consistência concluída ' }
-    st_verify_failed   = @{ en = 'Verification failed: '; 'pt-BR' = 'Falha na verificação: ' }
-    dlg_backup_title   = @{ en = 'Save DPAPI-protected seed backup (current user)'; 'pt-BR' = 'Salvar backup da seed protegido por DPAPI (usuário atual)' }
-    st_backup_failed   = @{ en = 'Backup failed: '; 'pt-BR' = 'Falha no backup: ' }
-    lbl_seed           = @{ en = 'Master seed (leave empty to generate a random one):'; 'pt-BR' = 'Seed mestre (deixe vazio para gerar uma aleatória):' }
-    btn_gen            = @{ en = 'Generate random seed'; 'pt-BR' = 'Gerar seed aleatória' }
-    btn_apply          = @{ en = 'Apply new identity'; 'pt-BR' = 'Aplicar nova identidade' }
-    btn_restart        = @{ en = 'Restart now'; 'pt-BR' = 'Reiniciar agora' }
-    lbl_restore        = @{ en = 'Undo every layer: cfgctl restore, MAC revert, SMBIOS app -> probe mode, EDID override revert, OemCfgFilter uninstall.'; 'pt-BR' = 'Desfaz todas as camadas: cfgctl restore, reversão de MAC, app SMBIOS -> modo probe, reversão do override de EDID, desinstalação do OemCfgFilter.' }
-    btn_restore_go     = @{ en = 'Restore originals'; 'pt-BR' = 'Restaurar originais' }
-    st_refreshed       = @{ en = 'Status refreshed '; 'pt-BR' = 'Status atualizado ' }
-    st_applying        = @{ en = 'Applying new identity...'; 'pt-BR' = 'Aplicando nova identidade...' }
-    st_new_staged      = @{ en = 'New identity staged - restart the computer to activate all layers.'; 'pt-BR' = 'Nova identidade preparada - reinicie o computador para ativar todas as camadas.' }
-    st_apply_failed    = @{ en = 'Apply failed'; 'pt-BR' = 'Falha ao aplicar' }
-    msg_restore        = @{ en = 'Undo every layer and restore the original hardware identifiers? The computer name and SMBIOS change back after the restart (a T3/remote link may need to be re-established). Continue?'; 'pt-BR' = 'Desfazer todas as camadas e restaurar os identificadores originais de hardware? O nome do computador e o SMBIOS voltam ao original após reiniciar (um link remoto/T3 pode precisar ser restabelecido). Continuar?' }
-    cap_restore        = @{ en = 'OEM Configuration - Restore originals'; 'pt-BR' = 'OEM Configuration - Restaurar originais' }
-    st_restoring       = @{ en = 'Restoring originals...'; 'pt-BR' = 'Restaurando originais...' }
-    st_restore_staged  = @{ en = 'Restore staged - restart the computer to finish.'; 'pt-BR' = 'Restauração preparada - reinicie o computador para concluir.' }
-    st_restore_failed  = @{ en = 'Restore failed'; 'pt-BR' = 'Falha ao restaurar' }
+    subtitle           = 'Hardware identity workshop - all layers derive from one master seed'
+    tab_status         = 'Status'
+    tab_new            = 'New identity'
+    tab_restore        = 'Restore originals'
+    tab_process        = 'Processes'
+    btn_proc_refresh   = 'Refresh list'
+    btn_proc_suspend   = 'Suspend threads'
+    btn_proc_resume    = 'Resume threads'
+    btn_proc_threads   = 'Threads'
+    btn_proc_modules   = 'Modules'
+    btn_proc_regions   = 'Regions'
+    btn_proc_restore   = 'Restore all patches'
+    lbl_proc_addr      = 'Address (hex)'
+    lbl_proc_len       = 'Length'
+    lbl_proc_hex       = 'Patch bytes (hex)'
+    btn_proc_read      = 'Read memory'
+    btn_proc_patch     = 'Patch memory'
+    proc_no_sel        = 'Select a process first.'
+    proc_missing       = 'procctl.exe not found at '
+    proc_confirm_patch = 'Apply a journaled memory patch to the selected process?'
+    btn_refresh        = 'Refresh status'
+    btn_new            = 'New identity...'
+    btn_restore_tab    = 'Restore originals...'
+    btn_deep_clean     = 'Deep clean traces'
+    st_deep_cleaning   = 'Deep cleaning artifact traces...'
+    st_deep_done       = 'Deep clean finished '
+    st_deep_failed     = 'Deep clean failed: '
+    btn_preflight      = 'Preflight checks'
+    st_preflight_done  = 'Preflight finished '
+    st_preflight_failed= 'Preflight failed: '
+    btn_repair         = 'Repair drift'
+    msg_repair         = 'Check every layer against the master seed and repair drift (may rewrite SMBIOS config / boot entry / journals; can require a restart). Continue?'
+    cap_repair         = 'kaspoof - Repair'
+    st_repairing       = 'Repairing drift...'
+    st_repair_done     = 'Repair finished '
+    st_repair_failed   = 'Repair failed: '
+    btn_backup         = 'Backup seed...'
+    btn_verify         = 'Verify consistency'
+    st_verify_done     = 'Consistency check done '
+    st_verify_failed   = 'Verification failed: '
+    dlg_backup_title   = 'Save DPAPI-protected seed backup (current user)'
+    st_backup_failed   = 'Backup failed: '
+    lbl_seed           = 'Master seed (leave empty to generate a random one):'
+    btn_gen            = 'Generate random seed'
+    btn_apply          = 'Apply new identity'
+    btn_restart        = 'Restart now'
+    lbl_restore        = 'Undo every layer: cfgctl restore, MAC revert, SMBIOS app -> probe mode, EDID override revert, OemCfgFilter uninstall.'
+    btn_restore_go     = 'Restore originals'
+    st_refreshed       = 'Status refreshed '
+    st_applying        = 'Applying new identity...'
+    st_new_staged      = 'New identity staged - restart the computer to activate all layers.'
+    st_apply_failed    = 'Apply failed'
+    msg_restore        = 'Undo every layer and restore the original hardware identifiers? The computer name and SMBIOS change back after the restart (a T3/remote link may need to be re-established). Continue?'
+    cap_restore        = 'kaspoof - Restore originals'
+    st_restoring       = 'Restoring originals...'
+    st_restore_staged  = 'Restore staged - restart the computer to finish.'
+    st_restore_failed  = 'Restore failed'
 }
 function T([string]$key) {
-    $e = $script:Str[$key]
-    if ($null -eq $e) { return $key }
-    $v = $e[$script:GuiLang]
-    if ($v) { return $v }
-    return $e['en']
+    $v = $script:Str[$key]
+    if ($null -eq $v) { return $key }
+    return $v
 }
 
 # GUI (WinForms)
@@ -1082,7 +1077,7 @@ $form.ForeColor = [System.Drawing.Color]::FromArgb(230, 232, 236)
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
 
 $title = New-Object System.Windows.Forms.Label
-$title.Text = 'OEM Configuration'
+$title.Text = 'kaspoof'
 $title.Font = New-Object System.Drawing.Font('Segoe UI', 18, [System.Drawing.FontStyle]::Bold)
 $title.ForeColor = [System.Drawing.Color]::FromArgb(120, 200, 255)
 $title.Location = New-Object System.Drawing.Point(18, 10)

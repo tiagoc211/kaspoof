@@ -10,12 +10,12 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
-        string tempDir = Path.Combine(Path.GetTempPath(), "OemCfgSetup-" + Guid.NewGuid().ToString("N"));
+        string tempDir = Path.Combine(Path.GetTempPath(), "KaspoofSetup-" + Guid.NewGuid().ToString("N"));
         try
         {
             Directory.CreateDirectory(tempDir);
             string zipPath = Path.Combine(tempDir, "payload.zip");
-            using (Stream res = Assembly.GetExecutingAssembly().GetManifestResourceStream("OemCfgPayload.zip"))
+            using (Stream res = Assembly.GetExecutingAssembly().GetManifestResourceStream("KaspoofPayload.zip"))
             {
                 if (res == null) throw new InvalidOperationException("embedded payload missing");
                 using (FileStream fs = File.Create(zipPath)) res.CopyTo(fs);
@@ -44,7 +44,7 @@ static class Program
                 p.WaitForExit();
                 if (p.ExitCode != 0)
                 {
-                    MessageBox.Show("Installation failed (exit code " + p.ExitCode + ").", "OEM Configuration Setup",
+                    MessageBox.Show("Installation failed (exit code " + p.ExitCode + ").", "kaspoof Setup",
                         MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return p.ExitCode;
                 }
@@ -52,14 +52,14 @@ static class Program
 
             try { Directory.Delete(tempDir, true); } catch { }
 
-            string exe = Path.Combine(@"C:\OemCfgLab", "OemCfg.exe");
+            string exe = Path.Combine(@"C:\OemCfgLab", "kaspoof.exe");
             if (File.Exists(exe))
             {
                 Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true });
             }
             else
             {
-                MessageBox.Show("Installed. Launch C:\\OemCfgLab\\OemCfg.exe", "OEM Configuration Setup",
+                MessageBox.Show("Installed. Launch C:\\OemCfgLab\\kaspoof.exe", "kaspoof Setup",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             return 0;
@@ -67,7 +67,7 @@ static class Program
         catch (Exception ex)
         {
             try { Directory.Delete(tempDir, true); } catch { }
-            MessageBox.Show("Setup failed:\n" + ex.Message, "OEM Configuration Setup",
+            MessageBox.Show("Setup failed:\n" + ex.Message, "kaspoof Setup",
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }

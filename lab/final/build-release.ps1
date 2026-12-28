@@ -1,13 +1,13 @@
-# build-release.ps1 - build and package a versioned OemCfg release (G6/v2).
-# Produces OutDir\OemCfg-<version>\ , OemCfg-<version>.zip and .zip.sha256.
+# build-release.ps1 - build and package a versioned kaspoof release (G6/v2).
+# Produces OutDir\kaspoof-<version>\ , kaspoof-<version>.zip, kaspoof-Setup-<version>.exe and sha256 files.
 #
 # By default all four x64 binaries are built from source under -Repo:
 #   lab\CfgCtl.cpp, lab\ProcCtl.cpp, lab\driver\OemCfgFilter.c, lab\uefi\OemCfgUefi.c
 # Use -UsePrebuilt to package existing binaries instead (or pass explicit paths).
 #
-# Layout of OemCfg-<version>\ (deployed by install-release.ps1):
+# Layout of kaspoof-<version>\ (deployed by install-release.ps1):
 #   install-release.ps1
-#   OemCfgLab\lab\...        runtime tree: OemCfg.ps1, edid-override.ps1,
+#   OemCfgLab\lab\...        runtime tree: kaspoof.ps1, edid-override.ps1,
 #                            netcfg.ps1, audits/probes, driver\ (INF + install/
 #                            sign scripts), uefi\ (stage-uefi.ps1, collect-uefi.ps1)
 #   OemCfgData\cfgctl.exe    x64 user-mode identity layer
@@ -34,7 +34,7 @@ param(
     [string]$NotesFile = ''
 )
 $ErrorActionPreference = 'Stop'
-$name = 'OemCfg-' + $Version
+$name = 'kaspoof-' + $Version
 
 function Require-File([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) { throw "missing input: $path" }
@@ -101,7 +101,7 @@ function Copy-Into([string]$src, [string]$rel) {
 Copy-Into (Join-Path $Repo 'lab\final\install-release.ps1') 'install-release.ps1'
 
 # runtime tree (OemCfgLab\lab\...)
-Copy-Into (Join-Path $Repo 'lab\final\OemCfg.ps1') 'OemCfgLab\lab\final\OemCfg.ps1'
+Copy-Into (Join-Path $Repo 'lab\final\kaspoof.ps1') 'OemCfgLab\lab\final\kaspoof.ps1'
 foreach ($t in 'edid-override.ps1', 'netcfg.ps1', 'consistency-check.ps1', 'leak-audit.ps1', 'fs-leak-audit.ps1', 'uefi-audit.ps1', 'ioctl-fuzz.ps1', 'wow64-probe.ps1', 'disk-probe.ps1') {
     Copy-Into (Join-Path $Repo ('lab\' + $t)) ('OemCfgLab\lab\' + $t)
 }
@@ -126,12 +126,12 @@ foreach ($cand in @(
 )) {
     if (Test-Path -LiteralPath $cand) { $csc = $cand; break }
 }
-if (-not $csc) { throw 'csc.exe (.NET Framework 4.x) not found; cannot build OemCfg.exe launcher' }
-$launcherSrc = Join-Path $Repo 'lab\final\OemCfgLauncher.cs'
-$launcherManifest = Join-Path $Repo 'lab\final\OemCfgLauncher.manifest'
+if (-not $csc) { throw 'csc.exe (.NET Framework 4.x) not found; cannot build kaspoof.exe launcher' }
+$launcherSrc = Join-Path $Repo 'lab\final\KaspoofLauncher.cs'
+$launcherManifest = Join-Path $Repo 'lab\final\KaspoofLauncher.manifest'
 Require-File $launcherSrc
 Require-File $launcherManifest
-$launcherExe = Join-Path $stage 'OemCfgLab\OemCfg.exe'
+$launcherExe = Join-Path $stage 'OemCfgLab\kaspoof.exe'
 $cout = & $csc /nologo /target:winexe /optimize+ "/win32manifest:$launcherManifest" /r:System.Windows.Forms.dll "/out:$launcherExe" $launcherSrc 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $launcherExe)) {
     throw ("launcher build failed: " + $cout.Trim())
@@ -151,7 +151,7 @@ foreach ($d in @('README.md', 'docs\decisions.md', 'docs\residuals.md', 'docs\th
 if ($NotesFile -and (Test-Path -LiteralPath $NotesFile)) { Copy-Into $NotesFile 'RELEASE-NOTES.md' }
 
 $sourceHashLines = @()
-foreach ($s in @('lab\CfgCtl.cpp', 'lab\ProcCtl.cpp', 'lab\driver\OemCfgFilter.c', 'lab\uefi\OemCfgUefi.c', 'lab\final\OemCfg.ps1', 'lab\netcfg.ps1', 'lab\edid-override.ps1', 'lab\consistency-check.ps1')) {
+foreach ($s in @('lab\CfgCtl.cpp', 'lab\ProcCtl.cpp', 'lab\driver\OemCfgFilter.c', 'lab\uefi\OemCfgUefi.c', 'lab\final\kaspoof.ps1', 'lab\netcfg.ps1', 'lab\edid-override.ps1', 'lab\consistency-check.ps1')) {
     $sp = Join-Path $Repo $s
     if (Test-Path -LiteralPath $sp) {
         $h = (Get-FileHash -LiteralPath $sp -Algorithm SHA256).Hash.ToLower()
@@ -161,7 +161,7 @@ foreach ($s in @('lab\CfgCtl.cpp', 'lab\ProcCtl.cpp', 'lab\driver\OemCfgFilter.c
 Set-Content -LiteralPath (Join-Path $stage 'SOURCE-HASHES.txt') -Value $sourceHashLines -Encoding ASCII
 
 $notes = @(
-    ('OemCfg ' + $Version + ' - HWID Lab v2 release'),
+    ('kaspoof ' + $Version + ' - HWID Lab v2 release'),
     ('built ' + (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')),
     '',
     'REQUIREMENTS: Secure Boot OFF, testsigning ON (self-signed test driver), VBS/HVCI OFF, BitLocker off/suspended.',
@@ -170,15 +170,15 @@ $notes = @(
     '',
     'INSTALL (elevated PowerShell, from the extracted folder):',
     '  .\install-release.ps1            # copies files to C:\OemCfgLab + C:\ProgramData\OemCfg, signs driver, installs filter',
-    '  C:\OemCfgLab\lab\final\OemCfg.ps1    # GUI -> New identity -> Apply -> Restart now',
-    '  or:  powershell -File C:\OemCfgLab\lab\final\OemCfg.ps1 -Mode new-identity',
+    '  C:\OemCfgLab\kaspoof.exe                # GUI -> New identity -> Apply -> Restart now',
+    '  or:  powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode new-identity',
     '',
     'VERIFY AFTER RESTART:',
-    '  powershell -File C:\OemCfgLab\lab\final\OemCfg.ps1 -Mode verify',
-    '  powershell -File C:\OemCfgLab\lab\final\OemCfg.ps1 -Mode verify -Json',
+    '  powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode verify',
+    '  powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode verify -Json',
     '',
     'CLI: status | verify | new-identity | restore | deep-clean | preflight | repair | backup-seed | restore-seed | profile-*',
-    'GUI strings: en / pt-BR (auto by UI culture; -Lang en|pt-BR to force).',
+    'GUI: English.',
     '',
     'FILES: OemCfgLab\lab (runtime tree), OemCfgData (cfgctl.exe, procctl.exe, unsigned x64 driver, x64 UEFI app), SOURCE-HASHES.txt, MANIFEST.txt.'
 )
@@ -199,13 +199,13 @@ $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
 Set-Content -LiteralPath ($zip + '.sha256') -Value ($zipHash + '  ' + $name + '.zip') -Encoding ASCII
 
 # single-file self-extracting installer (embeds the release zip)
-$setupSrc = Join-Path $Repo 'lab\final\OemCfgSetup.cs'
-$setupManifest = Join-Path $Repo 'lab\final\OemCfgSetup.manifest'
+$setupSrc = Join-Path $Repo 'lab\final\KaspoofSetup.cs'
+$setupManifest = Join-Path $Repo 'lab\final\KaspoofSetup.manifest'
 Require-File $setupSrc
 Require-File $setupManifest
-$setupExe = Join-Path $OutDir ('OemCfg-Setup-' + $Version + '.exe')
+$setupExe = Join-Path $OutDir ('kaspoof-Setup-' + $Version + '.exe')
 if (Test-Path -LiteralPath $setupExe) { Remove-Item -LiteralPath $setupExe -Force }
-$sout = & $csc /nologo /target:winexe /optimize+ "/win32manifest:$setupManifest" /r:System.Windows.Forms.dll /r:System.IO.Compression.FileSystem.dll "/resource:$zip,OemCfgPayload.zip" "/out:$setupExe" $setupSrc 2>&1 | Out-String
+$sout = & $csc /nologo /target:winexe /optimize+ "/win32manifest:$setupManifest" /r:System.Windows.Forms.dll /r:System.IO.Compression.FileSystem.dll "/resource:$zip,KaspoofPayload.zip" "/out:$setupExe" $setupSrc 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $setupExe)) {
     throw ("setup build failed: " + $sout.Trim())
 }

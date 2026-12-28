@@ -11,14 +11,14 @@ static class Program
         try
         {
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            string script = Path.Combine(baseDir, "lab", "final", "OemCfg.ps1");
+            string script = Path.Combine(baseDir, "lab", "final", "kaspoof.ps1");
             if (!File.Exists(script))
             {
-                script = Path.Combine(baseDir, "OemCfgLab", "lab", "final", "OemCfg.ps1");
+                script = Path.Combine(baseDir, "OemCfgLab", "lab", "final", "kaspoof.ps1");
             }
             if (!File.Exists(script))
             {
-                MessageBox.Show("Could not find OemCfg.ps1 next to this launcher.", "OEM Configuration",
+                MessageBox.Show("Could not find kaspoof.ps1 next to this launcher.", "kaspoof",
                     MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
@@ -43,7 +43,7 @@ static class Program
             Process p = Process.Start(psi);
             if (p == null)
             {
-                MessageBox.Show("Failed to start PowerShell.", "OEM Configuration",
+                MessageBox.Show("Failed to start PowerShell.", "kaspoof",
                     MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
@@ -52,7 +52,7 @@ static class Program
         }
         catch (Exception ex)
         {
-            MessageBox.Show("Failed to launch OEM Configuration:\n" + ex.Message, "OEM Configuration",
+            MessageBox.Show("Failed to launch kaspoof:\n" + ex.Message, "kaspoof",
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }

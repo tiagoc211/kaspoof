@@ -13,7 +13,7 @@
 #      (CN=OEM Configuration Filter, trusted in Root + TrustedPublisher)
 #   3. registers the boot-start DiskDrive upper filter (OemCfgFilter) and
 #      appends it to the DiskDrive class UpperFilters (active after restart)
-# Then run:  C:\OemCfgLab\lab\final\OemCfg.ps1  ->  New identity -> Apply -> Restart
+# Then run:  C:\OemCfgLab\kaspoof.exe  ->  New identity -> Apply -> Restart
 param(
     [string]$Source = $PSScriptRoot,
     [string]$Repo = 'C:\OemCfgLab',
@@ -27,7 +27,7 @@ function Say([string]$m) { Write-Output $m }
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 Say ("admin=" + $isAdmin)
 if (-not $isAdmin) { throw 'run install-release.ps1 from an elevated PowerShell' }
-if (-not (Test-Path -LiteralPath (Join-Path $Source 'OemCfgLab\lab\final\OemCfg.ps1'))) { throw ('release payload not found under ' + $Source) }
+if (-not (Test-Path -LiteralPath (Join-Path $Source 'OemCfgLab\lab\final\kaspoof.ps1'))) { throw ('release payload not found under ' + $Source) }
 if (-not (Test-Path -LiteralPath (Join-Path $Source 'OemCfgData\cfgctl.exe'))) { throw 'release payload incomplete (OemCfgData\cfgctl.exe missing)' }
 if (-not (Test-Path -LiteralPath (Join-Path $Source 'OemCfgData\procctl.exe'))) { Say 'warning: OemCfgData\procctl.exe missing (process memory/thread-control layer will be unavailable)' }
 
@@ -64,14 +64,14 @@ if (-not $NoInstall) {
     $out2 = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Repo 'lab\driver\install-filter.ps1') -Action install -Built $signed 2>&1 | Out-String
     ($out2 -split "`r?`n" | Where-Object { $_ -match '^(isAdmin|service_existed|service_created|sc_create_rc|sc_config_rc|sys_swap|seed_preserved|upper_filters_after|upper_filters_ok|sys_file_after|reboot_required)' } | ForEach-Object { Say ('  ' + $_.Trim()) })
     if ($out2 -notmatch 'upper_filters_ok=True') { throw 'filter install failed (see output above)' }
-    Say 'next: open OemCfg.exe (OEM Configuration) -> New identity -> Apply -> Restart now'
-    Say '      or CLI: powershell -File C:\OemCfgLab\lab\final\OemCfg.ps1 -Mode new-identity'
+    Say 'next: open kaspoof.exe -> New identity -> Apply -> Restart now'
+    Say '      or CLI: powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode new-identity'
 } else {
     Say 'no_install=True (files copied/signed only)'
 }
 
-# normal-app shortcut (double-click OemCfg.exe or Start Menu shortcut)
-$appExe = Join-Path $Repo 'OemCfg.exe'
+# normal-app shortcut (double-click kaspoof.exe or Start Menu shortcut)
+$appExe = Join-Path $Repo 'kaspoof.exe'
 if (Test-Path -LiteralPath $appExe) {
     $shortcutCount = 0
     try {
@@ -82,10 +82,10 @@ if (Test-Path -LiteralPath $appExe) {
         )
         foreach ($d in $dirs) {
             if (-not $d -or -not (Test-Path -LiteralPath $d)) { continue }
-            $lnk = $wsh.CreateShortcut((Join-Path $d 'OEM Configuration.lnk'))
+            $lnk = $wsh.CreateShortcut((Join-Path $d 'kaspoof.lnk'))
             $lnk.TargetPath = $appExe
             $lnk.WorkingDirectory = $Repo
-            $lnk.Description = 'OEM Configuration'
+            $lnk.Description = 'kaspoof'
             $lnk.IconLocation = "$env:SystemRoot\System32\shell32.dll,21"
             $lnk.Save()
             $shortcutCount++
