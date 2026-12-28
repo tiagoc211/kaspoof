@@ -6,7 +6,7 @@
 # Output is tokens/hashes + booleans only (no original identifiers).
 param(
     [string]$ChidExe = '',
-    [string]$ChidOut = 'C:\ProgramData\hwidlab\chids.txt',
+    [string]$ChidOut = 'C:\ProgramData\OemCfg\chids.txt',
     [string]$CompareChid = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -250,8 +250,8 @@ Write-Output ("raw.type1 serial=" + (Sha8 $sm[0]) + " uuid=" + (Sha8 $sm[1]) + "
 $ms = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\mssmbios\Data' -ErrorAction SilentlyContinue
 if ($ms) {
     $props = $ms.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' }
-    Write-Output ("mssmbios.cache values=" + (($props | ForEach-Object { $_.Name + ':' + $(if ($_.Value -is [byte[]]) { $_.Value.Length } else { [string]$_.Value }) }) -join ','))
-} else { Write-Output 'mssmbios.cache absent' }
+    Write-Output ("msoemcfg.cache values=" + (($props | ForEach-Object { $_.Name + ':' + $(if ($_.Value -is [byte[]]) { $_.Value.Length } else { [string]$_.Value }) }) -join ','))
+} else { Write-Output 'msoemcfg.cache absent' }
 
 # ACPI tables
 Write-Output ("acpi=" + [UefiAudit]::AcpiTables())
@@ -271,7 +271,7 @@ foreach ($v in @('KEK', 'db', 'dbx')) {
 
 # CHID check
 if (-not $ChidExe) {
-    $cand = @('C:\ProgramData\hwidlab\computerhardwareids.exe')
+    $cand = @('C:\ProgramData\OemCfg\computerhardwareids.exe')
     $cand += @(Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter ComputerHardwareIds.exe -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\' } | ForEach-Object { $_.FullName })
     $ChidExe = $cand | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 }

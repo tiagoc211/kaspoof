@@ -7,17 +7,17 @@
 #   - Windows Driver Kit 10.0.26100 (skip with -SkipWdk; needed for Phase 4 drivers)
 #   - Git for Windows + Python 3.12 via winget (best effort, skip with -SkipWingetPackages)
 #
-# Writes a JSON report to C:\ProgramData\hwidlab\laptop-provision.json and exits
+# Writes a JSON report to C:\ProgramData\OemCfg\laptop-provision.json and exits
 # nonzero only when the core C++ toolchain (VS + MSVC x64 + Windows SDK) failed.
-# Installers are cached in C:\ProgramData\hwidlab\setup. Idempotent-ish.
+# Installers are cached in C:\ProgramData\OemCfg\setup. Idempotent-ish.
 #
 # Usage (elevated):
-#   powershell -NoProfile -ExecutionPolicy Bypass -File C:\hwid-lab\lab\laptop\provision-laptop.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File C:\OemCfgLab\lab\laptop\provision-laptop.ps1
 #
 # Run it detached and poll for the report, e.g.:
-#   $log = 'C:\ProgramData\hwidlab\logs\provision.out.log'
-#   New-Item -ItemType Directory -Force 'C:\ProgramData\hwidlab\logs' | Out-Null
-#   Start-Process powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','C:\hwid-lab\lab\laptop\provision-laptop.ps1' `
+#   $log = 'C:\ProgramData\OemCfg\logs\provision.out.log'
+#   New-Item -ItemType Directory -Force 'C:\ProgramData\OemCfg\logs' | Out-Null
+#   Start-Process powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','C:\OemCfgLab\lab\laptop\provision-laptop.ps1' `
 #       -RedirectStandardOutput $log -RedirectStandardError ($log + '.err') -WindowStyle Hidden
 # The Windows PowerShell 5.1 file is saved as ASCII to avoid BOM/encoding problems.
 [CmdletBinding()]
@@ -28,7 +28,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$root = 'C:\ProgramData\hwidlab'
+$root = 'C:\ProgramData\OemCfg'
 $setup = Join-Path $root 'setup'
 New-Item -ItemType Directory -Force -Path $setup | Out-Null
 $report = [ordered]@{ schema = 1; startedUtc = [DateTime]::UtcNow.ToString('o'); steps = @(); ok = $false }

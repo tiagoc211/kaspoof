@@ -9,13 +9,13 @@
 #   - Windows Driver Kit 10.0.26100.6584 (ARM64 supported since 26100.1)
 #
 # Also freezes Windows Update on the image so the golden base stays deterministic.
-# Idempotent-ish: existing installers are reused from C:\ProgramData\hwidlab\setup.
+# Idempotent-ish: existing installers are reused from C:\ProgramData\OemCfg\setup.
 [CmdletBinding()]
 param()
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$root = 'C:\ProgramData\hwidlab'
+$root = 'C:\ProgramData\OemCfg'
 $setup = Join-Path $root 'setup'
 New-Item -ItemType Directory -Force -Path $setup | Out-Null
 $report = [ordered]@{ schema = 1; startedUtc = [DateTime]::UtcNow.ToString('o'); steps = @() }

@@ -1,9 +1,9 @@
-# Build the NDIS 6 lightweight filter lab/driver/HwidNet.c in the work guest
-# with MSVC + WDK 10.0.26100 (ndis.lib). Push HwidNet.c to
-# C:\ProgramData\hwidlab\driver\HwidNet.c first.
+# Build the NDIS 6 lightweight filter lab/driver/OemCfgNet.c in the work guest
+# with MSVC + WDK 10.0.26100 (ndis.lib). Push OemCfgNet.c to
+# C:\ProgramData\OemCfg\driver\OemCfgNet.c first.
 param(
-    [string]$Src = 'C:\ProgramData\hwidlab\driver\HwidNet.c',
-    [string]$Out = 'C:\ProgramData\hwidlab\driver\HwidNet.sys',
+    [string]$Src = 'C:\ProgramData\OemCfg\driver\OemCfgNet.c',
+    [string]$Out = 'C:\ProgramData\OemCfg\driver\OemCfgNet.sys',
     [ValidateSet('arm64', 'x64')][string]$Arch = 'arm64',
     [string]$WdkRoot = 'C:\Program Files (x86)\Windows Kits\10',
     [string]$SdkVer = '10.0.26100.0'

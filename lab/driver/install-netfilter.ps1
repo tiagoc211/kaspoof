@@ -1,22 +1,22 @@
-# install-hwidnet.ps1 - install/uninstall/status for the HwidNet NDIS 6
-# lightweight filter (lab/driver/HwidNet.c, HwidNet.inf).
-#   install  : copy HwidNet.inf + signed HwidNet.sys to a package dir, run
-#              netcfg -v -l HwidNet.inf -c s -i HWID_HwidNet, write
-#              Services\HwidNet\Parameters\Seed. Reboot to bind to adapters.
-#   uninstall: netcfg -v -u HWID_HwidNet, remove Seed, try to delete service.
+# install-netfilter.ps1 - install/uninstall/status for the OemCfgNet NDIS 6
+# lightweight filter (lab/driver/OemCfgNet.c, OemCfgNet.inf).
+#   install  : copy OemCfgNet.inf + signed OemCfgNet.sys to a package dir, run
+#              netcfg -v -l OemCfgNet.inf -c s -i HWID_OemCfgNet, write
+#              Services\OemCfgNet\Parameters\Seed. Reboot to bind to adapters.
+#   uninstall: netcfg -v -u HWID_OemCfgNet, remove Seed, try to delete service.
 #   status   : tokens only (service, package, seed, adapter class presence).
 param(
     [ValidateSet('install', 'uninstall', 'status')]
     [string]$Action = 'status',
-    [string]$PkgDir = 'C:\ProgramData\hwidlab\driver\hwidnet-pkg',
-    [string]$BuiltSys = 'C:\ProgramData\hwidlab\driver\HwidNet.sys',
-    [string]$Seed = 'hwidnet-default',
-    [string]$Service = 'HwidNet',
-    [string]$ComponentId = 'HWID_HwidNet',
+    [string]$PkgDir = 'C:\ProgramData\OemCfg\driver\oemcfgnet-pkg',
+    [string]$BuiltSys = 'C:\ProgramData\OemCfg\driver\OemCfgNet.sys',
+    [string]$Seed = 'oemcfgnet-default',
+    [string]$Service = 'OemCfgNet',
+    [string]$ComponentId = 'HWID_OemCfgNet',
     [string]$NetCfgGuid = '{A4D1E7C2-3B58-4F6A-9E0D-1C2B3A4D5E6F}',
     [string]$Os = '10_GE_ARM64',
-    [string]$Pfx = 'C:\ProgramData\hwidlab\driver\hwidlab-test.pfx',
-    [string]$PfxPassword = 'hwidlab-test-signing'
+    [string]$Pfx = 'C:\ProgramData\OemCfg\driver\oemcfg-filter.pfx',
+    [string]$PfxPassword = 'oemcfg-filter-signing'
 )
 $ErrorActionPreference = 'Continue'
 $svcKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$Service"
@@ -39,7 +39,7 @@ function Show-Status {
     }
     $seedProp = Get-ItemProperty -Path (Join-Path $svcKey 'Parameters') -Name Seed -ErrorAction SilentlyContinue
     Write-Output ("seed_registered=" + ($null -ne $seedProp))
-    Write-Output ("sys_present=" + (Test-Path 'C:\Windows\System32\drivers\HwidNet.sys'))
+    Write-Output ("sys_present=" + (Test-Path 'C:\Windows\System32\drivers\OemCfgNet.sys'))
     $bound = 0
     Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object {
         $b = Get-NetAdapterBinding -Name $_.Name -ComponentID $ComponentId -ErrorAction SilentlyContinue
@@ -59,25 +59,25 @@ if (-not $isAdmin) { exit 1 }
 if ($Action -eq 'install') {
     if (-not (Test-Path -LiteralPath $BuiltSys)) { Write-Output "built_missing=True"; exit 1 }
     New-Item -ItemType Directory -Force -Path $PkgDir | Out-Null
-    $infSrc = Join-Path $PSScriptRoot 'HwidNet.inf'
-    if (-not (Test-Path -LiteralPath $infSrc)) { $infSrc = 'C:\hwid-lab\lab\driver\HwidNet.inf' }
-    Copy-Item -LiteralPath $infSrc -Destination (Join-Path $PkgDir 'HwidNet.inf') -Force
-    Copy-Item -LiteralPath $BuiltSys -Destination (Join-Path $PkgDir 'HwidNet.sys') -Force
+    $infSrc = Join-Path $PSScriptRoot 'OemCfgNet.inf'
+    if (-not (Test-Path -LiteralPath $infSrc)) { $infSrc = 'C:\OemCfgLab\lab\driver\OemCfgNet.inf' }
+    Copy-Item -LiteralPath $infSrc -Destination (Join-Path $PkgDir 'OemCfgNet.inf') -Force
+    Copy-Item -LiteralPath $BuiltSys -Destination (Join-Path $PkgDir 'OemCfgNet.sys') -Force
     # NetCfg/SetupAPI requires a signed catalog for third-party network INFs
-    # (even under test signing): build HwidNet.cat with Inf2Cat and sign it
+    # (even under test signing): build OemCfgNet.cat with Inf2Cat and sign it
     # with the local test cert (trusted in LocalMachine\Root).
     $inf2cat = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter 'Inf2Cat.exe' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
     $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter 'signtool.exe' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
     Write-Output ("inf2cat_found=" + [bool]$inf2cat + " signtool_found=" + [bool]$signtool + " pfx_present=" + (Test-Path -LiteralPath $Pfx))
     if (-not $inf2cat -or -not $signtool -or -not (Test-Path -LiteralPath $Pfx)) { Write-Output "catalog_tools_missing=True"; exit 1 }
-    Remove-Item (Join-Path $PkgDir 'HwidNet.cat') -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $PkgDir 'OemCfgNet.cat') -ErrorAction SilentlyContinue
     $i2cOut = & $inf2cat.FullName /driver:$PkgDir /os:$Os 2>&1 | Out-String
-    Write-Output ("inf2cat_rc=" + $LASTEXITCODE + " cat_exists=" + (Test-Path (Join-Path $PkgDir 'HwidNet.cat')))
+    Write-Output ("inf2cat_rc=" + $LASTEXITCODE + " cat_exists=" + (Test-Path (Join-Path $PkgDir 'OemCfgNet.cat')))
     if ($LASTEXITCODE -ne 0) { Write-Output ("inf2cat_out=" + ($i2cOut -replace "\r?\n", ' | ')) }
-    $sOut = & $signtool.FullName sign /fd sha256 /f $Pfx /p $PfxPassword (Join-Path $PkgDir 'HwidNet.cat') 2>&1 | Out-String
+    $sOut = & $signtool.FullName sign /fd sha256 /f $Pfx /p $PfxPassword (Join-Path $PkgDir 'OemCfgNet.cat') 2>&1 | Out-String
     Write-Output ("catsign_rc=" + $LASTEXITCODE)
     if ($LASTEXITCODE -ne 0) { Write-Output ("catsign_out=" + ($sOut -replace "\r?\n", ' | ')) }
-    $out = & netcfg.exe -v -l (Join-Path $PkgDir 'HwidNet.inf') -c s -i $ComponentId 2>&1 | Out-String
+    $out = & netcfg.exe -v -l (Join-Path $PkgDir 'OemCfgNet.inf') -c s -i $ComponentId 2>&1 | Out-String
     Write-Output ("netcfg_install_rc=" + $LASTEXITCODE)
     if ($LASTEXITCODE -ne 0) { Write-Output ("netcfg_out=" + ($out -replace "\r?\n", ' | ')) }
     New-Item -Path (Join-Path $svcKey 'Parameters') -Force | Out-Null
@@ -94,8 +94,8 @@ if ($Action -eq 'uninstall') {
     Start-Sleep -Milliseconds 500
     & sc.exe delete $Service 2>&1 | Out-Null
     Write-Output ("sc_delete_rc=" + $LASTEXITCODE)
-    Remove-Item -LiteralPath 'C:\Windows\System32\drivers\HwidNet.sys' -Force -ErrorAction SilentlyContinue
-    Write-Output ("sys_present_after=" + (Test-Path 'C:\Windows\System32\drivers\HwidNet.sys'))
+    Remove-Item -LiteralPath 'C:\Windows\System32\drivers\OemCfgNet.sys' -Force -ErrorAction SilentlyContinue
+    Write-Output ("sys_present_after=" + (Test-Path 'C:\Windows\System32\drivers\OemCfgNet.sys'))
     Write-Output ("reboot_required=True")
     exit 0
 }

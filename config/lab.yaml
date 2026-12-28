@@ -1,4 +1,4 @@
-# hwid-lab host configuration. Paths are expanded relative to the repo root.
+# OemCfg host configuration. Paths are expanded relative to the repo root.
 utmctl: /Applications/UTM.app/Contents/MacOS/utmctl
 
 # UTM VMs. The source VM is treated as read-only: vmctl never stops, starts,
@@ -19,7 +19,7 @@ start_timeout_s: 300
 exec_timeout_s: 120
 
 # Guest directory used for scripts/files pushed by vmctl.
-guest_root: 'C:\ProgramData\hwidlab'
+guest_root: 'C:\ProgramData\OemCfg'
 
 work:
   # reset: disable Secure Boot enforcement in the work clone so Windows

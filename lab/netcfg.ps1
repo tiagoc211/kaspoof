@@ -1,4 +1,4 @@
-# mac-spoof.ps1 - Phase 4 user-mode NIC MAC layer.
+# netcfg.ps1 - Phase 4 user-mode NIC MAC layer.
 #
 # Derives a deterministic locally administered MAC per adapter from the
 # adapter's original MAC and a seed, and applies it through the vendor
@@ -11,7 +11,7 @@
 # ignore the keyword until the Ndi\Params\NetworkAddress definition exists, so
 # apply creates that parameter subkey the first time it is missing.
 #
-# Every change is journaled in C:\ProgramData\hwidlab\mac-journal.json (per
+# Every change is journaled in C:\ProgramData\OemCfg\netcfg-journal.dat (per
 # adapter InterfaceGuid: original MAC, derived MAC, whether we created the
 # Ndi\Params\NetworkAddress subkey). The original MAC never leaves the machine;
 # console output prints only booleans and derived tokens.
@@ -35,7 +35,7 @@ param(
     [string]$Seed = 'phase4-net-laptop',
     [string[]]$Adapter = @('Wi-Fi 2', 'Ethernet 2'),
     [switch]$NoRestart,
-    [string]$Journal = 'C:\ProgramData\hwidlab\mac-journal.json'
+    [string]$Journal = 'C:\ProgramData\OemCfg\netcfg-journal.dat'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -68,7 +68,7 @@ function Get-Journal {
             $raw = Get-Content -LiteralPath $Journal -Raw
             if ($raw -and $raw.Trim().Length -gt 0) {
                 $parsed = $null
-                if ($raw.StartsWith('# mac journal v2')) {
+                if ($raw.StartsWith('# netcfg journal v2') -or $raw.StartsWith('# mac journal v2')) {
                     $lines = @($raw -split "`r?`n")
                     $seedHex = ''
                     if ($lines.Count -gt 1 -and $lines[1] -match '^# seed ([0-9a-fA-F]+)$') { $seedHex = $Matches[1] }
@@ -100,7 +100,7 @@ function Save-Journal($entries) {
     $bytes = [Text.Encoding]::UTF8.GetBytes($json)
     $enc = Convert-JournalXor $seed $bytes
     $seedHex = (([Text.Encoding]::UTF8.GetBytes($seed)) | ForEach-Object { $_.ToString('x2') }) -join ''
-    $text = "# mac journal v2`n# seed $seedHex`n" + [Convert]::ToBase64String($enc) + "`n"
+    $text = "# netcfg journal v2`n# seed $seedHex`n" + [Convert]::ToBase64String($enc) + "`n"
     Set-Content -LiteralPath $Journal -Value $text -Encoding ASCII
 }
 

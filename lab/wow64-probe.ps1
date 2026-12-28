@@ -1,4 +1,4 @@
-# wow64-probe.ps1 - 32-bit (WOW64) caller probe for HwidDisk (I4).
+# wow64-probe.ps1 - 32-bit (WOW64) caller probe for OemCfgFilter (I4).
 # Run under the 32-bit PowerShell (C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe)
 # and compare output with the 64-bit run. Read-only: raw StorageDeviceProperty +
 # IOCTL_STORAGE_FIRMWARE_GET_INFO on PhysicalDrive0/1.

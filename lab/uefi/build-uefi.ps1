@@ -1,11 +1,11 @@
-# Compile SmbiosUefi.c as a freestanding UEFI application (MSVC, no CRT/EDK2).
-# Default: C:\ProgramData\hwidlab\uefi\smbios.c -> C:\ProgramData\hwidlab\uefi\smbios.efi (ARM64).
-# Push the source to C:\ProgramData\hwidlab\uefi\smbios.c first.
+# Compile OemCfgUefi.c as a freestanding UEFI application (MSVC, no CRT/EDK2).
+# Default: C:\ProgramData\OemCfg\uefi\oemcfg.c -> C:\ProgramData\OemCfg\uefi\oemcfg.efi (ARM64).
+# Push the source to C:\ProgramData\OemCfg\uefi\oemcfg.c first.
 # -Arch x64 builds the same source for the real x64 laptop firmware later
 # (pass -Out to keep it apart from the ARM64 image).
 param(
-    [string]$Src = 'C:\ProgramData\hwidlab\uefi\smbios.c',
-    [string]$Out = 'C:\ProgramData\hwidlab\uefi\smbios.efi',
+    [string]$Src = 'C:\ProgramData\OemCfg\uefi\oemcfg.c',
+    [string]$Out = 'C:\ProgramData\OemCfg\uefi\oemcfg.efi',
     [ValidateSet('arm64', 'x64')][string]$Arch = 'arm64'
 )
 $ErrorActionPreference = 'Stop'

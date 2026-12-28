@@ -217,7 +217,7 @@ def load_config(repo_root: Path | None = None, config_path: Path | None = None) 
             min_free_gib=float(raw.get("min_free_gib", 8)),
             start_timeout_s=float(raw.get("start_timeout_s", 300)),
             exec_timeout_s=float(raw.get("exec_timeout_s", 120)),
-            guest_root=str(raw.get("guest_root", r"C:\ProgramData\hwidlab")),
+            guest_root=str(raw.get("guest_root", r"C:\ProgramData\OemCfg")),
             disable_secure_boot=bool(work.get("disable_secure_boot", True)),
             enable_test_signing=bool(work.get("enable_test_signing", True)),
             reboot_timeout_s=float(work.get("reboot_timeout_s", 300)),

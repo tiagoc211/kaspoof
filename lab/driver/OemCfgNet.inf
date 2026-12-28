@@ -1,0 +1,104 @@
+; OemCfgNet.inf - NDIS 6 lightweight filter (OemCfgNet.sys) for OemCfg Phase 4.
+; Install with: netcfg.exe -v -l OemCfgNet.inf -c s -i HWID_OemCfgNet
+; (lab/driver/install-netfilter.ps1 does this from C:\ProgramData\OemCfg\driver\oemcfgnet-pkg)
+; Structure mirrors the Microsoft netlwf sample INF (Install for builds >= 25319
+; using DIRID 13, Install_NC for older builds using DIRID 12).
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = NetService
+ClassGUID   = {4D36E974-E325-11CE-BFC1-08002BE10318}
+CatalogFile = OemCfgNet.cat
+PnpLockdown = 1
+Provider    = %Provider%
+DriverVer   = 12/26/2026,1.0.0.7
+
+[Manufacturer]
+%Provider% = OemCfg, NTarm64, NTarm64.10.0...25319, NTamd64, NTamd64.10.0...25319
+
+[OemCfg.NTarm64.10.0...25319]
+%OemCfgNet_Desc% = Install, HWID_OemCfgNet
+
+[OemCfg.NTarm64]
+%OemCfgNet_Desc% = Install_NC, HWID_OemCfgNet
+
+[OemCfg.NTamd64.10.0...25319]
+%OemCfgNet_Desc% = Install, HWID_OemCfgNet
+
+[OemCfg.NTamd64]
+%OemCfgNet_Desc% = Install_NC, HWID_OemCfgNet
+
+[Install]
+AddReg           = OemCfgNet_Ndi
+Characteristics  = 0x40000   ; NCF_LW_FILTER
+NetCfgInstanceId = "{A4D1E7C2-3B58-4F6A-9E0D-1C2B3A4D5E6F}"
+CopyFiles        = OemCfgNet.copyfiles.sys
+
+[Install_NC]
+AddReg           = OemCfgNet_Ndi
+Characteristics  = 0x40000   ; NCF_LW_FILTER
+NetCfgInstanceId = "{A4D1E7C2-3B58-4F6A-9E0D-1C2B3A4D5E6F}"
+CopyFiles        = OemCfgNet_nc.copyfiles.sys
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+OemCfgNet.sys = 1
+
+[DestinationDirs]
+OemCfgNet.copyfiles.sys    = 13
+OemCfgNet_nc.copyfiles.sys = 12
+
+[OemCfgNet.copyfiles.sys]
+OemCfgNet.sys,,,2
+
+[OemCfgNet_nc.copyfiles.sys]
+OemCfgNet.sys,,,2
+
+[OemCfgNet_Ndi]
+HKR, Ndi, Service,,"OemCfgNet"
+HKR, Ndi, CoServices, 0x00010000, "OemCfgNet"
+HKR, Ndi, HelpText,, %OemCfgNet_HelpText%
+HKR, Ndi, FilterClass,, compression
+HKR, Ndi, FilterType, 0x00010001, 2       ; modifying filter
+HKR, Ndi, FilterRunType, 0x00010001, 1    ; mandatory filter
+HKR, Ndi\Interfaces, UpperRange,,"noupper"
+HKR, Ndi\Interfaces, LowerRange,,"nolower"
+HKR, Ndi\Interfaces, FilterMediaTypes,,"ethernet, wan, ppip"
+
+[Install.Services]
+AddService = OemCfgNet,,OemCfgNet_Service_Inst
+
+[OemCfgNet_Service_Inst]
+DisplayName    = %OemCfgNet_Desc%
+ServiceType    = 1             ; SERVICE_KERNEL_DRIVER
+StartType      = 1             ; SERVICE_SYSTEM_START
+ErrorControl   = 1             ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\OemCfgNet.sys
+LoadOrderGroup = NDIS
+Description    = %OemCfgNet_Desc%
+
+[Install_NC.Services]
+AddService = OemCfgNet,,OemCfgNet_NC_Service_Inst
+
+[OemCfgNet_NC_Service_Inst]
+DisplayName    = %OemCfgNet_Desc%
+ServiceType    = 1             ; SERVICE_KERNEL_DRIVER
+StartType      = 1             ; SERVICE_SYSTEM_START
+ErrorControl   = 1             ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\OemCfgNet.sys
+LoadOrderGroup = NDIS
+Description    = %OemCfgNet_Desc%
+
+[Install.Remove.Services]
+DelService = OemCfgNet,0x200 ; SPSVCINST_STOPSERVICE
+
+[Install_NC.Remove.Services]
+DelService = OemCfgNet,0x200 ; SPSVCINST_STOPSERVICE
+
+[Strings]
+Provider        = "OEM Configuration"
+OemCfgNet_Desc    = "OEM Configuration Network Filter"
+OemCfgNet_HelpText = "OEM Configuration Network Filter"
+DiskName        = "OEM Configuration Net Filter Install Disk"

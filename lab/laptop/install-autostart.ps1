@@ -5,10 +5,10 @@
 # next test step. The login itself still needs the user (no auto-logon is set).
 #
 # The task runs only at logon; it does not start a second instance while T3 is
-# already running. Verify with: Get-ScheduledTask -TaskName HwidLab-T3Code
+# already running. Verify with: Get-ScheduledTask -TaskName OemCfg-T3Code
 [CmdletBinding()]
 param(
-    [string]$TaskName = 'HwidLab-T3Code',
+    [string]$TaskName = 'T3Code-Startup',
     [string]$T3Exe = "$env:LOCALAPPDATA\Programs\t3code\T3 Code (Beta).exe",
     [string]$User = "$env:USERDOMAIN\$env:USERNAME"
 )

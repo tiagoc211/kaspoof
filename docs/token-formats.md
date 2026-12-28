@@ -57,7 +57,7 @@ agrees with the unchangeable PCI ID.
 locally-administered unicast address (`02:`), same length; `Ndi\Params\
 NetworkAddress\default` holds the spoofed MAC (never the original).
 
-## User-mode registry layer (`lab/HwidCtl.cpp`)
+## User-mode registry layer (`lab/CfgCtl.cpp`)
 
 | Field | Rule |
 |---|---|
@@ -68,20 +68,50 @@ NetworkAddress\default` holds the spoofed MAC (never the original).
 | InstallDate | original minus 100..599 days (derived) |
 | Computer name (ComputerName, ActiveComputerName, Tcpip Hostname/NV Hostname, EventLog LastComputerName) | `DESKTOP-` + 7 Crockford chars |
 | HP / Hewlett-Packard OEM properties | aligned to the *current* SMBIOS serial / `{lowercase UUID}` / SKU |
-| Disk PnP `FriendlyName` | same catalog model as HwidDisk (mirror in `DiskProductToken`) |
+| Disk PnP `FriendlyName` | same catalog model as OemCfgFilter (mirror in `DiskProductToken`) |
 | `Dhcpv6DUID` (REG_BINARY) | same length as original, DUID-LLT header `00 01 00 01` (Ethernet), rest derived from `SHA-256("hwidlab/hwidctl/v1/dhcpv6-duid:" + seed)` + chained hash, last 6 bytes with locally-administered unicast bit (x2) |
 | Windows Update `SusClientId` | lowercase v4 UUID without braces from `wu-susclientid` domain (36 chars) |
 
+## Monitor EDID layer (`lab/edid-override.ps1`, B4)
+
+Derived from the original EDID base block (128 bytes), seed, and the original
+identity fields. All video timing descriptors (DTDs) and unknown-but-not-free
+descriptors are copied **byte-identical**; only block 0 is overridden.
+
+| Field | Rule |
+|---|---|
+| Manufacturer PNP ID (bytes 8-9) | catalog pick: `SHA-256("hwidlab/edid/v1/vendor:<seed>:<orig PNP 3 letters>")` first 4 bytes BE mod 20 → `AUO, BOE, LGD, CMN, IVO, CSO, SHP, SDC, HWP, LEN, DEL, ACR, ACI, AUS, PAN, HKC, TCL, XMI, VSC, MSI`; if equal to original take the next entry |
+| Product code (10-11, LE) | `SHA-256("hwidlab/edid/v1/product:<seed>:<orig product hex4>:<i>")` low 16 bits, `i = 0..` until `!= 0`, `!= 0xFFFF`, `!= original` |
+| Serial number (12-15, LE) | `SHA-256("hwidlab/edid/v1/serial:<seed>:<orig serial hex8>:<i>")` first 4 bytes BE, until `!= 0`, `!= original` |
+| Week / year (16-17) | `SHA-256("hwidlab/edid/v1/date:<seed>")`: week `1 + h[0] % 52`, year `2019 + h[1] % 5` (`year - 1990` stored) |
+| Monitor name descriptor 0xFC | `<PNP><product hex4 uppercase>` (e.g. `HKCBDFB`), 0x0A + 0x20 padding; replaces an existing 0xFC descriptor in place, otherwise uses an empty (all-zero) / tag 0x02 / dummy 0x10 descriptor slot — never a DTD, 0xFD range, 0xFE text or 0xFA/0xFB |
+| Serial text descriptor 0xFF | 10 chars from `0-9A-Z` using `SHA-256("hwidlab/edid/v1/serialtext:<seed>:<orig serial hex8>")` bytes mod 36; same slot rule |
+| Checksum (127) | `(256 - sum(block[0..126]) mod 256) mod 256` |
+
+Example (laptop panel AUO23ED, seed `master-a224fdb72c0f9719`): `HKC`, product
+`0xBDFB`, serial `0x56006BFC`, week 20 / 2023, name/SKU `HKCBDFB`, serial text
+`N3CLIPJRDV`. The PS implementation was checked byte-for-byte against an
+independent Python reference (`runs/rename/edid-preview.bin`).
+
+Storage: `Enum\DISPLAY\<pnp>\<inst>\EDID_OVERRIDE` (value `"0"`, REG_BINARY
+128 bytes — Microsoft "Using an INF File to Override EDIDs" hardware-key
+location), `...\Device Parameters\EDID_OVERRIDE` (value `"0"`, same bytes)
+and `Device Parameters\EDID` block 0 replaced (extension blocks kept).
+Journal `C:\ProgramData\OemCfg\edid-journal.dat`: `OEMCFG-EDID-V1` +
+machine-scope DPAPI blob (entropy `hwidlab-edid-v1`) of the
+original EDID bytes, the derived block and the seed. Revert restores the
+original `Device Parameters\EDID`, deletes both override keys and the journal.
+
 ## Journals and secrets
 
-- `hwidctl-journal.tsv`: **v3** (`# hwidctl journal v3`), the complete v2 text
+- `cfg-journal.dat` (was `hwidctl-journal.tsv`): **v3** (`# cfgctl journal v3`; readers also accept legacy `# hwidctl journal v3`), the complete v2 text
   (XOR keystream chained from `SHA-256("hwidlab/journal/v2/<seed>")`, base64)
   wrapped in machine-scope DPAPI (`CryptProtectData`, entropy
   `hwidlab/journal/v3`, `CRYPTPROTECT_LOCAL_MACHINE`), base64. Without this
   machine's DPAPI key the file cannot be decoded. Legacy v2/v1 journals are
   still readable (v2 was used up to hwidctl v9c).
-- `mac-journal.json`: v2 (`# mac journal v2`), keystream from
+- `netcfg-journal.dat` (was `mac-journal.json`): v2 (`# netcfg journal v2`; readers also accept legacy `# mac journal v2`), keystream from
   `hwidlab/mac-journal/v2/<seed>`.
 - Seed: `master-<16 hex>` stored in ESP `smbios-config.txt`,
-  `Services\HwidDisk\Parameters\Seed` and journal records (see H1 for planned
+  `Services\OemCfgFilter\Parameters\Seed` and journal records (see H1 for planned
   sealing).

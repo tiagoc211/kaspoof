@@ -1,17 +1,17 @@
 # phase3-realhw.ps1 - Phase 3 UEFI SMBIOS harness for the dedicated x64 laptop.
 #
 # Runs locally on the laptop (elevated). Prints only derived booleans / sizes /
-# short status tokens; raw artifacts stay in C:\hwid-lab\runs\realhw\p3\<stamp>-<label>\
+# short status tokens; raw artifacts stay in C:\OemCfgLab\runs\realhw\p3\<stamp>-<label>\
 # and are uploaded to the Mac relay (POST <Relay>/upload/<name>, header
 # X-Hwid-Token) for local diffing. Raw identifiers are never printed.
 #
 # Steps:
 #   status    read-only: Secure Boot, testsigning, BitLocker, firmware entry count, bootsequence
 #   baseline  capture lab\capture-baseline.ps1 -> baseline.json (+ upload)
-#   stage     copy smbios-x64.efi -> smbios.efi, run lab\uefi\stage-smbios.ps1, verify
+#   stage     copy smbios-x64.efi -> oemcfg.efi, run lab\uefi\stage-uefi.ps1, verify
 #             one-shot bootsequence; with -ThenReboot schedules a reboot only if staging verified
 #   bootorder -Move first|ours-then-bootmgr|after-bootmgr : reorder the firmware
-#             displayorder so our HWID Lab UEFI SMBIOS entry runs before Windows
+#             displayorder so our OEM Configuration Table Loader entry runs before Windows
 #             Boot Manager (auto-every-boot), optionally {bootmgr} right after ours,
 #             or restore our entry to just after {bootmgr}
 #   collect   after Windows boots: collect report/raw tables from ESP, dump Windows
@@ -29,8 +29,8 @@ param(
     [string]$Label = 'run',
     [switch]$ThenReboot,
     [int]$RebootDelaySeconds = 25,
-    [string]$Repo = 'C:\hwid-lab',
-    [string]$UefiDir = 'C:\ProgramData\hwidlab\uefi',
+    [string]$Repo = 'C:\OemCfgLab',
+    [string]$UefiDir = 'C:\ProgramData\OemCfg\uefi',
     [string]$Relay = 'http://192.168.1.71:8765',
     [string]$Token = '081ff81925a8adf4ee62a111'
 )
@@ -88,9 +88,9 @@ if ($Step -eq 'status') {
     try { Log ("bitlocker=" + (Get-BitLockerVolume -MountPoint 'C:').VolumeStatus) } catch { Log ("bitlocker=ERROR:" + $_.Exception.Message) }
     $fwAll = (& bcdedit.exe /enum firmware) -join "`n"
     $fwMgr = (& bcdedit.exe /enum '{fwbootmgr}') -join "`n"
-    Log ("fw_hwid_entries=" + ([regex]::Matches($fwAll, '(?im)^\s*description\s+.*HWID Lab.*$')).Count)
+    Log ("fw_hwid_entries=" + ([regex]::Matches($fwAll, '(?im)^\s*description\s+.*OEM Configuration.*$')).Count)
     Log ("bootsequence_present=" + [bool]($fwMgr -match '(?im)^\s*bootsequence\s+\{'))
-    Log ("hwid_uefi_staged=" + (Test-Path (Join-Path $UefiDir 'smbios.efi')))
+    Log ("hwid_uefi_staged=" + (Test-Path (Join-Path $UefiDir 'oemcfg.efi')))
 }
 
 if ($Step -eq 'baseline') {
@@ -100,9 +100,9 @@ if ($Step -eq 'baseline') {
 if ($Step -eq 'stage') {
     $exe = Join-Path $UefiDir 'smbios-x64.efi'
     if (-not (Test-Path -LiteralPath $exe)) { Log ("stage_exe_missing=True path=" + $exe); exit 1 }
-    Copy-Item -LiteralPath $exe -Destination (Join-Path $UefiDir 'smbios.efi') -Force
-    Log ("staged_exe_bytes=" + (Get-Item (Join-Path $UefiDir 'smbios.efi')).Length)
-    $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Repo 'lab\uefi\stage-smbios.ps1'), '-Mode', $Mode, '-Seed', $Seed)
+    Copy-Item -LiteralPath $exe -Destination (Join-Path $UefiDir 'oemcfg.efi') -Force
+    Log ("staged_exe_bytes=" + (Get-Item (Join-Path $UefiDir 'oemcfg.efi')).Length)
+    $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Repo 'lab\uefi\stage-uefi.ps1'), '-Mode', $Mode, '-Seed', $Seed)
     if ($Chain -ne '') { $a += @('-Chain', $Chain) }
     $out = & powershell.exe @a 2>&1
     $rc = $LASTEXITCODE
@@ -115,7 +115,7 @@ if ($Step -eq 'stage') {
     $fwAll = (& bcdedit.exe /enum firmware) -join "`n"
     $bm = (& bcdedit.exe /enum '{bootmgr}') -join "`n"
     $bsSet = [bool]($fwMgr -match '(?im)^\s*bootsequence\s+\{')
-    $hwidN = ([regex]::Matches($fwAll, '(?im)^\s*description\s+.*HWID Lab.*$')).Count
+    $hwidN = ([regex]::Matches($fwAll, '(?im)^\s*description\s+.*OEM Configuration.*$')).Count
     $bmOk = [bool]($bm -match '(?im)^\s*path\s+\\EFI\\Microsoft\\Boot\\bootmgfw\.efi\s*$')
     Log ("stage_rc=" + $rc)
     Log ("stage_config=" + $(if ($cfgLine) { ($cfgLine -replace "`r", '') } else { 'MISSING' }))
@@ -141,7 +141,7 @@ if ($Step -eq 'bootorder') {
         $cur = $null
         foreach ($ln in $fwLines) {
             if ($ln -match '^\s*identifier\s+(\{[0-9a-fA-F\-]+\})') { $cur = $Matches[1] }
-            elseif ($ln -match '^\s*description\s+HWID Lab UEFI SMBIOS\s*$') { return $cur }
+            elseif ($ln -match '^\s*description\s+OEM Configuration Table Loader\s*$') { return $cur }
         }
         return $null
     }
@@ -203,18 +203,18 @@ if ($Step -eq 'bootorder') {
 if ($Step -eq 'collect') {
     $outDir = Join-Path $UefiDir 'out'
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-    $c = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Repo 'lab\uefi\collect-smbios.ps1') 2>&1
+    $c = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Repo 'lab\uefi\collect-uefi.ps1') 2>&1
     $csrc = ($c | Out-String)
     [IO.File]::WriteAllText((Join-Path $runDir 'collect-output.txt'), $csrc, (Utf8NoBom $csrc))
     $reportOnEsp = $csrc -match '--- smbios-report\.txt ---'
     $chainFailPresent = $csrc -match '(?m)^--- smbios-chainload-failed\.txt ---\s*$'
     Log ("collect_rc={0} report_on_esp={1} chainload_failed_marker={2}" -f $LASTEXITCODE, $reportOnEsp, $chainFailPresent)
-    foreach ($f in 'smbios-report.txt', 'smbios-config.txt', 'smbios-raw-before.bin', 'smbios-raw-after.bin') {
+    foreach ($f in 'report.txt', 'config.txt', 'raw-before.bin', 'raw-after.bin') {
         $p = Join-Path $outDir $f
         if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination (Join-Path $runDir $f) -Force }
     }
     if ($reportOnEsp) {
-        $rep = Get-Content -Raw (Join-Path $runDir 'smbios-report.txt')
+        $rep = Get-Content -Raw (Join-Path $runDir 'report.txt')
         $rep = ($rep -replace "`r", '')
         Log ("report_selected_source_smbios3=" + [bool]($rep -match '(?m)^selected_source=smbios3$'))
         Log ("report_selected_source_smbios2=" + [bool]($rep -match '(?m)^selected_source=smbios2$'))
@@ -231,7 +231,7 @@ if ($Step -eq 'collect') {
     }
 
     # Windows' raw view + baseline
-    $d = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Repo 'lab\uefi\dump-windows-smbios.ps1') 2>&1
+    $d = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Repo 'lab\uefi\dump-uefi.ps1') 2>&1
     Log ("dump_rc={0} dump_out={1}" -f $LASTEXITCODE, (($d -join ' ').Trim()))
     $wpath = Join-Path $outDir 'windows-smbios-raw.bin'
     if (Test-Path -LiteralPath $wpath) { Copy-Item -LiteralPath $wpath -Destination (Join-Path $runDir 'windows-smbios-raw.bin') -Force }
@@ -240,8 +240,8 @@ if ($Step -eq 'collect') {
     if ($mp -and $null -ne $mp.SMBiosData) { $mlen = $mp.SMBiosData.Length }
     Log ("mssmbios_len=" + $mlen)
 
-    $rbPath = Join-Path $runDir 'smbios-raw-before.bin'
-    $raPath = Join-Path $runDir 'smbios-raw-after.bin'
+    $rbPath = Join-Path $runDir 'raw-before.bin'
+    $raPath = Join-Path $runDir 'raw-after.bin'
     $wRawPath = Join-Path $runDir 'windows-smbios-raw.bin'
     $rbBytes = if (Test-Path -LiteralPath $rbPath) { [IO.File]::ReadAllBytes($rbPath) } else { $null }
     $raBytes = if (Test-Path -LiteralPath $raPath) { [IO.File]::ReadAllBytes($raPath) } else { $null }
@@ -267,7 +267,7 @@ if ($Step -eq 'collect') {
     # baseline after boot
     $null = Capture-Baseline 'after'
 
-    foreach ($f in 'smbios-report.txt', 'smbios-config.txt', 'smbios-raw-before.bin', 'smbios-raw-after.bin', 'windows-smbios-raw.bin', 'collect-output.txt') {
+    foreach ($f in 'report.txt', 'config.txt', 'raw-before.bin', 'raw-after.bin', 'windows-smbios-raw.bin', 'collect-output.txt') {
         $p = Join-Path $runDir $f
         if (Test-Path -LiteralPath $p) { $null = Upload $p ("p3-{0}-{1}" -f $Label, $f) }
     }

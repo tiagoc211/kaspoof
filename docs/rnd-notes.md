@@ -13,17 +13,86 @@ requirements (Secure Boot off, test-signed driver — `docs/decisions.md` D-01).
 | L4 / M2 GPU deep | **Evaluated, not pursued.** GPU UUID/board serial are read through vendor kernel driver IOCTLs (NVAPI/NVML); no supported override; PCI config-space spoofing breaks driver binding. Consistency guard retained (D-03). | Cross-referenced in research: no verified persistent method; `docs/threat-model.md` #4 |
 | M3 PCI bus filter | **Evaluated, not pursued.** `IRP_MN_READ_CONFIG`/`WRITE_CONFIG` interception is technically possible, but GPU INF binding uses the real VEN/DEV at start; post-start overlay needs timing tricks and risks BSOD/boot failure. | Stop condition (driver binding) hit |
 | M4 UEFI NVRAM | **Audited.** Standard EFI variables visible: BootOrder/BootCurrent/SecureBoot(=0)/PK present; KEK/db/dbx queried under image-security GUID; no UUID/serial-bearing variable found. Vendor variables cannot be enumerated without their vendor GUIDs; writing NVRAM is risky and not needed. | LAB-58 (`uefi-audit.ps1` v3) |
-| L5 / D3 port/miniport storage filter | **Evaluated, not pursued.** Disk `PNPDeviceId` is produced by the port driver at enumeration before class filters; a port/miniport-level filter (storport/LUN filter or virtual miniport) is a large driver project with boot-risk and no supported LUN-filter model. | LAB-45 rename experiment; stop condition (boot stability/complexity) hit |
+| L5 / D3 port/miniport storage filter | **Spike built (see below): a Storport virtual miniport enumerates a SCSI disk PDO whose PnP identity comes from the miniport's INQUIRY data.** Not adopted into the product: the spike LUN is a 64 MiB read-only zero disk, it does **not** forward I/O to the physical disk, and there is still no supported miniport-level *filter*; using it for the real/boot disk means becoming the disk path (read/write forwarding, boot/dump/crashdump, BitLocker, updates). | LAB-45 rename experiment (class filters cannot change the PDO ID) + LAB-71 VMiniport spike on the work VM |
 | M6 DMA hardware | **Not pursued.** Requires FPGA/DMA hardware; outside software-only scope; no hardware available. | Hardware prerequisite |
 | M7 External firmware routes | **Not pursued.** DMIEdit/BIOS reflash, SSD MP tools, NIC EEPROM/flasher, HDMI EDID emulator: hardware-specific, bricking risk; owner declined BIOS flash (AGENTS). | Decision; outside software product |
 | L6 GPT disk/partition GUIDs | **Evaluated, not pursued.** Disk GUID can be changed with `diskpart uniqueid disk`, but partition GUIDs are referenced by BCD/mounted volumes/BitLocker; boot-risk outweighs low detection value. Documented residual. | `docs/residuals.md` §A |
-| M8 display / EDID kernel route | **Evaluated.** Supported route is Microsoft's EDID override (monitor INF + `EDID_OVERRIDE` registry key) — no kernel filter needed. Not implemented now (B4); display stack left untouched (D-10). | Microsoft "Using an INF File to Override EDIDs" |
+| M8 display / EDID kernel route | **Implemented (B4, LAB-72) without a kernel filter**, using Microsoft's documented `EDID_OVERRIDE` registry route (hardware-key `EDID_OVERRIDE` block `0` + `Device Parameters\EDID_OVERRIDE`, monitor driver reads it at start). `lab/edid-override.ps1` derives block 0 identity fields from the seed (vendor PNP ID, product code, serial, week/year, name/serial text descriptors only in empty/unknown slots), keeps all video timing DTDs byte-identical and recomputes the checksum; journaled (DPAPI machine scope) and reversible; integrated as the 5th layer in `OemCfg.ps1`. | LAB-72 (laptop), preview validated byte-for-byte against a Python reference |
 | M9 / B8 USB filter driver | **Evaluated, deferred.** A USB hub/device filter could alter USB serial/Container IDs, but affects every USB device (input/boot keyboard) and needs careful PnP handling; not in current product scope. | Scoped as optional R&D |
 | M10 / B11 Bluetooth | **Negative.** PAN adapter MAC keyword ignored by the PAN driver (LAB-37); radio BD_ADDR is controller state not exposed as a Windows-spoofable setting. Documented residual. | LAB-37 |
 | M11 storage protocol completeness | **Audited.** IOCTL paths covered: StorageDeviceProperty/UniqueId/IdProperty/ProtocolSpecific, SCSI_PASS_THROUGH(_DIRECT) INQUIRY (+VPD 0x80/0x83), ATA_PASS_THROUGH(_DIRECT) IDENTIFY, SMART_RCV_DRIVE_DATA IDENTIFY, IOCTL_STORAGE_FIRMWARE_GET_INFO; NVMe ProtocolSpecific and IOCTL_STORAGE_PROTOCOL_COMMAND return err=1 on this stack; WOW64 32-bit identical. | LAB-45/47/51/54, `lab/disk-probe.ps1`, `lab/wow64-probe.ps1` |
 | M12 Windows identity deep | **Done partially.** `Dhcpv6DUID` + `SusClientId` spoofed (hwidctl v11b, LAB-62). Advertising ID (HKCU per-user), NetworkList/interface/BCD GUIDs, machine SID, `SusClientIdValidation` left untouched and documented. | `docs/residuals.md` §A |
 | M13 registry/WMI/OS caches | **Done.** Deep-clean v2/v3 cleans WER, Panther update logs, MoSetup, SCM.EVM, setupapi.upgrade, SDK/WDK installer logs, temp lab outputs, UEFI probe outputs, thumbcache; fs audit 507→27 (remaining = user's Recent MRU per D-07). WMI repository scanned clean. | LAB-52/53 |
-| M14 / H2 footprint rename | **Partial.** Cert subject neutralised to `CN=OEM Configuration Filter` (+ new pfx name); rename plan for service/driver/folders/ESP entry written in `docs/rename-plan.md`. Live rename kept as a controlled migration (boot-critical filter re-install). | `docs/rename-plan.md`, `docs/decisions.md` D-02 |
+| M14 / H2 footprint rename | **Done (LAB-68/69/70).** Cert subject `CN=OEM Configuration Filter` (earlier), then service/driver/INF `OemCfgFilter`, `C:\ProgramData\OemCfg`, `C:\OemCfgLab` (runtime-only tree), `\EFI\OemCfg\oemcfg.efi`, boot entry `OEM Configuration Table Loader`, journals `cfg-journal.dat` / `netcfg-journal.dat`, tools `cfgctl.exe` / `netcfg.ps1` / `OemCfg.ps1`, scheduled task `T3Code-Startup`, Defender exclusion moved. Verified on the VM from scratch and migrated live on the laptop (one reboot, unified seed, consistency 59/0). | `docs/rename-plan.md`, LAB-68/69/70 |
+
+## L5/D3 follow-up — Storport virtual miniport spike (LAB-71)
+
+Question: can disk identity be fixed at the *source* (the layer that supplies
+the INQUIRY data the port driver turns into `Enum\SCSI\Disk&Ven_..&Prod_..`,
+`HardwareID`, `Services\disk\Enum`, `PNPDeviceID`) instead of patching IOCTL
+replies in a class filter?
+
+What was built: `lab/vminiport/VMiniport.c` (~500 lines, plain WDM + Storport
+import lib, `/W4 /WX` clean), a Storport **virtual miniport**
+(`HW_INITIALIZATION_DATA.FeatureSupport = STOR_FEATURE_VIRTUAL_MINIPORT`,
+`AdapterInterfaceType = Internal`, `HwBuildIo = NULL`,
+`HwFindAdapter/HwInitialize/HwStartIo/HwResetBus/HwAdapterControl/HwFreeAdapterResources`).
+It exposes one LUN whose identity (vendor/product/revision/serial) is read
+from `Services\<svc>\Parameters` and answered from a small SCSI target:
+INQUIRY (standard + EVPD 0x00/0x80/0x83/0xB0), TEST UNIT READY, REQUEST SENSE,
+READ CAPACITY(10/16), MODE SENSE(6/10), REPORT LUNS, READ(10/12/16) → zeros,
+writes → WRITE PROTECTED, 64 MiB.
+
+How it is loaded (important): a VMiniport is **not** a plain SCM-loaded
+service. It needs a PnP devnode for the adapter. On the VM the driver package
+was installed by creating a root-enumerated SCSIAdapter-class device
+(`Enum\ROOT\OemVStore\0000`: `HardwareID=Root\OemVStore`,
+`ClassGUID={4d36e97b-…}`, `Service=OemVStore`, `Capabilities=0x30`) plus a
+boot-start service `OemVStore` (image `System32\drivers\OemVStore.sys`,
+`Group=SCSI Miniport`, `Parameters\{Vendor,Product,Revision,Serial}`) — the
+same shape as `ROOT\SPACEPORT\0000` on stock Windows. First attempt (plain
+`sc create` + `sc start`) loaded the driver but created no adapter; the root
+devnode is required.
+
+Observed on the work VM (arm64, testsigning on) after reboot:
+
+- `SCSIAdapter` device `ROOT\OEMVSTORE\0000` "OEM Virtual Store" — OK.
+- New disk PDO `SCSI\DISK&VEN_ATA&PROD_WDC_WD10EZEX-08W\1&33F589A1&0&000000`
+  (friendly name "ATA WDC WD10EZEX-08W SCSI Disk Device"), born from the
+  configured INQUIRY strings; `Enum\SCSI\Disk&Ven_ATA&Prod_WDC_WD10EZEX-08W`;
+  `Win32_DiskDrive.PNPDeviceID` = `SCSI\DISK&VEN_ATA&PROD_WDC_WD10EZEX-08W\…`.
+- HardwareID list `SCSI\DiskATA_____WDC_WD10EZEX-08WLQ2S`,
+  `SCSI\DiskATA_____WDC_WD10EZEX-08W`, `SCSI\DiskATA_____`,
+  `SCSI\ATA_____WDC_WD10EZEX-08WL`, `ATA_____WDC_WD10EZEX-08WL`, `GenDisk`.
+- `Services\disk\Enum` and `Services\partmgr\Enum` both list the new PDO
+  identity; `Get-Disk` shows model `WDC WD10EZEX-08W`, serial
+  `VMSPIKE0001XYZ` (VPD 0x80), firmware `LQ2S`, 64 MiB.
+- Evidence: `runs/spike-vminiport/` (probe outputs + built `VMiniport-arm64.sys`).
+
+Caveats / why it is not in the product yet:
+
+- The LUN is a **separate empty read-only disk**, not the physical disk. The
+  original disk and its real PDO stay exactly as they are; it demonstrates the
+  mechanism, not a replacement for `OemCfgFilter`.
+- No forwarding: a product version would have to serve the real data — either
+  forward SRBs to the physical disk FDO (offset-mapped by LUN/target) or back
+  the virtual disk with a file/VHD or raw disk — and support write, flush,
+  SMART/ATA passthrough, IOCTL passthrough, >2 TiB (READ/WRITE(16)), etc.
+- Boot disk: needs the virtual miniport as the boot path (boot-start, crash
+  dump, hibernation, updates, BitLocker/volume arrival ordering). High risk;
+  not attempted.
+- `Get-Disk` reports `BusType = Fibre Channel` (Storport virtual adapter
+  default) and the disk arrives RAW — both would need polish.
+- A miniport-level *filter* (intercepting the physical miniport's INQUIRY
+  before Storport builds the PDO) is not a supported Storport interface; the
+  only documented interception point above the miniport is the class filter
+  we already have.
+
+Verdict: **source-level disk PNP identity is feasible via a virtual miniport**
+(mechanism proven), but turning it into a pass-through identity layer for the
+real disks — especially the boot disk — is a multi-week project with real data
+loss risk. Recorded as evaluated R&D; the registry leak audit residual
+(~105 disk-PNP hits) stays documented.
 
 ## Residual prototype ideas (not needed for product, tracked in backlog notes)
 
@@ -31,5 +100,4 @@ None of the evaluated prototypes above has a positive expected value under the
 current requirements without new hardware (second machine, USB/SD media, DMA
 card) or firmware access (BIOS key enrollment). The only remaining soft
 footprint is the test-signing flag / self-signed test cert
-(`docs/signing.md` D-01) and the unrenamed service/driver/folder names
-(`docs/rename-plan.md`).
+(`docs/signing.md` D-01); the tool-name rename is done (`docs/rename-plan.md`).

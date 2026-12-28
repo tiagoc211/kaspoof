@@ -162,3 +162,32 @@ Delivered since this plan was written:
 - Signing: `HwidDisk.inf` Inf2Cat clean + `make-signing-package.ps1` cab +
   `docs/signing.md`; attestation blocked on the user's certificate. TPM,
   monitors, USB, CPU, Bluetooth PAN MAC, GPU PNP remain uncovered.
+
+## Update 2026-12-28 (LAB-66..73: profiles, rename, EDID layer, VMiniport spike)
+
+- **Backlog sweep**: seed profiles + dry-run + neutral cert (LAB-66/68), R&D
+  evaluations for L2–L7/M1–M15 (`docs/rnd-notes.md`), 82/91 items closed.
+- **H2/M14 rename executed** (`docs/rename-plan.md`): `OemCfgFilter` service/
+  driver/INF, `C:\ProgramData\OemCfg`, runtime-only `C:\OemCfgLab`, ESP
+  `\EFI\OemCfg\oemcfg.efi`, boot entry `OEM Configuration Table Loader`,
+  `cfg-journal.dat`/`netcfg-journal.dat`, `cfgctl.exe`/`netcfg.ps1`/`OemCfg.ps1`,
+  task `T3Code-Startup`, Defender exclusion moved. VM fresh install
+  (LAB-69) and live laptop migration (LAB-70) verified: unified seed,
+  consistency 59/0, same tokens as before, registry leak audit 207 → 204.
+- **Monitor EDID layer (B4, `lab/edid-override.ps1`)** — 5th layer, no kernel
+  filter: derived block-0 identity (vendor PNP ID, product code, serial,
+  week/year, name/serial text descriptors) written to the Microsoft-documented
+  `EDID_OVERRIDE` locations (driver key HKR + enum key + Device Parameters),
+  timing descriptors byte-identical, DPAPI journal, reversible. Seed derivation
+  documented in `docs/token-formats.md` §EDID; status integrated in
+  `OemCfg.ps1` (`edid` line, new-identity/restore/repair hooks). See
+  `docs/residuals.md` for what Windows actually consumes on the laptop panel.
+- **Storport virtual miniport spike (L5/D3 follow-up, LAB-71)**:
+  `lab/vminiport/VMiniport.c` built and run on the work VM — a root-enumerated
+  SCSIAdapter (`ROOT\OEMVSTORE\0000`) + VMiniport LUN enumerates a SCSI disk
+  PDO whose `Enum\SCSI`, HardwareID, `Services\disk\Enum`,
+  `Win32_DiskDrive.PNPDeviceID` all carry the configured INQUIRY identity.
+  R&D only (separate read-only 64 MiB zero LUN, no forwarding, not boot);
+  details in `docs/rnd-notes.md`, decision D-14.
+- **Still open**: D4 USB/SD media, F4/I6 second PC, F5 Win10, I2 laptop
+  Restore drill, G5 full pt-BR GUI localization, E7 AV/SmartScreen.

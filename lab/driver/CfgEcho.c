@@ -1,13 +1,13 @@
-// HwidEcho.c - minimal KMDF non-PnP sample driver for hwid-lab Phase 4.
+// CfgEcho.c - minimal KMDF non-PnP sample driver for OemCfg Phase 4.
 //
 // Loads as a kernel service (sc.exe create/start/stop/delete), creates a
-// control device \Device\HwidEcho with symlink \DosDevices\HwidEcho, and
+// control device \Device\CfgEcho with symlink \DosDevices\CfgEcho, and
 // answers two METHOD_BUFFERED IOCTLs:
-//   HWIDECHO_CTL_PING   -> HWIDECHO_PING_RESPONSE (ABI/driver version, magic,
+//   CFGECHO_CTL_PING   -> CFGECHO_PING_RESPONSE (ABI/driver version, magic,
 //                          running request count)
-//   HWIDECHO_CTL_ECHO   -> copies the input buffer to the output buffer
+//   CFGECHO_CTL_ECHO   -> copies the input buffer to the output buffer
 //
-// Build in the work guest with lab/driver/build-hwidecho.ps1 (-Arch arm64|x64).
+// Build in the work guest with lab/driver/build-cfgecho.ps1 (-Arch arm64|x64).
 
 // WDF 1.17 headers contain unnamed structs padded by alignment specifiers;
 // C4324 is emitted from wdfrequest.h and must be disabled for /WX builds.
@@ -17,37 +17,37 @@
 #include <wdf.h>
 #pragma warning(pop)
 
-#define HWIDECHO_DEVICE_NAME    L"\\Device\\HwidEcho"
-#define HWIDECHO_SYMLINK_NAME   L"\\DosDevices\\HwidEcho"
-#define HWIDECHO_SDDL_STRING    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+#define CFGECHO_DEVICE_NAME    L"\\Device\\CfgEcho"
+#define CFGECHO_SYMLINK_NAME   L"\\DosDevices\\CfgEcho"
+#define CFGECHO_SDDL_STRING    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 
-#define HWIDECHO_ABI_VERSION    1u
-#define HWIDECHO_DRIVER_VERSION 0x00010000u
-#define HWIDECHO_MAGIC          0x4F444957u /* 'W','I','D','O' */
+#define CFGECHO_ABI_VERSION    1u
+#define CFGECHO_DRIVER_VERSION 0x00010000u
+#define CFGECHO_MAGIC          0x4F444957u /* 'W','I','D','O' */
 
-#define HWIDECHO_CTL_PING  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define HWIDECHO_CTL_ECHO  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define CFGECHO_CTL_PING  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define CFGECHO_CTL_ECHO  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
-typedef struct _HWIDECHO_PING_RESPONSE {
+typedef struct _CFGECHO_PING_RESPONSE {
     ULONG AbiVersion;
     ULONG DriverVersion;
     ULONG Magic;
     ULONG RequestCount;
-} HWIDECHO_PING_RESPONSE;
+} CFGECHO_PING_RESPONSE;
 
 DRIVER_INITIALIZE DriverEntry;
-EVT_WDF_DRIVER_UNLOAD HwidEchoEvtDriverUnload;
-EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL HwidEchoEvtIoDeviceControl;
+EVT_WDF_DRIVER_UNLOAD CfgEchoEvtDriverUnload;
+EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL CfgEchoEvtIoDeviceControl;
 
 static volatile LONG g_RequestCount = 0;
 
-VOID HwidEchoEvtDriverUnload(_In_ WDFDRIVER Driver)
+VOID CfgEchoEvtDriverUnload(_In_ WDFDRIVER Driver)
 {
     UNREFERENCED_PARAMETER(Driver);
-    DbgPrint("[HwidEcho] DriverUnload\n");
+    DbgPrint("[CfgEcho] DriverUnload\n");
 }
 
-VOID HwidEchoEvtIoDeviceControl(
+VOID CfgEchoEvtIoDeviceControl(
     _In_ WDFQUEUE Queue,
     _In_ WDFREQUEST Request,
     _In_ size_t OutputBufferLength,
@@ -65,8 +65,8 @@ VOID HwidEchoEvtIoDeviceControl(
     g_RequestCount = g_RequestCount + 1;
     count = g_RequestCount;
 
-    if (IoControlCode == HWIDECHO_CTL_PING) {
-        HWIDECHO_PING_RESPONSE response;
+    if (IoControlCode == CFGECHO_CTL_PING) {
+        CFGECHO_PING_RESPONSE response;
         PVOID outBuf = NULL;
         size_t outLen = 0;
 
@@ -75,15 +75,15 @@ VOID HwidEchoEvtIoDeviceControl(
         } else {
             status = WdfRequestRetrieveOutputBuffer(Request, sizeof(response), &outBuf, &outLen);
             if (NT_SUCCESS(status)) {
-                response.AbiVersion = HWIDECHO_ABI_VERSION;
-                response.DriverVersion = HWIDECHO_DRIVER_VERSION;
-                response.Magic = HWIDECHO_MAGIC;
+                response.AbiVersion = CFGECHO_ABI_VERSION;
+                response.DriverVersion = CFGECHO_DRIVER_VERSION;
+                response.Magic = CFGECHO_MAGIC;
                 response.RequestCount = (ULONG)count;
                 RtlCopyMemory(outBuf, &response, sizeof(response));
                 info = sizeof(response);
             }
         }
-    } else if (IoControlCode == HWIDECHO_CTL_ECHO) {
+    } else if (IoControlCode == CFGECHO_CTL_ECHO) {
         PVOID inBuf = NULL;
         PVOID outBuf = NULL;
         size_t inLen = 0;
@@ -107,7 +107,7 @@ VOID HwidEchoEvtIoDeviceControl(
     WdfRequestCompleteWithInformation(Request, status, info);
 }
 
-static NTSTATUS HwidEchoCreateControlDevice(_In_ WDFDRIVER Driver)
+static NTSTATUS CfgEchoCreateControlDevice(_In_ WDFDRIVER Driver)
 {
     PWDFDEVICE_INIT deviceInit = NULL;
     WDFDEVICE device = NULL;
@@ -118,9 +118,9 @@ static NTSTATUS HwidEchoCreateControlDevice(_In_ WDFDRIVER Driver)
     UNICODE_STRING sddl;
     NTSTATUS status;
 
-    RtlInitUnicodeString(&deviceName, HWIDECHO_DEVICE_NAME);
-    RtlInitUnicodeString(&symlinkName, HWIDECHO_SYMLINK_NAME);
-    RtlInitUnicodeString(&sddl, HWIDECHO_SDDL_STRING);
+    RtlInitUnicodeString(&deviceName, CFGECHO_DEVICE_NAME);
+    RtlInitUnicodeString(&symlinkName, CFGECHO_SYMLINK_NAME);
+    RtlInitUnicodeString(&sddl, CFGECHO_SDDL_STRING);
 
     deviceInit = WdfControlDeviceInitAllocate(Driver, &sddl);
     if (deviceInit == NULL) {
@@ -149,7 +149,7 @@ static NTSTATUS HwidEchoCreateControlDevice(_In_ WDFDRIVER Driver)
     }
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchParallel);
-    queueConfig.EvtIoDeviceControl = HwidEchoEvtIoDeviceControl;
+    queueConfig.EvtIoDeviceControl = CfgEchoEvtIoDeviceControl;
     status = WdfIoQueueCreate(device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -165,24 +165,24 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     WDFDRIVER driver = NULL;
     NTSTATUS status;
 
-    DbgPrint("[HwidEcho] DriverEntry\n");
+    DbgPrint("[CfgEcho] DriverEntry\n");
 
     WDF_DRIVER_CONFIG_INIT(&config, WDF_NO_EVENT_CALLBACK);
     config.DriverInitFlags = WdfDriverInitNonPnpDriver;
-    config.EvtDriverUnload = HwidEchoEvtDriverUnload;
+    config.EvtDriverUnload = CfgEchoEvtDriverUnload;
 
     status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, &driver);
     if (!NT_SUCCESS(status)) {
-        DbgPrint("[HwidEcho] WdfDriverCreate failed 0x%08X\n", status);
+        DbgPrint("[CfgEcho] WdfDriverCreate failed 0x%08X\n", status);
         return status;
     }
 
-    status = HwidEchoCreateControlDevice(driver);
+    status = CfgEchoCreateControlDevice(driver);
     if (!NT_SUCCESS(status)) {
-        DbgPrint("[HwidEcho] control device creation failed 0x%08X\n", status);
+        DbgPrint("[CfgEcho] control device creation failed 0x%08X\n", status);
         return status;
     }
 
-    DbgPrint("[HwidEcho] ready\n");
+    DbgPrint("[CfgEcho] ready\n");
     return STATUS_SUCCESS;
 }

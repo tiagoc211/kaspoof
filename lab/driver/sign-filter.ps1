@@ -1,14 +1,14 @@
-# sign-hwidecho.ps1 - sign the KMDF driver with a local self-signed test
+# sign-filter.ps1 - sign the KMDF driver with a local self-signed test
 # certificate and trust it on this machine only (disposable VM / test laptop).
 # With testsigning on and Secure Boot off, Windows then loads the driver.
 # Creates (once): Cert:\LocalMachine\My code-signing cert "CN=OEM Configuration Filter",
 # installs the public part in LocalMachine\Root and LocalMachine\TrustedPublisher,
 # exports a PFX for repeated signing (stay on the local machine; never commit).
 param(
-    [string]$Sys = 'C:\ProgramData\hwidlab\driver\HwidEcho.sys',
+    [string]$Sys = 'C:\ProgramData\OemCfg\driver\CfgEcho.sys',
     [string]$Subject = 'CN=OEM Configuration Filter',
-    [string]$Pfx = 'C:\ProgramData\hwidlab\driver\oemcfg-filter.pfx',
-    [string]$Cer = 'C:\ProgramData\hwidlab\driver\hwidlab-test.cer',
+    [string]$Pfx = 'C:\ProgramData\OemCfg\driver\oemcfg-filter.pfx',
+    [string]$Cer = 'C:\ProgramData\OemCfg\driver\oemcfg-filter.cer',
     [string]$PfxPassword = 'oemcfg-filter-signing',
     [string]$KitsBin = 'C:\Program Files (x86)\Windows Kits\10\bin'
 )

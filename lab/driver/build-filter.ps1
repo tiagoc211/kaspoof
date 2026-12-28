@@ -1,10 +1,10 @@
-# Build the DiskDrive upper-filter driver lab/driver/HwidDisk.c in the work
+# Build the DiskDrive upper-filter driver lab/driver/OemCfgFilter.c in the work
 # guest with MSVC + WDK 10.0.26100 (plain WDM, no KMDF/WDF libs).
-# Push HwidDisk.c to C:\ProgramData\hwidlab\driver\HwidDisk.c first.
+# Push OemCfgFilter.c to C:\ProgramData\OemCfg\driver\OemCfgFilter.c first.
 # -Arch arm64 builds for the work VM; -Arch x64 builds for the HP OMEN laptop.
 param(
-    [string]$Src = 'C:\ProgramData\hwidlab\driver\HwidDisk.c',
-    [string]$Out = 'C:\ProgramData\hwidlab\driver\HwidDisk.sys',
+    [string]$Src = 'C:\ProgramData\OemCfg\driver\OemCfgFilter.c',
+    [string]$Out = 'C:\ProgramData\OemCfg\driver\OemCfgFilter.sys',
     [ValidateSet('arm64', 'x64')][string]$Arch = 'arm64',
     [string]$WdkRoot = 'C:\Program Files (x86)\Windows Kits\10',
     [string]$SdkVer = '10.0.26100.0'

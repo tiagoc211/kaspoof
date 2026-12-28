@@ -1,7 +1,7 @@
 # build-inventory.ps1 - compile Inventory.cpp with MSVC (ARM64) in the guest and run tests.
 # Prerequisite: lab/provision-toolchain.ps1 has run in this VM and the source is
-# pushed to C:\ProgramData\hwidlab\Inventory.cpp, e.g.:
-#   ./vmctl push --vm work lab/Inventory.cpp 'C:\ProgramData\hwidlab\Inventory.cpp'
+# pushed to C:\ProgramData\OemCfg\Inventory.cpp, e.g.:
+#   ./vmctl push --vm work lab/Inventory.cpp 'C:\ProgramData\OemCfg\Inventory.cpp'
 #   ./vmctl run-ps --vm work --timeout 600 --label build-inventory lab/build-inventory.ps1
 # Exits nonzero if the build or any check fails. Output is plain text (logged by vmctl).
 [CmdletBinding()]
@@ -9,7 +9,7 @@ param([int]$Counts = 10, [ValidateSet('arm64','x64')][string]$Arch = 'arm64')
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$root = 'C:\ProgramData\hwidlab'
+$root = 'C:\ProgramData\OemCfg'
 $src = Join-Path $root 'Inventory.cpp'
 $exe = Join-Path $root 'inventory.exe'
 $obj = Join-Path $root 'inventory.obj'

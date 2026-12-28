@@ -1,16 +1,16 @@
-# HwidLab.ps1 - hwid-lab "final" desktop app (WinForms UI + CLI core).
+# OemCfg.ps1 - OemCfg "final" desktop app (WinForms UI + CLI core).
 #
 # Flow (all layers share one master seed):
 #   New identity : generate random seed -> revert old -> stage SMBIOS ESP seed,
-#                  HwidDisk service seed -> hwidctl apply --seed (registry incl.
+#                  OemCfgFilter service seed -> cfgctl apply --seed (registry incl.
 #                  computer name/ProductId/InstallDate, GPU, disk PnP FriendlyName,
 #                  all fixed NTFS volumes) -> mac-spoof apply (Wi-Fi 2, Ethernet
 #                  2, no restart) -> prompt Restart. One reboot activates SMBIOS
-#                  (UEFI pre-boot), HwidDisk (boot driver), computer name, MACs
+#                  (UEFI pre-boot), OemCfgFilter (boot driver), computer name, MACs
 #                  and refreshes mounted volume serials.
 #   Status       : compares the four layer seeds and prints derived tokens.
-#   Restore      : hwidctl restore, mac-spoof revert, SMBIOS config -> probe,
-#                  HwidDisk uninstall -> prompt Restart (originals return).
+#   Restore      : cfgctl restore, mac-spoof revert, SMBIOS config -> probe,
+#                  OemCfgFilter uninstall -> prompt Restart (originals return).
 #
 # Modes: -Mode gui (default) | status | new-identity | restore | deep-clean |
 #        preflight | repair | backup-seed | restore-seed |
@@ -32,16 +32,18 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$AppTitle = 'HWID Lab - Final'
-$Repo = 'C:\hwid-lab'
-$Hwidctl = 'C:\ProgramData\hwidlab\hwidctl.exe'
-$MacSpoof = Join-Path $Repo 'lab\mac-spoof.ps1'
-$DiskInstall = Join-Path $Repo 'lab\driver\install-hwiddisk.ps1'
-$SvcKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\HwidDisk'
-$HwidJournal = 'C:\ProgramData\hwidlab\hwidctl-journal.tsv'
-$MacJournal = 'C:\ProgramData\hwidlab\mac-journal.json'
+$AppTitle = 'OEM Configuration - Final'
+$Repo = 'C:\OemCfgLab'
+$Hwidctl = 'C:\ProgramData\OemCfg\cfgctl.exe'
+$MacSpoof = Join-Path $Repo 'lab\netcfg.ps1'
+$DiskInstall = Join-Path $Repo 'lab\driver\install-filter.ps1'
+$SvcKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\OemCfgFilter'
+$HwidJournal = 'C:\ProgramData\OemCfg\cfg-journal.dat'
+$MacJournal = 'C:\ProgramData\OemCfg\netcfg-journal.dat'
+$EdidJournal = 'C:\ProgramData\OemCfg\edid-journal.dat'
+$EdidScript = Join-Path $Repo 'lab\edid-override.ps1'
 $Adapters = @('Wi-Fi 2', 'Ethernet 2')
-$SavedSmbios = 'C:\ProgramData\hwidlab\smbios-config.original.txt'
+$SavedSmbios = 'C:\ProgramData\OemCfg\config.original.txt'
 
 function Test-Admin {
     return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -57,8 +59,8 @@ function Get-SmbiosConfig {
         & mountvol.exe S: /s *> $null
         if ($LASTEXITCODE -eq 0) {
             $mounted = $true
-            if (Test-Path -LiteralPath 'S:\EFI\hwidlab\smbios-config.txt') {
-                $lines = @(Get-Content -LiteralPath 'S:\EFI\hwidlab\smbios-config.txt')
+            if (Test-Path -LiteralPath 'S:\EFI\OemCfg\config.txt') {
+                $lines = @(Get-Content -LiteralPath 'S:\EFI\OemCfg\config.txt')
                 $res.raw = $lines
                 foreach ($l in $lines) {
                     if ($l -match '^mode=(.*)$') { $res.mode = $Matches[1].Trim() }
@@ -80,14 +82,14 @@ function Set-SmbiosConfig([string]$newMode, [string]$newSeed) {
         & mountvol.exe S: /s *> $null
         if ($LASTEXITCODE -ne 0) { throw 'mountvol S: /s failed' }
         $mounted = $true
-        $dir = 'S:\EFI\hwidlab'
+        $dir = 'S:\EFI\OemCfg'
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
         # keep a one-time backup of the pre-spoof config (probe/default) for reference
         if (-not (Test-Path -LiteralPath $SavedSmbios)) {
-            $cfg = Join-Path $dir 'smbios-config.txt'
+            $cfg = Join-Path $dir 'config.txt'
             if (Test-Path -LiteralPath $cfg) { Copy-Item -LiteralPath $cfg -Destination $SavedSmbios -Force }
         }
-        Set-Content -LiteralPath (Join-Path $dir 'smbios-config.txt') -Value $lines -Encoding ASCII
+        Set-Content -LiteralPath (Join-Path $dir 'config.txt') -Value $lines -Encoding ASCII
     } finally {
         if ($mounted) { & mountvol.exe S: /d *> $null }
     }
@@ -122,13 +124,13 @@ function Convert-MacJournalXor([string]$seed, [byte[]]$data) {
 }
 
 function Get-MacJournalEntries {
-    # reads mac-journal.json: v2 (obfuscated "# mac journal v2") or legacy v1 JSON
+    # reads netcfg-journal.dat: v2 (obfuscated "# netcfg journal v2") or legacy v1 JSON
     if (-not (Test-Path -LiteralPath $MacJournal)) { return @() }
     try {
         $raw = Get-Content -LiteralPath $MacJournal -Raw
         if (-not $raw -or $raw.Trim().Length -eq 0) { return @() }
         $parsed = $null
-        if ($raw.StartsWith('# mac journal v2')) {
+        if ($raw.StartsWith('# netcfg journal v2') -or $raw.StartsWith('# mac journal v2')) {
             $lines = @($raw -split "`r?`n")
             $seedHex = ''
             if ($lines.Count -gt 1 -and $lines[1] -match '^# seed ([0-9a-fA-F]+)$') { $seedHex = $Matches[1] }
@@ -158,6 +160,14 @@ function Get-MacSeed {
 function Get-MacEntries {
     return @(Get-MacJournalEntries)
 }
+function Get-EdidSeed {
+    if (-not (Test-Path -LiteralPath $EdidJournal) -or -not (Test-Path -LiteralPath $EdidScript)) { return '' }
+    try {
+        $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action status -Journal $EdidJournal 2>$null
+        foreach ($l in @($out)) { if ([string]$l -match '^journal=present seed=(.*)$') { return $Matches[1].Trim() } }
+    } catch { }
+    return ''
+}
 
 function Get-DerivedNetMac([string]$seed, [string]$orig12) {
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -170,22 +180,24 @@ function Get-DerivedNetMac([string]$seed, [string]$orig12) {
 function Get-StatusReport {
     $L = New-Object System.Collections.Generic.List[string]
     $smb = Get-SmbiosConfig
-    $smbSeed = if ($smb) { $smb.seed } else { '' }
+    $smbSeed = if ($smb -and $smb.mode -eq 'patch') { [string]$smb.seed } else { '' }
     $smbMode = if ($smb) { $smb.mode } else { '(no config)' }
     $diskSeed = Get-DiskSeed
     $ctlSeed = Get-HwidctlSeed
     $macSeed = Get-MacSeed
     $macEntries = Get-MacEntries
-    $svc = Get-Service -Name HwidDisk -ErrorAction SilentlyContinue
+    $edidSeed = Get-EdidSeed
+    $svc = Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue
     $ctlJournal = Test-Path -LiteralPath $HwidJournal
-    $seeds = @($smbSeed, $diskSeed, $ctlSeed, $macSeed) | Where-Object { $_ -ne '' }
+    $seeds = @($smbSeed, $diskSeed, $ctlSeed, $macSeed, $edidSeed) | Where-Object { $_ -ne '' }
     $unified = ($seeds.Count -ge 2) -and (@($seeds | Sort-Object -Unique).Count -eq 1)
 
     $L.Add('=== SEED ===')
     $L.Add('smbios   : mode=' + $smbMode + ' seed=' + $(if ($smbSeed) { $smbSeed } else { '<none>' }))
-    $L.Add('hwiddisk : service=' + $(if ($svc) { [string]$svc.Status } else { 'Absent' }) + ' seed=' + $(if ($diskSeed) { $diskSeed } else { '<none>' }))
-    $L.Add('hwidctl  : journal=' + $(if ($ctlJournal) { 'present' } else { 'absent' }) + ' seed=' + $(if ($ctlSeed) { $ctlSeed } else { '<none>' }))
+    $L.Add('oemcfgfilter : service=' + $(if ($svc) { [string]$svc.Status } else { 'Absent' }) + ' seed=' + $(if ($diskSeed) { $diskSeed } else { '<none>' }))
+    $L.Add('cfgctl  : journal=' + $(if ($ctlJournal) { 'present' } else { 'absent' }) + ' seed=' + $(if ($ctlSeed) { $ctlSeed } else { '<none>' }))
     $L.Add('mac      : journal=' + $(if (Test-Path -LiteralPath $MacJournal) { 'present' } else { 'absent' }) + ' entries=' + $macEntries.Count + ' seed=' + $(if ($macSeed) { $macSeed } else { '<none>' }))
+    $L.Add('edid     : journal=' + $(if (Test-Path -LiteralPath $EdidJournal) { 'present' } else { 'absent' }) + ' seed=' + $(if ($edidSeed) { $edidSeed } else { '<none>' }))
     $L.Add('unified  : ' + $(if ($unified) { 'YES' } else { 'NO' }))
     $L.Add('')
 
@@ -237,20 +249,27 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     # 1) undo any existing spoof (originals become the baseline again)
     if (Test-Path -LiteralPath $HwidJournal) {
         $r = & $Hwidctl restore 2>&1 | Out-String
-        $log.Add('[hwidctl restore] rc=' + $LASTEXITCODE + ' ' + (($r -split "`r?`n" | Select-Object -Last 1)))
+        $log.Add('[cfgctl restore] rc=' + $LASTEXITCODE + ' ' + (($r -split "`r?`n" | Select-Object -Last 1)))
     }
     # 2) stage boot-time layers for the next boot
     Set-PropertyChecked -Path (Join-Path $SvcKey 'Parameters') -Name 'Seed' -Value $newSeed
-    $log.Add('[hwiddisk] Parameters\Seed = ' + $newSeed + ' (active after restart)')
-    Set-SmbiosConfig -newMode 'patch' -newSeed $newSeed
-    $log.Add('[smbios] ESP config mode=patch seed=' + $newSeed + ' (active after restart)')
+    $log.Add('[oemcfgfilter] Parameters\Seed = ' + $newSeed + ' (active after restart)')
+    $stageUefi = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
+    if (Test-Path -LiteralPath $stageUefi) {
+        # stage-uefi writes the ESP config and re-arms the one-shot firmware boot entry
+        $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stageUefi -Mode 'patch' -Seed $newSeed 2>&1 | Out-String
+        $log.Add('[smbios] staged via stage-uefi (rc=' + $LASTEXITCODE + ') ESP config mode=patch seed=' + $newSeed + ' (active after restart)')
+    } else {
+        Set-SmbiosConfig -newMode 'patch' -newSeed $newSeed
+        $log.Add('[smbios] ESP config mode=patch seed=' + $newSeed + ' (active after restart)')
+    }
 
     # 3) apply live user-mode layers with the new seed
     $r = & $Hwidctl apply --seed $newSeed --skip-arp 2>&1 | Out-String
     $rc = $LASTEXITCODE
     $tail = ($r -split "`r?`n" | Where-Object { $_ -match 'journal:|apply ok|already exists|error' } | Select-Object -Last 2) -join ' | '
-    $log.Add('[hwidctl apply] rc=' + $rc + ' ' + $tail)
-    if ($rc -ne 0) { throw ("hwidctl apply failed: " + $r) }
+    $log.Add('[cfgctl apply] rc=' + $rc + ' ' + $tail)
+    if ($rc -ne 0) { throw ("cfgctl apply failed: " + $r) }
 
     # 4) MACs (no adapter restart here: the Restart activates them, avoids dropping the network mid-apply)
     # NOTE: -Adapter must be one comma-joined token for powershell.exe -File;
@@ -259,6 +278,12 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action apply -Seed $newSeed -Adapter $adapterArg -NoRestart 2>&1 | Out-String
     $log.Add('[mac-spoof apply] ' + (($r -split "`r?`n" | Where-Object { $_ -match '^adapter=' } | ForEach-Object { $_.Trim() }) -join ' | '))
 
+    # 4b) monitor EDID override (block 0 identity fields; timing descriptors untouched)
+    if (Test-Path -LiteralPath $EdidScript) {
+        $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action apply -Seed $newSeed -Journal $EdidJournal 2>&1 | Out-String
+        $log.Add('[edid] ' + ((($r -split "`r?`n") | Where-Object { $_ -match '^(applied:|monitors=|override_written)' } | ForEach-Object { $_.Trim() }) -join ' | '))
+    }
+
     # 5) state check
     $st = Get-StatusReport
     $unified = $st -match 'unified  : YES'
@@ -266,7 +291,7 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     Clear-Artifacts
     if (-not $NoRebootFlag) {
         $log.Add('')
-        $log.Add('RESTART REQUIRED: SMBIOS (pre-boot), HwidDisk, computer name, MACs and mounted volume serials activate after a restart.')
+        $log.Add('RESTART REQUIRED: SMBIOS (pre-boot), OemCfgFilter, computer name, MACs and mounted volume serials activate after a restart.')
     }
     return ($log -join [Environment]::NewLine)
 }
@@ -281,21 +306,31 @@ function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
     if (-not (Test-Admin)) { throw 'Administrator rights are required.' }
     if (Test-Path -LiteralPath $HwidJournal) {
         $r = & $Hwidctl restore 2>&1 | Out-String
-        $log.Add('[hwidctl restore] rc=' + $LASTEXITCODE + ' ' + (($r -split "`r?`n" | Select-Object -Last 1)))
-    } else { $log.Add('[hwidctl restore] no journal - nothing to undo') }
+        $log.Add('[cfgctl restore] rc=' + $LASTEXITCODE + ' ' + (($r -split "`r?`n" | Select-Object -Last 1)))
+    } else { $log.Add('[cfgctl restore] no journal - nothing to undo') }
     if ((Test-Path -LiteralPath $MacSpoof)) {
         $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action revert -Adapter ($Adapters -join ',') -NoRestart 2>&1 | Out-String
         $log.Add('[mac-spoof revert] ' + (($r -split "`r?`n" | Where-Object { $_ -match '^adapter=' } | ForEach-Object { $_.Trim() }) -join ' | '))
     }
+    if (Test-Path -LiteralPath $EdidScript) {
+        $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action revert -Journal $EdidJournal 2>&1 | Out-String
+        $log.Add('[edid revert] ' + ((($r -split "`r?`n") | Where-Object { $_ -match '^(reverted:|journal_removed)' } | ForEach-Object { $_.Trim() }) -join ' | '))
+    }
     try {
         $cfg = Get-SmbiosConfig
         $seed = if ($cfg -and $cfg.seed) { $cfg.seed } else { 'restored' }
-        Set-SmbiosConfig -newMode 'probe' -newSeed $seed
-        $log.Add('[smbios] ESP config mode=probe (UEFI app stops patching -> original SMBIOS after restart)')
+        $stageUefi = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
+        if (Test-Path -LiteralPath $stageUefi) {
+            $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stageUefi -Mode 'probe' -Seed $seed 2>&1 | Out-String
+            $log.Add('[smbios] staged via stage-uefi mode=probe (rc=' + $LASTEXITCODE + ') (UEFI app stops patching -> original SMBIOS after restart)')
+        } else {
+            Set-SmbiosConfig -newMode 'probe' -newSeed $seed
+            $log.Add('[smbios] ESP config mode=probe (UEFI app stops patching -> original SMBIOS after restart)')
+        }
     } catch { $log.Add('[smbios] ESP update failed: ' + $_.Exception.Message) }
     if (Test-Path -LiteralPath $DiskInstall) {
         $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $DiskInstall -Action uninstall 2>&1 | Out-String
-        $log.Add('[hwiddisk uninstall] ' + (($r -split "`r?`n" | Where-Object { $_ -match 'removed_from_upper|reboot_required' } | ForEach-Object { $_.Trim() }) -join ' | '))
+        $log.Add('[oemcfgfilter uninstall] ' + (($r -split "`r?`n" | Where-Object { $_ -match 'removed_from_upper|reboot_required' } | ForEach-Object { $_.Trim() }) -join ' | '))
     }
     Clear-Artifacts
     if (-not $NoRebootFlag) {
@@ -309,21 +344,21 @@ function Clear-Artifacts {
     # Remove spoiler traces (logs, helper scripts, backup config) left by earlier
     # lab runs. Essential binaries, the driver and the obfuscated journals stay.
     $junk = @(
-        'C:\ProgramData\hwidlab\hwidctl-restore.log', 'C:\ProgramData\hwidlab\hwidctl-apply.log',
-        'C:\ProgramData\hwidlab\unify-run.log', 'C:\ProgramData\hwidlab\unify-run.ps1',
-        'C:\ProgramData\hwidlab\rebuild-mac-journal.ps1', 'C:\ProgramData\hwidlab\idtest.log',
-        'C:\ProgramData\hwidlab\j.log', 'C:\ProgramData\hwidlab\smbios-config.original.txt',
-        'C:\ProgramData\hwidlab\mac-revert.log', 'C:\ProgramData\hwidlab\mac-apply.log',
-        'C:\ProgramData\hwidlab\HwidLab.ps1', 'C:\ProgramData\hwidlab\mac-spoof.ps1',
-        'C:\ProgramData\hwidlab\HwidCtl.cpp', 'C:\ProgramData\hwidlab\HwidNet.c', 'C:\ProgramData\hwidlab\HwidNet.inf',
-        'C:\ProgramData\hwidlab\HwidDisk.c', 'C:\ProgramData\hwidlab\HwidNet.sys', 'C:\ProgramData\hwidlab\HwidNet.cat',
-        'C:\ProgramData\hwidlab\HwidEcho.sys', 'C:\ProgramData\hwidlab\disk-probe.ps1', 'C:\ProgramData\hwidlab\nvme_variants.ps1',
-        'C:\ProgramData\hwidlab\mac-apply-run.ps1', 'C:\ProgramData\hwidlab\mac-apply.log',
-        'C:\ProgramData\hwidlab\mac-revert-run.ps1', 'C:\ProgramData\hwidlab\mac-revert.log',
-        'C:\ProgramData\hwidlab\hwidctl.obj', 'C:\ProgramData\hwidlab\Inventory.cpp', 'C:\ProgramData\hwidlab\inventory.exe',
-        'C:\ProgramData\hwidlab\inventory.obj', 'C:\ProgramData\hwidlab\laptop-provision.json',
-        'C:\ProgramData\hwidlab\winget-Git.Git.err.log', 'C:\ProgramData\hwidlab\winget-Git.Git.out.log',
-        'C:\ProgramData\hwidlab\winget-Python.Python.3.12.err.log', 'C:\ProgramData\hwidlab\winget-Python.Python.3.12.out.log'
+        'C:\ProgramData\OemCfg\cfgctl-restore.log', 'C:\ProgramData\OemCfg\cfgctl-apply.log',
+        'C:\ProgramData\OemCfg\unify-run.log', 'C:\ProgramData\OemCfg\unify-run.ps1',
+        'C:\ProgramData\OemCfg\rebuild-mac-journal.ps1', 'C:\ProgramData\OemCfg\idtest.log',
+        'C:\ProgramData\OemCfg\j.log', 'C:\ProgramData\OemCfg\config.original.txt',
+        'C:\ProgramData\OemCfg\mac-revert.log', 'C:\ProgramData\OemCfg\mac-apply.log',
+        'C:\ProgramData\OemCfg\OemCfg.ps1', 'C:\ProgramData\OemCfg\netcfg.ps1',
+        'C:\ProgramData\OemCfg\CfgCtl.cpp', 'C:\ProgramData\OemCfg\OemCfgNet.c', 'C:\ProgramData\OemCfg\OemCfgNet.inf',
+        'C:\ProgramData\OemCfg\OemCfgFilter.c', 'C:\ProgramData\OemCfg\OemCfgNet.sys', 'C:\ProgramData\OemCfg\OemCfgNet.cat',
+        'C:\ProgramData\OemCfg\CfgEcho.sys', 'C:\ProgramData\OemCfg\disk-probe.ps1', 'C:\ProgramData\OemCfg\nvme_variants.ps1',
+        'C:\ProgramData\OemCfg\mac-apply-run.ps1', 'C:\ProgramData\OemCfg\mac-apply.log',
+        'C:\ProgramData\OemCfg\mac-revert-run.ps1', 'C:\ProgramData\OemCfg\mac-revert.log',
+        'C:\ProgramData\OemCfg\cfgctl.obj', 'C:\ProgramData\OemCfg\Inventory.cpp', 'C:\ProgramData\OemCfg\inventory.exe',
+        'C:\ProgramData\OemCfg\inventory.obj', 'C:\ProgramData\OemCfg\laptop-provision.json',
+        'C:\ProgramData\OemCfg\winget-Git.Git.err.log', 'C:\ProgramData\OemCfg\winget-Git.Git.out.log',
+        'C:\ProgramData\OemCfg\winget-Python.Python.3.12.err.log', 'C:\ProgramData\OemCfg\winget-Python.Python.3.12.out.log'
     )
     foreach ($f in $junk) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
 }
@@ -367,7 +402,9 @@ function Clear-DeepTraces {
         @{ Path = 'HKCU:\Software\Microsoft\OneDrive'; Name = 'MachineGuidCollection' },
         @{ Path = 'HKCU:\Software\Microsoft\OneDrive'; Name = 'HostNameCollection' },
         @{ Path = 'HKCU:\Software\Microsoft\OneDrive'; Name = 'UserDomainCollection' },
-        @{ Path = 'HKLM:\SOFTWARE\Microsoft\MSLicensing\HardwareID'; Name = 'ClientHWID' }
+        @{ Path = 'HKLM:\SOFTWARE\Microsoft\MSLicensing\HardwareID'; Name = 'ClientHWID' },
+        @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\Servicing\DeviceAttributes'; Name = 'OEMModelSKU' },
+        @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\Servicing\DeviceAttributes'; Name = 'OEMModelSystemFamily' }
     )
     foreach ($r in $regVals) {
         if (-not (Test-Path -LiteralPath $r.Path)) { continue }
@@ -390,6 +427,15 @@ function Clear-DeepTraces {
         }
         $done.Add('hardwareconfig_stale_removed=' + $hcRemoved + ' failed=' + $hcFailed)
     } catch { $done.Add('hardwareconfig_error=' + $_.Exception.Message) }
+    # Current docked-hardware profile is rebuilt from live SMBIOS at the next
+    # boot; drop it so a boot that ran with unpatched SMBIOS cannot leave the
+    # original SKU/family/UUID hashes behind.
+    try {
+        $hcCur = 'HKLM:\SYSTEM\HardwareConfig\Current'
+        if (Test-Path -LiteralPath $hcCur) { Remove-Item -LiteralPath $hcCur -Recurse -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath 'HKLM:\SYSTEM\HardwareConfig') { Remove-ItemProperty -LiteralPath 'HKLM:\SYSTEM\HardwareConfig' -Name 'LastConfig' -Force -ErrorAction SilentlyContinue }
+        $done.Add('hardwareconfig_profile_cleared=' + (-not (Test-Path -LiteralPath $hcCur)))
+    } catch { $done.Add('hardwareconfig_profile_error=' + $_.Exception.Message) }
     foreach ($k in @('HKLM:\SYSTEM\Setup\Upgrade\PnP', 'HKLM:\SYSTEM\Setup\Upgrade\NetworkDriverBackup')) {
         $existed = Test-Path -LiteralPath $k
         if ($existed) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue }
@@ -421,8 +467,8 @@ function Clear-DeepTraces {
     }
     $done.Add('setup_update_logs_removed=' + $up)
     $uo = 0
-    if (Test-Path -LiteralPath 'C:\ProgramData\hwidlab\uefi\out') {
-        Get-ChildItem -LiteralPath 'C:\ProgramData\hwidlab\uefi\out' -Force -ErrorAction SilentlyContinue | ForEach-Object {
+    if (Test-Path -LiteralPath 'C:\ProgramData\OemCfg\uefi\out') {
+        Get-ChildItem -LiteralPath 'C:\ProgramData\OemCfg\uefi\out' -Force -ErrorAction SilentlyContinue | ForEach-Object {
             Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue; $uo++
         }
     }
@@ -457,13 +503,22 @@ function Get-FwBootState {
     $r = @{ entryId = ''; entryPath = ''; order = @(); oursInOrder = $false; oursFirst = $false; ok = $false }
     try {
         $fw = @(& bcdedit.exe /enum firmware 2>$null)
-        $cur = ''; $desc = ''
+        # bcdedit prints identifier, device, path, description in that order; collect one entry at a time
+        $entries = @(); $cur = $null
         foreach ($line in $fw) {
             $t = [string]$line
-            if ($t -match '^\s*identifier\s+(\{[0-9a-fA-F\-]+\})') { $cur = $Matches[1]; $desc = ''; continue }
-            if ($t -match '^\s*description\s+(.+?)\s*$') { $desc = $Matches[1].Trim(); if ($desc -eq 'HWID Lab UEFI SMBIOS') { $r.entryId = $cur } ; continue }
-            if ($t -match '^\s*path\s+(.+?)\s*$' -and $desc -eq 'HWID Lab UEFI SMBIOS' -and $r.entryId) { $r.entryPath = $Matches[1].Trim() }
+            if ($t -match '^\s*identifier\s+(\{[0-9a-fA-F\-]+\})') {
+                if ($cur) { $entries += $cur }
+                $cur = @{ id = $Matches[1]; desc = ''; path = '' }
+                continue
+            }
+            if ($null -eq $cur) { continue }
+            if ($t -match '^\s*description\s+(.+?)\s*$') { $cur.desc = $Matches[1].Trim(); continue }
+            if ($t -match '^\s*path\s+(.+?)\s*$') { $cur.path = $Matches[1].Trim(); continue }
         }
+        if ($cur) { $entries += $cur }
+        $ours = @($entries | Where-Object { $_.desc -eq 'OEM Configuration Table Loader' }) | Select-Object -First 1
+        if ($ours) { $r.entryId = $ours.id; $r.entryPath = $ours.path }
         $ord = @(& bcdedit.exe /enum '{fwbootmgr}' 2>$null)
         $collect = $false
         foreach ($line in $ord) {
@@ -477,7 +532,8 @@ function Get-FwBootState {
         if ($r.entryId) {
             $r.oursInOrder = ($r.order -contains $r.entryId)
             if ($r.order.Count -gt 0) { $r.oursFirst = ($r.order[0] -eq $r.entryId) }
-            $r.ok = ($r.oursInOrder -and $r.oursFirst)
+            # ok requires our loader FIRST in BootOrder: it then runs (and patches SMBIOS) at every boot
+            $r.ok = ($r.oursInOrder -and $r.oursFirst -and ($r.entryPath -eq '\EFI\OemCfg\oemcfg.efi'))
         }
     } catch { }
     return $r
@@ -500,12 +556,12 @@ function Invoke-Preflight {
     $L.Add('smbios_config=' + $(if ($smb) { 'mode=' + $smb.mode + ' seed_present=' + [bool]$smb.seed } else { 'missing' }))
     $fw = Get-FwBootState
     $L.Add('fw_boot_entry=' + [bool]$fw.entryId + ' in_order=' + $fw.oursInOrder + ' first=' + $fw.oursFirst)
-    $svc = Get-Service -Name HwidDisk -ErrorAction SilentlyContinue
-    $L.Add('hwiddisk_service=' + $(if ($svc) { [string]$svc.Status } else { 'Absent' }))
+    $svc = Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue
+    $L.Add('oemcfgfilter_service=' + $(if ($svc) { [string]$svc.Status } else { 'Absent' }))
     $upper = @()
     try { $upper = @((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E967-E325-11CE-BFC1-08002BE10318}' -ErrorAction SilentlyContinue).UpperFilters | Where-Object { $_ }) } catch { }
-    $L.Add('upper_filters_has_hwiddisk=' + ($upper -contains 'HwidDisk'))
-    $drv = 'C:\Windows\System32\drivers\HwidDisk.sys'
+    $L.Add('upper_filters_has_oemcfgfilter=' + ($upper -contains 'OemCfgFilter'))
+    $drv = 'C:\Windows\System32\drivers\OemCfgFilter.sys'
     $L.Add('driver_file=' + (Test-Path -LiteralPath $drv))
     if (Test-Path -LiteralPath $drv) {
         $sig = Get-AuthenticodeSignature -LiteralPath $drv -ErrorAction SilentlyContinue
@@ -526,10 +582,12 @@ function Invoke-Preflight {
     $ds = Get-DiskSeed; if ($ds) { $seeds += $ds }
     $cs = Get-HwidctlSeed; if ($cs) { $seeds += $cs }
     $mu = Get-MacSeed; if ($mu) { $seeds += $mu }
+    $es = Get-EdidSeed; if ($es) { $seeds += $es }
     $uniq = @($seeds | Sort-Object -Unique)
     $L.Add('seed_layers=' + $seeds.Count + ' distinct=' + $uniq.Count + ' unified=' + (($seeds.Count -ge 2) -and ($uniq.Count -eq 1)))
-    $L.Add('hwidctl_journal=' + (Test-Path -LiteralPath $HwidJournal))
+    $L.Add('cfgctl_journal=' + (Test-Path -LiteralPath $HwidJournal))
     $L.Add('mac_journal=' + (Test-Path -LiteralPath $MacJournal))
+    $L.Add('edid_journal=' + (Test-Path -LiteralPath $EdidJournal))
     try { $bl = (Get-BitLockerVolume -MountPoint 'C:' -ErrorAction Stop).ProtectionStatus; $L.Add('bitlocker_c=' + [string]$bl) } catch { $L.Add('bitlocker_c=unknown_or_unavailable') }
     try { $sb = Confirm-SecureBootUEFI -ErrorAction Stop; $L.Add('secure_boot=' + $sb) } catch { $L.Add('secure_boot=unknown') }
     $pending = $false
@@ -544,36 +602,36 @@ function Invoke-Repair {
     $L = New-Object System.Collections.Generic.List[string]
     $needReboot = $false
     $smb = Get-SmbiosConfig
-    $ds = Get-DiskSeed; $cs = Get-HwidctlSeed; $ms = Get-MacSeed
+    $ds = Get-DiskSeed; $cs = Get-HwidctlSeed; $ms = Get-MacSeed; $eds = Get-EdidSeed
     $expected = Get-CurrentSeed
-    if (-not $expected) { throw 'no seed found in any layer (SMBIOS config, HwidDisk, hwidctl, MAC journal)' }
+    if (-not $expected) { throw 'no seed found in any layer (SMBIOS config, OemCfgFilter, cfgctl, MAC journal)' }
     $L.Add('expected_seed=' + $expected)
     $fw = Get-FwBootState
-    $stage = Join-Path $Repo 'lab\uefi\stage-smbios.ps1'
+    $stage = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
     if (-not $fw.ok) {
         if (Test-Path -LiteralPath $stage) {
             $null = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stage -Mode 'patch' -Seed $expected 2>&1 | Out-String
-            $L.Add('[smbios] boot entry/order repaired via stage-smbios (rc=' + $LASTEXITCODE + ')')
+            $L.Add('[smbios] boot entry/order repaired via stage-uefi (rc=' + $LASTEXITCODE + ')')
             $needReboot = $true
-        } else { $L.Add('[smbios] boot entry/order wrong and stage-smbios.ps1 missing') }
+        } else { $L.Add('[smbios] boot entry/order wrong and stage-uefi.ps1 missing') }
     } else {
-        if ($smb -and $smb.mode -eq 'patch' -and [string]$smb.seed -eq $expected) { $L.Add('[smbios] ok (mode=patch, seed matches, boot entry first)') }
+        if ($smb -and $smb.mode -eq 'patch' -and [string]$smb.seed -eq $expected) { $L.Add('[smbios] ok (mode=patch, seed matches, boot entry ' + $(if ($fw.oursFirst) { 'first' } else { 'in order' }) + ')') }
         else { Set-SmbiosConfig -newMode 'patch' -newSeed $expected; $L.Add('[smbios] ESP config rewritten to mode=patch with expected seed'); $needReboot = $true }
     }
     $upper = @()
     try { $upper = @((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E967-E325-11CE-BFC1-08002BE10318}' -ErrorAction SilentlyContinue).UpperFilters | Where-Object { $_ }) } catch { }
-    $svc = Get-Service -Name HwidDisk -ErrorAction SilentlyContinue
-    if (-not $svc -or ($upper -notcontains 'HwidDisk')) {
+    $svc = Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue
+    if (-not $svc -or ($upper -notcontains 'OemCfgFilter')) {
         if (Test-Path -LiteralPath $DiskInstall) {
             $null = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $DiskInstall -Action 'install' -Seed $expected 2>&1 | Out-String
-            $L.Add('[hwiddisk] filter reinstalled (rc=' + $LASTEXITCODE + ')')
+            $L.Add('[oemcfgfilter] filter reinstalled (rc=' + $LASTEXITCODE + ')')
             $needReboot = $true
-        } else { $L.Add('[hwiddisk] missing service/UpperFilters and install script missing') }
+        } else { $L.Add('[oemcfgfilter] missing service/UpperFilters and install script missing') }
     } elseif ($ds -ne $expected) {
         Set-ItemProperty -Path (Join-Path $SvcKey 'Parameters') -Name Seed -Value $expected -Type String
-        $L.Add('[hwiddisk] Parameters\Seed aligned to expected (active after restart)')
+        $L.Add('[oemcfgfilter] Parameters\Seed aligned to expected (active after restart)')
         $needReboot = $true
-    } else { $L.Add('[hwiddisk] ok (service present, seed matches)') }
+    } else { $L.Add('[oemcfgfilter] ok (service present, seed matches)') }
     try {
         $cur = @(& bcdedit.exe /enum '{current}' 2>$null)
         $tsline = @($cur | Where-Object { [string]$_ -match '^\s*testsigning\s+(\S+)' } | Select-Object -First 1)
@@ -585,15 +643,15 @@ function Invoke-Repair {
         } else { $L.Add('[test-signing] testsigning=' + $tsVal) }
     } catch { $L.Add('[test-signing] check failed: ' + $_.Exception.Message) }
     if (Test-Path -LiteralPath $HwidJournal) {
-        if ($cs -eq $expected) { $L.Add('[hwidctl] ok (journal present, seed matches)') }
+        if ($cs -eq $expected) { $L.Add('[cfgctl] ok (journal present, seed matches)') }
         else {
             & $Hwidctl restore *> $null
             & $Hwidctl apply --seed $expected --skip-arp *> $null
-            $L.Add('[hwidctl] re-applied with expected seed (rc=' + $LASTEXITCODE + ')')
+            $L.Add('[cfgctl] re-applied with expected seed (rc=' + $LASTEXITCODE + ')')
         }
     } else {
         & $Hwidctl apply --seed $expected --skip-arp *> $null
-        $L.Add('[hwidctl] journal missing -> applied expected seed (rc=' + $LASTEXITCODE + ')')
+        $L.Add('[cfgctl] journal missing -> applied expected seed (rc=' + $LASTEXITCODE + ')')
     }
     $present = @($Adapters | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
     if ((Test-Path -LiteralPath $MacSpoof) -and $present.Count -gt 0) {
@@ -603,6 +661,14 @@ function Invoke-Repair {
             $L.Add('[mac] applied expected seed: ' + (($r -split "`r?`n" | Where-Object { $_ -match '^adapter=' }) -join ' | '))
         }
     } else { $L.Add('[mac] adapters not present on this machine; skipped') }
+    if (Test-Path -LiteralPath $EdidScript) {
+        if ($eds -eq $expected) { $L.Add('[edid] ok (journal seed matches)') }
+        else {
+            $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action apply -Seed $expected -Journal $EdidJournal 2>&1 | Out-String
+            $L.Add('[edid] applied expected seed: ' + ((($r -split "`r?`n") | Where-Object { $_ -match '^(applied:|monitors=|override_written)' } | ForEach-Object { $_.Trim() }) -join ' | '))
+            if ($r -match 'override_written=True') { $needReboot = $true }
+        }
+    }
     $st = Get-StatusReport
     $L.Add('unified_after=' + [bool]($st -match 'unified  : YES'))
     $L.Add('reboot_required=' + $needReboot)
@@ -632,13 +698,13 @@ function Invoke-BackupSeed([string]$OutPath) {
     $blob = Protect-SeedText ($obj | ConvertTo-Json -Compress)
     $dir = Split-Path -Parent $OutPath
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-    Set-Content -LiteralPath $OutPath -Value @('HWIDLAB-SEED-V1', $blob) -Encoding ASCII
+    Set-Content -LiteralPath $OutPath -Value @('OEMCFG-SEED-V1', $blob) -Encoding ASCII
     return ('seed_backup_written=True protection=dpapi-current-user bytes=' + (Get-Item -LiteralPath $OutPath).Length)
 }
 function Invoke-RestoreSeed([string]$InPath, [switch]$NoRebootFlag) {
     if (-not $InPath -or -not (Test-Path -LiteralPath $InPath)) { throw 'restore-seed requires an existing -Path file' }
     $lines = @(Get-Content -LiteralPath $InPath | Where-Object { $_ -and $_.Trim() })
-    if ($lines.Count -lt 2 -or $lines[0].Trim() -ne 'HWIDLAB-SEED-V1') { throw 'not a hwidlab seed backup file' }
+    if ($lines.Count -lt 2 -or @('OEMCFG-SEED-V1', 'HWIDLAB-SEED-V1') -notcontains $lines[0].Trim()) { throw 'not a oemcfg seed backup file' }
     $obj = (Unprotect-SeedText $lines[1].Trim()) | ConvertFrom-Json
     $seed = [string]$obj.seed
     if (-not $seed) { throw 'seed backup has no seed value' }
@@ -647,24 +713,25 @@ function Invoke-RestoreSeed([string]$InPath, [switch]$NoRebootFlag) {
 function Get-StatusJson {
     $text = Get-StatusReport
     $smb = Get-SmbiosConfig
-    $svc = Get-Service -Name HwidDisk -ErrorAction SilentlyContinue
+    $svc = Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue
     $state = (($text -split "`r?`n" | Where-Object { $_ -match '^STATE:' } | Select-Object -First 1) + '')
     $obj = [ordered]@{
-        format = 'hwidlab-status-v1'
+        format = 'oemcfg-status-v1'
         timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
         seed = (Get-CurrentSeed)
         unified = [bool]($text -match 'unified  : YES')
         state = $state.Trim()
         smbios = @{ mode = $(if ($smb) { $smb.mode } else { '' }); seed = $(if ($smb) { [string]$smb.seed } else { '' }) }
-        hwiddisk = @{ service = $(if ($svc) { [string]$svc.Status } else { 'Absent' }); seed = (Get-DiskSeed) }
-        hwidctl = @{ journal = (Test-Path -LiteralPath $HwidJournal); seed = (Get-HwidctlSeed) }
+        oemcfgfilter = @{ service = $(if ($svc) { [string]$svc.Status } else { 'Absent' }); seed = (Get-DiskSeed) }
+        cfgctl = @{ journal = (Test-Path -LiteralPath $HwidJournal); seed = (Get-HwidctlSeed) }
         mac = @{ journal = (Test-Path -LiteralPath $MacJournal); entries = (Get-MacEntries).Count; seed = (Get-MacSeed) }
+        edid = @{ journal = (Test-Path -LiteralPath $EdidJournal); seed = (Get-EdidSeed) }
         report = $text
     }
     return ($obj | ConvertTo-Json -Depth 5)
 }
 
-$ProfileDir = 'C:\ProgramData\hwidlab\profiles'
+$ProfileDir = 'C:\ProgramData\OemCfg\profiles'
 function Get-ProfilePath([string]$ProfileName) {
     if (-not $ProfileName -or $ProfileName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$') { throw 'profile name must match [A-Za-z0-9][A-Za-z0-9._-]{0,39}' }
     return (Join-Path $ProfileDir ($ProfileName + '.seed'))
@@ -690,14 +757,14 @@ function Invoke-ProfileSave([string]$ProfileName) {
     if (-not (Test-Path -LiteralPath $ProfileDir)) { New-Item -ItemType Directory -Force -Path $ProfileDir | Out-Null }
     $obj = [ordered]@{ format = 'hwidlab-profile-v1'; name = $ProfileName; seed = $seed; savedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
     $blob = Protect-WithEntropy ($obj | ConvertTo-Json -Compress) 'hwidlab-profile-v1'
-    Set-Content -LiteralPath $path -Value @('HWIDLAB-PROFILE-V1', $blob) -Encoding ASCII
+    Set-Content -LiteralPath $path -Value @('OEMCFG-PROFILE-V1', $blob) -Encoding ASCII
     return ('profile_saved=True name=' + $ProfileName + ' bytes=' + (Get-Item -LiteralPath $path).Length + ' protection=dpapi-current-user')
 }
 function Read-ProfileSeed([string]$ProfileName) {
     $path = Get-ProfilePath $ProfileName
     if (-not (Test-Path -LiteralPath $path)) { throw ('profile not found: ' + $ProfileName) }
     $lines = @(Get-Content -LiteralPath $path | Where-Object { $_ -and $_.Trim() })
-    if ($lines.Count -lt 2 -or $lines[0].Trim() -ne 'HWIDLAB-PROFILE-V1') { throw 'not a hwidlab profile file' }
+    if ($lines.Count -lt 2 -or @('OEMCFG-PROFILE-V1', 'HWIDLAB-PROFILE-V1') -notcontains $lines[0].Trim()) { throw 'not a oemcfg profile file' }
     return ((Unprotect-WithEntropy $lines[1].Trim() 'hwidlab-profile-v1') | ConvertFrom-Json)
 }
 function Invoke-ProfileList {
@@ -736,18 +803,19 @@ function Get-NewIdentityPlan([string]$SeedIn) {
     $L.Add('dry_run=True (no changes made)')
     $L.Add('requested_seed=' + $useSeed)
     $L.Add('current_seed=' + (Get-CurrentSeed))
-    $L.Add('plan_1=hwidctl restore (if a journal exists)')
-    $L.Add('plan_2=hwidctl apply --seed ' + $useSeed + ' --skip-arp')
+    $L.Add('plan_1=cfgctl restore (if a journal exists)')
+    $L.Add('plan_2=cfgctl apply --seed ' + $useSeed + ' --skip-arp')
     $L.Add('plan_3=SMBIOS ESP config -> mode=patch seed=' + $useSeed + ' (active after restart)')
-    $L.Add('plan_4=' + $(if (Get-Service -Name HwidDisk -ErrorAction SilentlyContinue) { 'HwidDisk Parameters\Seed -> ' + $useSeed + ' (active after restart)' } else { 'HwidDisk service absent: install driver first' }))
+    $L.Add('plan_4=' + $(if (Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue) { 'OemCfgFilter Parameters\Seed -> ' + $useSeed + ' (active after restart)' } else { 'OemCfgFilter service absent: install driver first' }))
     $ap = @($Adapters | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
     $L.Add('plan_5=mac-spoof apply on adapters=' + $(if ($ap.Count) { $ap -join ',' } else { '(none present)' }))
+    $L.Add('plan_6=EDID override (monitor identity, block 0) seed=' + $useSeed)
     $L.Add('reboot_required=True')
     return ($L -join [Environment]::NewLine)
 }
 
 function Start-Restart {
-    & shutdown.exe /r /t 5 /c "HWID Lab: restarting to apply changes" | Out-Null
+    & shutdown.exe /r /t 5 /c "OEM Configuration: restarting to apply changes" | Out-Null
 }
 
 # ---------------------------------------------------------------------------
@@ -828,7 +896,7 @@ $form.ForeColor = [System.Drawing.Color]::FromArgb(230, 232, 236)
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
 
 $title = New-Object System.Windows.Forms.Label
-$title.Text = 'HWID Lab'
+$title.Text = 'OEM Configuration'
 $title.Font = New-Object System.Drawing.Font('Segoe UI', 18, [System.Drawing.FontStyle]::Bold)
 $title.ForeColor = [System.Drawing.Color]::FromArgb(120, 200, 255)
 $title.Location = New-Object System.Drawing.Point(18, 10)
@@ -909,7 +977,7 @@ $btnPreflight.Add_Click({
 $tabStatus.Controls.Add($btnPreflight)
 $btnRepair = New-Button 'Repair drift' 206 422 180
 $btnRepair.Add_Click({
-    $ans = [System.Windows.Forms.MessageBox]::Show('Check every layer against the master seed and repair drift (may rewrite SMBIOS config / boot entry / journals; can require a restart). Continue?', 'HWID Lab - Repair', 'YesNo', 'Question')
+    $ans = [System.Windows.Forms.MessageBox]::Show('Check every layer against the master seed and repair drift (may rewrite SMBIOS config / boot entry / journals; can require a restart). Continue?', 'OEM Configuration - Repair', 'YesNo', 'Question')
     if ($ans -ne 'Yes') { return }
     $statusLine.Text = 'Repairing drift...'
     [System.Windows.Forms.Application]::DoEvents()
@@ -922,7 +990,7 @@ $tabStatus.Controls.Add($btnRepair)
 $btnBackupSeed = New-Button 'Backup seed...' 400 422 180
 $btnBackupSeed.Add_Click({
     $dlg = New-Object System.Windows.Forms.SaveFileDialog
-    $dlg.FileName = 'hwidlab-seed-backup.txt'
+    $dlg.FileName = 'oemcfg-seed-backup.txt'
     $dlg.Filter = 'Seed backup (*.txt)|*.txt|All files (*.*)|*.*'
     $dlg.Title = 'Save DPAPI-protected seed backup (current user)'
     if ($dlg.ShowDialog() -eq 'OK') {
@@ -966,7 +1034,7 @@ $tabs.TabPages.Add($tabNew)
 # ---- Tab 3: Restore
 $tabRestore = New-TabPage 'Restore originals'
 $lblRestore = New-Object System.Windows.Forms.Label
-$lblRestore.Text = 'Undo every layer: hwidctl restore, MAC revert, SMBIOS app -> probe mode, HwidDisk uninstall.'
+$lblRestore.Text = 'Undo every layer: cfgctl restore, MAC revert, SMBIOS app -> probe mode, OemCfgFilter uninstall.'
 $lblRestore.Location = New-Object System.Drawing.Point(14, 16)
 $lblRestore.AutoSize = $true
 $tabRestore.Controls.Add($lblRestore)
@@ -1008,7 +1076,7 @@ $btnApply.Add_Click({
 })
 
 $btnRestoreGo.Add_Click({
-    $confirm = [System.Windows.Forms.MessageBox]::Show('Undo every layer and restore the original hardware identifiers? The computer name and SMBIOS change back after the restart (a T3/remote link may need to be re-established). Continue?', 'HWID Lab - Restore originals', 'YesNo', 'Warning')
+    $confirm = [System.Windows.Forms.MessageBox]::Show('Undo every layer and restore the original hardware identifiers? The computer name and SMBIOS change back after the restart (a T3/remote link may need to be re-established). Continue?', 'OEM Configuration - Restore originals', 'YesNo', 'Warning')
     if ($confirm -ne 'Yes') { return }
     $btnRestoreGo.Enabled = $false
     $statusLine.Text = 'Restoring originals...'

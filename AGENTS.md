@@ -1204,3 +1204,55 @@ Rules for VM experiments:
   installing the filter is noticeably slower (~60–90 s in the VM). Baseline
   diff after install: exactly the serialNumber paths (`disks`, `gpt`,
   `physicalDisks`); `uniqueId`/model unchanged.
+
+## 2026-12-28 late — rename executed, EDID layer, VMiniport spike (LAB-69..73)
+
+- **H2/M14 rename done** (`docs/rename-plan.md`): `OemCfgFilter` service/
+  driver/INF, `C:\ProgramData\OemCfg`, runtime-only `C:\OemCfgLab`,
+  `\EFI\OemCfg\oemcfg.efi`, boot entry `OEM Configuration Table Loader`,
+  `cfg-journal.dat` + `netcfg-journal.dat`, `cfgctl.exe`, `netcfg.ps1`,
+  `OemCfg.ps1`, task `T3Code-Startup`, Defender exclusion moved. Hash-domain
+  salts (`hwidlab/…`) and legacy journal magics stay (seed stability / compat;
+  selftest checks legacy v3/v2 decode). `vmctl` guest_root is now
+  `C:\ProgramData\OemCfg`; VM names unchanged.
+- **Lab lessons**: `bcdedit /enum firmware` prints identifier, device, path,
+  description in that order (parse entries in two passes; `Get-FwBootState`
+  now does, and requires path `\EFI\OemCfg\oemcfg.efi`). `new-identity` and
+  `restore` call `lab/uefi/stage-uefi.ps1` to re-arm the one-shot firmware
+  entry (the firmware consumes `bootsequence` after one run). **The loader must
+  also be FIRST in `displayorder` (BootOrder)** — `stage-uefi.ps1` now runs
+  `bcdedit /set {fwbootmgr} displayorder {id} /addfirst`: with only a one-shot
+  bootsequence the app runs once and later boots see the ORIGINAL SMBIOS again
+  (happened during LAB-70: one boot ran unpatched → 12 HP consistency fails,
+  registry leak audit 204→253, `HardwareConfig\Current` + `mssmbios\Data\
+  SMBiosData` held originals). `Get-FwBootState.ok` requires in-order + first +
+  path `\EFI\OemCfg\oemcfg.efi`; deep-clean drops `HardwareConfig\Current` +
+  `LastConfig`. UEFI app `raw=1` config opts into raw SMBIOS dumps to the ESP
+  (off by default: raw-before.bin is the original table). Renaming the T3 autostart task
+  needs a fresh principal by SID (`costa` SID) because the old task cached
+  `LAPTOP-…\costa`. PowerShell `-shl` on a `[byte]` truncates to 8 bits — cast
+  to `[int]`/`[uint64]` before shifting (bit us in `edid-override.ps1`).
+  Storport VMiniport needs a root-enumerated SCSIAdapter devnode
+  (`Enum\ROOT\<id>\0000` + boot-start `SCSI Miniport` service); a plain
+  `sc create`/`sc start` loads DriverEntry but creates no adapter.
+- **B4 EDID layer** (`lab/edid-override.ps1`, 5th seed layer): derived block-0
+  vendor/product/serial/week/year/name/serial descriptors, DTDs untouched,
+  checksum, DPAPI journal `edid-journal.dat`, override written to driver key
+  `Control\Class\{4d36e96e…}\NNNN\EDID_OVERRIDE` + enum key + Device
+  Parameters + `EDID`. On the laptop panel WMI `UserFriendlyName` follows the
+  override (`HKCBDFB`); mfg/product/serial/week/year + `DISPLAY\AUO23ED`
+  stay hardware-derived (documented residual, `docs/residuals.md` §E).
+- **L5/D3 spike** (`lab/vminiport/`): arm64 VMiniport built/signed/loaded on
+  the VM via `ROOT\OEMVSTORE\0000`; its LUN appeared as
+  `SCSI\DISK&VEN_ATA&PROD_WDC_WD10EZEX-08W\…` in Enum\SCSI, HardwareID,
+  Services\disk|partmgr\Enum, Win32_DiskDrive.PNPDeviceID, Get-Disk. R&D only
+  (separate read-only 64 MiB zero LUN, no forwarding, BusType Fibre Channel).
+  Evidence `runs/spike-vminiport/`. Work VM currently has `OemVStore` test
+  driver installed (disposable; `vmctl reset` removes it).
+- **Laptop hygiene**: `C:\OemCfgLab` = runtime-only 19-file tree (no docs,
+  TestMatrix, sources, needle builder); migration temp dir, needles and audit
+  reports removed (`lab/laptop/final-hygiene.ps1`); deep-clean removes WER
+  LiveKernelEvent reports (they contain originals) and the Secure Boot
+  servicing OEM attributes (`OEMModelSKU`/`OEMModelSystemFamily`). Final audit:
+  registry 204 hits (same as post-rename), fs 27 steady (Recent MRU), consistency
+  59/0, preflight 5 seed layers unified, loader first in BootOrder (LAB-73).

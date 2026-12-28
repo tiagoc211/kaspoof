@@ -4,8 +4,8 @@
 # report (paths are only in the report) and prints only aggregate counts; the
 # report can be uploaded to the local lab relay.
 param(
-    [string]$Needles = 'C:\ProgramData\hwidlab\audit-needles.txt',
-    [string]$Report = 'C:\ProgramData\hwidlab\fs-leak-report.txt',
+    [string]$Needles = 'C:\ProgramData\OemCfg\audit-needles.txt',
+    [string]$Report = 'C:\ProgramData\OemCfg\fs-leak-report.txt',
     [string]$Upload = '',
     [string]$Token = '081ff81925a8adf4ee62a111',
     [int]$MaxFileMB = 48
@@ -165,8 +165,8 @@ Add-Type -TypeDefinition $src -Language CSharp
 $roots = @(
     'C:\Windows\INF', 'C:\Windows\Logs', 'C:\Windows\Panther', 'C:\Windows\Prefetch',
     'C:\Windows\WER', 'C:\ProgramData\Microsoft\Windows\WER', 'C:\Windows\LiveKernelReports',
-    'C:\Windows\Minidump', 'C:\Windows\MEMORY.DMP', 'C:\Windows\Temp', 'C:\ProgramData\hwidlab',
-    'C:\hwid-lab', 'C:\Windows\System32\LogFiles', 'C:\Windows\System32\wbem\Repository',
+    'C:\Windows\Minidump', 'C:\Windows\MEMORY.DMP', 'C:\Windows\Temp', 'C:\ProgramData\OemCfg',
+    'C:\OemCfgLab', 'C:\Windows\System32\LogFiles', 'C:\Windows\System32\wbem\Repository',
     'C:\Windows\SoftwareDistribution\DataStore', 'C:\Windows\System32\config\systemprofile\AppData\Local\Microsoft\Windows\WebCache'
 )
 Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object {

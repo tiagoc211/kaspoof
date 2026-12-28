@@ -1,13 +1,13 @@
-# hwidecho-test.ps1 - load/unload + IOCTL test for the minimal KMDF driver
-# lab/driver/HwidEcho.c in the work guest (or the HP OMEN laptop, x64 build).
+# cfgecho-test.ps1 - load/unload + IOCTL test for the minimal KMDF driver
+# lab/driver/CfgEcho.c in the work guest (or the HP OMEN laptop, x64 build).
 # Prints only short tokens/booleans (no raw machine identifiers).
 param(
     [ValidateSet('smoke', 'status', 'start', 'stop', 'delete', 'cycles')]
     [string]$Action = 'smoke',
     [int]$Cycles = 5,
-    [string]$Service = 'HwidEcho',
-    [string]$Built = 'C:\ProgramData\hwidlab\driver\HwidEcho.sys',
-    [string]$Sys = 'C:\Windows\System32\drivers\HwidEcho.sys'
+    [string]$Service = 'CfgEcho',
+    [string]$Built = 'C:\ProgramData\OemCfg\driver\CfgEcho.sys',
+    [string]$Sys = 'C:\Windows\System32\drivers\CfgEcho.sys'
 )
 $ErrorActionPreference = 'Continue'
 $progress = 'SilentlyContinue'
@@ -15,7 +15,7 @@ $progress = 'SilentlyContinue'
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
-public static class HwidEchoNative {
+public static class CfgEchoNative {
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode,
         IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
@@ -35,13 +35,13 @@ $GENERIC_RW = [uint32]3221225472   # 0xC0000000 (GENERIC_READ | GENERIC_WRITE)
 $OPEN_EXISTING = [uint32]3
 
 function Open-Echo {
-    $h = [HwidEchoNative]::CreateFileW('\\.\HwidEcho', $GENERIC_RW, 0, [IntPtr]::Zero, $OPEN_EXISTING, 0, [IntPtr]::Zero)
+    $h = [CfgEchoNative]::CreateFileW('\\.\CfgEcho', $GENERIC_RW, 0, [IntPtr]::Zero, $OPEN_EXISTING, 0, [IntPtr]::Zero)
     if ($h -eq $INVALID_HANDLE) {
         return @{ handle = $h; ok = $false; err = [Runtime.InteropServices.Marshal]::GetLastWin32Error() }
     }
     return @{ handle = $h; ok = $true; err = 0 }
 }
-function Close-Echo([IntPtr]$h) { if ($h -ne $INVALID_HANDLE) { [void][HwidEchoNative]::CloseHandle($h) } }
+function Close-Echo([IntPtr]$h) { if ($h -ne $INVALID_HANDLE) { [void][CfgEchoNative]::CloseHandle($h) } }
 
 function Invoke-Ping {
     $op = Open-Echo
@@ -49,7 +49,7 @@ function Invoke-Ping {
     try {
         $out = New-Object byte[] 16
         $ret = [uint32]0
-        $ok = [HwidEchoNative]::DeviceIoControl($op.handle, $CTL_PING, $null, 0, $out, 16, [ref]$ret, [IntPtr]::Zero)
+        $ok = [CfgEchoNative]::DeviceIoControl($op.handle, $CTL_PING, $null, 0, $out, 16, [ref]$ret, [IntPtr]::Zero)
         $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
         if (-not $ok) { return @{ ok = $false; io_err = $err } }
         $abi = [BitConverter]::ToUInt32($out, 0)
@@ -66,7 +66,7 @@ function Invoke-Echo([byte[]]$data) {
     try {
         $out = New-Object byte[] $data.Length
         $ret = [uint32]0
-        $ok = [HwidEchoNative]::DeviceIoControl($op.handle, $CTL_ECHO, $data, [uint32]$data.Length, $out, [uint32]$out.Length, [ref]$ret, [IntPtr]::Zero)
+        $ok = [CfgEchoNative]::DeviceIoControl($op.handle, $CTL_ECHO, $data, [uint32]$data.Length, $out, [uint32]$out.Length, [ref]$ret, [IntPtr]::Zero)
         $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
         if (-not $ok) { return @{ ok = $false; io_err = $err } }
         $same = ($ret -eq $data.Length)
@@ -89,7 +89,7 @@ function Install-Driver {
     $srcOk = Test-Path -LiteralPath $Built
     if (-not $srcOk) { return @{ ok = $false; err = 'built_missing' } }
     Copy-Item -LiteralPath $Built -Destination $Sys -Force
-    $r = Run-Sc @('create', $Service, 'type=', 'kernel', 'start=', 'demand', 'binPath=', $Sys, 'DisplayName=', 'HWID Lab Echo (KMDF)')
+    $r = Run-Sc @('create', $Service, 'type=', 'kernel', 'start=', 'demand', 'binPath=', $Sys, 'DisplayName=', 'OEM Configuration Echo (KMDF)')
     return @{ ok = ($r.rc -eq 0); rc = $r.rc; out = $r.out }
 }
 

@@ -1,8 +1,8 @@
-// smbios.c - hwid-lab Phase 3 UEFI SMBIOS layer (freestanding, no CRT/EDK2).
+// oemcfg.c - OemCfg Phase 3 UEFI SMBIOS layer (freestanding, no CRT/EDK2).
 //
 // Runs before Windows Boot Manager as a one-shot firmware boot application
 // (bcdedit copy of {bootmgr} + path override, one-shot {fwbootmgr} bootsequence).
-// Modes, selected by \EFI\hwidlab\smbios-config.txt (mode=probe|patch, seed=...):
+// Modes, selected by \EFI\OemCfg\config.txt (mode=probe|patch, seed=...):
 //
 //   probe  Dump the firmware SMBIOS entry point(s), walk the structure table,
 //          write a text report + raw table to the ESP, then chainload Windows.
@@ -24,7 +24,7 @@
 //   chain=skip                diagnostic: write the report and return to the
 //                             firmware instead of chainloading Windows
 //
-// Derivation (mirrors HwidCtl.cpp conventions):
+// Derivation (mirrors CfgCtl.cpp conventions):
 //   hash   = SHA-256("hwidlab/smbios/v1/" + domain + ":" + seed)
 //   UUID   = first 16 hash bytes, RFC 4122 version 4 / variant bits, stored
 //            in SMBIOS little-endian layout (so WMI shows the standard string)
@@ -43,11 +43,11 @@
 // Firmware changes are volatile: the original table lives in firmware memory
 // and is restored on every normal boot; `vmctl reset` discards the clone.
 //
-// Output files (on the ESP, \EFI\hwidlab\):
-//   smbios-report.txt      human-readable log of the run
-//   smbios-raw-before.bin  raw structure table as the firmware provided it
-//   smbios-raw-after.bin   rebuilt table (patch mode only)
-//   smbios-chainload-failed.txt  only if LoadImage/StartImage of bootmgfw failed
+// Output files (on the ESP, \EFI\OemCfg\):
+//   report.txt      human-readable log of the run
+//   raw-before.bin  raw structure table as the firmware provided it
+//   raw-after.bin   rebuilt table (patch mode only)
+//   chainload-failed.txt  only if LoadImage/StartImage of bootmgfw failed
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -502,11 +502,11 @@ static u32 read_file(const u16 *name, u8 *buf, u32 cap) {
     return total;
 }
 
-static const u16 kCfgPath[] = L"\\EFI\\hwidlab\\smbios-config.txt";
-static const u16 kReportPath[] = L"\\EFI\\hwidlab\\smbios-report.txt";
-static const u16 kRawBeforePath[] = L"\\EFI\\hwidlab\\smbios-raw-before.bin";
-static const u16 kRawAfterPath[] = L"\\EFI\\hwidlab\\smbios-raw-after.bin";
-static const u16 kChainFailPath[] = L"\\EFI\\hwidlab\\smbios-chainload-failed.txt";
+static const u16 kCfgPath[] = L"\\EFI\\OemCfg\\config.txt";
+static const u16 kReportPath[] = L"\\EFI\\OemCfg\\report.txt";
+static const u16 kRawBeforePath[] = L"\\EFI\\OemCfg\\raw-before.bin";
+static const u16 kRawAfterPath[] = L"\\EFI\\OemCfg\\raw-after.bin";
+static const u16 kChainFailPath[] = L"\\EFI\\OemCfg\\chainload-failed.txt";
 
 // ---------------------------------------------------------------------------
 // SMBIOS structures / entry points
@@ -798,11 +798,13 @@ static EFI_STATUS chainload_windows(EFI_HANDLE ImageHandle) {
 
 // ---------------------------------------------------------------------------
 // Config file: "mode=probe|patch", "seed=<text>", "fields=<bitmask>",
-// "chain=skip" (one per line)
+// "chain=skip", "raw=1" (dump raw SMBIOS before/after tables to the ESP; off by
+// default because raw-before.bin is the ORIGINAL firmware table) (one per line)
 // ---------------------------------------------------------------------------
 static u8 g_cfg_found;
 static u32 g_fields = 0x1F; // patch selector: 1=T1 strings, 2=T1 UUID, 4=T3 serial, 8=T17, 16=T2
 static u8 g_chain = 1;     // 0 when "chain=skip" (do not chainload Windows)
+static u8 g_rawdump = 0;   // 1 when "raw=1" (write raw-before/raw-after tables to the ESP)
 
 static u32 parse_uint(const char *s, u32 len) {
     u32 v = 0;
@@ -822,6 +824,7 @@ static void load_config(char *mode, u32 modecap, char *seed, u32 seedcap) {
     g_cfg_found = 0;
     g_fields = 0x1F;
     g_chain = 1;
+    g_rawdump = 0;
     u32 n = read_file(kCfgPath, g_cfg, sizeof(g_cfg));
     if (n == 0xFFFFFFFFu || n == 0) return;
     g_cfg_found = 1;
@@ -839,6 +842,7 @@ static void load_config(char *mode, u32 modecap, char *seed, u32 seedcap) {
         else if (len > 5 && mem_cmp(g_cfg + s, "seed=", 5) == 0) copy_span(seed, seedcap, (const char *)(g_cfg + s + 5), len - 5);
         else if (len > 7 && mem_cmp(g_cfg + s, "fields=", 7) == 0) g_fields = parse_uint((const char *)(g_cfg + s + 7), len - 7);
         else if (len > 6 && mem_cmp(g_cfg + s, "chain=", 6) == 0 && len - 6 == 4 && mem_cmp(g_cfg + s + 6, "skip", 4) == 0) g_chain = 0;
+        else if (len > 4 && mem_cmp(g_cfg + s, "raw=", 4) == 0 && parse_uint((const char *)(g_cfg + s + 4), len - 4) != 0) g_rawdump = 1;
     }
 }
 
@@ -1001,7 +1005,7 @@ static void build_eps2(const EPS *orig, u32 table_addr, u32 table_size, u16 nstr
 // ---------------------------------------------------------------------------
 EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
     r_reset();
-    r_s("hwidlab smbios uefi app v1\r\n");
+    r_s("oemcfg smbios uefi app v1\r\n");
 
     EFI_STATUS st = open_root(ST, ImageHandle);
     r_s("open_root rc="); r_dec((u64)st); r_s("\r\n");
@@ -1015,7 +1019,7 @@ EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
     r_s("mode="); r_s(mode); r_s(is_patch ? " (patch)" : (is_copy ? " (copy)" : " (probe)")); r_s("\r\n");
     r_s("seed="); r_s(seed); r_s("\r\n");
     r_s("fields=0x"); r_hex((u64)g_fields, 2); r_s("\r\n");
-    r_s("chain="); r_s(g_chain ? "windows" : "skip"); r_s("\r\n");
+    r_s("chain="); r_s(g_chain ? "windows" : "skip"); r_s(" rawdump="); r_dec((u64)g_rawdump); r_s("\r\n");
     r_s("config_file="); r_s(g_cfg_found ? "found" : "missing (defaults used)"); r_s("\r\n");
     r_s("sha256_selftest="); r_s(sha256_selftest() ? "ok" : "FAILED"); r_s("\r\n");
 
@@ -1122,8 +1126,10 @@ EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
                     r_s(low_ok ? " low4g=1" : " low4g=0");
                     r_s(memtype == 6 ? " memtype=runtime" : " memtype=loader");
                     r_s("\r\n");
-                    EFI_STATUS lr = write_file(kRawAfterPath, blk, new_len);
-                    r_s("write smbios-raw-after.bin rc="); r_dec((u64)lr); r_s("\r\n");
+                    if (g_rawdump) {
+                        EFI_STATUS lr = write_file(kRawAfterPath, blk, new_len);
+                        r_s("write raw-after.bin rc="); r_dec((u64)lr); r_s("\r\n");
+                    }
 
                     u8 *eps_blk = blk + pages * 4096 - 128;
                     if (g_eps3.present && g_eps3.anchor_ok) {
@@ -1175,9 +1181,9 @@ EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
                 r_s(" SMBIOS_TABLE=0x"); r_hex((u64)cur2, 16); r_s("\r\n");
             }
         }
-        if (!fail) {
+        if (!fail && g_rawdump) {
             EFI_STATUS wrb = write_file(kRawBeforePath, g_raw, g_used);
-            r_s("write smbios-raw-before.bin rc="); r_dec((u64)wrb); r_s("\r\n");
+            r_s("write raw-before.bin rc="); r_dec((u64)wrb); r_s("\r\n");
         }
     }
 

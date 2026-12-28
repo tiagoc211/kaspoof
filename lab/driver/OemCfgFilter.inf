@@ -1,0 +1,62 @@
+; OemCfgFilter.inf - DiskDrive class upper filter (installation + attestation signing package).
+;
+; Installs:
+;   - OemCfgFilter.sys -> %SystemRoot%\System32\drivers\OemCfgFilter.sys (boot-start kernel service)
+;   - appends "OemCfgFilter" to the DiskDrive class UpperFilters
+;   - the seed is written separately: HKLM\SYSTEM\CurrentControlSet\Services\OemCfgFilter\Parameters\Seed
+;     (REG_SZ; CfgCtl / OemCfg / install-filter.ps1 set it; the driver default is harmless)
+;
+; Installation on the lab machines is done by lab/driver/install-filter.ps1 -Action install
+; (it registers the service, writes Parameters\Seed and appends the class UpperFilters).
+; Note: on Windows 11 the legacy DefaultInstall path (InfDefaultInstall / InstallHinfSection)
+; is silently refused for this INF; it is kept as the attestation/signability descriptor and
+; the class-filter definition (AddReg 0x00010008 appends "OemCfgFilter" to UpperFilters).
+; Uninstall: lab/driver/install-filter.ps1 -Action uninstall; reboot.
+;
+; Inf2Cat signability: passes `Inf2Cat /driver:<dir> /os:10_X64` (Errors: None, Warnings: None).
+; For Microsoft attestation signing, submit a .cab containing OemCfgFilter.inf + OemCfgFilter.sys
+; (see docs/signing.md). Raise DriverVer for every submission.
+
+[Version]
+Signature="$Windows NT$"
+Class=DiskDrive
+ClassGuid={4d36e967-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+CatalogFile=OemCfgFilter.cat
+DriverVer=12/27/2026,7.0.0.0
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir=12
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+OemCfgFilter.sys=1,,
+
+[DefaultInstall]
+CopyFiles=OemCfgFilter_CopyFiles
+AddReg=OemCfgFilter_ClassFilter
+
+[DefaultInstall.Services]
+AddService=OemCfgFilter,0x00000002,OemCfgFilter_Service
+
+[OemCfgFilter_CopyFiles]
+OemCfgFilter.sys
+
+; Append the filter to the DiskDrive class UpperFilters (0x00010008 = REG_MULTI_SZ + append).
+[OemCfgFilter_ClassFilter]
+HKLM,SYSTEM\CurrentControlSet\Control\Class\{4d36e967-e325-11ce-bfc1-08002be10318},UpperFilters,0x00010008,OemCfgFilter
+
+[OemCfgFilter_Service]
+DisplayName=%OemCfgFilter.SvcDesc%
+ServiceType=1
+StartType=0
+ErrorControl=1
+ServiceBinary=%12%\OemCfgFilter.sys
+
+[Strings]
+Provider="OemCfg"
+DiskName="OEM Configuration Filter"
+OemCfgFilter.SvcDesc="OEM Configuration Filter"

@@ -1,20 +1,20 @@
 # phase2-realhw.ps1 - Phase 2 user-mode layer harness for the real x64 Windows laptop.
 #
 # Runs elevated (T3 Code started as administrator). Every invocation creates a
-# run directory under C:\hwid-lab\runs\realhw\<stamp>-<label>\ holding a plain
-# text transcript, HwidCtl stdout/stderr files, baseline JSON captures and a
+# run directory under C:\OemCfgLab\runs\realhw\<stamp>-<label>\ holding a plain
+# text transcript, CfgCtl stdout/stderr files, baseline JSON captures and a
 # final step-result.json. Real identifiers stay local under runs\ (gitignored)
 # unless deliberately uploaded to the Mac for diffing.
 #
 # Steps:
 #   preflight   - OS/firmware/BitLocker/TPM/VBS/testsigning snapshot -> preflight.json
 #   baseline    - capture-baseline.ps1 -> baseline-<label>.json
-#   apply       - hwidctl.exe apply --seed SEED [--skip-arp | --skip-registry --skip-volume]
+#   apply       - cfgctl.exe apply --seed SEED [--skip-arp | --skip-registry --skip-volume]
 #                 optional: -CaptureAfter (baseline-applied.json), -ThenReboot
-#   status      - hwidctl.exe status --json -> status-<label>.json
-#   restore     - hwidctl.exe restore
-#   conflict    - hwidctl.exe apply while journaled; expects exit code 3
-#   failinject  - apply with HWIDCTL_FAIL_AFTER=N; expects exit 1 + rollback complete
+#   status      - cfgctl.exe status --json -> status-<label>.json
+#   restore     - cfgctl.exe restore
+#   conflict    - cfgctl.exe apply while journaled; expects exit code 3
+#   failinject  - apply with CFGCTL_FAIL_AFTER=N; expects exit 1 + rollback complete
 #   arp-auto    - ARP-only apply -> capture -> sleep -AutoRestoreSeconds -> restore ->
 #                 capture -> gateway ping. Internet/T3 are expected to drop while the
 #                 gateway ARP entry is spoofed, so run this detached and poll the
@@ -35,9 +35,9 @@ param(
     [int]$RebootDelaySeconds = 10,
     [switch]$CaptureAfter,
     [switch]$ThenReboot,
-    [string]$Exe = 'C:\ProgramData\hwidlab\hwidctl.exe',
-    [string]$CaptureScript = 'C:\hwid-lab\lab\capture-baseline.ps1',
-    [string]$RunsRoot = 'C:\hwid-lab\runs\realhw'
+    [string]$Exe = 'C:\ProgramData\OemCfg\cfgctl.exe',
+    [string]$CaptureScript = 'C:\OemCfgLab\lab\capture-baseline.ps1',
+    [string]$RunsRoot = 'C:\OemCfgLab\runs\realhw'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -78,7 +78,7 @@ function Capture-Baseline([string]$name) {
     return $path
 }
 
-function Invoke-HwidCtl([string]$name, [string[]]$hwArgs, [hashtable]$envVars = @{}) {
+function Invoke-CfgCtl([string]$name, [string[]]$hwArgs, [hashtable]$envVars = @{}) {
     $outPath = Join-Path $runDir ("{0}.out.txt" -f $name)
     $errPath = Join-Path $runDir ("{0}.err.txt" -f $name)
     $saved = @{}
@@ -183,7 +183,7 @@ try {
             bcd              = (($bcdText -replace "`r", '') -split "`n")
             exe              = $Exe
             exeExists        = (Test-Path $Exe)
-            hwidctlVersion   = $ver
+            cfgctlVersion   = $ver
             diskFreeGB       = [math]::Round((Get-PSDrive C).Free / 1GB, 2)
         }
         Write-JsonFile (Join-Path $runDir 'preflight.json') $info
@@ -200,18 +200,18 @@ try {
     if ($Step -eq 'apply') {
         $hwArgs = @('apply', '--seed', $Seed)
         $hwArgs += Get-LayerArgs $Layers
-        $r = Invoke-HwidCtl 'apply' $hwArgs
+        $r = Invoke-CfgCtl 'apply' $hwArgs
         if ($CaptureAfter) { $null = Capture-Baseline 'applied' }
         if ($ThenReboot) {
             Log ("scheduling reboot in {0}s" -f $RebootDelaySeconds)
-            $null = & shutdown.exe /r /t $RebootDelaySeconds /f /c "hwid-lab Phase 2 apply step"
+            $null = & shutdown.exe /r /t $RebootDelaySeconds /f /c "OemCfg Phase 2 apply step"
             Log ("shutdown.exe rc={0}" -f $LASTEXITCODE)
         }
         Finish ($r.exitCode -eq 0) @{ exitCode = $r.exitCode; rebootScheduled = [bool]$ThenReboot }
     }
 
     if ($Step -eq 'status') {
-        $r = Invoke-HwidCtl ('status-' + $safeLabel) @('status', '--json')
+        $r = Invoke-CfgCtl ('status-' + $safeLabel) @('status', '--json')
         if ($r.out.StartsWith('{')) {
             [IO.File]::WriteAllText((Join-Path $runDir ("status-{0}.json" -f $safeLabel)), $r.out + "`n", (New-Object System.Text.UTF8Encoding($false)))
         }
@@ -219,18 +219,18 @@ try {
     }
 
     if ($Step -eq 'restore') {
-        $r = Invoke-HwidCtl 'restore' @('restore')
+        $r = Invoke-CfgCtl 'restore' @('restore')
         Finish ($r.exitCode -eq 0) @{ exitCode = $r.exitCode }
     }
 
     if ($Step -eq 'conflict') {
-        $r = Invoke-HwidCtl 'apply-conflict' @('apply', '--seed', 'should-conflict')
+        $r = Invoke-CfgCtl 'apply-conflict' @('apply', '--seed', 'should-conflict')
         $ok = ($r.exitCode -eq 3) -and (($r.out + $r.err) -match 'journal already exists')
         Finish $ok @{ exitCode = $r.exitCode; expected = 3 }
     }
 
     if ($Step -eq 'failinject') {
-        $r = Invoke-HwidCtl 'apply-failinject' @('apply', '--seed', $Seed) @{ HWIDCTL_FAIL_AFTER = [string]$FailAfter }
+        $r = Invoke-CfgCtl 'apply-failinject' @('apply', '--seed', $Seed) @{ CFGCTL_FAIL_AFTER = [string]$FailAfter }
         $ok = ($r.exitCode -eq 1) -and (($r.out + $r.err) -match 'rollback complete')
         if ($CaptureAfter) { $null = Capture-Baseline 'after-rollback' }
         Finish $ok @{ exitCode = $r.exitCode; expected = 1; failAfter = $FailAfter }
@@ -239,12 +239,12 @@ try {
     if ($Step -eq 'arp-auto') {
         try {
             $null = Capture-Baseline 'arp-before'
-            $r1 = Invoke-HwidCtl 'apply-arp' @('apply', '--seed', $Seed, '--skip-registry', '--skip-volume')
+            $r1 = Invoke-CfgCtl 'apply-arp' @('apply', '--seed', $Seed, '--skip-registry', '--skip-volume')
             if ($r1.exitCode -ne 0) { throw ("ARP apply failed rc={0}" -f $r1.exitCode) }
             $null = Capture-Baseline 'arp-applied'
             Log ("sleeping {0}s with spoofed gateway ARP (internet/T3 expected down) ..." -f $AutoRestoreSeconds)
             Start-Sleep -Seconds $AutoRestoreSeconds
-            $r2 = Invoke-HwidCtl 'restore-arp' @('restore')
+            $r2 = Invoke-CfgCtl 'restore-arp' @('restore')
             if ($r2.exitCode -ne 0) { throw ("restore failed rc={0}" -f $r2.exitCode) }
             $null = Capture-Baseline 'arp-restored'
             $gw = ''
@@ -260,7 +260,7 @@ try {
             Finish ($ping -eq $true) @{ gateway = $gw; ping = $ping }
         } catch {
             Log ("arp-auto error: " + $_.Exception.Message)
-            try { $null = Invoke-HwidCtl 'restore-arp-finally' @('restore') } catch { Log ("finally restore error: " + $_.Exception.Message) }
+            try { $null = Invoke-CfgCtl 'restore-arp-finally' @('restore') } catch { Log ("finally restore error: " + $_.Exception.Message) }
             Finish $false @{ error = $_.Exception.Message }
         }
     }

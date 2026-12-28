@@ -1,6 +1,6 @@
-# ioctl-fuzz.ps1 - malformed / edge-case IOCTL robustness test for HwidDisk (D5).
+# ioctl-fuzz.ps1 - malformed / edge-case IOCTL robustness test for OemCfgFilter (D5).
 # Read-only, destructive-free: sends random and boundary-case buffers for the
-# IOCTLs that HwidDisk intercepts (storage query property, SCSI/ATA pass-through,
+# IOCTLs that OemCfgFilter intercepts (storage query property, SCSI/ATA pass-through,
 # SMART_RCV_DRIVE_DATA, STORAGE_FIRMWARE_GET_INFO) and verifies the disk still
 # answers a normal query afterwards. Run on the disposable VM under Driver
 # Verifier first.

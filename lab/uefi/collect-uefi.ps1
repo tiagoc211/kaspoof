@@ -1,22 +1,22 @@
-# Read smbios probe/patch output from the ESP and copy it to C:\ProgramData\hwidlab\uefi\out.
+# Read smbios probe/patch output from the ESP and copy it to C:\ProgramData\OemCfg\uefi\out.
 # Read-only with respect to the ESP (mounts it read-only, then dismounts).
 $ErrorActionPreference = 'Stop'
-$outDir = 'C:\ProgramData\hwidlab\uefi\out'
+$outDir = 'C:\ProgramData\OemCfg\uefi\out'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-foreach ($f in 'smbios-report.txt', 'smbios-chainload-failed.txt', 'smbios-config.txt', 'smbios-raw-before.bin', 'smbios-raw-after.bin') {
+foreach ($f in 'report.txt', 'chainload-failed.txt', 'config.txt', 'raw-before.bin', 'raw-after.bin') {
     Remove-Item (Join-Path $outDir $f) -ErrorAction SilentlyContinue
 }
 & mountvol S: /s
 if ($LASTEXITCODE -ne 0) { throw "mountvol /s failed: $LASTEXITCODE" }
 try {
-    if (-not (Test-Path 'S:\EFI\hwidlab')) {
-        Write-Output '--- S:\EFI\hwidlab missing ---'
+    if (-not (Test-Path 'S:\EFI\OemCfg')) {
+        Write-Output '--- S:\EFI\OemCfg missing ---'
         exit 0
     }
-    Write-Output '--- S:\EFI\hwidlab ---'
-    Get-ChildItem 'S:\EFI\hwidlab' -Force | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize | Out-String | Write-Output
-    foreach ($f in 'smbios-report.txt', 'smbios-chainload-failed.txt', 'smbios-config.txt') {
-        $p = Join-Path 'S:\EFI\hwidlab' $f
+    Write-Output '--- S:\EFI\OemCfg ---'
+    Get-ChildItem 'S:\EFI\OemCfg' -Force | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize | Out-String | Write-Output
+    foreach ($f in 'report.txt', 'chainload-failed.txt', 'config.txt') {
+        $p = Join-Path 'S:\EFI\OemCfg' $f
         if (Test-Path $p) {
             Copy-Item $p (Join-Path $outDir $f) -Force
             Write-Output "--- $f ---"
@@ -25,8 +25,8 @@ try {
             Write-Output "--- $f MISSING ---"
         }
     }
-    foreach ($f in 'smbios-raw-before.bin', 'smbios-raw-after.bin') {
-        $p = Join-Path 'S:\EFI\hwidlab' $f
+    foreach ($f in 'raw-before.bin', 'raw-after.bin') {
+        $p = Join-Path 'S:\EFI\OemCfg' $f
         if (Test-Path $p) {
             Copy-Item $p (Join-Path $outDir $f) -Force
             Write-Output ("{0}: {1} bytes" -f $f, (Get-Item $p).Length)

@@ -1,4 +1,4 @@
-// HwidDisk.c - hwid-lab Phase 4: DiskDrive class upper filter that spoofs the
+// OemCfgFilter.c - OemCfg Phase 4: DiskDrive class upper filter that spoofs the
 // disk identity surfaces returned to user mode:
 //
 //   * IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceProperty):
@@ -27,49 +27,49 @@
 //       FirmwareVersion / Get-StorageFirmwareInformation).
 //
 // String realism (v9): disk models come from real vendor model catalogs matched
-// by media class (HDD/SSD) and exact original length (mirrored in HwidCtl's
+// by media class (HDD/SSD) and exact original length (mirrored in CfgCtl's
 // DiskProductToken); serials and firmware revisions are format-preserving
 // derivations of the trimmed original (same length / character classes).
 //
 // Install as a class upper filter of DiskDrive (HKLM\...\Class\{4D36E967-...}\
-// UpperFilters += HwidDisk) with the service HwidDisk (start= boot); a reboot
-// attaches the filter to every disk (see install-hwiddisk.ps1).
-// seed = HKLM\SYSTEM\CurrentControlSet\Services\HwidDisk\Parameters\Seed
-// (REG_SZ; default "hwidlab-default").
+// UpperFilters += OemCfgFilter) with the service OemCfgFilter (start= boot); a reboot
+// attaches the filter to every disk (see install-filter.ps1).
+// seed = HKLM\SYSTEM\CurrentControlSet\Services\OemCfgFilter\Parameters\Seed
+// (REG_SZ; default "oemcfg-default").
 
 #include <ntddk.h>
 #include <ntddstor.h>
 #include <ntddscsi.h>
 #include <ntdddisk.h>
 
-#define HWIDDISK_SEED_MAX   96
-#define HWIDDISK_TOKEN_LEN  12
-#define HWIDDISK_HASH_MAX   512
-#define HWIDDISK_PATCH_MAX  0x10000
+#define OEMCFG_SEED_MAX   96
+#define OEMCFG_TOKEN_LEN  12
+#define OEMCFG_HASH_MAX   512
+#define OEMCFG_PATCH_MAX  0x10000
 
 typedef struct _DEVICE_EXTENSION {
     PDEVICE_OBJECT LowerDeviceObject;
 } DEVICE_EXTENSION, *PDEVICE_EXTENSION;
 
 /* Query-property patch kinds (small integers passed directly as completion context). */
-#define HWIDDISK_PATCH_DEVICE_PROP   1u
-#define HWIDDISK_PATCH_UNIQUE_ID     2u
-#define HWIDDISK_PATCH_PROTOCOL_SPEC 3u
-#define HWIDDISK_PATCH_DEVICE_ID     4u
-#define HWIDDISK_PATCH_SMART_IDENTIFY 5u
-#define HWIDDISK_PATCH_FW_INFO       6u
+#define OEMCFG_PATCH_DEVICE_PROP   1u
+#define OEMCFG_PATCH_UNIQUE_ID     2u
+#define OEMCFG_PATCH_PROTOCOL_SPEC 3u
+#define OEMCFG_PATCH_DEVICE_ID     4u
+#define OEMCFG_PATCH_SMART_IDENTIFY 5u
+#define OEMCFG_PATCH_FW_INFO       6u
 /* CTL_CODE(IOCTL_STORAGE_BASE=0x2D, 0x0700, METHOD_BUFFERED, FILE_ANY_ACCESS) */
-#define HWIDDISK_IOCTL_FW_GET_INFO   0x002D1C00u
+#define OEMCFG_IOCTL_FW_GET_INFO   0x002D1C00u
 
-typedef enum _HWIDDISK_PATCH_KIND {
+typedef enum _OEMCFG_PATCH_KIND {
     PatchScsiBuffered = 1,
     PatchScsiDirect,
     PatchAtaBuffered,
     PatchAtaDirect
-} HWIDDISK_PATCH_KIND;
+} OEMCFG_PATCH_KIND;
 
-typedef struct _HWIDDISK_PATCH_CTX {
-    HWIDDISK_PATCH_KIND Kind;
+typedef struct _OEMCFG_PATCH_CTX {
+    OEMCFG_PATCH_KIND Kind;
     PMDL Mdl;                     /* direct variants: MDL over the user data buffer */
     PVOID SystemAddress;          /* data to patch */
     PVOID *FieldPtr;              /* direct variants: DataBuffer field in SystemBuffer */
@@ -77,12 +77,12 @@ typedef struct _HWIDDISK_PATCH_CTX {
     ULONG Length;
     UCHAR Cdb[16];
     UCHAR CdbLength;
-} HWIDDISK_PATCH_CTX, *PHWIDDISK_PATCH_CTX;
+} OEMCFG_PATCH_CTX, *POEMCFG_PATCH_CTX;
 
 DRIVER_INITIALIZE DriverEntry;
-DRIVER_ADD_DEVICE HwidDiskAddDevice;
+DRIVER_ADD_DEVICE OemCfgFilterAddDevice;
 
-static char g_Seed[HWIDDISK_SEED_MAX] = "hwidlab-default";
+static char g_Seed[OEMCFG_SEED_MAX] = "oemcfg-default";
 
 // ---------------------------------------------------------------------------
 // SHA-256 (compact, byte-oriented)
@@ -167,7 +167,7 @@ static void Sha256(const u8 *data, u32 len, u8 out[32])
 // ---------------------------------------------------------------------------
 // Seed + derivation helpers
 // ---------------------------------------------------------------------------
-static void HwidDiskReadSeed(VOID)
+static void OemCfgFilterReadSeed(VOID)
 {
     UNICODE_STRING keyName;
     OBJECT_ATTRIBUTES oa;
@@ -175,7 +175,7 @@ static void HwidDiskReadSeed(VOID)
     NTSTATUS status;
     ULONG l = 0;
 
-    RtlInitUnicodeString(&keyName, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\HwidDisk\\Parameters");
+    RtlInitUnicodeString(&keyName, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\OemCfgFilter\\Parameters");
     InitializeObjectAttributes(&oa, &keyName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     status = ZwOpenKey(&hKey, KEY_READ, &oa);
     if (NT_SUCCESS(status)) {
@@ -199,12 +199,12 @@ static void HwidDiskReadSeed(VOID)
         ZwClose(hKey);
     }
     while (g_Seed[l] != 0) ++l;
-    DbgPrint("[HwidDisk] seed loaded (len=%u)\n", l);
+    DbgPrint("[OemCfgFilter] seed loaded (len=%u)\n", l);
 }
 
 static const char kCrockford[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-static int HwidDiskContainsCI(const char *hay, const char *needle)
+static int OemCfgFilterContainsCI(const char *hay, const char *needle)
 {
     size_t i, nlen = 0, hlen = 0;
     while (hay[hlen]) hlen++;
@@ -226,10 +226,10 @@ static int HwidDiskContainsCI(const char *hay, const char *needle)
 /* Format-preserving derivation: same length and character classes as orig.
  * digest = SHA-256("hwidlab/disk-pattern/v1/" + domain + ":" + seed + ":" + orig)
  * digits -> digit, A-Z -> upper, a-z -> lower, anything else kept. */
-static void HwidDiskDerivePattern(const char *domain, const char *orig, char *out)
+static void OemCfgFilterDerivePattern(const char *domain, const char *orig, char *out)
 {
     static const char kPrefix[] = "hwidlab/disk-pattern/v1/";
-    u8 buf[HWIDDISK_HASH_MAX];
+    u8 buf[OEMCFG_HASH_MAX];
     u8 digest[32];
     u8 tmp[32];
     u32 m = 0, i, idx = 0;
@@ -259,10 +259,10 @@ static void HwidDiskDerivePattern(const char *domain, const char *orig, char *ou
 }
 
 /* Fill out[0..n-1] with a deterministic Crockford token derived from salt+orig. */
-static void HwidDiskFillDerived(const char *salt, const char *orig, ULONG origLen, char *out, ULONG n)
+static void OemCfgFilterFillDerived(const char *salt, const char *orig, ULONG origLen, char *out, ULONG n)
 {
     static const char kPrefix[] = "hwidlab/disk-field/v1/";
-    u8 buf[HWIDDISK_HASH_MAX];
+    u8 buf[OEMCFG_HASH_MAX];
     u8 digest[32];
     u8 tmp[32];
     u32 m = 0, i;
@@ -287,7 +287,7 @@ static void HwidDiskFillDerived(const char *salt, const char *orig, ULONG origLe
 
 /* Real vendor disk model catalogs (v2). Choose a model whose length equals the
  * trimmed original model length and whose media class matches the original
- * (HDD vs SSD), selected by hash. Mirrored in HwidCtl.cpp DiskProductToken. */
+ * (HDD vs SSD), selected by hash. Mirrored in CfgCtl.cpp DiskProductToken. */
 static const char *const kHddModels[] = {
     "ST1000DM010-2EP102", "ST2000DM008-2FR102", "ST500DM009-2F110A", "ST4000DM004-2CV104",
     "WDC WD10EZEX-08WN4A0", "WDC WD5000AZLX-00K4KA0", "WDC WD20EZBX-00AYRA0", "WDC WD10SPZX-21Z10T0",
@@ -315,7 +315,7 @@ static const char *const kDiskBrands[10] = {
     "Crucial", "Intel", "SK hynix", "Micron", "SanDisk"
 };
 
-static int HwidDiskIsHddModel(const char *orig)
+static int OemCfgFilterIsHddModel(const char *orig)
 {
     static const char *const kHddMarkers[] = {
         "hgst", "hts", "hua", "travelstar", "wdc wd", "wd10", "wd20", "wd50", "wd80", "wd500",
@@ -323,7 +323,7 @@ static int HwidDiskIsHddModel(const char *orig)
         "toshiba hdw", "toshiba dt", "toshiba mq", "barracuda", "hitachi"
     };
     for (size_t i = 0; i < sizeof(kHddMarkers) / sizeof(kHddMarkers[0]); ++i) {
-        if (HwidDiskContainsCI(orig, kHddMarkers[i])) return 1;
+        if (OemCfgFilterContainsCI(orig, kHddMarkers[i])) return 1;
     }
     return 0;
 }
@@ -331,7 +331,7 @@ static int HwidDiskIsHddModel(const char *orig)
 /* Coarse capacity class of a disk model string: 128/256/512/1024/2048/4096/8192,
  * or 0 when unknown. Used to keep catalog models consistent with the drive's
  * real capacity (avoid e.g. a 512GB-labelled SSD on a 256GB disk). */
-static int HwidDiskCapClass(const char *s)
+static int OemCfgFilterCapClass(const char *s)
 {
     size_t i = 0;
     while (s[i]) {
@@ -350,27 +350,27 @@ static int HwidDiskCapClass(const char *s)
         }
         ++i;
     }
-    if (HwidDiskContainsCI(s, "1TB")) return 1024;
-    if (HwidDiskContainsCI(s, "2TB")) return 2048;
-    if (HwidDiskContainsCI(s, "4TB")) return 4096;
-    if (HwidDiskContainsCI(s, "8TB")) return 8192;
+    if (OemCfgFilterContainsCI(s, "1TB")) return 1024;
+    if (OemCfgFilterContainsCI(s, "2TB")) return 2048;
+    if (OemCfgFilterContainsCI(s, "4TB")) return 4096;
+    if (OemCfgFilterContainsCI(s, "8TB")) return 8192;
     /* HDD family codes that do not spell the capacity as a standalone number */
-    if (HwidDiskContainsCI(s, "wd10") || HwidDiskContainsCI(s, "st1000") || HwidDiskContainsCI(s, "hdwd110") ||
-        HwidDiskContainsCI(s, "dt01aca100") || HwidDiskContainsCI(s, "mq04abf100") ||
-        HwidDiskContainsCI(s, "hts721010") || HwidDiskContainsCI(s, "hts541010")) return 1024;
-    if (HwidDiskContainsCI(s, "wd20") || HwidDiskContainsCI(s, "st2000") || HwidDiskContainsCI(s, "hdwd120") ||
-        HwidDiskContainsCI(s, "dt01aca200")) return 2048;
-    if (HwidDiskContainsCI(s, "wd5000") || HwidDiskContainsCI(s, "wd50") || HwidDiskContainsCI(s, "st500") ||
-        HwidDiskContainsCI(s, "hts725050") || HwidDiskContainsCI(s, "hts545050")) return 512;
-    if (HwidDiskContainsCI(s, "st4000") || HwidDiskContainsCI(s, "wd40")) return 4096;
-    if (HwidDiskContainsCI(s, "st8000") || HwidDiskContainsCI(s, "wd80")) return 8192;
+    if (OemCfgFilterContainsCI(s, "wd10") || OemCfgFilterContainsCI(s, "st1000") || OemCfgFilterContainsCI(s, "hdwd110") ||
+        OemCfgFilterContainsCI(s, "dt01aca100") || OemCfgFilterContainsCI(s, "mq04abf100") ||
+        OemCfgFilterContainsCI(s, "hts721010") || OemCfgFilterContainsCI(s, "hts541010")) return 1024;
+    if (OemCfgFilterContainsCI(s, "wd20") || OemCfgFilterContainsCI(s, "st2000") || OemCfgFilterContainsCI(s, "hdwd120") ||
+        OemCfgFilterContainsCI(s, "dt01aca200")) return 2048;
+    if (OemCfgFilterContainsCI(s, "wd5000") || OemCfgFilterContainsCI(s, "wd50") || OemCfgFilterContainsCI(s, "st500") ||
+        OemCfgFilterContainsCI(s, "hts725050") || OemCfgFilterContainsCI(s, "hts545050")) return 512;
+    if (OemCfgFilterContainsCI(s, "st4000") || OemCfgFilterContainsCI(s, "wd40")) return 4096;
+    if (OemCfgFilterContainsCI(s, "st8000") || OemCfgFilterContainsCI(s, "wd80")) return 8192;
     return 0;
 }
 
-static void HwidDiskDeriveModel(const char *orig, ULONG origLen, char *out, ULONG n)
+static void OemCfgFilterDeriveModel(const char *orig, ULONG origLen, char *out, ULONG n)
 {
     static const char kPrefix[] = "hwidlab/disk-model/v2/";
-    u8 buf[HWIDDISK_HASH_MAX];
+    u8 buf[OEMCFG_HASH_MAX];
     u8 cur[32];
     u32 m = 0, i, pos = 0, idx = 1, outLen;
     const char *p;
@@ -392,7 +392,7 @@ static void HwidDiskDeriveModel(const char *orig, ULONG origLen, char *out, ULON
     for (i = 0; i < origLen && m < sizeof(buf) - 1; ++i) buf[m++] = (u8)orig[i];
     Sha256(buf, m, cur);
 
-    isHdd = HwidDiskIsHddModel(orig);
+    isHdd = OemCfgFilterIsHddModel(orig);
     catalog = isHdd ? kHddModels : kSsdModels;
     catalogCount = isHdd ? sizeof(kHddModels) / sizeof(kHddModels[0])
                          : sizeof(kSsdModels) / sizeof(kSsdModels[0]);
@@ -402,7 +402,7 @@ static void HwidDiskDeriveModel(const char *orig, ULONG origLen, char *out, ULON
      * original or longer than outLen are skipped. Prefer exact-length matches;
      * otherwise allow shorter models (padded by the caller). */
     {
-        int origCap = HwidDiskCapClass(orig);
+        int origCap = OemCfgFilterCapClass(orig);
         int pass;
         for (pass = 0; pass < 2 && matches == 0; ++pass) {
             for (k = 0; k < catalogCount; ++k) {
@@ -410,7 +410,7 @@ static void HwidDiskDeriveModel(const char *orig, ULONG origLen, char *out, ULON
                 while (catalog[k][l]) ++l;
                 if (l > outLen || l == 0) continue;
                 if (pass == 0 && l != outLen) continue;
-                if (origCap != 0 && HwidDiskCapClass(catalog[k]) != origCap) continue;
+                if (origCap != 0 && OemCfgFilterCapClass(catalog[k]) != origCap) continue;
                 {
                     size_t q; int same = (l == origLen);
                     for (q = 0; same && q < l; ++q) {
@@ -426,7 +426,7 @@ static void HwidDiskDeriveModel(const char *orig, ULONG origLen, char *out, ULON
         }
     }
     if (matches > 0) {
-        int origCap = HwidDiskCapClass(orig);
+        int origCap = OemCfgFilterCapClass(orig);
         int pass;
         pick = cur[0] % matches;
         for (pass = 0; pass < 2; ++pass) {
@@ -435,7 +435,7 @@ static void HwidDiskDeriveModel(const char *orig, ULONG origLen, char *out, ULON
                 while (catalog[k][l]) ++l;
                 if (l > outLen || l == 0) continue;
                 if (pass == 0 && l != outLen) continue;
-                if (origCap != 0 && HwidDiskCapClass(catalog[k]) != origCap) continue;
+                if (origCap != 0 && OemCfgFilterCapClass(catalog[k]) != origCap) continue;
                 {
                     size_t q; int same = (l == origLen);
                     for (q = 0; same && q < l; ++q) {
@@ -473,7 +473,7 @@ static void HwidDiskDeriveModel(const char *orig, ULONG origLen, char *out, ULON
  * nulPad=1: NUL-terminated string field (StorageDeviceProperty ProductId) -
  *   a shorter catalog model is NUL-padded and the rest of the region zeroed.
  * nulPad=0: fixed space-padded field (SCSI INQUIRY product). */
-static void HwidDiskPatchModelField(char *s, ULONG len, int nulPad)
+static void OemCfgFilterPatchModelField(char *s, ULONG len, int nulPad)
 {
     char out[64];
     ULONG off;
@@ -481,7 +481,7 @@ static void HwidDiskPatchModelField(char *s, ULONG len, int nulPad)
     for (off = 0; off < len; off += 64) {
         ULONG chunk = len - off, k, mlen;
         if (chunk > 64) chunk = 64;
-        HwidDiskDeriveModel(s + off, chunk, out, chunk);
+        OemCfgFilterDeriveModel(s + off, chunk, out, chunk);
         if (nulPad) {
             mlen = chunk;
             while (mlen > 0 && out[mlen - 1] == ' ') mlen--;
@@ -495,10 +495,10 @@ static void HwidDiskPatchModelField(char *s, ULONG len, int nulPad)
 }
 
 /* Fill out[0..n-1] with derived raw bytes from salt+orig (chained SHA-256). */
-static void HwidDiskFillBytes(const char *salt, const char *orig, ULONG origLen, u8 *out, ULONG n)
+static void OemCfgFilterFillBytes(const char *salt, const char *orig, ULONG origLen, u8 *out, ULONG n)
 {
     static const char kPrefix[] = "hwidlab/disk-bytes/v1/";
-    u8 buf[HWIDDISK_HASH_MAX];
+    u8 buf[OEMCFG_HASH_MAX];
     u8 digest[32];
     u32 m = 0, i, done = 0;
     const char *p;
@@ -520,7 +520,7 @@ static void HwidDiskFillBytes(const char *salt, const char *orig, ULONG origLen,
     }
 }
 
-static ULONG HwidDiskStrLen(const char *s, ULONG maxLen)
+static ULONG OemCfgFilterStrLen(const char *s, ULONG maxLen)
 {
     ULONG n = 0;
     while (n < maxLen && s[n] != 0) n++;
@@ -528,9 +528,9 @@ static ULONG HwidDiskStrLen(const char *s, ULONG maxLen)
 }
 
 /* Replace a NUL-terminated text field in place with same-length derived token. */
-static void HwidDiskPatchTextInPlace(char *s, ULONG maxLen, const char *salt)
+static void OemCfgFilterPatchTextInPlace(char *s, ULONG maxLen, const char *salt)
 {
-    ULONG len = HwidDiskStrLen(s, maxLen);
+    ULONG len = OemCfgFilterStrLen(s, maxLen);
     char out[128];
     ULONG off;
 
@@ -538,13 +538,13 @@ static void HwidDiskPatchTextInPlace(char *s, ULONG maxLen, const char *salt)
     for (off = 0; off < len; off += 64) {
         ULONG chunk = len - off;
         if (chunk > 64) chunk = 64;
-        HwidDiskFillDerived(salt, s + off, chunk, out, chunk);
+        OemCfgFilterFillDerived(salt, s + off, chunk, out, chunk);
         RtlCopyMemory(s + off, out, chunk);
     }
 }
 
 /* Replace a fixed-width field (not necessarily NUL terminated) in place. */
-static void HwidDiskPatchFixedField(char *s, ULONG len, const char *salt)
+static void OemCfgFilterPatchFixedField(char *s, ULONG len, const char *salt)
 {
     char out[64];
     ULONG off;
@@ -553,14 +553,14 @@ static void HwidDiskPatchFixedField(char *s, ULONG len, const char *salt)
     for (off = 0; off < len; off += 64) {
         ULONG chunk = len - off;
         if (chunk > 64) chunk = 64;
-        HwidDiskFillDerived(salt, s + off, chunk, out, chunk);
+        OemCfgFilterFillDerived(salt, s + off, chunk, out, chunk);
         RtlCopyMemory(s + off, out, chunk);
     }
 }
 
 /* Trimmed original serial -> format-preserving derived serial (same length and
  * character classes), written into a fixed-width space-padded ASCII field. */
-static void HwidDiskWriteSerialField(char *dst, ULONG fieldLen, const char *orig, ULONG origLen)
+static void OemCfgFilterWriteSerialField(char *dst, ULONG fieldLen, const char *orig, ULONG origLen)
 {
     char trimmed[256];
     char pattern[256];
@@ -572,7 +572,7 @@ static void HwidDiskWriteSerialField(char *dst, ULONG fieldLen, const char *orig
     if (tlen > sizeof(trimmed) - 1) tlen = sizeof(trimmed) - 1;
     for (i = 0; i < tlen; ++i) trimmed[i] = orig[start + i];
     trimmed[tlen] = 0;
-    if (tlen > 0) HwidDiskDerivePattern("serial", trimmed, pattern);
+    if (tlen > 0) OemCfgFilterDerivePattern("serial", trimmed, pattern);
     else pattern[0] = 0;
     for (i = 0; i < fieldLen; ++i) {
         dst[i] = (i < tlen) ? pattern[i] : ' ';
@@ -582,7 +582,7 @@ static void HwidDiskWriteSerialField(char *dst, ULONG fieldLen, const char *orig
 /* Format-preserving "revision" pattern field: trims trailing spaces/NULs,
  * derives the pattern from the trimmed original, pads the remaining bytes of
  * the fixed-width field with spaces (string callers keep their NUL). */
-static void HwidDiskPatchRevisionField(char *s, ULONG fieldLen)
+static void OemCfgFilterPatchRevisionField(char *s, ULONG fieldLen)
 {
     char orig[64];
     char pat[64];
@@ -593,7 +593,7 @@ static void HwidDiskPatchRevisionField(char *s, ULONG fieldLen)
     if (tlen > sizeof(orig) - 1) tlen = sizeof(orig) - 1;
     for (i = 0; i < tlen; ++i) orig[i] = s[i];
     orig[tlen] = 0;
-    HwidDiskDerivePattern("revision", orig, pat);
+    OemCfgFilterDerivePattern("revision", orig, pat);
     for (i = 0; i < fieldLen; ++i) {
         s[i] = (i < tlen) ? pat[i] : ' ';
     }
@@ -601,7 +601,7 @@ static void HwidDiskPatchRevisionField(char *s, ULONG fieldLen)
 
 /* ------------------------------------------------------------------------- */
 
-static void HwidDiskPatchDescriptor(PVOID Buffer, ULONG Length)
+static void OemCfgFilterPatchDescriptor(PVOID Buffer, ULONG Length)
 {
     PSTORAGE_DEVICE_DESCRIPTOR desc;
     char *s;
@@ -632,7 +632,7 @@ static void HwidDiskPatchDescriptor(PVOID Buffer, ULONG Length)
                 if (tlen > sizeof(orig) - 1) tlen = sizeof(orig) - 1;
                 for (i = 0; i < tlen; ++i) orig[i] = s[start + i];
                 orig[tlen] = 0;
-                HwidDiskDerivePattern("serial", orig, token);
+                OemCfgFilterDerivePattern("serial", orig, token);
                 w = tlen;
                 if (w > len) w = len;
                 for (i = 0; i < w; ++i) s[i] = token[i];
@@ -642,18 +642,18 @@ static void HwidDiskPatchDescriptor(PVOID Buffer, ULONG Length)
     }
     /* Vendor / product / revision strings -> same-length derived tokens. */
     if (desc->VendorIdOffset != 0 && desc->VendorIdOffset < Length) {
-        HwidDiskPatchTextInPlace((char *)Buffer + desc->VendorIdOffset, Length - desc->VendorIdOffset, "vendor");
+        OemCfgFilterPatchTextInPlace((char *)Buffer + desc->VendorIdOffset, Length - desc->VendorIdOffset, "vendor");
     }
     if (desc->ProductIdOffset != 0 && desc->ProductIdOffset < Length) {
         char *ps = (char *)Buffer + desc->ProductIdOffset;
         ULONG pmax = Length - desc->ProductIdOffset;
-        ULONG plen = HwidDiskStrLen(ps, pmax);
-        HwidDiskPatchModelField(ps, plen, 1);
+        ULONG plen = OemCfgFilterStrLen(ps, pmax);
+        OemCfgFilterPatchModelField(ps, plen, 1);
     }
     if (desc->ProductRevisionOffset != 0 && desc->ProductRevisionOffset < Length) {
         char *rp = (char *)Buffer + desc->ProductRevisionOffset;
-        ULONG rl = HwidDiskStrLen(rp, Length - desc->ProductRevisionOffset);
-        if (rl > 0) HwidDiskPatchRevisionField(rp, rl);
+        ULONG rl = OemCfgFilterStrLen(rp, Length - desc->ProductRevisionOffset);
+        if (rl > 0) OemCfgFilterPatchRevisionField(rp, rl);
     }
 }
 
@@ -661,7 +661,7 @@ static void HwidDiskPatchDescriptor(PVOID Buffer, ULONG Length)
  * then STORAGE_IDENTIFIER entries: CodeSet ULONG, Type ULONG, IdentifierSize
  * USHORT, NextOffset USHORT, Association ULONG, Identifier[idSize]) and derive
  * binary (NAA/EUI) identifier payloads in place. */
-static void HwidDiskPatchIdentifierList(u8 *b, ULONG Length, ULONG off)
+static void OemCfgFilterPatchIdentifierList(u8 *b, ULONG Length, ULONG off)
 {
     ULONG count, cur, k;
 
@@ -686,7 +686,7 @@ static void HwidDiskPatchIdentifierList(u8 *b, ULONG Length, ULONG off)
             /* binary designator (NAA type 3, EUI-64 type 2, ...): keep the top
              * nibble of byte 0 (NAA format), derive the rest. */
             ULONG n = idSize > sizeof(derived) ? sizeof(derived) : idSize;
-            HwidDiskFillBytes("uid-id", (const char *)payload, idSize, derived, n);
+            OemCfgFilterFillBytes("uid-id", (const char *)payload, idSize, derived, n);
             derived[0] = (u8)((payload[0] & 0xF0) | (derived[0] & 0x0F));
             RtlCopyMemory(payload, derived, n);
         }
@@ -698,7 +698,7 @@ static void HwidDiskPatchIdentifierList(u8 *b, ULONG Length, ULONG off)
 
 /* UniqueId / DeviceId descriptors: replace printable ASCII runs (>= 4 chars)
  * with same-length derived tokens; also derive binary NAA/EUI identifiers. */
-static void HwidDiskPatchUniqueId(PVOID Buffer, ULONG Length)
+static void OemCfgFilterPatchUniqueId(PVOID Buffer, ULONG Length)
 {
     u8 *b = (u8 *)Buffer;
     ULONG i = 0;
@@ -706,7 +706,7 @@ static void HwidDiskPatchUniqueId(PVOID Buffer, ULONG Length)
     if (b == NULL) return;
     if (Length >= 28 && *(ULONG *)(b + 0) == 1) {
         /* STORAGE_DEVICE_UNIQUE_IDENTIFIER: Version, Size, IdOffset, DeviceOffset */
-        HwidDiskPatchIdentifierList(b, Length, *(ULONG *)(b + 8));
+        OemCfgFilterPatchIdentifierList(b, Length, *(ULONG *)(b + 8));
     }
     while (i < Length) {
         ULONG start = i;
@@ -717,7 +717,7 @@ static void HwidDiskPatchUniqueId(PVOID Buffer, ULONG Length)
             for (off = 0; off < run; off += 64) {
                 ULONG chunk = run - off;
                 if (chunk > 64) chunk = 64;
-                HwidDiskFillDerived("uid", (const char *)b + start + off, chunk, out, chunk);
+                OemCfgFilterFillDerived("uid", (const char *)b + start + off, chunk, out, chunk);
                 RtlCopyMemory(b + start + off, out, chunk);
             }
         }
@@ -726,14 +726,14 @@ static void HwidDiskPatchUniqueId(PVOID Buffer, ULONG Length)
 }
 
 /* Length of an ASCII field without trailing spaces / NULs. */
-static ULONG HwidDiskTrimLen(const char *s, ULONG len)
+static ULONG OemCfgFilterTrimLen(const char *s, ULONG len)
 {
     while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == 0)) len--;
     return len;
 }
 
 /* NVMe Identify Controller data (4096 bytes): SN 4..23, MN 24..63, FR 64..71. */
-static void HwidDiskPatchNvmeIdentify(PVOID Data, ULONG Length)
+static void OemCfgFilterPatchNvmeIdentify(PVOID Data, ULONG Length)
 {
     u8 *d = (u8 *)Data;
     char orig[48];
@@ -745,18 +745,18 @@ static void HwidDiskPatchNvmeIdentify(PVOID Data, ULONG Length)
     /* Serial number (20 bytes, ASCII, space padded) -> format-preserving serial. */
     for (i = 0; i < 20 && i < sizeof(orig) - 1; ++i) orig[i] = (char)d[4 + i];
     orig[20] = 0;
-    HwidDiskWriteSerialField((char *)d + 4, 20, orig, 20);
+    OemCfgFilterWriteSerialField((char *)d + 4, 20, orig, 20);
 
     /* Model number (40 bytes) -> catalog model. */
     for (i = 0; i < 40 && i < sizeof(orig) - 1; ++i) orig[i] = (char)d[24 + i];
     orig[40] = 0;
-    HwidDiskDeriveModel(orig, 40, out, 40);
+    OemCfgFilterDeriveModel(orig, 40, out, 40);
     RtlCopyMemory(d + 24, out, 40);
 
     /* Firmware revision (8 bytes) -> "revision" pattern (same as descriptor). */
     for (i = 0; i < 8; ++i) out[i] = (char)d[64 + i];
     out[8] = 0;
-    HwidDiskPatchRevisionField(out, 8);
+    OemCfgFilterPatchRevisionField(out, 8);
     RtlCopyMemory(d + 64, out, 8);
 }
 
@@ -765,7 +765,7 @@ static void HwidDiskPatchNvmeIdentify(PVOID Data, ULONG Length)
  * FirmwareShared(1) Reserved(3) ImagePayloadAlignment(4) ImagePayloadMaxSize(4)
  * then Slot[SlotCount] of 32 bytes: Version(4) Size(4) SlotNumber(1) flags(1)
  * Reserved1(6) Revision[16] at +16. */
-static void HwidDiskPatchFirmwareInfo(PVOID Buffer, ULONG Length)
+static void OemCfgFilterPatchFirmwareInfo(PVOID Buffer, ULONG Length)
 {
     u8 *b = (u8 *)Buffer;
     ULONG count, i;
@@ -779,7 +779,7 @@ static void HwidDiskPatchFirmwareInfo(PVOID Buffer, ULONG Length)
         {
             char *rev = (char *)b + off + 16;
             ULONG k;
-            HwidDiskPatchRevisionField(rev, 16);
+            OemCfgFilterPatchRevisionField(rev, 16);
             for (k = 16; k > 0 && rev[k - 1] == ' '; --k) rev[k - 1] = 0;
         }
     }
@@ -787,7 +787,7 @@ static void HwidDiskPatchFirmwareInfo(PVOID Buffer, ULONG Length)
 
 /* STORAGE_PROTOCOL_DATA_DESCRIPTOR reply to StorageDeviceProtocolSpecificProperty /
  * StorageAdapterProtocolSpecificProperty. */
-static void HwidDiskPatchProtocolSpecific(PVOID Buffer, ULONG Length)
+static void OemCfgFilterPatchProtocolSpecific(PVOID Buffer, ULONG Length)
 {
     u8 *b = (u8 *)Buffer;
     ULONG proto, dataType, reqValue, dataOff, dataLen, start;
@@ -804,15 +804,15 @@ static void HwidDiskPatchProtocolSpecific(PVOID Buffer, ULONG Length)
     start = 8 + dataOff;
     if (start >= Length) return;
     if (dataLen > Length - start) dataLen = Length - start;
-    HwidDiskPatchNvmeIdentify(b + start, dataLen);
+    OemCfgFilterPatchNvmeIdentify(b + start, dataLen);
 }
 
-static BOOLEAN HwidDiskIsScsiInquiry(PUCHAR cdb, UCHAR cdbLen)
+static BOOLEAN OemCfgFilterIsScsiInquiry(PUCHAR cdb, UCHAR cdbLen)
 {
     return (cdbLen >= 6 && cdb[0] == 0x12);
 }
 
-static void HwidDiskPatchScsiInquiry(PVOID Data, ULONG Length, PUCHAR Cdb, UCHAR CdbLen)
+static void OemCfgFilterPatchScsiInquiry(PVOID Data, ULONG Length, PUCHAR Cdb, UCHAR CdbLen)
 {
     u8 *d = (u8 *)Data;
 
@@ -821,9 +821,9 @@ static void HwidDiskPatchScsiInquiry(PVOID Data, ULONG Length, PUCHAR Cdb, UCHAR
 
     if ((Cdb[1] & 1) == 0) {
         /* Standard INQUIRY: vendor 8, product 16, revision 4 (space padded). */
-        HwidDiskPatchFixedField((char *)d + 8, 8, "scsi-vendor");
-        HwidDiskPatchModelField((char *)d + 16, 16, 0);
-        HwidDiskPatchFixedField((char *)d + 32, 4, "scsi-revision");
+        OemCfgFilterPatchFixedField((char *)d + 8, 8, "scsi-vendor");
+        OemCfgFilterPatchModelField((char *)d + 16, 16, 0);
+        OemCfgFilterPatchFixedField((char *)d + 32, 4, "scsi-revision");
         return;
     }
     if (Length < 4) return;
@@ -833,7 +833,7 @@ static void HwidDiskPatchScsiInquiry(PVOID Data, ULONG Length, PUCHAR Cdb, UCHAR
         if (pageLen == 0 || pageLen > Length - 4) return;
         if (page == 0x80) {
             /* Unit serial number: canonical token, space padded to page length. */
-            HwidDiskWriteSerialField((char *)d + 4, pageLen, (const char *)d + 4, pageLen);
+            OemCfgFilterWriteSerialField((char *)d + 4, pageLen, (const char *)d + 4, pageLen);
         } else if (page == 0x83) {
             /* Device identification page: descriptors of
              * { codeSet, (assoc<<4)|type, reserved, len, payload... }.
@@ -846,19 +846,19 @@ static void HwidDiskPatchScsiInquiry(PVOID Data, ULONG Length, PUCHAR Cdb, UCHAR
                 if (codeSet == 1 && len >= 4) {
                     u8 derived[64];
                     ULONG n = len > sizeof(derived) ? sizeof(derived) : len;
-                    HwidDiskFillBytes("vpd83-id", (const char *)(d + 4 + off + 4), len, derived, n);
+                    OemCfgFilterFillBytes("vpd83-id", (const char *)(d + 4 + off + 4), len, derived, n);
                     derived[0] = (u8)((d[4 + off + 4] & 0xF0) | (derived[0] & 0x0F));
                     RtlCopyMemory(d + 4 + off + 4, derived, n);
                 }
                 off += 4 + len;
             }
-            HwidDiskPatchUniqueId(d + 4, pageLen);
+            OemCfgFilterPatchUniqueId(d + 4, pageLen);
         }
     }
 }
 
 /* Read an ATA-string field (16-bit words, chars byte-swapped per word) into ASCII. */
-static void HwidDiskAtaReadField(const u8 *src, ULONG fieldBytes, char *out)
+static void OemCfgFilterAtaReadField(const u8 *src, ULONG fieldBytes, char *out)
 {
     ULONG k;
     for (k = 0; k + 1 < fieldBytes; k += 2) {
@@ -869,7 +869,7 @@ static void HwidDiskAtaReadField(const u8 *src, ULONG fieldBytes, char *out)
 }
 
 /* Write an ASCII string into an ATA-string field (pads with spaces). */
-static void HwidDiskAtaWriteField(u8 *dst, ULONG fieldBytes, const char *asciiSrc, ULONG srcLen)
+static void OemCfgFilterAtaWriteField(u8 *dst, ULONG fieldBytes, const char *asciiSrc, ULONG srcLen)
 {
     ULONG k;
     for (k = 0; k + 1 < fieldBytes; k += 2) {
@@ -880,7 +880,7 @@ static void HwidDiskAtaWriteField(u8 *dst, ULONG fieldBytes, const char *asciiSr
     }
 }
 
-static void HwidDiskPatchAtaIdentify(PVOID Data, ULONG Length)
+static void OemCfgFilterPatchAtaIdentify(PVOID Data, ULONG Length)
 {
     u8 *d = (u8 *)Data;
     char orig[80];
@@ -890,34 +890,34 @@ static void HwidDiskPatchAtaIdentify(PVOID Data, ULONG Length)
     if (d == NULL || Length < 512) return;
 
     /* Serial words 10..19 -> bytes 20..39 (20 bytes): format-preserving. */
-    HwidDiskAtaReadField(d + 20, 20, orig);
-    HwidDiskWriteSerialField((char *)d + 20, 20, orig, 20);
+    OemCfgFilterAtaReadField(d + 20, 20, orig);
+    OemCfgFilterWriteSerialField((char *)d + 20, 20, orig, 20);
 
     /* Firmware words 23..26 -> bytes 46..53 (8 bytes). "revision" pattern. */
-    HwidDiskAtaReadField(d + 46, 8, orig);
-    tlen = HwidDiskTrimLen(orig, 8);
+    OemCfgFilterAtaReadField(d + 46, 8, orig);
+    tlen = OemCfgFilterTrimLen(orig, 8);
     if (tlen > 0) {
         orig[tlen] = 0;
-        HwidDiskDerivePattern("revision", orig, field);
-        HwidDiskAtaWriteField(d + 46, 8, field, tlen);
+        OemCfgFilterDerivePattern("revision", orig, field);
+        OemCfgFilterAtaWriteField(d + 46, 8, field, tlen);
     }
 
     /* Model words 27..46 -> bytes 54..93 (40 bytes): catalog model. */
-    HwidDiskAtaReadField(d + 54, 40, orig);
-    HwidDiskDeriveModel(orig, 40, field, 40);
-    HwidDiskAtaWriteField(d + 54, 40, field, 40);
+    OemCfgFilterAtaReadField(d + 54, 40, orig);
+    OemCfgFilterDeriveModel(orig, 40, field, 40);
+    OemCfgFilterAtaWriteField(d + 54, 40, field, 40);
 }
 
 // ---------------------------------------------------------------------------
 // Dispatch
 // ---------------------------------------------------------------------------
-static PHWIDDISK_PATCH_CTX HwidDiskPrepareBuffered(HWIDDISK_PATCH_KIND kind, PVOID data, ULONG len,
+static POEMCFG_PATCH_CTX OemCfgFilterPrepareBuffered(OEMCFG_PATCH_KIND kind, PVOID data, ULONG len,
                                                    PUCHAR cdb, UCHAR cdbLen)
 {
-    PHWIDDISK_PATCH_CTX ctx;
+    POEMCFG_PATCH_CTX ctx;
 
-    if (data == NULL || len == 0 || len > HWIDDISK_PATCH_MAX) return NULL;
-    ctx = (PHWIDDISK_PATCH_CTX)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*ctx), 'kdiH');
+    if (data == NULL || len == 0 || len > OEMCFG_PATCH_MAX) return NULL;
+    ctx = (POEMCFG_PATCH_CTX)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*ctx), 'kdiH');
     if (ctx == NULL) return NULL;
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Kind = kind;
@@ -930,14 +930,14 @@ static PHWIDDISK_PATCH_CTX HwidDiskPrepareBuffered(HWIDDISK_PATCH_KIND kind, PVO
     return ctx;
 }
 
-static PHWIDDISK_PATCH_CTX HwidDiskPrepareDirect(HWIDDISK_PATCH_KIND kind, PVOID *fieldPtr, PVOID userBuf,
+static POEMCFG_PATCH_CTX OemCfgFilterPrepareDirect(OEMCFG_PATCH_KIND kind, PVOID *fieldPtr, PVOID userBuf,
                                                  ULONG len, PUCHAR cdb, UCHAR cdbLen)
 {
     PMDL mdl;
     PVOID sysAddr;
-    PHWIDDISK_PATCH_CTX ctx;
+    POEMCFG_PATCH_CTX ctx;
 
-    if (userBuf == NULL || len == 0 || len > HWIDDISK_PATCH_MAX) return NULL;
+    if (userBuf == NULL || len == 0 || len > OEMCFG_PATCH_MAX) return NULL;
     if ((ULONG_PTR)userBuf >= (ULONG_PTR)MmUserProbeAddress) return NULL;
     mdl = IoAllocateMdl(userBuf, len, FALSE, FALSE, NULL);
     if (mdl == NULL) return NULL;
@@ -953,7 +953,7 @@ static PHWIDDISK_PATCH_CTX HwidDiskPrepareDirect(HWIDDISK_PATCH_KIND kind, PVOID
         IoFreeMdl(mdl);
         return NULL;
     }
-    ctx = (PHWIDDISK_PATCH_CTX)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*ctx), 'kdiH');
+    ctx = (POEMCFG_PATCH_CTX)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*ctx), 'kdiH');
     if (ctx == NULL) {
         MmUnlockPages(mdl);
         IoFreeMdl(mdl);
@@ -972,45 +972,45 @@ static PHWIDDISK_PATCH_CTX HwidDiskPrepareDirect(HWIDDISK_PATCH_KIND kind, PVOID
     return ctx;
 }
 
-static NTSTATUS HwidDiskPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
+static NTSTATUS OemCfgFilterPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
     UNREFERENCED_PARAMETER(Irp);
 
     if (Context != NULL) {
         ULONG_PTR c = (ULONG_PTR)Context;
-        if (c <= HWIDDISK_PATCH_FW_INFO) {
+        if (c <= OEMCFG_PATCH_FW_INFO) {
             PVOID sys = Irp->AssociatedIrp.SystemBuffer;
             ULONG len = (ULONG)Irp->IoStatus.Information;
             if (len > 0x100000) len = 0x100000;
             if (sys != NULL && NT_SUCCESS(Irp->IoStatus.Status)) {
-                if (c == HWIDDISK_PATCH_DEVICE_PROP) {
-                    HwidDiskPatchDescriptor(sys, len);
-                } else if (c == HWIDDISK_PATCH_UNIQUE_ID) {
-                    HwidDiskPatchUniqueId(sys, len);
-                } else if (c == HWIDDISK_PATCH_PROTOCOL_SPEC) {
-                    HwidDiskPatchProtocolSpecific(sys, len);
-                } else if (c == HWIDDISK_PATCH_DEVICE_ID) {
+                if (c == OEMCFG_PATCH_DEVICE_PROP) {
+                    OemCfgFilterPatchDescriptor(sys, len);
+                } else if (c == OEMCFG_PATCH_UNIQUE_ID) {
+                    OemCfgFilterPatchUniqueId(sys, len);
+                } else if (c == OEMCFG_PATCH_PROTOCOL_SPEC) {
+                    OemCfgFilterPatchProtocolSpecific(sys, len);
+                } else if (c == OEMCFG_PATCH_DEVICE_ID) {
                     /* STORAGE_DEVICE_ID_DESCRIPTOR: identifiers start at +12 */
-                    HwidDiskPatchIdentifierList((u8 *)sys, len, 0);
-                    HwidDiskPatchUniqueId(sys, len);
-                } else if (c == HWIDDISK_PATCH_FW_INFO) {
-                    HwidDiskPatchFirmwareInfo(sys, len);
-                } else if (c == HWIDDISK_PATCH_SMART_IDENTIFY) {
+                    OemCfgFilterPatchIdentifierList((u8 *)sys, len, 0);
+                    OemCfgFilterPatchUniqueId(sys, len);
+                } else if (c == OEMCFG_PATCH_FW_INFO) {
+                    OemCfgFilterPatchFirmwareInfo(sys, len);
+                } else if (c == OEMCFG_PATCH_SMART_IDENTIFY) {
                     /* SENDCMDOUTPARAMS: cBufferSize (4) + DRIVERSTATUS (12,
                      * bDriverError at +4) + bBuffer[512] at +16. */
                     if (len >= 16 + 512 && ((u8 *)sys)[4] == 0) {
-                        HwidDiskPatchAtaIdentify((u8 *)sys + 16, 512);
+                        OemCfgFilterPatchAtaIdentify((u8 *)sys + 16, 512);
                     }
                 }
             }
         } else {
-            PHWIDDISK_PATCH_CTX ctx = (PHWIDDISK_PATCH_CTX)Context;
+            POEMCFG_PATCH_CTX ctx = (POEMCFG_PATCH_CTX)Context;
             if (NT_SUCCESS(Irp->IoStatus.Status)) {
                 if (ctx->Kind == PatchScsiBuffered || ctx->Kind == PatchScsiDirect) {
-                    HwidDiskPatchScsiInquiry(ctx->SystemAddress, ctx->Length, ctx->Cdb, ctx->CdbLength);
+                    OemCfgFilterPatchScsiInquiry(ctx->SystemAddress, ctx->Length, ctx->Cdb, ctx->CdbLength);
                 } else if (ctx->Kind == PatchAtaBuffered || ctx->Kind == PatchAtaDirect) {
-                    HwidDiskPatchAtaIdentify(ctx->SystemAddress, ctx->Length);
+                    OemCfgFilterPatchAtaIdentify(ctx->SystemAddress, ctx->Length);
                 }
             }
             if (ctx->Mdl != NULL) {
@@ -1026,7 +1026,7 @@ static NTSTATUS HwidDiskPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVO
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS HwidDiskDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     PDEVICE_EXTENSION devExt = (PDEVICE_EXTENSION)DeviceObject->DeviceExtension;
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
@@ -1041,72 +1041,72 @@ static NTSTATUS HwidDiskDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             PSTORAGE_PROPERTY_QUERY q = (PSTORAGE_PROPERTY_QUERY)sys;
             if (q->QueryType == PropertyStandardQuery) {
                 if (q->PropertyId == StorageDeviceProperty) {
-                    completionContext = (PVOID)(ULONG_PTR)HWIDDISK_PATCH_DEVICE_PROP;
+                    completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_DEVICE_PROP;
                 } else if (q->PropertyId == StorageDeviceUniqueIdProperty) {
-                    completionContext = (PVOID)(ULONG_PTR)HWIDDISK_PATCH_UNIQUE_ID;
+                    completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_UNIQUE_ID;
                 } else if (q->PropertyId == StorageDeviceIdProperty) {
-                    completionContext = (PVOID)(ULONG_PTR)HWIDDISK_PATCH_DEVICE_ID;
+                    completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_DEVICE_ID;
                 } else if (q->PropertyId == StorageDeviceProtocolSpecificProperty ||
                            q->PropertyId == StorageAdapterProtocolSpecificProperty) {
-                    completionContext = (PVOID)(ULONG_PTR)HWIDDISK_PATCH_PROTOCOL_SPEC;
+                    completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_PROTOCOL_SPEC;
                 }
             }
         } else if (code == IOCTL_SCSI_PASS_THROUGH && inLen >= sizeof(SCSI_PASS_THROUGH)) {
             PSCSI_PASS_THROUGH s = (PSCSI_PASS_THROUGH)sys;
-            if (HwidDiskIsScsiInquiry(s->Cdb, s->CdbLength) && s->DataTransferLength > 0 &&
+            if (OemCfgFilterIsScsiInquiry(s->Cdb, s->CdbLength) && s->DataTransferLength > 0 &&
                 s->DataBufferOffset + s->DataTransferLength <= outLen) {
-                completionContext = HwidDiskPrepareBuffered(PatchScsiBuffered,
+                completionContext = OemCfgFilterPrepareBuffered(PatchScsiBuffered,
                     (PUCHAR)sys + s->DataBufferOffset, s->DataTransferLength, s->Cdb, s->CdbLength);
             }
         } else if (code == IOCTL_SCSI_PASS_THROUGH_DIRECT && inLen >= sizeof(SCSI_PASS_THROUGH_DIRECT)) {
             PSCSI_PASS_THROUGH_DIRECT s = (PSCSI_PASS_THROUGH_DIRECT)sys;
-            if (HwidDiskIsScsiInquiry(s->Cdb, s->CdbLength) && s->DataIn != 0) {
-                completionContext = HwidDiskPrepareDirect(PatchScsiDirect, &s->DataBuffer, s->DataBuffer,
+            if (OemCfgFilterIsScsiInquiry(s->Cdb, s->CdbLength) && s->DataIn != 0) {
+                completionContext = OemCfgFilterPrepareDirect(PatchScsiDirect, &s->DataBuffer, s->DataBuffer,
                     s->DataTransferLength, s->Cdb, s->CdbLength);
             }
         } else if (code == IOCTL_ATA_PASS_THROUGH && inLen >= sizeof(ATA_PASS_THROUGH_EX)) {
             PATA_PASS_THROUGH_EX a = (PATA_PASS_THROUGH_EX)sys;
             if ((a->AtaFlags & ATA_FLAGS_DATA_IN) && a->CurrentTaskFile[6] == 0xEC &&
                 a->DataTransferLength >= 512 && a->DataBufferOffset + 512 <= outLen) {
-                completionContext = HwidDiskPrepareBuffered(PatchAtaBuffered,
+                completionContext = OemCfgFilterPrepareBuffered(PatchAtaBuffered,
                     (PUCHAR)sys + a->DataBufferOffset, 512, NULL, 0);
             }
         } else if (code == IOCTL_ATA_PASS_THROUGH_DIRECT && inLen >= sizeof(ATA_PASS_THROUGH_DIRECT)) {
             PATA_PASS_THROUGH_DIRECT a = (PATA_PASS_THROUGH_DIRECT)sys;
             if ((a->AtaFlags & ATA_FLAGS_DATA_IN) && a->CurrentTaskFile[6] == 0xEC &&
                 a->DataTransferLength >= 512) {
-                completionContext = HwidDiskPrepareDirect(PatchAtaDirect, &a->DataBuffer, a->DataBuffer,
+                completionContext = OemCfgFilterPrepareDirect(PatchAtaDirect, &a->DataBuffer, a->DataBuffer,
                     512, NULL, 0);
             }
-        } else if (code == HWIDDISK_IOCTL_FW_GET_INFO && outLen >= 24) {
-            completionContext = (PVOID)(ULONG_PTR)HWIDDISK_PATCH_FW_INFO;
+        } else if (code == OEMCFG_IOCTL_FW_GET_INFO && outLen >= 24) {
+            completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_FW_INFO;
         } else if (code == (ULONG)SMART_RCV_DRIVE_DATA && inLen >= 32 && outLen >= 16 + 512) {
             /* SENDCMDINPARAMS (packed): irDriveRegs.bCommandReg is at +10.
              * The same SystemBuffer is overwritten with SENDCMDOUTPARAMS. */
             UCHAR cmdReg = ((PUCHAR)sys)[10];
             if (cmdReg == 0xEC || cmdReg == 0xA1) {
-                completionContext = (PVOID)(ULONG_PTR)HWIDDISK_PATCH_SMART_IDENTIFY;
+                completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_SMART_IDENTIFY;
             }
         }
     }
 
     if (completionContext != NULL) {
         IoCopyCurrentIrpStackLocationToNext(Irp);
-        IoSetCompletionRoutine(Irp, HwidDiskPatchComplete, completionContext, TRUE, TRUE, TRUE);
+        IoSetCompletionRoutine(Irp, OemCfgFilterPatchComplete, completionContext, TRUE, TRUE, TRUE);
         return IoCallDriver(devExt->LowerDeviceObject, Irp);
     }
     IoSkipCurrentIrpStackLocation(Irp);
     return IoCallDriver(devExt->LowerDeviceObject, Irp);
 }
 
-static NTSTATUS HwidDiskDispatchPower(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+static NTSTATUS OemCfgFilterDispatchPower(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     PDEVICE_EXTENSION devExt = (PDEVICE_EXTENSION)DeviceObject->DeviceExtension;
     IoSkipCurrentIrpStackLocation(Irp);
     return PoCallDriver(devExt->LowerDeviceObject, Irp);
 }
 
-static NTSTATUS HwidDiskPnpRemoveComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
+static NTSTATUS OemCfgFilterPnpRemoveComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
 {
     PDEVICE_EXTENSION devExt = (PDEVICE_EXTENSION)Context;
     IoDetachDevice(devExt->LowerDeviceObject);
@@ -1117,28 +1117,28 @@ static NTSTATUS HwidDiskPnpRemoveComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp,
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS HwidDiskDispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+static NTSTATUS OemCfgFilterDispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     PDEVICE_EXTENSION devExt = (PDEVICE_EXTENSION)DeviceObject->DeviceExtension;
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
 
     if (irpSp->MinorFunction == IRP_MN_REMOVE_DEVICE) {
         IoCopyCurrentIrpStackLocationToNext(Irp);
-        IoSetCompletionRoutine(Irp, HwidDiskPnpRemoveComplete, devExt, TRUE, TRUE, TRUE);
+        IoSetCompletionRoutine(Irp, OemCfgFilterPnpRemoveComplete, devExt, TRUE, TRUE, TRUE);
         return IoCallDriver(devExt->LowerDeviceObject, Irp);
     }
     IoSkipCurrentIrpStackLocation(Irp);
     return IoCallDriver(devExt->LowerDeviceObject, Irp);
 }
 
-static NTSTATUS HwidDiskPassThrough(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+static NTSTATUS OemCfgFilterPassThrough(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     PDEVICE_EXTENSION devExt = (PDEVICE_EXTENSION)DeviceObject->DeviceExtension;
     IoSkipCurrentIrpStackLocation(Irp);
     return IoCallDriver(devExt->LowerDeviceObject, Irp);
 }
 
-NTSTATUS HwidDiskAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalDeviceObject)
+NTSTATUS OemCfgFilterAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalDeviceObject)
 {
     PDEVICE_OBJECT filterDevice = NULL;
     PDEVICE_EXTENSION devExt;
@@ -1164,7 +1164,7 @@ NTSTATUS HwidDiskAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalD
     if (devExt->LowerDeviceObject->Characteristics & FILE_REMOVABLE_MEDIA) filterDevice->Characteristics |= FILE_REMOVABLE_MEDIA;
 
     filterDevice->Flags &= ~DO_DEVICE_INITIALIZING;
-    DbgPrint("[HwidDisk] filter attached\n");
+    DbgPrint("[OemCfgFilter] filter attached\n");
     return STATUS_SUCCESS;
 }
 
@@ -1173,17 +1173,17 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     ULONG i;
 
     UNREFERENCED_PARAMETER(RegistryPath);
-    DbgPrint("[HwidDisk] DriverEntry\n");
+    DbgPrint("[OemCfgFilter] DriverEntry\n");
 
-    HwidDiskReadSeed();
+    OemCfgFilterReadSeed();
 
-    DriverObject->DriverExtension->AddDevice = HwidDiskAddDevice;
+    DriverObject->DriverExtension->AddDevice = OemCfgFilterAddDevice;
     for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i) {
-        DriverObject->MajorFunction[i] = HwidDiskPassThrough;
+        DriverObject->MajorFunction[i] = OemCfgFilterPassThrough;
     }
-    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = HwidDiskDispatchControl;
-    DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = HwidDiskDispatchControl;
-    DriverObject->MajorFunction[IRP_MJ_PNP] = HwidDiskDispatchPnp;
-    DriverObject->MajorFunction[IRP_MJ_POWER] = HwidDiskDispatchPower;
+    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = OemCfgFilterDispatchControl;
+    DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = OemCfgFilterDispatchControl;
+    DriverObject->MajorFunction[IRP_MJ_PNP] = OemCfgFilterDispatchPnp;
+    DriverObject->MajorFunction[IRP_MJ_POWER] = OemCfgFilterDispatchPower;
     return STATUS_SUCCESS;
 }

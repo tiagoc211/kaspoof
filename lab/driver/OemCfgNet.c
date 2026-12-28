@@ -1,31 +1,31 @@
-// HwidNet.c - hwid-lab Phase 4: NDIS 6 lightweight filter (LWF) that reports a
+// OemCfgNet.c - OemCfg Phase 4: NDIS 6 lightweight filter (LWF) that reports a
 // derived MAC address to upper layers.
 //
-// Installed as an NDIS modifying filter service "HwidNet" (see HwidNet.inf /
-// install-hwidnet.ps1). Attaches to every Ethernet/Wi-Fi miniport. At attach it
+// Installed as an NDIS modifying filter service "OemCfgNet" (see OemCfgNet.inf /
+// install-netfilter.ps1). Attaches to every Ethernet/Wi-Fi miniport. At attach it
 // derives a locally administered MAC from the adapter's original MAC and the
 // seed:
 //   hash  = SHA-256("hwidlab/net/v1/" + seed + ":" + orig_mac_12hex)
 //   spoof = 02 : hash[0] : hash[1] : hash[2] : hash[3] : hash[4]
 // It answers OID_802_3_CURRENT_ADDRESS / OID_802_3_PERMANENT_ADDRESS queries
 // with that MAC and passes everything else (data path, other OIDs) through.
-// seed = HKLM\SYSTEM\CurrentControlSet\Services\HwidNet\Parameters\Seed (REG_SZ).
+// seed = HKLM\SYSTEM\CurrentControlSet\Services\OemCfgNet\Parameters\Seed (REG_SZ).
 
 #pragma warning(push)
 #pragma warning(disable : 4324) /* NDIS headers pad unnamed structs with alignment specifiers */
 #include <ndis.h>
 #pragma warning(pop)
 
-#define HWIDNET_SEED_MAX 96
+#define OEMCFGNET_SEED_MAX 96
 
-typedef struct _HWIDNET_CTX {
+typedef struct _OEMCFGNET_CTX {
     NDIS_HANDLE FilterHandle;
     BOOLEAN SpoofValid;
     UCHAR SpoofMac[6];
-} HWIDNET_CTX, *PHWIDNET_CTX;
+} OEMCFGNET_CTX, *POEMCFGNET_CTX;
 
 static NDIS_HANDLE g_FilterDriverHandle = NULL;
-static char g_Seed[HWIDNET_SEED_MAX] = "hwidnet-default";
+static char g_Seed[OEMCFGNET_SEED_MAX] = "oemcfgnet-default";
 
 /* Temporary diagnostics (written to Parameters\Diag* on attach/detach). */
 static volatile LONG g_DiagAttach = 0;
@@ -36,13 +36,13 @@ static volatile LONG g_DiagClone = 0;
 static volatile ULONG g_DiagLastOid = 0;
 static volatile ULONG g_DiagLastType = 0;
 
-static void HwidNetDiagDword(PCWSTR name, ULONG value)
+static void OemCfgNetDiagDword(PCWSTR name, ULONG value)
 {
-    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"HwidNet\\Parameters", name, REG_DWORD, &value, sizeof(value));
+    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"OemCfgNet\\Parameters", name, REG_DWORD, &value, sizeof(value));
 }
-static void HwidNetDiagBin(PCWSTR name, PVOID data, ULONG len)
+static void OemCfgNetDiagBin(PCWSTR name, PVOID data, ULONG len)
 {
-    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"HwidNet\\Parameters", name, REG_BINARY, data, len);
+    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"OemCfgNet\\Parameters", name, REG_BINARY, data, len);
 }
 
 // ---------------------------------------------------------------------------
@@ -126,9 +126,9 @@ static void Sha256(const u8 *data, u32 len, u8 out[32])
 }
 
 // ---------------------------------------------------------------------------
-// Seed (\\Registry\\Machine\\System\\CurrentControlSet\\Services\\HwidNet\\Parameters\\Seed)
+// Seed (\\Registry\\Machine\\System\\CurrentControlSet\\Services\\OemCfgNet\\Parameters\\Seed)
 // ---------------------------------------------------------------------------
-static void HwidNetReadSeed(VOID)
+static void OemCfgNetReadSeed(VOID)
 {
     UNICODE_STRING keyName;
     OBJECT_ATTRIBUTES oa;
@@ -136,7 +136,7 @@ static void HwidNetReadSeed(VOID)
     NTSTATUS status;
     ULONG l = 0;
 
-    RtlInitUnicodeString(&keyName, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\HwidNet\\Parameters");
+    RtlInitUnicodeString(&keyName, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\OemCfgNet\\Parameters");
     InitializeObjectAttributes(&oa, &keyName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     status = ZwOpenKey(&hKey, KEY_READ, &oa);
     if (NT_SUCCESS(status)) {
@@ -160,21 +160,21 @@ static void HwidNetReadSeed(VOID)
         ZwClose(hKey);
     }
     while (g_Seed[l] != 0) ++l;
-    DbgPrint("[HwidNet] seed loaded (len=%u)\n", l);
+    DbgPrint("[OemCfgNet] seed loaded (len=%u)\n", l);
 }
 
-static void HwidNetInitLog(ULONG step, NTSTATUS status)
+static void OemCfgNetInitLog(ULONG step, NTSTATUS status)
 {
     ULONG v[2];
     v[0] = step;
     v[1] = (ULONG)status;
-    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"HwidNet\\Parameters", L"InitLog", REG_BINARY, v, sizeof(v));
+    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"OemCfgNet\\Parameters", L"InitLog", REG_BINARY, v, sizeof(v));
 }
 
 // ---------------------------------------------------------------------------
 // Derivation
 // ---------------------------------------------------------------------------
-static void HwidNetDeriveMac(const UCHAR orig[6], UCHAR out[6])
+static void OemCfgNetDeriveMac(const UCHAR orig[6], UCHAR out[6])
 {
     static const char kPrefix[] = "hwidlab/net/v1/";
     static const char kHex[] = "0123456789abcdef";
@@ -203,23 +203,23 @@ static void HwidNetDeriveMac(const UCHAR orig[6], UCHAR out[6])
 // ---------------------------------------------------------------------------
 // NDIS filter handlers
 // ---------------------------------------------------------------------------
-static NDIS_STATUS HwidNetSetOptions(NDIS_HANDLE NdisDriverHandle, NDIS_HANDLE DriverContext)
+static NDIS_STATUS OemCfgNetSetOptions(NDIS_HANDLE NdisDriverHandle, NDIS_HANDLE DriverContext)
 {
     UNREFERENCED_PARAMETER(NdisDriverHandle);
     UNREFERENCED_PARAMETER(DriverContext);
     return NDIS_STATUS_SUCCESS;
 }
 
-static NDIS_STATUS HwidNetAttach(NDIS_HANDLE NdisFilterHandle, NDIS_HANDLE FilterDriverContext,
+static NDIS_STATUS OemCfgNetAttach(NDIS_HANDLE NdisFilterHandle, NDIS_HANDLE FilterDriverContext,
                                  PNDIS_FILTER_ATTACH_PARAMETERS AttachParameters)
 {
-    PHWIDNET_CTX ctx = NULL;
+    POEMCFGNET_CTX ctx = NULL;
     NDIS_FILTER_ATTRIBUTES attrs;
     NDIS_STATUS status;
 
     UNREFERENCED_PARAMETER(FilterDriverContext);
 
-    status = NdisAllocateMemoryWithTag((PVOID *)&ctx, sizeof(HWIDNET_CTX), 'tnwH');
+    status = NdisAllocateMemoryWithTag((PVOID *)&ctx, sizeof(OEMCFGNET_CTX), 'tnwH');
     if (status != NDIS_STATUS_SUCCESS) {
         return status;
     }
@@ -227,88 +227,88 @@ static NDIS_STATUS HwidNetAttach(NDIS_HANDLE NdisFilterHandle, NDIS_HANDLE Filte
     ctx->FilterHandle = NdisFilterHandle;
     ctx->SpoofValid = FALSE;
     if (AttachParameters->MacAddressLength == 6 && AttachParameters->CurrentMacAddress != NULL) {
-        HwidNetDeriveMac(AttachParameters->CurrentMacAddress, ctx->SpoofMac);
+        OemCfgNetDeriveMac(AttachParameters->CurrentMacAddress, ctx->SpoofMac);
         ctx->SpoofValid = TRUE;
-        HwidNetDiagBin(L"DiagOrigMac", AttachParameters->CurrentMacAddress, 6);
-        HwidNetDiagBin(L"DiagSpoofMac", ctx->SpoofMac, 6);
+        OemCfgNetDiagBin(L"DiagOrigMac", AttachParameters->CurrentMacAddress, 6);
+        OemCfgNetDiagBin(L"DiagSpoofMac", ctx->SpoofMac, 6);
     }
-    HwidNetDiagDword(L"DiagAttachCount", (ULONG)(++g_DiagAttach));
-    HwidNetDiagDword(L"DiagAttachLen", AttachParameters->MacAddressLength);
-    HwidNetDiagDword(L"DiagSpoofValid", ctx->SpoofValid ? 1u : 0u);
-    HwidNetDiagDword(L"DiagAttachIfIndex", AttachParameters->IfIndex);
+    OemCfgNetDiagDword(L"DiagAttachCount", (ULONG)(++g_DiagAttach));
+    OemCfgNetDiagDword(L"DiagAttachLen", AttachParameters->MacAddressLength);
+    OemCfgNetDiagDword(L"DiagSpoofValid", ctx->SpoofValid ? 1u : 0u);
+    OemCfgNetDiagDword(L"DiagAttachIfIndex", AttachParameters->IfIndex);
     NdisZeroMemory(&attrs, sizeof(attrs));
     attrs.Header.Type = NDIS_OBJECT_TYPE_FILTER_ATTRIBUTES;
     attrs.Header.Revision = NDIS_FILTER_ATTRIBUTES_REVISION_1;
     attrs.Header.Size = NDIS_SIZEOF_FILTER_ATTRIBUTES_REVISION_1;
     attrs.Flags = 0;
     NdisFSetAttributes(NdisFilterHandle, ctx, &attrs);
-    DbgPrint("[HwidNet] attach (spoof=%u)\n", (ULONG)ctx->SpoofValid);
+    DbgPrint("[OemCfgNet] attach (spoof=%u)\n", (ULONG)ctx->SpoofValid);
     return NDIS_STATUS_SUCCESS;
 }
 
-static VOID HwidNetDetach(NDIS_HANDLE FilterModuleContext)
+static VOID OemCfgNetDetach(NDIS_HANDLE FilterModuleContext)
 {
-    PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
-    HwidNetDiagDword(L"DiagDetachCount", (ULONG)(++g_DiagDetach));
-    HwidNetDiagDword(L"DiagOidCount", (ULONG)g_DiagOidCount);
-    HwidNetDiagDword(L"DiagHit", (ULONG)g_DiagHit);
-    HwidNetDiagDword(L"DiagClone", (ULONG)g_DiagClone);
-    HwidNetDiagDword(L"DiagLastOid", (ULONG)g_DiagLastOid);
-    HwidNetDiagDword(L"DiagLastType", (ULONG)g_DiagLastType);
+    POEMCFGNET_CTX ctx = (POEMCFGNET_CTX)FilterModuleContext;
+    OemCfgNetDiagDword(L"DiagDetachCount", (ULONG)(++g_DiagDetach));
+    OemCfgNetDiagDword(L"DiagOidCount", (ULONG)g_DiagOidCount);
+    OemCfgNetDiagDword(L"DiagHit", (ULONG)g_DiagHit);
+    OemCfgNetDiagDword(L"DiagClone", (ULONG)g_DiagClone);
+    OemCfgNetDiagDword(L"DiagLastOid", (ULONG)g_DiagLastOid);
+    OemCfgNetDiagDword(L"DiagLastType", (ULONG)g_DiagLastType);
     if (ctx != NULL) {
-        NdisFreeMemory(ctx, sizeof(HWIDNET_CTX), 0);
+        NdisFreeMemory(ctx, sizeof(OEMCFGNET_CTX), 0);
     }
 }
 
-static NDIS_STATUS HwidNetRestart(NDIS_HANDLE FilterModuleContext, PNDIS_FILTER_RESTART_PARAMETERS RestartParameters)
+static NDIS_STATUS OemCfgNetRestart(NDIS_HANDLE FilterModuleContext, PNDIS_FILTER_RESTART_PARAMETERS RestartParameters)
 {
     UNREFERENCED_PARAMETER(FilterModuleContext);
     UNREFERENCED_PARAMETER(RestartParameters);
     return NDIS_STATUS_SUCCESS;
 }
 
-static NDIS_STATUS HwidNetPause(NDIS_HANDLE FilterModuleContext, PNDIS_FILTER_PAUSE_PARAMETERS PauseParameters)
+static NDIS_STATUS OemCfgNetPause(NDIS_HANDLE FilterModuleContext, PNDIS_FILTER_PAUSE_PARAMETERS PauseParameters)
 {
     UNREFERENCED_PARAMETER(FilterModuleContext);
     UNREFERENCED_PARAMETER(PauseParameters);
     return NDIS_STATUS_SUCCESS;
 }
 
-static VOID HwidNetSendNbl(NDIS_HANDLE FilterModuleContext, PNET_BUFFER_LIST NetBufferLists,
+static VOID OemCfgNetSendNbl(NDIS_HANDLE FilterModuleContext, PNET_BUFFER_LIST NetBufferLists,
                            NDIS_PORT_NUMBER PortNumber, ULONG SendFlags)
 {
-    PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
+    POEMCFGNET_CTX ctx = (POEMCFGNET_CTX)FilterModuleContext;
     NdisFSendNetBufferLists(ctx->FilterHandle, NetBufferLists, PortNumber, SendFlags);
 }
 
-static VOID HwidNetSendNblComplete(NDIS_HANDLE FilterModuleContext, PNET_BUFFER_LIST NetBufferLists, ULONG SendCompleteFlags)
+static VOID OemCfgNetSendNblComplete(NDIS_HANDLE FilterModuleContext, PNET_BUFFER_LIST NetBufferLists, ULONG SendCompleteFlags)
 {
-    PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
+    POEMCFGNET_CTX ctx = (POEMCFGNET_CTX)FilterModuleContext;
     NdisFSendNetBufferListsComplete(ctx->FilterHandle, NetBufferLists, SendCompleteFlags);
 }
 
-static VOID HwidNetReceiveNbl(NDIS_HANDLE FilterModuleContext, PNET_BUFFER_LIST NetBufferLists,
+static VOID OemCfgNetReceiveNbl(NDIS_HANDLE FilterModuleContext, PNET_BUFFER_LIST NetBufferLists,
                               NDIS_PORT_NUMBER PortNumber, ULONG NumberOfNetBufferLists, ULONG ReceiveFlags)
 {
-    PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
+    POEMCFGNET_CTX ctx = (POEMCFGNET_CTX)FilterModuleContext;
     NdisFIndicateReceiveNetBufferLists(ctx->FilterHandle, NetBufferLists, PortNumber, NumberOfNetBufferLists, ReceiveFlags);
 }
 
-static VOID HwidNetReturnNbl(NDIS_HANDLE FilterModuleContext, PNET_BUFFER_LIST NetBufferLists, ULONG ReturnFlags)
+static VOID OemCfgNetReturnNbl(NDIS_HANDLE FilterModuleContext, PNET_BUFFER_LIST NetBufferLists, ULONG ReturnFlags)
 {
-    PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
+    POEMCFGNET_CTX ctx = (POEMCFGNET_CTX)FilterModuleContext;
     NdisFReturnNetBufferLists(ctx->FilterHandle, NetBufferLists, ReturnFlags);
 }
 
-static VOID HwidNetOidRequestComplete(NDIS_HANDLE FilterModuleContext, PNDIS_OID_REQUEST OidRequest, NDIS_STATUS Status);
+static VOID OemCfgNetOidRequestComplete(NDIS_HANDLE FilterModuleContext, PNDIS_OID_REQUEST OidRequest, NDIS_STATUS Status);
 
 /* Clone-and-forward (same pattern as the Microsoft netlwf sample): non-intercepted
  * requests are cloned, the clone is forwarded with NdisFOidRequest, and when the
  * clone completes we copy the result fields back to the original request, free the
  * clone and complete the original. */
-static NDIS_STATUS HwidNetOidRequest(NDIS_HANDLE FilterModuleContext, PNDIS_OID_REQUEST OidRequest)
+static NDIS_STATUS OemCfgNetOidRequest(NDIS_HANDLE FilterModuleContext, PNDIS_OID_REQUEST OidRequest)
 {
-    PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
+    POEMCFGNET_CTX ctx = (POEMCFGNET_CTX)FilterModuleContext;
     PNDIS_OID_REQUEST clone = NULL;
     NDIS_STATUS status;
 
@@ -351,14 +351,14 @@ static NDIS_STATUS HwidNetOidRequest(NDIS_HANDLE FilterModuleContext, PNDIS_OID_
     clone->RequestId = OidRequest->RequestId;
     status = NdisFOidRequest(ctx->FilterHandle, clone);
     if (status != NDIS_STATUS_PENDING) {
-        HwidNetOidRequestComplete(ctx, clone, status);
+        OemCfgNetOidRequestComplete(ctx, clone, status);
     }
     return NDIS_STATUS_PENDING;
 }
 
-static VOID HwidNetOidRequestComplete(NDIS_HANDLE FilterModuleContext, PNDIS_OID_REQUEST OidRequest, NDIS_STATUS Status)
+static VOID OemCfgNetOidRequestComplete(NDIS_HANDLE FilterModuleContext, PNDIS_OID_REQUEST OidRequest, NDIS_STATUS Status)
 {
-    PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
+    POEMCFGNET_CTX ctx = (POEMCFGNET_CTX)FilterModuleContext;
     PNDIS_OID_REQUEST original = *(PNDIS_OID_REQUEST *)&OidRequest->SourceReserved[0];
 
     if (original == NULL) {
@@ -389,43 +389,43 @@ static VOID HwidNetOidRequestComplete(NDIS_HANDLE FilterModuleContext, PNDIS_OID
     NdisFOidRequestComplete(ctx->FilterHandle, original, Status);
 }
 
-static VOID HwidNetCancelOidRequest(NDIS_HANDLE FilterModuleContext, PVOID RequestId)
+static VOID OemCfgNetCancelOidRequest(NDIS_HANDLE FilterModuleContext, PVOID RequestId)
 {
-    PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
+    POEMCFGNET_CTX ctx = (POEMCFGNET_CTX)FilterModuleContext;
     NdisFCancelOidRequest(ctx->FilterHandle, RequestId);
 }
 
-static NDIS_STATUS HwidNetSetModuleOptions(NDIS_HANDLE FilterModuleContext)
+static NDIS_STATUS OemCfgNetSetModuleOptions(NDIS_HANDLE FilterModuleContext)
 {
     UNREFERENCED_PARAMETER(FilterModuleContext);
     return NDIS_STATUS_SUCCESS;
 }
 
-static VOID HwidNetDevicePnPEventNotify(NDIS_HANDLE FilterModuleContext, PNET_DEVICE_PNP_EVENT NetDevicePnPEvent)
+static VOID OemCfgNetDevicePnPEventNotify(NDIS_HANDLE FilterModuleContext, PNET_DEVICE_PNP_EVENT NetDevicePnPEvent)
 {
-    PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
+    POEMCFGNET_CTX ctx = (POEMCFGNET_CTX)FilterModuleContext;
     NdisFDevicePnPEventNotify(ctx->FilterHandle, NetDevicePnPEvent);
 }
 
-static NDIS_STATUS HwidNetNetPnPEvent(NDIS_HANDLE FilterModuleContext, PNET_PNP_EVENT_NOTIFICATION NetPnPEventNotification)
+static NDIS_STATUS OemCfgNetNetPnPEvent(NDIS_HANDLE FilterModuleContext, PNET_PNP_EVENT_NOTIFICATION NetPnPEventNotification)
 {
-    PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
+    POEMCFGNET_CTX ctx = (POEMCFGNET_CTX)FilterModuleContext;
     return NdisFNetPnPEvent(ctx->FilterHandle, NetPnPEventNotification);
 }
 
-static VOID HwidNetStatus(NDIS_HANDLE FilterModuleContext, PNDIS_STATUS_INDICATION StatusIndication)
+static VOID OemCfgNetStatus(NDIS_HANDLE FilterModuleContext, PNDIS_STATUS_INDICATION StatusIndication)
 {
-    PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
+    POEMCFGNET_CTX ctx = (POEMCFGNET_CTX)FilterModuleContext;
     NdisFIndicateStatus(ctx->FilterHandle, StatusIndication);
 }
 
-static VOID HwidNetCancelSend(NDIS_HANDLE FilterModuleContext, PVOID CancelId)
+static VOID OemCfgNetCancelSend(NDIS_HANDLE FilterModuleContext, PVOID CancelId)
 {
-    PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
+    POEMCFGNET_CTX ctx = (POEMCFGNET_CTX)FilterModuleContext;
     NdisFCancelSendNetBufferLists(ctx->FilterHandle, CancelId);
 }
 
-static VOID HwidNetUnload(PDRIVER_OBJECT DriverObject)
+static VOID OemCfgNetUnload(PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
     if (g_FilterDriverHandle != NULL) {
@@ -440,14 +440,14 @@ static VOID HwidNetUnload(PDRIVER_OBJECT DriverObject)
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     NDIS_FILTER_DRIVER_CHARACTERISTICS ch;
-    NDIS_STRING friendly = NDIS_STRING_CONST("HWID Lab Net Filter");
+    NDIS_STRING friendly = NDIS_STRING_CONST("OEM Configuration Net Filter");
     NDIS_STRING unique = NDIS_STRING_CONST("{A4D1E7C2-3B58-4F6A-9E0D-1C2B3A4D5E6F}"); /* must equal INF NetCfgInstanceId */
-    NDIS_STRING service = NDIS_STRING_CONST("HwidNet");
+    NDIS_STRING service = NDIS_STRING_CONST("OemCfgNet");
     NDIS_STATUS status;
 
     UNREFERENCED_PARAMETER(RegistryPath);
-    HwidNetReadSeed();
-    HwidNetInitLog(1, 0);
+    OemCfgNetReadSeed();
+    OemCfgNetInitLog(1, 0);
 
     NdisZeroMemory(&ch, sizeof(ch));
     ch.Header.Type = NDIS_OBJECT_TYPE_FILTER_DRIVER_CHARACTERISTICS;
@@ -461,30 +461,30 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     ch.FriendlyName = friendly;
     ch.UniqueName = unique;
     ch.ServiceName = service;
-    ch.SetOptionsHandler = HwidNetSetOptions;
-    ch.AttachHandler = HwidNetAttach;
-    ch.DetachHandler = HwidNetDetach;
-    ch.RestartHandler = HwidNetRestart;
-    ch.PauseHandler = HwidNetPause;
-    ch.SendNetBufferListsHandler = HwidNetSendNbl;
-    ch.SendNetBufferListsCompleteHandler = HwidNetSendNblComplete;
-    ch.ReceiveNetBufferListsHandler = HwidNetReceiveNbl;
-    ch.ReturnNetBufferListsHandler = HwidNetReturnNbl;
-    ch.OidRequestHandler = HwidNetOidRequest;
-    ch.OidRequestCompleteHandler = HwidNetOidRequestComplete;
-    ch.CancelOidRequestHandler = HwidNetCancelOidRequest;
-    ch.SetFilterModuleOptionsHandler = HwidNetSetModuleOptions;
-    ch.DevicePnPEventNotifyHandler = HwidNetDevicePnPEventNotify;
-    ch.NetPnPEventHandler = HwidNetNetPnPEvent;
-    ch.StatusHandler = HwidNetStatus;
-    ch.CancelSendNetBufferListsHandler = HwidNetCancelSend;
-    DriverObject->DriverUnload = HwidNetUnload;
+    ch.SetOptionsHandler = OemCfgNetSetOptions;
+    ch.AttachHandler = OemCfgNetAttach;
+    ch.DetachHandler = OemCfgNetDetach;
+    ch.RestartHandler = OemCfgNetRestart;
+    ch.PauseHandler = OemCfgNetPause;
+    ch.SendNetBufferListsHandler = OemCfgNetSendNbl;
+    ch.SendNetBufferListsCompleteHandler = OemCfgNetSendNblComplete;
+    ch.ReceiveNetBufferListsHandler = OemCfgNetReceiveNbl;
+    ch.ReturnNetBufferListsHandler = OemCfgNetReturnNbl;
+    ch.OidRequestHandler = OemCfgNetOidRequest;
+    ch.OidRequestCompleteHandler = OemCfgNetOidRequestComplete;
+    ch.CancelOidRequestHandler = OemCfgNetCancelOidRequest;
+    ch.SetFilterModuleOptionsHandler = OemCfgNetSetModuleOptions;
+    ch.DevicePnPEventNotifyHandler = OemCfgNetDevicePnPEventNotify;
+    ch.NetPnPEventHandler = OemCfgNetNetPnPEvent;
+    ch.StatusHandler = OemCfgNetStatus;
+    ch.CancelSendNetBufferListsHandler = OemCfgNetCancelSend;
+    DriverObject->DriverUnload = OemCfgNetUnload;
 
     status = NdisFRegisterFilterDriver(DriverObject, NULL, &ch, &g_FilterDriverHandle);
-    HwidNetInitLog(2, (NTSTATUS)status);
+    OemCfgNetInitLog(2, (NTSTATUS)status);
     if (status != NDIS_STATUS_SUCCESS) {
         return STATUS_UNSUCCESSFUL;
     }
-    HwidNetInitLog(3, 0);
+    OemCfgNetInitLog(3, 0);
     return STATUS_SUCCESS;
 }

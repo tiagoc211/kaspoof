@@ -1,10 +1,10 @@
-# Build the minimal KMDF driver lab/driver/HwidEcho.c in the work guest with
-# MSVC + WDK 10.0.26100 (KMDF 1.17). Push HwidEcho.c to
-# C:\ProgramData\hwidlab\driver\HwidEcho.c first.
+# Build the minimal KMDF driver lab/driver/CfgEcho.c in the work guest with
+# MSVC + WDK 10.0.26100 (KMDF 1.17). Push CfgEcho.c to
+# C:\ProgramData\OemCfg\driver\CfgEcho.c first.
 # -Arch arm64 builds for the work VM; -Arch x64 builds for the HP OMEN laptop.
 param(
-    [string]$Src = 'C:\ProgramData\hwidlab\driver\HwidEcho.c',
-    [string]$Out = 'C:\ProgramData\hwidlab\driver\HwidEcho.sys',
+    [string]$Src = 'C:\ProgramData\OemCfg\driver\CfgEcho.c',
+    [string]$Out = 'C:\ProgramData\OemCfg\driver\CfgEcho.sys',
     [ValidateSet('arm64', 'x64')][string]$Arch = 'arm64',
     [string]$WdkRoot = 'C:\Program Files (x86)\Windows Kits\10',
     [string]$SdkVer = '10.0.26100.0',

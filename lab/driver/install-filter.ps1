@@ -1,18 +1,18 @@
-# install-hwiddisk.ps1 - install/uninstall/status for the HwidDisk DiskDrive
-# class upper filter (lab/driver/HwidDisk.c).
-#   install : copy HwidDisk.sys to System32\drivers, create the boot-start kernel
-#             service, write Parameters\Seed, append "HwidDisk" to the DiskDrive
+# install-filter.ps1 - install/uninstall/status for the OemCfgFilter DiskDrive
+# class upper filter (lab/driver/OemCfgFilter.c).
+#   install : copy OemCfgFilter.sys to System32\drivers, create the boot-start kernel
+#             service, write Parameters\Seed, append "OemCfgFilter" to the DiskDrive
 #             class UpperFilters -> reboot required.
-#   uninstall: remove "HwidDisk" from UpperFilters, delete the service, try to
+#   uninstall: remove "OemCfgFilter" from UpperFilters, delete the service, try to
 #             delete the .sys -> reboot required.
 #   status   : service, UpperFilters, file, seed tokens (no raw disk identifiers).
 param(
     [ValidateSet('install', 'uninstall', 'status')]
     [string]$Action = 'status',
-    [string]$Built = 'C:\ProgramData\hwidlab\driver\HwidDisk.sys',
-    [string]$Sys = 'C:\Windows\System32\drivers\HwidDisk.sys',
-    [string]$Service = 'HwidDisk',
-    [string]$Seed = 'hwidlab-disk-20261226',
+    [string]$Built = 'C:\ProgramData\OemCfg\driver\OemCfgFilter.sys',
+    [string]$Sys = 'C:\Windows\System32\drivers\OemCfgFilter.sys',
+    [string]$Service = 'OemCfgFilter',
+    [string]$Seed = 'oemcfg-disk-20261226',
     [string]$ClassKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E967-E325-11CE-BFC1-08002BE10318}'
 )
 $ErrorActionPreference = 'Continue'
@@ -48,7 +48,7 @@ if ($Action -eq 'install') {
     # (re)create the boot-start kernel service
     $exists = [bool](Get-Service -Name $Service -ErrorAction SilentlyContinue)
     if ($exists) { & sc.exe delete $Service 2>&1 | Out-Null; Start-Sleep -Milliseconds 500 }
-    $out = & sc.exe create $Service type= kernel start= boot binPath= "\SystemRoot\System32\drivers\HwidDisk.sys" DisplayName= "HWID Lab Disk Filter" 2>&1 | Out-String
+    $out = & sc.exe create $Service type= kernel start= boot binPath= "\SystemRoot\System32\drivers\OemCfgFilter.sys" DisplayName= "OEM Configuration Filter" 2>&1 | Out-String
     Write-Output ("sc_create_rc=" + $LASTEXITCODE)
     New-Item -Path (Join-Path $svcKey 'Parameters') -Force | Out-Null
     Set-ItemProperty -Path (Join-Path $svcKey 'Parameters') -Name Seed -Value $Seed -Type String

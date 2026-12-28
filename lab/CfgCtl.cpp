@@ -1,6 +1,6 @@
-// HwidCtl.cpp - hwid-lab Phase 2 user-mode identifier layer.
+// CfgCtl.cpp - OemCfg Phase 2 user-mode identifier layer.
 //
-// Own code, built from scratch for hwid-lab. Runs as SYSTEM in the disposable
+// Own code, built from scratch for OemCfg. Runs as SYSTEM in the disposable
 // work VM and makes reversible, journaled changes to identifiers reachable
 // without a kernel driver or firmware modification:
 //
@@ -16,7 +16,7 @@
 //             DriverVersion/DriverDate/VideoProcessor/PNPDeviceID stay.
 //   diskpnp   DiskDrive-class PnP device instances (Enum\SCSI\* with ClassGUID
 //             {4d36e967-...}): FriendlyName -> disk "product" field token
-//             (same derivation as HwidDisk's StorageDeviceProperty ProductId
+//             (same derivation as OemCfgFilter's StorageDeviceProperty ProductId
 //             patch), so Win32_DiskDrive Model/Caption match Get-Disk Model.
 //   volume    NTFS boot-sector serial (8 bytes at offset 0x48) of every fixed
 //             NTFS volume (all drive letters: C:, D:, E:, ...), patched through
@@ -82,9 +82,10 @@ using Mac6 = std::array<uint8_t, 6>;
 using Hash32 = std::array<uint8_t, 32>;
 
 const wchar_t* const kVersion = L"1.0.0";
-const wchar_t* const kProgramDir = L"C:\\ProgramData\\hwidlab";
-const wchar_t* const kJournalPath = L"C:\\ProgramData\\hwidlab\\hwidctl-journal.tsv";
-const char* const kJournalMagic = "# hwidctl journal v1";
+const wchar_t* const kProgramDir = L"C:\\ProgramData\\OemCfg";
+const wchar_t* const kJournalPath = L"C:\\ProgramData\\OemCfg\\cfg-journal.dat";
+const char* const kJournalMagic = "# cfgctl journal v1";
+const char* const kJournalMagicLegacy = "# hwidctl journal v1";  // pre-rename journals
 
 const wchar_t* const kMachineGuidKey = L"SOFTWARE\\Microsoft\\Cryptography";
 const wchar_t* const kMachineGuidName = L"MachineGuid";
@@ -749,7 +750,7 @@ std::string CheckedField(const std::wstring& text) {
 
 // Journal v2: originals are stored XOR-obfuscated (keystream chained from
 // SHA-256("hwidlab/journal/v2/" + seed)) and base64-encoded so a plain string
-// scan of C:\ProgramData\hwidlab does not reveal the original identifiers.
+// scan of C:\ProgramData\OemCfg does not reveal the original identifiers.
 std::string JournalXor(const std::string& seed, std::string data) {
     Hash32 key = Sha256("hwidlab/journal/v2/" + seed);
     size_t pos = 0;
@@ -799,7 +800,8 @@ std::string JournalUnbase64(const std::string& text) {
 // Journal v3: the complete v2 text (XOR body + seed header) is wrapped with
 // Windows DPAPI at machine scope. Without this machine's DPAPI key the file
 // cannot be decoded even though the seed is present on the machine.
-static const char kJournalV3Magic[] = "# hwidctl journal v3";
+static const char kJournalV3Magic[] = "# cfgctl journal v3";
+static const char kJournalV3MagicLegacy[] = "# hwidctl journal v3";  // pre-rename journals
 std::string JournalProtect(const std::string& plain, bool* ok) {
     static const char kEntropy[] = "hwidlab/journal/v3";
     DATA_BLOB in, out, ent;
@@ -807,7 +809,7 @@ std::string JournalProtect(const std::string& plain, bool* ok) {
     in.cbData = static_cast<DWORD>(plain.size());
     ent.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kEntropy));
     ent.cbData = static_cast<DWORD>(sizeof(kEntropy) - 1);
-    if (!CryptProtectData(&in, L"hwidlab journal", &ent, nullptr, nullptr,
+    if (!CryptProtectData(&in, L"oemcfg journal", &ent, nullptr, nullptr,
                           CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &out)) {
         if (ok) *ok = false;
         return std::string();
@@ -847,7 +849,7 @@ std::string JournalEncode(const std::wstring& seed, const std::vector<JournalRec
         body += "\t" + CheckedField(rec.c);
         body += "\t" + HexEncode(rec.data) + "\n";
     }
-    std::string v2 = "# hwidctl journal v2\n";
+    std::string v2 = "# cfgctl journal v2\n";
     v2 += "# seed " + HexEncode(StringToBytes(seedUtf8)) + "\n";
     v2 += JournalBase64(JournalXor(seedUtf8, body)) + "\n";
     bool ok = false;
@@ -885,7 +887,7 @@ JournalFile JournalDecodeV1(const std::string& text) {
         if (pos == std::string::npos) break;
         start = pos + 1;
     }
-    if (lines.empty() || lines[0] != kJournalMagic) throw AppError("journal magic header missing", 1);
+    if (lines.empty() || (lines[0] != kJournalMagic && lines[0] != kJournalMagicLegacy)) throw AppError("journal magic header missing", 1);
     for (size_t i = 1; i < lines.size(); ++i) {
         const std::string& line = lines[i];
         if (line.empty()) continue;
@@ -928,8 +930,10 @@ JournalFile JournalDecodeV1(const std::string& text) {
 }
 
 JournalFile JournalDecode(const std::string& text) {
-    // v3 container: "# hwidctl journal v3" / <base64 DPAPI blob of the v2 text>
-    if (text.compare(0, sizeof(kJournalV3Magic) - 1, kJournalV3Magic) == 0) {
+    // v3 container: "# cfgctl journal v3" / <base64 DPAPI blob of the v2 text>
+    const bool isV3 = text.compare(0, sizeof(kJournalV3Magic) - 1, kJournalV3Magic) == 0 ||
+                      text.compare(0, sizeof(kJournalV3MagicLegacy) - 1, kJournalV3MagicLegacy) == 0;
+    if (isV3) {
         size_t p1 = text.find('\n');
         std::string blob;
         if (p1 != std::string::npos) {
@@ -943,9 +947,10 @@ JournalFile JournalDecode(const std::string& text) {
         if (!ok) throw AppError("journal v3 DPAPI decrypt failed (journal was created on another machine?)", 1);
         return JournalDecode(inner);
     }
-    // v2 container: "# hwidctl journal v2" / "# seed <hex>" / <base64 blob>
-    const std::string v2magic = "# hwidctl journal v2";
-    if (text.compare(0, v2magic.size(), v2magic) == 0) {
+    // v2 container: "# cfgctl journal v2" / "# seed <hex>" / <base64 blob>
+    const std::string v2magic = "# cfgctl journal v2";
+    const std::string v2magicLegacy = "# hwidctl journal v2";
+    if (text.compare(0, v2magic.size(), v2magic) == 0 || text.compare(0, v2magicLegacy.size(), v2magicLegacy) == 0) {
         size_t p1 = text.find('\n');
         if (p1 == std::string::npos) throw AppError("journal v2 truncated", 1);
         size_t p2 = text.find('\n', p1 + 1);
@@ -1117,7 +1122,7 @@ bool ContainsFold(const std::string& haystack, const char* needle) {
     return h.find(n) != std::string::npos;
 }
 
-// Realistic disk model token; MUST match HwidDisk.c HwidDiskDeriveModel() (v2):
+// Realistic disk model token; MUST match OemCfgFilter.c OemCfgFilterDeriveModel() (v2):
 // catalog model of the same media class (HDD/SSD) and exact original length,
 // selected by hash; fallback brand + derived code when no catalog entry matches.
 std::string DiskProductToken(const std::string& seed, const std::string& origRaw) {
@@ -1735,7 +1740,7 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
 int CmdApply(const ApplyOptions& options) {
     if (FileExists(kJournalPath)) {
         throw AppError("journal already exists at " + WideToUtf8(kJournalPath) +
-                           ": run `HwidCtl.exe restore` first, or rebuild the work VM with vmctl reset",
+                           ": run `CfgCtl.exe restore` first, or rebuild the work VM with vmctl reset",
                        3);
     }
     if (options.skipRegistry && options.skipVolume && options.skipGpu && options.skipDiskPnp && options.skipArp) {
@@ -1748,18 +1753,18 @@ int CmdApply(const ApplyOptions& options) {
     WriteJournal(seed, recs);
 
     // Optional failure injection for exercising the journal rollback path:
-    // set HWIDCTL_FAIL_AFTER=N to throw after the Nth applied step.
+    // set CFGCTL_FAIL_AFTER=N to throw after the Nth applied step.
     int failAfter = 0;
     {
         wchar_t envBuf[32] = {};
-        DWORD n = GetEnvironmentVariableW(L"HWIDCTL_FAIL_AFTER", envBuf,
+        DWORD n = GetEnvironmentVariableW(L"CFGCTL_FAIL_AFTER", envBuf,
                                           static_cast<DWORD>(std::size(envBuf)));
         if (n > 0 && n < std::size(envBuf)) {
             try {
                 failAfter = static_cast<int>(ParseUint64(envBuf));
             } catch (const std::exception&) {
                 RemoveJournal();
-                throw AppError("invalid HWIDCTL_FAIL_AFTER value", 2);
+                throw AppError("invalid CFGCTL_FAIL_AFTER value", 2);
             }
         }
     }
@@ -1768,7 +1773,7 @@ int CmdApply(const ApplyOptions& options) {
         ++appliedSteps;
         if (failAfter > 0 && appliedSteps == failAfter) {
             throw AppError("injected failure after step " + std::to_string(appliedSteps) +
-                               " (HWIDCTL_FAIL_AFTER)",
+                               " (CFGCTL_FAIL_AFTER)",
                            1);
         }
     };
@@ -2179,7 +2184,7 @@ int CmdSelftest() {
     recs.push_back(arp);
     const std::wstring journalSeed = L"seed-\u00e4";
     const std::string encoded = JournalEncode(journalSeed, recs);
-    check(encoded.rfind("# hwidctl journal v3\n", 0) == 0, "journal v3 magic (DPAPI)");
+    check(encoded.rfind("# cfgctl journal v3\n", 0) == 0, "journal v3 magic (DPAPI)");
     check(encoded.find("192.168") == std::string::npos && encoded.find("02-00-00") == std::string::npos,
           "journal v3 opaque");
     const JournalFile decoded = JournalDecode(encoded);
@@ -2205,11 +2210,22 @@ int CmdSelftest() {
         check(same, "journal re-encode stable");
     }
     {
-        // legacy v2 text must still decode
+        // legacy v2 text (pre-rename magic) must still decode
         std::string v2 = "# hwidctl journal v2\n# seed " + HexEncode(StringToBytes(WideToUtf8(journalSeed))) + "\n" +
                          JournalBase64(JournalXor(WideToUtf8(journalSeed), "reg\tA\tB\tC\t0102\n")) + "\n";
         const JournalFile leg = JournalDecode(v2);
         check(leg.seed == journalSeed && leg.recs.size() == 1, "journal v2 legacy decode");
+    }
+    {
+        // legacy v3 container (pre-rename outer + inner v2 magic, same DPAPI entropy) must still decode
+        const std::string inner = "# hwidctl journal v2\n# seed " + HexEncode(StringToBytes(WideToUtf8(journalSeed))) + "\n" +
+                                  JournalBase64(JournalXor(WideToUtf8(journalSeed), "reg\tA\tB\tC\t0102\n")) + "\n";
+        bool okLeg = false;
+        const std::string prot = JournalProtect(inner, &okLeg);
+        check(okLeg && !prot.empty(), "legacy v3 protect");
+        const std::string legV3 = std::string("# hwidctl journal v3\n") + JournalBase64(prot) + "\n";
+        const JournalFile leg = JournalDecode(legV3);
+        check(leg.seed == journalSeed && leg.recs.size() == 1, "journal v3 legacy decode");
     }
     expectThrow([] { JournalDecode("not a journal\n"); }, "journal bad magic");
     expectThrow([] { JournalDecode(std::string(kJournalMagic) + "\nreg\ta\tb\tc\n"); },
@@ -2256,22 +2272,22 @@ int CmdSelftest() {
 }
 
 void PrintHelp() {
-    Print(L"HwidCtl " + std::wstring(kVersion) + L" - hwid-lab Phase 2 user-mode identifier layer");
+    Print(L"CfgCtl " + std::wstring(kVersion) + L" - OemCfg Phase 2 user-mode identifier layer");
     Print(L"");
     Print(L"usage:");
-    Print(L"  HwidCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-arp]");
+    Print(L"  CfgCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-arp]");
     Print(L"      Journal original values, then set MachineGuid, hardware profile GUID(s),");
     Print(L"      SQMClient MachineId, display consistency (DeviceDesc/Mfg/DriverDesc/ChipType),");
     Print(L"      disk PnP FriendlyName, every fixed NTFS volume's");
     Print(L"      boot-sector serial and the default");
     Print(L"      gateway's ARP neighbor to values derived from the seed. Without --seed");
     Print(L"      a random 16-byte hex seed is generated. Volume serial shows after reboot.");
-    Print(L"  HwidCtl.exe restore");
+    Print(L"  CfgCtl.exe restore");
     Print(L"      Undo values recorded in the journal (no-op when no journal exists).");
-    Print(L"  HwidCtl.exe status [--json]");
+    Print(L"  CfgCtl.exe status [--json]");
     Print(L"      Read-only report of current identifiers, journal and gateway neighbor.");
-    Print(L"  HwidCtl.exe selftest");
-    Print(L"  HwidCtl.exe version | help");
+    Print(L"  CfgCtl.exe selftest");
+    Print(L"  CfgCtl.exe version | help");
     Print(L"");
     Print(L"journal: " + std::wstring(kJournalPath));
     Print(L"exit codes: 0 ok, 1 failure, 2 usage, 3 state conflict (journal already present)");
@@ -2289,7 +2305,7 @@ int wmain(int argc, wchar_t** argv) {
         if (args.empty() || args[0] == L"help" || args[0] == L"--help" || args[0] == L"-h") {
             PrintHelp();
         } else if (args[0] == L"version" || args[0] == L"--version") {
-            Print(L"HwidCtl " + std::wstring(kVersion));
+            Print(L"CfgCtl " + std::wstring(kVersion));
         } else if (args[0] == L"selftest") {
             if (args.size() != 1) throw AppError("selftest takes no arguments", 2);
             exitCode = CmdSelftest();
@@ -2327,7 +2343,7 @@ int wmain(int argc, wchar_t** argv) {
             if (args.size() != 1) throw AppError("restore takes no arguments", 2);
             exitCode = CmdRestore();
         } else {
-            throw AppError("unknown command: " + WideToUtf8(args[0]) + " (run HwidCtl.exe help)", 2);
+            throw AppError("unknown command: " + WideToUtf8(args[0]) + " (run CfgCtl.exe help)", 2);
         }
     } catch (const AppError& exc) {
         PrintErr(L"error: " + Utf8ToWide(exc.what()));

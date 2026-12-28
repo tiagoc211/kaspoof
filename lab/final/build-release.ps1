@@ -1,19 +1,19 @@
-# build-release.ps1 - package a versioned hwid-lab release (G6).
-# Creates OutDir\HwidLab-<version>\ + HwidLab-<version>.zip + .zip.sha256 with a
+# build-release.ps1 - package a versioned OemCfg release (G6).
+# Creates OutDir\OemCfg-<version>\ + OemCfg-<version>.zip + .zip.sha256 with a
 # MANIFEST.txt (sha256 per file) and RELEASE-NOTES.txt.
 # The package is test-signed by design (see docs/decisions.md D-01): Secure Boot
 # off + testsigning on are product requirements.
 param(
     [string]$Version = '',
-    [string]$OutDir = 'C:\ProgramData\hwidlab\release',
-    [string]$Repo = 'C:\hwid-lab',
-    [string]$Hwidctl = 'C:\ProgramData\hwidlab\hwidctl.exe',
-    [string]$Driver = 'C:\ProgramData\hwidlab\driver\HwidDisk-x64.sys',
-    [string]$ExtraToolsDir = 'C:\ProgramData\hwidlab'
+    [string]$OutDir = 'C:\ProgramData\OemCfg\release',
+    [string]$Repo = 'C:\OemCfgLab',
+    [string]$Hwidctl = 'C:\ProgramData\OemCfg\cfgctl.exe',
+    [string]$Driver = 'C:\ProgramData\OemCfg\driver\OemCfgFilter-x64.sys',
+    [string]$ExtraToolsDir = 'C:\ProgramData\OemCfg'
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Version) { $Version = '0.1.0-' + (Get-Date -Format 'yyyyMMdd') }
-$name = 'HwidLab-' + $Version
+$name = 'OemCfg-' + $Version
 $stage = Join-Path $OutDir $name
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage 'bin'), (Join-Path $stage 'driver'), (Join-Path $stage 'tools'), (Join-Path $stage 'docs') | Out-Null
@@ -26,14 +26,14 @@ function Copy-Into([string]$src, [string]$rel) {
     Copy-Item -LiteralPath $src -Destination $dst -Force
 }
 
-Copy-Into (Join-Path $Repo 'lab\final\HwidLab.ps1') 'HwidLab.ps1'
-Copy-Into $Hwidctl 'bin\hwidctl.exe'
-Copy-Into $Driver 'driver\HwidDisk.sys'
-Copy-Into (Join-Path $Repo 'lab\driver\HwidDisk.inf') 'driver\HwidDisk.inf'
-Copy-Into (Join-Path $Repo 'lab\driver\install-hwiddisk.ps1') 'driver\install-hwiddisk.ps1'
-Copy-Into (Join-Path $Repo 'lab\driver\sign-hwidecho.ps1') 'driver\sign-hwidecho.ps1'
-Copy-Into (Join-Path $Repo 'lab\mac-spoof.ps1') 'tools\mac-spoof.ps1'
-foreach ($t in 'consistency-check.ps1', 'uefi-audit.ps1', 'leak-audit.ps1', 'fs-leak-audit.ps1') {
+Copy-Into (Join-Path $Repo 'lab\final\OemCfg.ps1') 'OemCfg.ps1'
+Copy-Into $Hwidctl 'bin\cfgctl.exe'
+Copy-Into $Driver 'driver\OemCfgFilter.sys'
+Copy-Into (Join-Path $Repo 'lab\driver\OemCfgFilter.inf') 'driver\OemCfgFilter.inf'
+Copy-Into (Join-Path $Repo 'lab\driver\install-filter.ps1') 'driver\install-filter.ps1'
+Copy-Into (Join-Path $Repo 'lab\driver\sign-filter.ps1') 'driver\sign-filter.ps1'
+Copy-Into (Join-Path $Repo 'lab\netcfg.ps1') 'tools\netcfg.ps1'
+foreach ($t in 'edid-override.ps1', 'consistency-check.ps1', 'uefi-audit.ps1', 'leak-audit.ps1', 'fs-leak-audit.ps1') {
     $p = Join-Path $Repo ('lab\' + $t)
     if (-not (Test-Path -LiteralPath $p)) { $p = Join-Path $ExtraToolsDir $t }
     Copy-Into $p ('tools\' + $t)
@@ -44,22 +44,22 @@ foreach ($d in 'README.md', 'docs\decisions.md', 'docs\residuals.md', 'docs\thre
 }
 
 $notes = @(
-    ('hwid-lab release ' + $Version),
+    ('OemCfg release ' + $Version),
     ('built ' + (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')),
     '',
     'REQUIREMENTS: Secure Boot OFF, testsigning ON (self-signed test driver), VBS/HVCI OFF, BitLocker off/suspended.',
-    'Driver is test-signed (CN=HWID Lab Test Signing) - see docs/signing.md (D-01: no certificate purchase).',
+    'Driver is test-signed (CN=OEM Configuration Test Signing) - see docs/signing.md (D-01: no certificate purchase).',
     '',
     'QUICK START (elevated PowerShell from this folder):',
-    '  .\HwidLab.ps1 -Mode preflight        # checks',
-    '  .\HwidLab.ps1 -Mode new-identity     # random seed + apply + restart',
-    '  .\HwidLab.ps1 -Mode status           # per-layer status',
-    '  .\HwidLab.ps1 -Mode repair -NoReboot # drift check / self-heal',
-    '  .\HwidLab.ps1 -Mode restore          # undo all layers + restart',
-    '  .\HwidLab.ps1 -Mode backup-seed -Path .\seed-backup.txt',
-    '  .\HwidLab.ps1                       # GUI',
+    '  .\OemCfg.ps1 -Mode preflight        # checks',
+    '  .\OemCfg.ps1 -Mode new-identity     # random seed + apply + restart',
+    '  .\OemCfg.ps1 -Mode status           # per-layer status',
+    '  .\OemCfg.ps1 -Mode repair -NoReboot # drift check / self-heal',
+    '  .\OemCfg.ps1 -Mode restore          # undo all layers + restart',
+    '  .\OemCfg.ps1 -Mode backup-seed -Path .\seed-backup.txt',
+    '  .\OemCfg.ps1                       # GUI',
     '',
-    'FILES: HwidLab.ps1 (GUI+CLI), bin/hwidctl.exe, driver/HwidDisk.sys+inf+installer, tools/ (mac spoof + audits), docs/.',
+    'FILES: OemCfg.ps1 (GUI+CLI), bin/cfgctl.exe, driver/OemCfgFilter.sys+inf+installer, tools/ (mac spoof + audits), docs/.',
     'MANIFEST.txt lists SHA-256 for every packaged file.'
 )
 Set-Content -LiteralPath (Join-Path $stage 'RELEASE-NOTES.txt') -Value $notes -Encoding UTF8
