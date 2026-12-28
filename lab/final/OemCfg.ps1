@@ -1,4 +1,4 @@
-# OemCfg.ps1 - OemCfg "final" desktop app (WinForms UI + CLI core).
+﻿# OemCfg.ps1 - OemCfg "final" desktop app (WinForms UI + CLI core).
 #
 # Flow (all layers share one master seed):
 #   New identity : generate random seed -> revert old -> stage SMBIOS ESP seed,
@@ -28,7 +28,9 @@ param(
     [string]$Name = '',
     [switch]$DryRun,
     [switch]$Json,
-    [switch]$NoReboot
+    [switch]$NoReboot,
+    [ValidateSet('auto', 'en', 'pt-BR')]
+    [string]$Lang = 'auto'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -881,6 +883,56 @@ if ($Mode -eq 'restore') {
 }
 
 # ---------------------------------------------------------------------------
+# ---- Localization (G5): GUI strings in English / pt-BR (auto follows the UI culture)
+$script:GuiLang = if ($Lang -eq 'auto') { if (([Globalization.CultureInfo]::CurrentUICulture.Name) -like 'pt*') { 'pt-BR' } else { 'en' } } else { $Lang }
+$script:Str = @{
+    subtitle           = @{ en = 'Hardware identity workshop - all layers derive from one master seed'; 'pt-BR' = 'Oficina de identidade de hardware - todas as camadas derivam de uma seed mestre' }
+    tab_status         = @{ en = 'Status'; 'pt-BR' = 'Status' }
+    tab_new            = @{ en = 'New identity'; 'pt-BR' = 'Nova identidade' }
+    tab_restore        = @{ en = 'Restore originals'; 'pt-BR' = 'Restaurar originais' }
+    btn_refresh        = @{ en = 'Refresh status'; 'pt-BR' = 'Atualizar status' }
+    btn_new            = @{ en = 'New identity...'; 'pt-BR' = 'Nova identidade...' }
+    btn_restore_tab    = @{ en = 'Restore originals...'; 'pt-BR' = 'Restaurar originais...' }
+    btn_deep_clean     = @{ en = 'Deep clean traces'; 'pt-BR' = 'Limpar rastros (deep clean)' }
+    st_deep_cleaning   = @{ en = 'Deep cleaning artifact traces...'; 'pt-BR' = 'Limpando rastros de artefatos...' }
+    st_deep_done       = @{ en = 'Deep clean finished '; 'pt-BR' = 'Limpeza concluída ' }
+    st_deep_failed     = @{ en = 'Deep clean failed: '; 'pt-BR' = 'Falha na limpeza: ' }
+    btn_preflight      = @{ en = 'Preflight checks'; 'pt-BR' = 'Verificações prévias' }
+    st_preflight_done  = @{ en = 'Preflight finished '; 'pt-BR' = 'Verificação concluída ' }
+    st_preflight_failed= @{ en = 'Preflight failed: '; 'pt-BR' = 'Falha na verificação: ' }
+    btn_repair         = @{ en = 'Repair drift'; 'pt-BR' = 'Reparar desvio' }
+    msg_repair         = @{ en = 'Check every layer against the master seed and repair drift (may rewrite SMBIOS config / boot entry / journals; can require a restart). Continue?'; 'pt-BR' = 'Verificar todas as camadas em relação à seed mestre e reparar desvios (pode reescrever a config SMBIOS / entrada de boot / journals; pode exigir reinicialização). Continuar?' }
+    cap_repair         = @{ en = 'OEM Configuration - Repair'; 'pt-BR' = 'OEM Configuration - Reparar' }
+    st_repairing       = @{ en = 'Repairing drift...'; 'pt-BR' = 'Reparando desvio...' }
+    st_repair_done     = @{ en = 'Repair finished '; 'pt-BR' = 'Reparo concluído ' }
+    st_repair_failed   = @{ en = 'Repair failed: '; 'pt-BR' = 'Falha no reparo: ' }
+    btn_backup         = @{ en = 'Backup seed...'; 'pt-BR' = 'Backup da seed...' }
+    dlg_backup_title   = @{ en = 'Save DPAPI-protected seed backup (current user)'; 'pt-BR' = 'Salvar backup da seed protegido por DPAPI (usuário atual)' }
+    st_backup_failed   = @{ en = 'Backup failed: '; 'pt-BR' = 'Falha no backup: ' }
+    lbl_seed           = @{ en = 'Master seed (leave empty to generate a random one):'; 'pt-BR' = 'Seed mestre (deixe vazio para gerar uma aleatória):' }
+    btn_gen            = @{ en = 'Generate random seed'; 'pt-BR' = 'Gerar seed aleatória' }
+    btn_apply          = @{ en = 'Apply new identity'; 'pt-BR' = 'Aplicar nova identidade' }
+    btn_restart        = @{ en = 'Restart now'; 'pt-BR' = 'Reiniciar agora' }
+    lbl_restore        = @{ en = 'Undo every layer: cfgctl restore, MAC revert, SMBIOS app -> probe mode, EDID override revert, OemCfgFilter uninstall.'; 'pt-BR' = 'Desfaz todas as camadas: cfgctl restore, reversão de MAC, app SMBIOS -> modo probe, reversão do override de EDID, desinstalação do OemCfgFilter.' }
+    btn_restore_go     = @{ en = 'Restore originals'; 'pt-BR' = 'Restaurar originais' }
+    st_refreshed       = @{ en = 'Status refreshed '; 'pt-BR' = 'Status atualizado ' }
+    st_applying        = @{ en = 'Applying new identity...'; 'pt-BR' = 'Aplicando nova identidade...' }
+    st_new_staged      = @{ en = 'New identity staged - restart the computer to activate all layers.'; 'pt-BR' = 'Nova identidade preparada - reinicie o computador para ativar todas as camadas.' }
+    st_apply_failed    = @{ en = 'Apply failed'; 'pt-BR' = 'Falha ao aplicar' }
+    msg_restore        = @{ en = 'Undo every layer and restore the original hardware identifiers? The computer name and SMBIOS change back after the restart (a T3/remote link may need to be re-established). Continue?'; 'pt-BR' = 'Desfazer todas as camadas e restaurar os identificadores originais de hardware? O nome do computador e o SMBIOS voltam ao original após reiniciar (um link remoto/T3 pode precisar ser restabelecido). Continuar?' }
+    cap_restore        = @{ en = 'OEM Configuration - Restore originals'; 'pt-BR' = 'OEM Configuration - Restaurar originais' }
+    st_restoring       = @{ en = 'Restoring originals...'; 'pt-BR' = 'Restaurando originais...' }
+    st_restore_staged  = @{ en = 'Restore staged - restart the computer to finish.'; 'pt-BR' = 'Restauração preparada - reinicie o computador para concluir.' }
+    st_restore_failed  = @{ en = 'Restore failed'; 'pt-BR' = 'Falha ao restaurar' }
+}
+function T([string]$key) {
+    $e = $script:Str[$key]
+    if ($null -eq $e) { return $key }
+    $v = $e[$script:GuiLang]
+    if ($v) { return $v }
+    return $e['en']
+}
+
 # GUI (WinForms)
 # ---------------------------------------------------------------------------
 Add-Type -AssemblyName System.Windows.Forms
@@ -904,7 +956,7 @@ $title.AutoSize = $true
 $form.Controls.Add($title)
 
 $sub = New-Object System.Windows.Forms.Label
-$sub.Text = 'Hardware identity workshop - all layers derive from one master seed'
+$sub.Text = T 'subtitle'
 $sub.ForeColor = [System.Drawing.Color]::FromArgb(150, 156, 168)
 $sub.Location = New-Object System.Drawing.Point(150, 22)
 $sub.AutoSize = $true
@@ -948,62 +1000,62 @@ function New-TextBox([int]$x, [int]$y, [int]$w, [int]$h) {
 }
 
 # ---- Tab 1: Status
-$tabStatus = New-TabPage 'Status'
+$tabStatus = New-TabPage (T 'tab_status')
 $txtStatus = New-TextBox 12 12 740 360
 $tabStatus.Controls.Add($txtStatus)
-$btnRefresh = New-Button 'Refresh status' 12 382 160
+$btnRefresh = New-Button (T 'btn_refresh') 12 382 160
 $tabStatus.Controls.Add($btnRefresh)
-$btnNewTab = New-Button 'New identity...' 184 382 160
+$btnNewTab = New-Button (T 'btn_new') 184 382 160
 $btnNewTab.Add_Click({ $tabs.SelectedTab = $tabNew })
 $tabStatus.Controls.Add($btnNewTab)
-$btnRestoreTab = New-Button 'Restore originals...' 356 382 180
+$btnRestoreTab = New-Button (T 'btn_restore_tab') 356 382 180
 $btnRestoreTab.Add_Click({ $tabs.SelectedTab = $tabRestore })
 $tabStatus.Controls.Add($btnRestoreTab)
-$btnDeepClean = New-Button 'Deep clean traces' 548 382 180
+$btnDeepClean = New-Button (T 'btn_deep_clean') 548 382 180
 $btnDeepClean.Add_Click({
-    $statusLine.Text = 'Deep cleaning artifact traces...'
+    $statusLine.Text = (T 'st_deep_cleaning')
     [System.Windows.Forms.Application]::DoEvents()
-    try { $txtStatus.Text = (Clear-DeepTraces) + [Environment]::NewLine + [Environment]::NewLine + (Get-StatusReport); $statusLine.Text = 'Deep clean finished ' + (Get-Date -Format HH:mm:ss) }
-    catch { $statusLine.Text = 'Deep clean failed: ' + $_.Exception.Message }
+    try { $txtStatus.Text = (Clear-DeepTraces) + [Environment]::NewLine + [Environment]::NewLine + (Get-StatusReport); $statusLine.Text = (T 'st_deep_done') + (Get-Date -Format HH:mm:ss) }
+    catch { $statusLine.Text = (T 'st_deep_failed') + $_.Exception.Message }
 })
 $tabStatus.Controls.Add($btnDeepClean)
-$btnPreflight = New-Button 'Preflight checks' 12 422 180
+$btnPreflight = New-Button (T 'btn_preflight') 12 422 180
 $btnPreflight.Add_Click({
     try {
         $txtStatus.Text = (Invoke-Preflight) + [Environment]::NewLine + [Environment]::NewLine + (Get-StatusReport)
-        $statusLine.Text = 'Preflight finished ' + (Get-Date -Format HH:mm:ss)
-    } catch { $statusLine.Text = 'Preflight failed: ' + $_.Exception.Message }
+        $statusLine.Text = (T 'st_preflight_done') + (Get-Date -Format HH:mm:ss)
+    } catch { $statusLine.Text = (T 'st_preflight_failed') + $_.Exception.Message }
 })
 $tabStatus.Controls.Add($btnPreflight)
-$btnRepair = New-Button 'Repair drift' 206 422 180
+$btnRepair = New-Button (T 'btn_repair') 206 422 180
 $btnRepair.Add_Click({
-    $ans = [System.Windows.Forms.MessageBox]::Show('Check every layer against the master seed and repair drift (may rewrite SMBIOS config / boot entry / journals; can require a restart). Continue?', 'OEM Configuration - Repair', 'YesNo', 'Question')
+    $ans = [System.Windows.Forms.MessageBox]::Show((T 'msg_repair'), (T 'cap_repair'), 'YesNo', 'Question')
     if ($ans -ne 'Yes') { return }
-    $statusLine.Text = 'Repairing drift...'
+    $statusLine.Text = (T 'st_repairing')
     [System.Windows.Forms.Application]::DoEvents()
     try {
         $txtStatus.Text = (Invoke-Repair) + [Environment]::NewLine + [Environment]::NewLine + (Get-StatusReport)
-        $statusLine.Text = 'Repair finished ' + (Get-Date -Format HH:mm:ss)
-    } catch { $statusLine.Text = 'Repair failed: ' + $_.Exception.Message }
+        $statusLine.Text = (T 'st_repair_done') + (Get-Date -Format HH:mm:ss)
+    } catch { $statusLine.Text = (T 'st_repair_failed') + $_.Exception.Message }
 })
 $tabStatus.Controls.Add($btnRepair)
-$btnBackupSeed = New-Button 'Backup seed...' 400 422 180
+$btnBackupSeed = New-Button (T 'btn_backup') 400 422 180
 $btnBackupSeed.Add_Click({
     $dlg = New-Object System.Windows.Forms.SaveFileDialog
     $dlg.FileName = 'oemcfg-seed-backup.txt'
     $dlg.Filter = 'Seed backup (*.txt)|*.txt|All files (*.*)|*.*'
-    $dlg.Title = 'Save DPAPI-protected seed backup (current user)'
+    $dlg.Title = (T 'dlg_backup_title')
     if ($dlg.ShowDialog() -eq 'OK') {
-        try { $statusLine.Text = (Invoke-BackupSeed -OutPath $dlg.FileName) } catch { $statusLine.Text = 'Backup failed: ' + $_.Exception.Message }
+        try { $statusLine.Text = (Invoke-BackupSeed -OutPath $dlg.FileName) } catch { $statusLine.Text = (T 'st_backup_failed') + $_.Exception.Message }
     }
 })
 $tabStatus.Controls.Add($btnBackupSeed)
 $tabs.TabPages.Add($tabStatus)
 
 # ---- Tab 2: New identity
-$tabNew = New-TabPage 'New identity'
+$tabNew = New-TabPage (T 'tab_new')
 $lblSeed = New-Object System.Windows.Forms.Label
-$lblSeed.Text = 'Master seed (leave empty to generate a random one):'
+$lblSeed.Text = (T 'lbl_seed')
 $lblSeed.Location = New-Object System.Drawing.Point(14, 16)
 $lblSeed.AutoSize = $true
 $tabNew.Controls.Add($lblSeed)
@@ -1013,7 +1065,7 @@ $txtSeed.Size = New-Object System.Drawing.Size(430, 26)
 $txtSeed.BackColor = [System.Drawing.Color]::FromArgb(18, 20, 25)
 $txtSeed.ForeColor = [System.Drawing.Color]::FromArgb(230, 232, 236)
 $tabNew.Controls.Add($txtSeed)
-$btnGen = New-Button 'Generate random seed' 454 38 180 28
+$btnGen = New-Button (T 'btn_gen') 454 38 180 28
 $btnGen.Add_Click({
     $bytes = New-Object byte[] 8
     $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
@@ -1021,9 +1073,9 @@ $btnGen.Add_Click({
     $txtSeed.Text = 'master-' + (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
 })
 $tabNew.Controls.Add($btnGen)
-$btnApply = New-Button 'Apply new identity' 14 78 220
+$btnApply = New-Button (T 'btn_apply') 14 78 220
 $tabNew.Controls.Add($btnApply)
-$btnRestart = New-Button 'Restart now' 244 78 140
+$btnRestart = New-Button (T 'btn_restart') 244 78 140
 $btnRestart.Enabled = $false
 $btnRestart.Add_Click({ Start-Restart })
 $tabNew.Controls.Add($btnRestart)
@@ -1032,15 +1084,15 @@ $tabNew.Controls.Add($txtNewLog)
 $tabs.TabPages.Add($tabNew)
 
 # ---- Tab 3: Restore
-$tabRestore = New-TabPage 'Restore originals'
+$tabRestore = New-TabPage (T 'tab_restore')
 $lblRestore = New-Object System.Windows.Forms.Label
-$lblRestore.Text = 'Undo every layer: cfgctl restore, MAC revert, SMBIOS app -> probe mode, OemCfgFilter uninstall.'
+$lblRestore.Text = (T 'lbl_restore')
 $lblRestore.Location = New-Object System.Drawing.Point(14, 16)
 $lblRestore.AutoSize = $true
 $tabRestore.Controls.Add($lblRestore)
-$btnRestoreGo = New-Button 'Restore originals' 14 46 220
+$btnRestoreGo = New-Button (T 'btn_restore_go') 14 46 220
 $tabRestore.Controls.Add($btnRestoreGo)
-$btnRestart2 = New-Button 'Restart now' 244 46 140
+$btnRestart2 = New-Button (T 'btn_restart') 244 46 140
 $btnRestart2.Enabled = $false
 $btnRestart2.Add_Click({ Start-Restart })
 $tabRestore.Controls.Add($btnRestart2)
@@ -1055,39 +1107,39 @@ $statusLine.ForeColor = [System.Drawing.Color]::FromArgb(150, 156, 168)
 $form.Controls.Add($statusLine)
 
 function Refresh-Status {
-    try { $txtStatus.Text = Get-StatusReport; $statusLine.Text = 'Status refreshed ' + (Get-Date -Format HH:mm:ss) }
+    try { $txtStatus.Text = Get-StatusReport; $statusLine.Text = (T 'st_refreshed') + (Get-Date -Format HH:mm:ss) }
     catch { $txtStatus.Text = 'error: ' + $_.Exception.Message }
 }
 $btnRefresh.Add_Click({ Refresh-Status })
 
 $btnApply.Add_Click({
     $btnApply.Enabled = $false; $btnGen.Enabled = $false
-    $statusLine.Text = 'Applying new identity...'
+    $statusLine.Text = (T 'st_applying')
     [System.Windows.Forms.Application]::DoEvents()
     try {
         $txtNewLog.Text = Invoke-NewIdentity -newSeed $txtSeed.Text.Trim() -NoRebootFlag
         $btnRestart.Enabled = $true
-        $statusLine.Text = 'New identity staged - restart the computer to activate all layers.'
+        $statusLine.Text = (T 'st_new_staged')
     } catch {
         $txtNewLog.Text = "ERROR: " + $_.Exception.Message
-        $statusLine.Text = 'Apply failed'
+        $statusLine.Text = (T 'st_apply_failed')
     }
     $btnApply.Enabled = $true; $btnGen.Enabled = $true
 })
 
 $btnRestoreGo.Add_Click({
-    $confirm = [System.Windows.Forms.MessageBox]::Show('Undo every layer and restore the original hardware identifiers? The computer name and SMBIOS change back after the restart (a T3/remote link may need to be re-established). Continue?', 'OEM Configuration - Restore originals', 'YesNo', 'Warning')
+    $confirm = [System.Windows.Forms.MessageBox]::Show((T 'msg_restore'), (T 'cap_restore'), 'YesNo', 'Warning')
     if ($confirm -ne 'Yes') { return }
     $btnRestoreGo.Enabled = $false
-    $statusLine.Text = 'Restoring originals...'
+    $statusLine.Text = (T 'st_restoring')
     [System.Windows.Forms.Application]::DoEvents()
     try {
         $txtRestoreLog.Text = Invoke-RestoreOriginals -NoRebootFlag
         $btnRestart2.Enabled = $true
-        $statusLine.Text = 'Restore staged - restart the computer to finish.'
+        $statusLine.Text = (T 'st_restore_staged')
     } catch {
         $txtRestoreLog.Text = "ERROR: " + $_.Exception.Message
-        $statusLine.Text = 'Restore failed'
+        $statusLine.Text = (T 'st_restore_failed')
     }
     $btnRestoreGo.Enabled = $true
 })

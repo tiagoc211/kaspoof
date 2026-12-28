@@ -406,7 +406,7 @@ Rules for VM experiments:
   D-02 cert/service rename before release; D-03 GPU consistency guard;
   D-04 token rules; D-05 MAC `02:`; D-06 seed/journal storage; D-07 no
   auto-delete of user MRU/VSS; D-09 scope boundary).
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-68`:
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-75`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
   UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
   `LAB-27` Phase 4 disk-serial filter, `LAB-28` NIC MAC NetworkAddress
@@ -1267,3 +1267,20 @@ Rules for VM experiments:
   the VM to load a new build. Evidence `runs/spike-vminiport/`.
 - VM note: the RAM disk is volatile (gone after every VM reboot) and the VM
   still has `OemVStore` installed (disposable, `vmctl reset` clears it).
+
+### v1.0.0 release cut (LAB-75)
+
+- G5 done: `lab/final/OemCfg.ps1` GUI strings localized en / pt-BR (`-Lang
+  auto|en|pt-BR`; file is UTF-8 **with BOM** so PowerShell 5.1 reads accents).
+- `lab/final/build-release.ps1` now stages the deployable release:
+  `install-release.ps1`, `OemCfgLab\lab\...` (runtime tree), `OemCfgData\
+  {cfgctl.exe, driver\OemCfgFilter-x64.sys (unsigned), uefi\oemcfg-x64.efi}`,
+  `docs\`, `RELEASE-NOTES.*`, `MANIFEST.txt` → `OemCfg-<ver>.zip` + `.sha256`.
+  `install-release.ps1` copies the tree to `C:\OemCfgLab` + `C:\ProgramData\
+  OemCfg`, signs the x64 driver with a fresh local test cert (sign-filter),
+  installs the filter; supports `-Repo/-Pd/-NoInstall/-SkipSign` (used on the
+  VM to test copy+sign into `C:\OemCfg\itest\...` without touching the VM's
+  arm64 deployment).
+- `README.md` is now the product/release README; the development-lab manual
+  moved to `docs/lab-readme-dev.md`. `docs/release-notes-v1.0.0.md` and
+  `docs/v2-plan.md` added; tag `v1.0.0` + GitHub release with the zip attached.

@@ -1,22 +1,37 @@
 # build-release.ps1 - package a versioned OemCfg release (G6).
-# Creates OutDir\OemCfg-<version>\ + OemCfg-<version>.zip + .zip.sha256 with a
-# MANIFEST.txt (sha256 per file) and RELEASE-NOTES.txt.
-# The package is test-signed by design (see docs/decisions.md D-01): Secure Boot
+# Produces OutDir\OemCfg-<version>\ , OemCfg-<version>.zip and .zip.sha256.
+#
+# Layout of OemCfg-<version>\ (deployed by install-release.ps1):
+#   install-release.ps1
+#   OemCfgLab\lab\...        runtime tree: OemCfg.ps1, edid-override.ps1,
+#                            netcfg.ps1, audits/probes, driver\ (INF + install/
+#                            sign scripts), uefi\ (stage-uefi.ps1, collect-uefi.ps1)
+#   OemCfgData\cfgctl.exe    x64 user-mode identity layer
+#   OemCfgData\driver\OemCfgFilter-x64.sys   x64 DiskDrive filter (UNSIGNED: the
+#                            installer signs it on the target with a fresh local
+#                            test cert; the private key never ships)
+#   OemCfgData\uefi\oemcfg-x64.efi           x64 UEFI SMBIOS loader
+#   docs\...                 README, decisions, residuals, threat-model,
+#                            token-formats, signing, rename-plan, rnd-notes, v2-plan
+#   RELEASE-NOTES.md         copied from -NotesFile when given
+#   MANIFEST.txt             sha256 per file
+#
+# The package is test-signed by design (docs/decisions.md D-01): Secure Boot
 # off + testsigning on are product requirements.
 param(
-    [string]$Version = '',
+    [string]$Version = '1.0.0',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
-    [string]$Hwidctl = 'C:\ProgramData\OemCfg\cfgctl.exe',
-    [string]$Driver = 'C:\ProgramData\OemCfg\driver\OemCfgFilter-x64.sys',
-    [string]$ExtraToolsDir = 'C:\ProgramData\OemCfg'
+    [string]$Cfgctl = 'C:\ProgramData\OemCfg\cfgctl.exe',
+    [string]$DriverX64 = 'C:\ProgramData\OemCfg\driver\OemCfgFilter-x64.sys',
+    [string]$UefiX64 = 'C:\ProgramData\OemCfg\uefi\oemcfg-x64.efi',
+    [string]$NotesFile = ''
 )
 $ErrorActionPreference = 'Stop'
-if (-not $Version) { $Version = '0.1.0-' + (Get-Date -Format 'yyyyMMdd') }
 $name = 'OemCfg-' + $Version
 $stage = Join-Path $OutDir $name
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
-New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage 'bin'), (Join-Path $stage 'driver'), (Join-Path $stage 'tools'), (Join-Path $stage 'docs') | Out-Null
+New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage 'OemCfgLab\lab'), (Join-Path $stage 'OemCfgData'), (Join-Path $stage 'docs') | Out-Null
 
 function Copy-Into([string]$src, [string]$rel) {
     if (-not (Test-Path -LiteralPath $src)) { throw "missing input: $src" }
@@ -26,41 +41,51 @@ function Copy-Into([string]$src, [string]$rel) {
     Copy-Item -LiteralPath $src -Destination $dst -Force
 }
 
-Copy-Into (Join-Path $Repo 'lab\final\OemCfg.ps1') 'OemCfg.ps1'
-Copy-Into $Hwidctl 'bin\cfgctl.exe'
-Copy-Into $Driver 'driver\OemCfgFilter.sys'
-Copy-Into (Join-Path $Repo 'lab\driver\OemCfgFilter.inf') 'driver\OemCfgFilter.inf'
-Copy-Into (Join-Path $Repo 'lab\driver\install-filter.ps1') 'driver\install-filter.ps1'
-Copy-Into (Join-Path $Repo 'lab\driver\sign-filter.ps1') 'driver\sign-filter.ps1'
-Copy-Into (Join-Path $Repo 'lab\netcfg.ps1') 'tools\netcfg.ps1'
-foreach ($t in 'edid-override.ps1', 'consistency-check.ps1', 'uefi-audit.ps1', 'leak-audit.ps1', 'fs-leak-audit.ps1') {
-    $p = Join-Path $Repo ('lab\' + $t)
-    if (-not (Test-Path -LiteralPath $p)) { $p = Join-Path $ExtraToolsDir $t }
-    Copy-Into $p ('tools\' + $t)
+# installer
+Copy-Into (Join-Path $Repo 'lab\final\install-release.ps1') 'install-release.ps1'
+
+# runtime tree (OemCfgLab\lab\...)
+Copy-Into (Join-Path $Repo 'lab\final\OemCfg.ps1') 'OemCfgLab\lab\final\OemCfg.ps1'
+foreach ($t in 'edid-override.ps1', 'netcfg.ps1', 'consistency-check.ps1', 'leak-audit.ps1', 'fs-leak-audit.ps1', 'uefi-audit.ps1', 'ioctl-fuzz.ps1', 'wow64-probe.ps1', 'disk-probe.ps1') {
+    Copy-Into (Join-Path $Repo ('lab\' + $t)) ('OemCfgLab\lab\' + $t)
 }
-foreach ($d in 'README.md', 'docs\decisions.md', 'docs\residuals.md', 'docs\threat-model.md', 'docs\token-formats.md', 'docs\signing.md') {
+foreach ($t in 'install-filter.ps1', 'sign-filter.ps1', 'OemCfgFilter.inf') {
+    Copy-Into (Join-Path $Repo ('lab\driver\' + $t)) ('OemCfgLab\lab\driver\' + $t)
+}
+foreach ($t in 'stage-uefi.ps1', 'collect-uefi.ps1') {
+    Copy-Into (Join-Path $Repo ('lab\uefi\' + $t)) ('OemCfgLab\lab\uefi\' + $t)
+}
+
+# binaries (x64)
+Copy-Into $Cfgctl 'OemCfgData\cfgctl.exe'
+Copy-Into $DriverX64 'OemCfgData\driver\OemCfgFilter-x64.sys'
+Copy-Into $UefiX64 'OemCfgData\uefi\oemcfg-x64.efi'
+
+# docs
+foreach ($d in 'README.md', 'docs\decisions.md', 'docs\residuals.md', 'docs\threat-model.md', 'docs\token-formats.md', 'docs\signing.md', 'docs\rename-plan.md', 'docs\rnd-notes.md', 'docs\v2-plan.md') {
     $p = Join-Path $Repo $d
     if (Test-Path -LiteralPath $p) { Copy-Into $p ('docs\' + (Split-Path $d -Leaf)) }
 }
+if ($NotesFile -and (Test-Path -LiteralPath $NotesFile)) { Copy-Into $NotesFile 'RELEASE-NOTES.md' }
+if (Test-Path -LiteralPath (Join-Path $Repo 'README.md')) { Copy-Into (Join-Path $Repo 'README.md') 'README.md' }
 
 $notes = @(
-    ('OemCfg release ' + $Version),
+    ('OemCfg ' + $Version + ' - HWID Lab v1 release'),
     ('built ' + (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')),
     '',
     'REQUIREMENTS: Secure Boot OFF, testsigning ON (self-signed test driver), VBS/HVCI OFF, BitLocker off/suspended.',
-    'Driver is test-signed (CN=OEM Configuration Test Signing) - see docs/signing.md (D-01: no certificate purchase).',
+    'The filter driver ships UNSIGNED; install-release.ps1 signs it on the target machine with a fresh local',
+    'test certificate (CN=OEM Configuration Filter) - see docs/signing.md (D-01: no certificate purchase).',
     '',
-    'QUICK START (elevated PowerShell from this folder):',
-    '  .\OemCfg.ps1 -Mode preflight        # checks',
-    '  .\OemCfg.ps1 -Mode new-identity     # random seed + apply + restart',
-    '  .\OemCfg.ps1 -Mode status           # per-layer status',
-    '  .\OemCfg.ps1 -Mode repair -NoReboot # drift check / self-heal',
-    '  .\OemCfg.ps1 -Mode restore          # undo all layers + restart',
-    '  .\OemCfg.ps1 -Mode backup-seed -Path .\seed-backup.txt',
-    '  .\OemCfg.ps1                       # GUI',
+    'INSTALL (elevated PowerShell, from the extracted folder):',
+    '  .\install-release.ps1            # copies files to C:\OemCfgLab + C:\ProgramData\OemCfg, signs driver, installs filter',
+    '  C:\OemCfgLab\lab\final\OemCfg.ps1    # GUI -> New identity -> Apply -> Restart now',
+    '  or:  powershell -File C:\OemCfgLab\lab\final\OemCfg.ps1 -Mode new-identity',
     '',
-    'FILES: OemCfg.ps1 (GUI+CLI), bin/cfgctl.exe, driver/OemCfgFilter.sys+inf+installer, tools/ (mac spoof + audits), docs/.',
-    'MANIFEST.txt lists SHA-256 for every packaged file.'
+    'CLI: status | new-identity | restore | preflight | repair | deep-clean | backup-seed | restore-seed | profile-*',
+    'GUI strings: en / pt-BR (auto by UI culture; -Lang en|pt-BR to force).',
+    '',
+    'FILES: OemCfgLab\lab (runtime tree), OemCfgData (cfgctl.exe, unsigned x64 driver, x64 UEFI app), docs, MANIFEST.txt.'
 )
 Set-Content -LiteralPath (Join-Path $stage 'RELEASE-NOTES.txt') -Value $notes -Encoding UTF8
 
