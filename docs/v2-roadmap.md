@@ -4,7 +4,7 @@
 
 - [ ] **Automated boot/lifecycle test**
   - [x] VM apply → reboot → verify (seed `vm-e2e-20261228-1`, 40 pass / 0 fail)
-  - [x] Real x64 DESKTOP apply → reboot → verify (53 pass / 0 fail)
+  - [x] Real x64 DESKTOP apply → reboot → verify (53 pass / 0 fail; preflight boot_ready=True)
   - [ ] Scripted clean machine → `kaspoof-Setup.exe` → apply → reboot → verify
   - [ ] Scripted upgrade from previous install → reboot → verify
   - [ ] Scripted `Restore originals` → reboot → verify clean → reapply
@@ -53,7 +53,8 @@
   - [x] Delete `SusClientIdValidation` (journaled) so it is reissued
   - [x] Derive per-user Advertising ID (`HKCU\...\AdvertisingInfo\Id`) from seed
   - [ ] `DPId4` / `WppRecorder_TraceGuid`: absent on tested machines; not added
-  - [ ] `SusClientIdValidation` verified deleted; Advertising ID hash changed on apply
+  - [x] `SusClientIdValidation` deleted journaled on apply; note: Windows recreates the value after reboot (observed on DESKTOP; verify content/association to old SusClientId separately)
+  - [x] Advertising ID hash changes on apply and persists across reboot
 
 - [x] **Other OEM vendor copies / cached BIOS values**
   - [x] Probed `HKLM\HARDWARE\DESCRIPTION\System\BIOS`: matches current SMBIOS on
