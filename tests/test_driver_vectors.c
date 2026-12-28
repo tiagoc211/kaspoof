@@ -110,6 +110,83 @@ static void test_serial_cross_surface(void)
     }
 }
 
+static void test_revision_cross_surface(void)
+{
+    char expected[OEMCFG_REVISION_LEN + 1];
+    char got[64];
+
+    strcpy(g_Seed, "test-seed");
+    OemCfgFilterDeriveCanonicalRevision(expected);
+
+    /* Descriptor ProductRevision. */
+    {
+        char buf[256];
+        PSTORAGE_DEVICE_DESCRIPTOR desc = (PSTORAGE_DEVICE_DESCRIPTOR)buf;
+        memset(buf, 0, sizeof(buf));
+        desc->Version = 1;
+        desc->Size = sizeof(STORAGE_DEVICE_DESCRIPTOR);
+        desc->ProductRevisionOffset = 44;
+        strcpy(buf + 44, "10.0.12");
+        OemCfgFilterPatchDescriptor(buf, sizeof(buf));
+        CHECK(strcmp(buf + 44, expected) == 0, "descriptor revision canonical");
+    }
+
+    /* NVMe Identify Controller FR (8 bytes, space padded). */
+    {
+        u8 nvme[4096];
+        memset(nvme, ' ', sizeof(nvme));
+        memcpy(nvme + 64, "1.0", 3);
+        OemCfgFilterPatchNvmeIdentify(nvme, sizeof(nvme));
+        memcpy(got, nvme + 64, OEMCFG_REVISION_LEN);
+        got[OEMCFG_REVISION_LEN] = 0;
+        CHECK(strcmp(got, expected) == 0, "nvme revision canonical");
+        CHECK(nvme[64 + OEMCFG_REVISION_LEN] == ' ', "nvme revision space padded");
+    }
+
+    /* SCSI standard INQUIRY revision (4 bytes). */
+    {
+        u8 inq[64];
+        UCHAR cdb[6] = { 0x12, 0, 0, 0, 36, 0 };
+        memset(inq, ' ', sizeof(inq));
+        OemCfgFilterPatchScsiInquiry(inq, sizeof(inq), cdb, sizeof(cdb));
+        memcpy(got, inq + 32, OEMCFG_REVISION_LEN);
+        got[OEMCFG_REVISION_LEN] = 0;
+        CHECK(strcmp(got, expected) == 0, "scsi inquiry revision canonical");
+    }
+
+    /* ATA IDENTIFY firmware (8 bytes, word-swapped). */
+    {
+        u8 ata[512];
+        char raw[32];
+        memset(ata, ' ', sizeof(ata));
+        OemCfgFilterAtaWriteField(ata + 46, 8, "1.0", 3);
+        OemCfgFilterPatchAtaIdentify(ata, sizeof(ata));
+        OemCfgFilterAtaReadField(ata + 46, 8, raw);
+        trim_field(got, sizeof(got), raw, 8);
+        CHECK(strcmp(got, expected) == 0, "ata firmware canonical");
+    }
+
+    /* Storage firmware info slot revision (16 bytes). */
+    {
+        u8 fw[24 + 32];
+        memset(fw, 0, sizeof(fw));
+        fw[9] = 1;
+        memcpy(fw + 24 + 16, "1.0", 3);
+        OemCfgFilterPatchFirmwareInfo(fw, sizeof(fw));
+        CHECK(strcmp((const char *)fw + 24 + 16, expected) == 0,
+              "firmware info revision canonical");
+    }
+
+    /* Changing the seed changes the canonical revision. */
+    {
+        char other[OEMCFG_REVISION_LEN + 1];
+        strcpy(g_Seed, "other-seed");
+        OemCfgFilterDeriveCanonicalRevision(other);
+        CHECK(strcmp(other, expected) != 0, "revision changes with seed");
+        strcpy(g_Seed, "test-seed");
+    }
+}
+
 static void test_digest_policies_unchanged(void)
 {
     char out[16];
@@ -131,6 +208,7 @@ static void test_digest_policies_unchanged(void)
 int main(void)
 {
     test_serial_cross_surface();
+    test_revision_cross_surface();
     test_digest_policies_unchanged();
     if (failures != 0) {
         fprintf(stderr, "%d vector check(s) failed\n", failures);

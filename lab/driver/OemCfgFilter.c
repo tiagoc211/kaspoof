@@ -4,8 +4,8 @@
 //   * IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceProperty):
 //       SerialNumber -> 12-char Crockford token of
 //         SHA-256("hwidlab/disk/v1/" + seed + ":" + original_serial_trimmed)
-//       VendorId / ProductId / ProductRevision strings -> same-length derived
-//         tokens (SHA-256 "hwidlab/disk-field/v1/<field>:<seed>:<orig>")
+//       VendorId / ProductId -> derived tokens; ProductRevision -> canonical
+//         4-char revision token shared with every other storage surface
 //   * IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceUniqueIdProperty /
 //     StorageDeviceIdProperty): printable ASCII identifier runs -> same-length
 //     derived tokens (changes Get-PhysicalDisk / Get-Disk UniqueId)
@@ -23,13 +23,15 @@
 //       ID_CMD (0xEC) / ATAPI_ID_CMD (0xA1): the 512-byte ATA IDENTIFY block at
 //       SENDCMDOUTPARAMS.bBuffer (+16) is patched like IDENTIFY above.
 //   * IOCTL_STORAGE_FIRMWARE_GET_INFO (0x2D1C00): each STORAGE_HW_FIRMWARE_SLOT_INFO
-//       Revision[16] -> format-preserving "revision" pattern (Storage WMI
+//       Revision[16] -> canonical 4-char revision token (Storage WMI
 //       FirmwareVersion / Get-StorageFirmwareInformation).
 //
 // String realism (v9): disk models come from real vendor model catalogs matched
 // by media class (HDD/SSD) and exact original length (mirrored in CfgCtl's
-// DiskProductToken); serials and firmware revisions are format-preserving
-// derivations of the trimmed original (same length / character classes).
+// DiskProductToken); serials are format-preserving derivations of the trimmed
+// original (same length / character classes). Firmware revisions use one
+// canonical seed-derived 4-char token on every surface because translated or
+// virtual controllers can expose different original revision shapes per IOCTL.
 //
 // Install as a class upper filter of DiskDrive (HKLM\...\Class\{4D36E967-...}\
 // UpperFilters += OemCfgFilter) with the service OemCfgFilter (start= boot); a reboot
@@ -78,6 +80,7 @@ typedef struct _STORAGE_DEVICE_DESCRIPTOR {
 #define OEMCFG_TOKEN_LEN  12
 #define OEMCFG_HASH_MAX   512
 #define OEMCFG_PATCH_MAX  0x10000
+#define OEMCFG_REVISION_LEN 4
 
 #ifndef OEMCFG_HOST_TEST
 typedef struct _DEVICE_EXTENSION {
@@ -610,23 +613,24 @@ static void OemCfgFilterWriteSerialField(char *dst, ULONG fieldLen, const char *
     }
 }
 
-/* Format-preserving "revision" pattern field: trims trailing spaces/NULs,
- * derives the pattern from the trimmed original, pads the remaining bytes of
- * the fixed-width field with spaces (string callers keep their NUL). */
+/* Canonical firmware revision shared by every storage surface (descriptor,
+ * SCSI INQUIRY, ATA IDENTIFY, NVMe Identify, storage firmware info). Original
+ * surfaces can differ in shape on virtual/translated controllers, so derive
+ * from the seed instead of preserving a per-surface original length. */
+static void OemCfgFilterDeriveCanonicalRevision(char out[OEMCFG_REVISION_LEN + 1])
+{
+    OemCfgFilterFillDerived("revision", "", 0, out, OEMCFG_REVISION_LEN);
+    out[OEMCFG_REVISION_LEN] = 0;
+}
+
 static void OemCfgFilterPatchRevisionField(char *s, ULONG fieldLen)
 {
-    char orig[64];
-    char pat[64];
-    ULONG tlen = fieldLen, i;
+    char rev[OEMCFG_REVISION_LEN + 1];
+    ULONG i;
 
-    while (tlen > 0 && (s[tlen - 1] == ' ' || s[tlen - 1] == 0)) tlen--;
-    if (tlen == 0) return;
-    if (tlen > sizeof(orig) - 1) tlen = sizeof(orig) - 1;
-    for (i = 0; i < tlen; ++i) orig[i] = s[i];
-    orig[tlen] = 0;
-    OemCfgFilterDerivePattern("revision", orig, pat);
+    OemCfgFilterDeriveCanonicalRevision(rev);
     for (i = 0; i < fieldLen; ++i) {
-        s[i] = (i < tlen) ? pat[i] : ' ';
+        s[i] = (i < OEMCFG_REVISION_LEN) ? rev[i] : ' ';
     }
 }
 
@@ -684,7 +688,14 @@ static void OemCfgFilterPatchDescriptor(PVOID Buffer, ULONG Length)
     if (desc->ProductRevisionOffset != 0 && desc->ProductRevisionOffset < Length) {
         char *rp = (char *)Buffer + desc->ProductRevisionOffset;
         ULONG rl = OemCfgFilterStrLen(rp, Length - desc->ProductRevisionOffset);
-        if (rl > 0) OemCfgFilterPatchRevisionField(rp, rl);
+        if (rl > 0) {
+            char rev[OEMCFG_REVISION_LEN + 1];
+            ULONG n = (rl < OEMCFG_REVISION_LEN) ? rl : OEMCFG_REVISION_LEN;
+            ULONG k;
+            OemCfgFilterDeriveCanonicalRevision(rev);
+            for (k = 0; k < n; ++k) rp[k] = rev[k];
+            for (k = n; k <= rl; ++k) rp[k] = 0;
+        }
     }
 }
 
@@ -784,9 +795,7 @@ static void OemCfgFilterPatchNvmeIdentify(PVOID Data, ULONG Length)
     OemCfgFilterDeriveModel(orig, 40, out, 40);
     RtlCopyMemory(d + 24, out, 40);
 
-    /* Firmware revision (8 bytes) -> "revision" pattern (same as descriptor). */
-    for (i = 0; i < 8; ++i) out[i] = (char)d[64 + i];
-    out[8] = 0;
+    /* Firmware revision (8 bytes) -> canonical revision (same as descriptor). */
     OemCfgFilterPatchRevisionField(out, 8);
     RtlCopyMemory(d + 64, out, 8);
 }
@@ -852,9 +861,11 @@ static void OemCfgFilterPatchScsiInquiry(PVOID Data, ULONG Length, PUCHAR Cdb, U
 
     if ((Cdb[1] & 1) == 0) {
         /* Standard INQUIRY: vendor 8, product 16, revision 4 (space padded). */
+        char rev[OEMCFG_REVISION_LEN + 1];
         OemCfgFilterPatchFixedField((char *)d + 8, 8, "scsi-vendor");
         OemCfgFilterPatchModelField((char *)d + 16, 16, 0);
-        OemCfgFilterPatchFixedField((char *)d + 32, 4, "scsi-revision");
+        OemCfgFilterDeriveCanonicalRevision(rev);
+        RtlCopyMemory(d + 32, rev, OEMCFG_REVISION_LEN);
         return;
     }
     if (Length < 4) return;
@@ -916,7 +927,6 @@ static void OemCfgFilterPatchAtaIdentify(PVOID Data, ULONG Length)
     u8 *d = (u8 *)Data;
     char orig[80];
     char field[80];
-    ULONG tlen;
 
     if (d == NULL || Length < 512) return;
 
@@ -926,13 +936,11 @@ static void OemCfgFilterPatchAtaIdentify(PVOID Data, ULONG Length)
     OemCfgFilterWriteSerialField(field, 20, orig, 20);
     OemCfgFilterAtaWriteField(d + 20, 20, field, 20);
 
-    /* Firmware words 23..26 -> bytes 46..53 (8 bytes). "revision" pattern. */
-    OemCfgFilterAtaReadField(d + 46, 8, orig);
-    tlen = OemCfgFilterTrimLen(orig, 8);
-    if (tlen > 0) {
-        orig[tlen] = 0;
-        OemCfgFilterDerivePattern("revision", orig, field);
-        OemCfgFilterAtaWriteField(d + 46, 8, field, tlen);
+    /* Firmware words 23..26 -> bytes 46..53 (8 bytes): canonical revision. */
+    {
+        char rev[OEMCFG_REVISION_LEN + 1];
+        OemCfgFilterDeriveCanonicalRevision(rev);
+        OemCfgFilterAtaWriteField(d + 46, 8, rev, OEMCFG_REVISION_LEN);
     }
 
     /* Model words 27..46 -> bytes 54..93 (40 bytes): catalog model. */
