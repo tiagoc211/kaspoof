@@ -97,8 +97,8 @@ signing blocked on user certificate.
 | G2 | [ ] | Profiles / named identities (`clean`, `new identity`, saved seeds) | |
 | G3 | [~] | Dry-run / preflight: show planned changes and system checks (BitLocker, pending reboot, driver, ESP) before applying | |
 | G4 | [x] | Doctor/status score: per-layer status + consistency summary + coverage vs clean | |
-| G5 | [ ] | GUI polish: pt-BR localization, progress/error reporting, confirmation guard for Restore | |
-| G6 | [ ] | Single versioned installer/release: signed user-mode exes, checksums, changelog | |
+| G5 | [~] | GUI polish: pt-BR localization, progress/error reporting, confirmation guard for Restore | PARTIAL: added Preflight / Repair drift (with confirm) / Backup seed buttons on Status tab, Restore-now confirmation dialog, GUI parse-checked; pt-BR localization still open |
+| G6 | [x] | Single versioned installer/release: signed user-mode exes, checksums, changelog | DONE: `lab/final/build-release.ps1` builds `HwidLab-<ver>/` (HwidLab.ps1, bin/hwidctl.exe, driver/HwidDisk.sys+inf+install/sign scripts, tools/*, docs, RELEASE-NOTES.txt, MANIFEST.txt SHA-256) + zip + zip.sha256; VM test: 0.1.0-test zip 228250 bytes sha 1d75bfff... (12 files) |
 | G7 | [x] | Documented CLI/JSON mode (exit codes, `status --json`) for scripting | |
 
 ## H. Tool security & footprint hygiene

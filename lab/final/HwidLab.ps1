@@ -794,6 +794,37 @@ $btnDeepClean.Add_Click({
     catch { $statusLine.Text = 'Deep clean failed: ' + $_.Exception.Message }
 })
 $tabStatus.Controls.Add($btnDeepClean)
+$btnPreflight = New-Button 'Preflight checks' 12 422 180
+$btnPreflight.Add_Click({
+    try {
+        $txtStatus.Text = (Invoke-Preflight) + [Environment]::NewLine + [Environment]::NewLine + (Get-StatusReport)
+        $statusLine.Text = 'Preflight finished ' + (Get-Date -Format HH:mm:ss)
+    } catch { $statusLine.Text = 'Preflight failed: ' + $_.Exception.Message }
+})
+$tabStatus.Controls.Add($btnPreflight)
+$btnRepair = New-Button 'Repair drift' 206 422 180
+$btnRepair.Add_Click({
+    $ans = [System.Windows.Forms.MessageBox]::Show('Check every layer against the master seed and repair drift (may rewrite SMBIOS config / boot entry / journals; can require a restart). Continue?', 'HWID Lab - Repair', 'YesNo', 'Question')
+    if ($ans -ne 'Yes') { return }
+    $statusLine.Text = 'Repairing drift...'
+    [System.Windows.Forms.Application]::DoEvents()
+    try {
+        $txtStatus.Text = (Invoke-Repair) + [Environment]::NewLine + [Environment]::NewLine + (Get-StatusReport)
+        $statusLine.Text = 'Repair finished ' + (Get-Date -Format HH:mm:ss)
+    } catch { $statusLine.Text = 'Repair failed: ' + $_.Exception.Message }
+})
+$tabStatus.Controls.Add($btnRepair)
+$btnBackupSeed = New-Button 'Backup seed...' 400 422 180
+$btnBackupSeed.Add_Click({
+    $dlg = New-Object System.Windows.Forms.SaveFileDialog
+    $dlg.FileName = 'hwidlab-seed-backup.txt'
+    $dlg.Filter = 'Seed backup (*.txt)|*.txt|All files (*.*)|*.*'
+    $dlg.Title = 'Save DPAPI-protected seed backup (current user)'
+    if ($dlg.ShowDialog() -eq 'OK') {
+        try { $statusLine.Text = (Invoke-BackupSeed -OutPath $dlg.FileName) } catch { $statusLine.Text = 'Backup failed: ' + $_.Exception.Message }
+    }
+})
+$tabStatus.Controls.Add($btnBackupSeed)
 $tabs.TabPages.Add($tabStatus)
 
 # ---- Tab 2: New identity
@@ -872,6 +903,8 @@ $btnApply.Add_Click({
 })
 
 $btnRestoreGo.Add_Click({
+    $confirm = [System.Windows.Forms.MessageBox]::Show('Undo every layer and restore the original hardware identifiers? The computer name and SMBIOS change back after the restart (a T3/remote link may need to be re-established). Continue?', 'HWID Lab - Restore originals', 'YesNo', 'Warning')
+    if ($confirm -ne 'Yes') { return }
     $btnRestoreGo.Enabled = $false
     $statusLine.Text = 'Restoring originals...'
     [System.Windows.Forms.Application]::DoEvents()

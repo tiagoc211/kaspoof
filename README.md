@@ -9,6 +9,7 @@ sessions. `vmctl reset` affects only the work VM.
 - **Agent operating manual:** [`AGENTS.md`](AGENTS.md) — read this first.
 - **Roadmap & architecture constraints:** [`docs/roadmap.md`](docs/roadmap.md)
 - **Improvement backlog / checklist:** [`docs/backlog.md`](docs/backlog.md)
+- **Decisions log (ADR):** [`docs/decisions.md`](docs/decisions.md)
 - **Test matrix execution guide:** [`docs/test-plan.md`](docs/test-plan.md)
 - **Tracking sheet:** [`lab/TestMatrix.csv`](lab/TestMatrix.csv)
 - **Guest health probe:** [`lab/Health.ps1`](lab/Health.ps1)

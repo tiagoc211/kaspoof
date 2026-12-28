@@ -401,7 +401,12 @@ Rules for VM experiments:
 
 ## 6. Evidence and test tracking
 
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-63`:
+- Decisions (ADR-style, read before changing product choices): `docs/decisions.md`
+  (incl. D-01 no certificate purchase → Secure Boot off + test-signed driver;
+  D-02 cert/service rename before release; D-03 GPU consistency guard;
+  D-04 token rules; D-05 MAC `02:`; D-06 seed/journal storage; D-07 no
+  auto-delete of user MRU/VSS; D-09 scope boundary).
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-65`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
   UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
   `LAB-27` Phase 4 disk-serial filter, `LAB-28` NIC MAC NetworkAddress
@@ -927,6 +932,19 @@ Rules for VM experiments:
   kept in `docs/signing.md` as reference. `HwidLab -Mode preflight/repair` now
   checks `testsigning=Yes` + `test_cert_trusted` (repair re-enables testsigning
   if missing). HVCI/VBS must stay off with test-signed drivers.
+- **Decisions log + test-signing footprint (2026-12-28):** `docs/decisions.md`
+  records ADR-style decisions (D-01 no cert purchase / Secure Boot off /
+  test-signed with HVCI off; D-02 neutral cert/service rename before release;
+  D-03 GPU guard; D-04 token rules; D-05 MAC 02:; D-06 seed/journal storage;
+  D-07 no auto-delete of user MRU/VSS; D-09 scope boundary; etc.).
+  Laptop footprint audit: `testsigning=Yes`, `test_cert_trusted=True`,
+  cert `CN=HWID Lab Test Signing` thumb8 B5D98AF0 valid to 2029-12-25 in
+  My/Root/TrustedPublisher, pfx 2637 bytes, driver signature Valid self-signed,
+  Defender exclusions 2 (`C:\ProgramData\hwidlab` + 1 unrelated).
+  HwidLab preflight/repair check testsigning + cert; GUI gained Preflight /
+  Repair drift / Backup seed buttons and a Restore confirmation dialog.
+  `lab/final/build-release.ps1` builds the versioned zip + manifest (VM test
+  0.1.0-test, zip sha 1d75bfff..., 12 files).
 - Remaining residuals / accepted traces (after LAB-46 deep-clean, 218 registry
   hits): **disk PNP device path** (original vendor/product in `Enum\SCSI`,
   `Services\disk|partmgr|EhStorClass\Enum`, `DeviceClasses`, `DeviceContainers`,
