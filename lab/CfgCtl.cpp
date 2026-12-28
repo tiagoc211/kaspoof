@@ -1071,6 +1071,7 @@ struct RegChange {
     RegValue old;
     DWORD type = REG_SZ;
     Bytes newData;
+    bool remove = false;
 };
 
 struct VolumeChange {
@@ -1424,6 +1425,17 @@ void AddRegBinaryPlan(Plan& plan, const std::wstring& subkey, const std::wstring
     plan.regs.push_back(std::move(change));
 }
 
+void AddRegDeletePlan(Plan& plan, const std::wstring& subkey, const std::wstring& name) {
+    RegValue old = RegQueryValue(subkey, name);
+    if (!old.exists) return;
+    RegChange change;
+    change.subkey = subkey;
+    change.name = name;
+    change.old = std::move(old);
+    change.remove = true;
+    plan.regs.push_back(std::move(change));
+}
+
 void AddRegDwordPlan(Plan& plan, const std::wstring& subkey, const std::wstring& name,
                      DWORD newValue) {
     RegValue old = RegQueryValue(subkey, name);
@@ -1528,29 +1540,20 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
             AddRegDwordPlan(plan, cvKey, L"InstallDate", newEpoch);
         }
         // OEM system-property copies (HP/Hewlett-Packard): static factory keys
-        // that keep the original serial / UUID / product number; align them
-        // with the current SMBIOS identity so nothing disagrees with WMI.
+        // that retain the original serial / UUID / product number. Read the
+        // SMBIOS identity at apply time is wrong for a new identity because the
+        // next boot stages the new SMBIOS (and there is no original table here).
+        // Delete those stale copies instead; journal records restore them.
         {
-            SmbiosIdentity sid = ReadSmbiosIdentity();
-            if (sid.ok) {
-                // HP stores the UUID braced and lower-case, e.g. {e88c59d5-...}.
-                std::string hpUuid = "{" + sid.uuid + "}";
-                for (char& c : hpUuid) c = static_cast<char>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
-                for (const wchar_t* base : {L"SOFTWARE\\HP", L"SOFTWARE\\Hewlett-Packard",
-                                            L"SOFTWARE\\WOW6432Node\\HP", L"SOFTWARE\\WOW6432Node\\Hewlett-Packard"}) {
-                    for (const wchar_t* leaf : {L"CommonInfo", L"System Properties"}) {
-                        const std::wstring key = std::wstring(base) + L"\\" + leaf;
-                        struct { const wchar_t* name; const std::string* val; } map[] = {
-                            {L"SerialNumber", &sid.serial}, {L"serialnumber", &sid.serial},
-                            {L"ProductNumber", &sid.sku}, {L"productnumber", &sid.sku},
-                            {L"UUID", &hpUuid},
-                        };
-                        for (const auto& m : map) {
-                            if (m.val->empty()) continue;
-                            RegValue v = RegQueryValue(key, m.name);
-                            if (!v.exists || v.type != REG_SZ) continue;
-                            if (WideToUtf8(RegStringFromBytes(v.data)) != *m.val) AddRegPlan(plan, key, m.name, *m.val);
-                        }
+            for (const wchar_t* base : {L"SOFTWARE\\HP", L"SOFTWARE\\Hewlett-Packard",
+                                        L"SOFTWARE\\WOW6432Node\\HP", L"SOFTWARE\\WOW6432Node\\Hewlett-Packard"}) {
+                for (const wchar_t* leaf : {L"CommonInfo", L"System Properties"}) {
+                    const std::wstring key = std::wstring(base) + L"\\" + leaf;
+                    // Registry value names are case-insensitive: querying both
+                    // SerialNumber and serialnumber returns the same value, so
+                    // only plan one deletion per logical value name.
+                    for (const wchar_t* name : {L"SerialNumber", L"ProductNumber", L"UUID"}) {
+                        AddRegDeletePlan(plan, key, name);
                     }
                 }
             }
@@ -1796,16 +1799,23 @@ int CmdApply(const ApplyOptions& options) {
     std::wstring failure;
     try {
         for (const RegChange& change : plan.regs) {
-            RegSetValueData(change.subkey, change.name, change.type, change.newData);
             std::wstring shownNew;
-            if (change.type == REG_DWORD && change.newData.size() == 4) {
-                DWORD v = static_cast<DWORD>(change.newData[0]) | (static_cast<DWORD>(change.newData[1]) << 8) |
-                          (static_cast<DWORD>(change.newData[2]) << 16) | (static_cast<DWORD>(change.newData[3]) << 24);
-                shownNew = L"<dword " + std::to_wstring(v) + L">";
-            } else if (change.type == REG_SZ || change.type == REG_EXPAND_SZ) {
-                shownNew = RegStringFromBytes(change.newData);
+            if (change.remove) {
+                if (!RegDeleteValueIfExists(change.subkey, change.name)) {
+                    throw AppError(WideToUtf8(L"failed to delete registry value HKLM\\" + change.subkey + L"\\" + change.name), 1);
+                }
+                shownNew = L"<deleted>";
             } else {
-                shownNew = L"<type " + std::to_wstring(change.type) + L", " + std::to_wstring(change.newData.size()) + L" bytes>";
+                RegSetValueData(change.subkey, change.name, change.type, change.newData);
+                if (change.type == REG_DWORD && change.newData.size() == 4) {
+                    DWORD v = static_cast<DWORD>(change.newData[0]) | (static_cast<DWORD>(change.newData[1]) << 8) |
+                              (static_cast<DWORD>(change.newData[2]) << 16) | (static_cast<DWORD>(change.newData[3]) << 24);
+                    shownNew = L"<dword " + std::to_wstring(v) + L">";
+                } else if (change.type == REG_SZ || change.type == REG_EXPAND_SZ) {
+                    shownNew = RegStringFromBytes(change.newData);
+                } else {
+                    shownNew = L"<type " + std::to_wstring(change.type) + L", " + std::to_wstring(change.newData.size()) + L" bytes>";
+                }
             }
             // Never print the original value (logs must not persist original identifiers).
             Print(L"registry: HKLM\\" + change.subkey + L"\\" + change.name + L": <original hidden> -> " +

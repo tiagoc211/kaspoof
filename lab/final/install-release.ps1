@@ -61,8 +61,8 @@ if (-not $SkipSign) {
 # 3) register the boot-start DiskDrive class upper filter
 if (-not $NoInstall) {
     if (-not (Test-Path -LiteralPath $signed)) { throw 'signed driver missing (run without -SkipSign first)' }
-    $out2 = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Repo 'lab\driver\install-filter.ps1') -Action install -Seed 'pending-first-identity' -Built $signed 2>&1 | Out-String
-    ($out2 -split "`r?`n" | Where-Object { $_ -match '^(isAdmin|sc_create_rc|upper_filters_after|upper_filters_ok|sys_file_after|reboot_required)' } | ForEach-Object { Say ('  ' + $_.Trim()) })
+    $out2 = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Repo 'lab\driver\install-filter.ps1') -Action install -Built $signed 2>&1 | Out-String
+    ($out2 -split "`r?`n" | Where-Object { $_ -match '^(isAdmin|service_existed|service_created|sc_create_rc|sc_config_rc|sys_swap|seed_preserved|upper_filters_after|upper_filters_ok|sys_file_after|reboot_required)' } | ForEach-Object { Say ('  ' + $_.Trim()) })
     if ($out2 -notmatch 'upper_filters_ok=True') { throw 'filter install failed (see output above)' }
     Say 'next: open C:\OemCfgLab\lab\final\OemCfg.ps1 (GUI) -> New identity -> Apply -> Restart now'
     Say '      or CLI: powershell -File C:\OemCfgLab\lab\final\OemCfg.ps1 -Mode new-identity'
