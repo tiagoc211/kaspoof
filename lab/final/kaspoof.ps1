@@ -12,8 +12,8 @@
 #   Restore      : cfgctl restore, mac-spoof revert, SMBIOS config -> probe,
 #                  OemCfgFilter uninstall -> prompt Restart (originals return).
 #
-# Modes: -Mode gui (default) | status | verify | new-identity | restore |
-#        deep-clean | preflight | repair | backup-seed | restore-seed |
+# Modes: -Mode gui (default) | status | verify | audit | new-identity | restore |
+#        uninstall | deep-clean | preflight | repair | backup-seed | restore-seed |
 #        profile-save | profile-list | profile-apply | profile-delete
 #        -Seed <hex> for new-identity (default: random 16-byte hex)
 #        -Path <file> for backup-seed / restore-seed
@@ -22,7 +22,7 @@
 #        -DryRun (with new-identity: show plan, change nothing)
 #        -Json (with status/verify) / -NoReboot (CLI: do not schedule Restart)
 param(
-    [ValidateSet('gui', 'status', 'verify', 'new-identity', 'restore', 'deep-clean', 'preflight', 'repair', 'backup-seed', 'restore-seed', 'profile-save', 'profile-list', 'profile-apply', 'profile-delete')]
+    [ValidateSet('gui', 'status', 'verify', 'audit', 'new-identity', 'restore', 'uninstall', 'deep-clean', 'preflight', 'repair', 'backup-seed', 'restore-seed', 'profile-save', 'profile-list', 'profile-apply', 'profile-delete')]
     [string]$Mode = 'gui',
     [string]$Seed = '',
     [string]$Path = '',
@@ -241,6 +241,31 @@ function Get-DerivedNetMac([string]$seed, [string]$orig12) {
     } finally { $sha.Dispose() }
 }
 
+function Get-LastVerifySummary {
+    $cache = 'C:\ProgramData\OemCfg\last-verify.txt'
+    if (-not (Test-Path -LiteralPath $cache)) { return 'not_run (run -Mode verify)' }
+    try {
+        $t = (Get-Content -LiteralPath $cache -ErrorAction Stop | Select-Object -First 1)
+        if ($t) { return [string]$t }
+    } catch { }
+    return 'unknown'
+}
+
+function Get-LeakAuditSummary {
+    $reg = 'C:\ProgramData\OemCfg\leak-audit.txt'
+    $fs = 'C:\ProgramData\OemCfg\fs-leak-report.txt'
+    $parts = @()
+    if (Test-Path -LiteralPath $reg) {
+        $m = Select-String -LiteralPath $reg -Pattern '^total_hits=' | Select-Object -First 1
+        $parts += 'registry=' + $(if ($m) { ($m.Line -replace '^total_hits=', '') } else { '?' })
+    } else { $parts += 'registry=not_run' }
+    if (Test-Path -LiteralPath $fs) {
+        $m = Select-String -LiteralPath $fs -Pattern '^total_hits=' | Select-Object -First 1
+        $parts += 'filesystem=' + $(if ($m) { ($m.Line -replace '^total_hits=', '') } else { '?' })
+    } else { $parts += 'filesystem=not_run' }
+    return ($parts -join ' ')
+}
+
 function Get-StatusReport {
     $L = New-Object System.Collections.Generic.List[string]
     $smb = Get-SmbiosConfig
@@ -265,6 +290,8 @@ function Get-StatusReport {
     $L.Add('mac      : journal=' + $(if (Test-Path -LiteralPath $MacJournal) { 'present' } else { 'absent' }) + ' entries=' + $macEntries.Count + ' seed=' + $(if ($macSeed) { $macSeed } else { '<none>' }))
     $L.Add('edid     : journal=' + $(if (Test-Path -LiteralPath $EdidJournal) { 'present' } else { 'absent' }) + ' seed=' + $(if ($edidSeed) { $edidSeed } else { '<none>' }))
     $L.Add('unified  : ' + $(if ($unified) { 'YES' } else { 'NO' }))
+    $L.Add('verify   : ' + (Get-LastVerifySummary))
+    $L.Add('leak     : ' + (Get-LeakAuditSummary))
     $L.Add('')
 
     $L.Add('=== CURRENT VIEW (derived values) ===')
@@ -366,6 +393,62 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
         $log.Add('')
         $log.Add('RESTART REQUIRED: SMBIOS (pre-boot), OemCfgFilter, computer name, MACs and mounted volume serials activate after a restart.')
     }
+    return ($log -join [Environment]::NewLine)
+}
+
+function Invoke-Uninstall([switch]$NoRebootFlag) {
+    $log = New-Object System.Collections.Generic.List[string]
+    $log.Add('[uninstall] restoring identity layers')
+    $restoreText = Invoke-RestoreOriginals -NoRebootFlag
+    foreach ($ln in ($restoreText -split "`r?`n")) { if ($ln.Trim()) { $log.Add($ln) } }
+
+    try {
+        $fw = Get-FwBootState
+        $b1 = $false; $b2 = $false; $b3 = $false
+        & bcdedit.exe /set '{fwbootmgr}' displayorder '{bootmgr}' /addfirst *> $null
+        $b1 = ($LASTEXITCODE -eq 0)
+        & bcdedit.exe /deletevalue '{fwbootmgr}' bootsequence *> $null
+        $b2 = ($LASTEXITCODE -eq 0)
+        if ($fw.entryId) {
+            & bcdedit.exe /delete $fw.entryId *> $null
+            $b3 = ($LASTEXITCODE -eq 0)
+        }
+        $log.Add('[uninstall] fw_order_reset=' + $b1 + ' bootsequence_cleared=' + $b2 + ' entry_removed=' + $b3)
+    } catch { $log.Add('[uninstall] fw_cleanup_error=' + $_.Exception.Message) }
+    try {
+        & mountvol.exe S: /s *> $null
+        if ($LASTEXITCODE -eq 0) {
+            if (Test-Path -LiteralPath 'S:\EFI\OemCfg') { Remove-Item -LiteralPath 'S:\EFI\OemCfg' -Recurse -Force -ErrorAction SilentlyContinue }
+            & mountvol.exe S: /d *> $null
+            $log.Add('[uninstall] esp_removed=True')
+        }
+    } catch { $log.Add('[uninstall] esp_cleanup_error=' + $_.Exception.Message) }
+
+    $removedShortcuts = 0
+    foreach ($d in @([Environment]::GetFolderPath('CommonDesktopDirectory'), [Environment]::GetFolderPath('CommonPrograms'))) {
+        if (-not $d -or -not (Test-Path -LiteralPath $d)) { continue }
+        $lnk = Join-Path $d 'kaspoof.lnk'
+        if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath $lnk)) { $removedShortcuts++ } }
+    }
+    $log.Add('[uninstall] shortcuts_removed=' + $removedShortcuts)
+
+    $certRemoved = 0
+    foreach ($store in @('Cert:\LocalMachine\My', 'Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher')) {
+        try {
+            foreach ($c in @(Get-ChildItem $store -ErrorAction SilentlyContinue | Where-Object { $_.Subject -eq 'CN=OEM Configuration Filter' })) {
+                Remove-Item -LiteralPath $c.PSPath -Force -ErrorAction SilentlyContinue
+                $certRemoved++
+            }
+        } catch { }
+    }
+    $log.Add('[uninstall] certs_removed=' + $certRemoved)
+
+    $cleanup = 'ping 127.0.0.1 -n 4 >nul & rmdir /s /q "C:\OemCfgLab" & rmdir /s /q "C:\ProgramData\OemCfg"'
+    try {
+        Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', $cleanup -WindowStyle Hidden | Out-Null
+        $log.Add('[uninstall] cleanup_scheduled=True')
+    } catch { $log.Add('[uninstall] cleanup_schedule_error=' + $_.Exception.Message) }
+    $log.Add('uninstall_staged=True')
     return ($log -join [Environment]::NewLine)
 }
 
@@ -587,7 +670,7 @@ function Get-FwBootState {
         $entries = @(); $cur = $null
         foreach ($line in $fw) {
             $t = [string]$line
-            if ($t -match '^\s*identifier\s+(\{[0-9a-fA-F\-]+\})') {
+            if ($t -match '^\s*identifier\s+(\{[^}]+\})') {
                 if ($cur) { $entries += $cur }
                 $cur = @{ id = $Matches[1]; desc = ''; path = '' }
                 continue
@@ -676,6 +759,8 @@ function Invoke-Preflight {
     if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $pending = $true }
     if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $pending = $true }
     $L.Add('pending_reboot=' + $pending)
+    $bg = Test-BootReadiness
+    $L.Add('boot_ready=' + $bg.ok + ' failures=' + ($bg.failures -join ','))
     return ($L -join [Environment]::NewLine)
 }
 
@@ -810,6 +895,8 @@ function Get-StatusJson {
         procctl = @{ present = (Test-Path -LiteralPath $ProcCtl); journal = $procInfo.exists; records = $procInfo.records; error = $procInfo.error }
         mac = @{ journal = (Test-Path -LiteralPath $MacJournal); entries = (Get-MacEntries).Count; seed = (Get-MacSeed) }
         edid = @{ journal = (Test-Path -LiteralPath $EdidJournal); seed = (Get-EdidSeed) }
+        verify = (Get-LastVerifySummary)
+        leak_audit = (Get-LeakAuditSummary)
         report = $text
     }
     return ($obj | ConvertTo-Json -Depth 5)
@@ -824,6 +911,8 @@ function Invoke-Verify {
     $lines = @($out -split "`r?`n")
     $summary = @($lines | Where-Object { $_ -match '^SUMMARY ' } | Select-Object -Last 1)
     $fails = @($lines | Where-Object { $_ -match '^FAIL ' })
+    $cacheLine = 'pass_fail=' + $(if ($summary.Count) { (([string]$summary[0]) -replace '^SUMMARY ', '') } else { 'unknown' }) + ' exit=' + $rc + ' at=' + (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    try { Set-Content -LiteralPath 'C:\ProgramData\OemCfg\last-verify.txt' -Value $cacheLine -Encoding ASCII } catch { }
     if ($Json) {
         $obj = [ordered]@{
             format = 'oemcfg-verify-v1'
@@ -838,6 +927,25 @@ function Invoke-Verify {
         return ($obj | ConvertTo-Json -Depth 5)
     }
     return $out
+}
+
+function Invoke-Audit {
+    $needles = 'C:\ProgramData\OemCfg\audit-needles.txt'
+    if (-not (Test-Path -LiteralPath $needles)) {
+        return 'needles_missing=True (expected C:\ProgramData\OemCfg\audit-needles.txt)'
+    }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $regScript = Join-Path $Repo 'lab\leak-audit.ps1'
+    $fsScript = Join-Path $Repo 'lab\fs-leak-audit.ps1'
+    if (Test-Path -LiteralPath $regScript) {
+        $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $regScript -Needles $needles -Report 'C:\ProgramData\OemCfg\leak-audit.txt' 2>&1 | Out-String
+        foreach ($ln in ($out -split "`r?`n")) { if ($ln -match '^(audit_seconds|total_hits|needles|keys_scanned|values_scanned|labels_hit)=') { $lines.Add('registry.' + $ln.Trim()) } }
+    } else { $lines.Add('registry.script_missing=True') }
+    if (Test-Path -LiteralPath $fsScript) {
+        $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fsScript -Needles $needles -Report 'C:\ProgramData\OemCfg\fs-leak-report.txt' 2>&1 | Out-String
+        foreach ($ln in ($out -split "`r?`n")) { if ($ln -match '^(fs_audit_seconds|total_hits|files_scanned|bytes_scanned|needles)=') { $lines.Add('filesystem.' + $ln.Trim()) } }
+    } else { $lines.Add('filesystem.script_missing=True') }
+    return ($lines -join [Environment]::NewLine)
 }
 
 $ProfileDir = 'C:\ProgramData\OemCfg\profiles'
@@ -924,8 +1032,62 @@ function Get-NewIdentityPlan([string]$SeedIn) {
     return ($L -join [Environment]::NewLine)
 }
 
-function Start-Restart {
+function Test-BootReadiness {
+    $failures = @()
+    $svcKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\OemCfgFilter'
+    $svc = Get-ItemProperty -Path $svcKey -ErrorAction SilentlyContinue
+    if ($null -eq $svc) {
+        $failures += 'service_missing'
+    } elseif ($null -ne $svc.Start -and [int]$svc.Start -ne 0) {
+        $failures += 'service_start_not_boot'
+    }
+    $upper = @()
+    try { $upper = @((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E967-E325-11CE-BFC1-08002BE10318}' -ErrorAction SilentlyContinue).UpperFilters | Where-Object { $_ }) } catch { }
+    if ($upper -notcontains 'OemCfgFilter') { $failures += 'upper_filters_missing' }
+    $drv = 'C:\Windows\System32\drivers\OemCfgFilter.sys'
+    if (-not (Test-Path -LiteralPath $drv)) {
+        $failures += 'driver_file_missing'
+    } else {
+        $sig = Get-AuthenticodeSignature -LiteralPath $drv -ErrorAction SilentlyContinue
+        if (-not $sig -or [string]$sig.Status -ne 'Valid') { $failures += 'driver_signature_invalid' }
+    }
+    $smb = Get-SmbiosConfig
+    if ($smb -and $smb.mode -eq 'patch') {
+        $fw = Get-FwBootState
+        if (-not $fw.entryId) { $failures += 'uefi_entry_missing' }
+        else {
+            if (-not $fw.oursInOrder) { $failures += 'uefi_entry_not_in_order' }
+            if ($fw.entryPath -ne '\EFI\OemCfg\oemcfg.efi') { $failures += 'uefi_entry_path_bad' }
+        }
+    }
+    try {
+        $cur = @(& bcdedit.exe /enum '{current}' 2>$null)
+        $tsline = @($cur | Where-Object { [string]$_ -match '^\s*testsigning\s+(\S+)' } | Select-Object -First 1)
+        $tsv = if ($tsline.Count -and ([string]$tsline[0] -match '^\s*testsigning\s+(\S+)')) { $Matches[1] } else { 'not_set' }
+        if (@('Yes', 'Sim') -notcontains $tsv) { $failures += 'testsigning_off' }
+    } catch { $failures += 'testsigning_unknown' }
+    try {
+        if (Confirm-SecureBootUEFI -ErrorAction Stop) { $failures += 'secure_boot_on' }
+    } catch { }
+    return @{ ok = ($failures.Count -eq 0); failures = $failures }
+}
+
+function Start-Restart([switch]$Gui) {
+    $smb = Get-SmbiosConfig
+    if ($smb -and $smb.mode -eq 'patch') {
+        $g = Test-BootReadiness
+        if (-not $g.ok) {
+            $msg = 'Refusing to restart: boot readiness check failed (' + ($g.failures -join ', ') + ').'
+            if ($Gui) {
+                [System.Windows.Forms.MessageBox]::Show($msg, 'kaspoof', 'OK', 'Error') | Out-Null
+            } else {
+                Write-Output ('BOOT_GUARD_FAILED=' + ($g.failures -join ','))
+            }
+            return $false
+        }
+    }
     & shutdown.exe /r /t 5 /c "kaspoof: restarting to apply changes" | Out-Null
+    return $true
 }
 
 # ---------------------------------------------------------------------------
@@ -940,6 +1102,16 @@ if ($Mode -eq 'verify') {
     catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
     exit $(if ($script:VerifyExitCode -eq 0) { 0 } else { 1 })
 }
+if ($Mode -eq 'audit') {
+    try { Write-Output (Invoke-Audit) } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+    exit 0
+}
+if ($Mode -eq 'uninstall') {
+    try { $txt = Invoke-Uninstall -NoRebootFlag:$NoReboot; Write-Output $txt }
+    catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+    if (-not $NoReboot) { if (-not (Start-Restart)) { exit 1 } }
+    exit 0
+}
 if ($Mode -eq 'preflight') {
     try { Write-Output (Invoke-Preflight) } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
     exit 0
@@ -947,7 +1119,7 @@ if ($Mode -eq 'preflight') {
 if ($Mode -eq 'repair') {
     try { $txt = Invoke-Repair; Write-Output $txt }
     catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
-    if (($txt -match 'reboot_required=True') -and (-not $NoReboot)) { Start-Restart }
+    if (($txt -match 'reboot_required=True') -and (-not $NoReboot)) { if (-not (Start-Restart)) { exit 1 } }
     exit 0
 }
 if ($Mode -eq 'backup-seed') {
@@ -957,14 +1129,14 @@ if ($Mode -eq 'backup-seed') {
 if ($Mode -eq 'restore-seed') {
     try { $txt = Invoke-RestoreSeed -InPath $Path -NoRebootFlag:$NoReboot; Write-Output $txt }
     catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
-    if (-not $NoReboot) { Start-Restart }
+    if (-not $NoReboot) { if (-not (Start-Restart)) { exit 1 } }
     exit 0
 }
 if ($Mode -eq 'new-identity') {
     if ($DryRun) { Write-Output (Get-NewIdentityPlan -SeedIn $Seed); exit 0 }
     try { $txt = Invoke-NewIdentity -newSeed $Seed -NoRebootFlag:$NoReboot; Write-Output $txt }
     catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
-    if (-not $NoReboot) { Start-Restart }
+    if (-not $NoReboot) { if (-not (Start-Restart)) { exit 1 } }
     exit 0
 }
 if ($Mode -eq 'profile-save') {
@@ -977,7 +1149,7 @@ if ($Mode -eq 'profile-list') {
 }
 if ($Mode -eq 'profile-apply') {
     try { $txt = Invoke-ProfileApply $Name -NoRebootFlag:$NoReboot; Write-Output $txt } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
-    if (-not $NoReboot) { Start-Restart }
+    if (-not $NoReboot) { if (-not (Start-Restart)) { exit 1 } }
     exit 0
 }
 if ($Mode -eq 'profile-delete') {
@@ -991,7 +1163,7 @@ if ($Mode -eq 'deep-clean') {
 if ($Mode -eq 'restore') {
     try { $txt = Invoke-RestoreOriginals -NoRebootFlag:$NoReboot; Write-Output $txt }
     catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
-    if (-not $NoReboot) { Start-Restart }
+    if (-not $NoReboot) { if (-not (Start-Restart)) { exit 1 } }
     exit 0
 }
 
@@ -1046,6 +1218,11 @@ $script:Str = @{
     btn_restart        = 'Restart now'
     lbl_restore        = 'Undo every layer: cfgctl restore, MAC revert, SMBIOS app -> probe mode, EDID override revert, OemCfgFilter uninstall.'
     btn_restore_go     = 'Restore originals'
+    btn_uninstall      = 'Uninstall kaspoof'
+    msg_uninstall      = 'Restore all originals, remove the filter/UEFI loader, shortcuts, certificates and runtime files, then restart? Continue?'
+    st_uninstalling    = 'Uninstalling kaspoof...'
+    st_uninstall_staged= 'Uninstall staged - restart the computer to finish.'
+    st_uninstall_failed= 'Uninstall failed'
     st_refreshed       = 'Status refreshed '
     st_applying        = 'Applying new identity...'
     st_new_staged      = 'New identity staged - restart the computer to activate all layers.'
@@ -1220,7 +1397,7 @@ $btnApply = New-Button (T 'btn_apply') 14 78 220
 $tabNew.Controls.Add($btnApply)
 $btnRestart = New-Button (T 'btn_restart') 244 78 140
 $btnRestart.Enabled = $false
-$btnRestart.Add_Click({ Start-Restart })
+$btnRestart.Add_Click({ [void](Start-Restart -Gui) })
 $tabNew.Controls.Add($btnRestart)
 $txtNewLog = New-TextBox 12 122 820 404
 $tabNew.Controls.Add($txtNewLog)
@@ -1237,10 +1414,26 @@ $btnRestoreGo = New-Button (T 'btn_restore_go') 14 46 220
 $tabRestore.Controls.Add($btnRestoreGo)
 $btnRestart2 = New-Button (T 'btn_restart') 244 46 140
 $btnRestart2.Enabled = $false
-$btnRestart2.Add_Click({ Start-Restart })
+$btnRestart2.Add_Click({ [void](Start-Restart -Gui) })
 $tabRestore.Controls.Add($btnRestart2)
-$txtRestoreLog = New-TextBox 12 92 820 430
+$txtRestoreLog = New-TextBox 12 92 820 360
 $tabRestore.Controls.Add($txtRestoreLog)
+$btnUninstall = New-Button (T 'btn_uninstall') 14 468 220
+$btnUninstall.Add_Click({
+    $ans = [System.Windows.Forms.MessageBox]::Show((T 'msg_uninstall'), $AppTitle, 'YesNo', 'Warning')
+    if ($ans -ne 'Yes') { return }
+    $statusLine.Text = (T 'st_uninstalling')
+    [System.Windows.Forms.Application]::DoEvents()
+    try {
+        $txtRestoreLog.Text = Invoke-Uninstall -NoRebootFlag
+        $btnRestart2.Enabled = $true
+        $statusLine.Text = (T 'st_uninstall_staged')
+    } catch {
+        $txtRestoreLog.Text = 'ERROR: ' + $_.Exception.Message
+        $statusLine.Text = (T 'st_uninstall_failed')
+    }
+})
+$tabRestore.Controls.Add($btnUninstall)
 $tabs.TabPages.Add($tabRestore)
 
 # ---- Tab 4: Processes (procctl layer)

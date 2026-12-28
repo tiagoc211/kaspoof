@@ -1,4 +1,4 @@
-# consistency-check.ps1 - cross-view identifier consistency harness (read-only).
+﻿# consistency-check.ps1 - cross-view identifier consistency harness (read-only).
 # Compares what Windows reports through different views for the same domain:
 #   raw SMBIOS (RSMB) vs WMI vs registry vs raw StorageDeviceProperty IOCTL vs
 #   Get-Disk / Get-PhysicalDisk / NetAdapter. Prints PASS/FAIL per check; on a
@@ -132,6 +132,19 @@ Check 'smbios.product==cs.model' $sm[4] $cs.Model
 Check 'smbios.manufacturer==cs.manufacturer' $sm[5] $cs.Manufacturer
 Check 'csp.uuid==vm.uuid' $csp.UUID (Get-CimInstance Win32_ComputerSystemProduct).UUID
 
+# ---------- cached BIOS registry vs WMI ----------
+try {
+    $breg = Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS' -ErrorAction SilentlyContinue
+    if ($null -ne $breg) {
+        if ($null -ne $breg.BIOSVendor) { Check 'biosreg.BIOSVendor==bios.manufacturer' ([string]$breg.BIOSVendor) ([string]$bios.Manufacturer) }
+        if ($null -ne $breg.BIOSReleaseDate) { $rd = [datetime]$bios.ReleaseDate; $inv = [Globalization.CultureInfo]::InvariantCulture; $sl = $rd.ToString('MM/dd/yyyy', $inv); $su = $rd.ToUniversalTime().ToString('MM/dd/yyyy', $inv); $exp = if ([string]$breg.BIOSReleaseDate -eq $su) { $su } else { $sl }; Check 'biosreg.BIOSReleaseDate==bios.releaseDate' ([string]$breg.BIOSReleaseDate) $exp }
+        if ($null -ne $breg.SystemManufacturer) { Check 'biosreg.SystemManufacturer==cs.manufacturer' ([string]$breg.SystemManufacturer) ([string]$cs.Manufacturer) }
+        if ($null -ne $breg.SystemProductName) { Check 'biosreg.SystemProductName==cs.model' ([string]$breg.SystemProductName) ([string]$cs.Model) }
+        if ($null -ne $breg.SystemSKU) { Check 'biosreg.SystemSKU==cs.systemSku' ([string]$breg.SystemSKU) ([string]$cs.SystemSKUNumber) }
+        if ($null -ne $breg.SystemFamily) { Check 'biosreg.SystemFamily==cs.family' ([string]$breg.SystemFamily) ([string]$cs.SystemFamily) }
+    }
+} catch { }
+
 # ---------- OEM (HP) copies vs SMBIOS ----------
 foreach ($k in @('HKLM:\SOFTWARE\HP\CommonInfo', 'HKLM:\SOFTWARE\Hewlett-Packard\CommonInfo', 'HKLM:\SOFTWARE\WOW6432Node\HP\CommonInfo', 'HKLM:\SOFTWARE\WOW6432Node\Hewlett-Packard\CommonInfo')) {
     $p = Get-ItemProperty -LiteralPath $k -ErrorAction SilentlyContinue
@@ -222,6 +235,17 @@ foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { 
         if ($ndi -and $ndi.default -and $naddr) { Check ("nic." + $na.Name + ".ndi_default==NetworkAddress") ([string]$ndi.default) $naddr }
     }
 }
+
+# ---------- NIC permanent address leak info (not pass/fail) ----------
+try {
+    foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Present' })) {
+        $cur = ([string]$na.MacAddress -replace '[^0-9A-Fa-f]', '').ToUpper()
+        $perm = ([string]$na.PermanentAddress -replace '[^0-9A-Fa-f]', '').ToUpper()
+        if ($perm.Length -eq 12 -and $perm -ne $cur) {
+            Write-Output ("INFO nic.permanent_differs=1 name=" + $na.Name + " current_prefix=" + $cur.Substring(0,2) + " permanent_prefix=" + $perm.Substring(0,2))
+        }
+    }
+} catch { }
 
 Write-Output ("SUMMARY pass=" + $script:pass + " fail=" + $script:fail)
 exit $(if ($script:fail -gt 0) { 1 } else { 0 })

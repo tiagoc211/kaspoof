@@ -1,57 +1,68 @@
 # kaspoof v2 roadmap
 
-## Phase 1 — Product hardening (do first)
+## Phase 1 — Product hardening
 
 - [ ] **Automated boot/lifecycle test**
-  - [ ] Clean machine → `kaspoof-Setup.exe` → first apply → reboot → `verify`
-  - [ ] Existing install → upgrade → reboot → `verify`
-  - [ ] `Restore originals` → reboot → confirm clean → reapply
-  - [ ] Failed-apply rollback and recovery
-  - [ ] Run on VM **and** a real x64 machine
+  - [x] VM apply → reboot → verify (seed `vm-e2e-20261228-1`, 40 pass / 0 fail)
+  - [x] Real x64 DESKTOP apply → reboot → verify (53 pass / 0 fail)
+  - [ ] Scripted clean machine → `kaspoof-Setup.exe` → apply → reboot → verify
+  - [ ] Scripted upgrade from previous install → reboot → verify
+  - [ ] Scripted `Restore originals` → reboot → verify clean → reapply
+  - [ ] Scripted failed-apply rollback and recovery
 
-- [ ] **Installer / preflight guards**
-  - [ ] Verify `OemCfgFilter` service exists and is `BOOT_START`
-  - [ ] Verify signed driver binary is present and valid
-  - [ ] Verify DiskDrive `UpperFilters` contains `OemCfgFilter`
-  - [ ] Never `sc delete`/recreate a running boot service
-  - [ ] Verify UEFI loader boot entry/order before allowing reboot
+- [x] **Installer / preflight guards**
+  - [x] Verify `OemCfgFilter` service exists and is `BOOT_START`
+  - [x] Verify signed driver binary is present and valid
+  - [x] Verify DiskDrive `UpperFilters` contains `OemCfgFilter`
+  - [x] Never `sc delete`/recreate a running boot service (hot-swap sys + reuse service)
+  - [x] Verify UEFI loader boot entry/path; fix parser so `{bootmgr}` doesn't overwrite entry fields
+  - [x] `Start-Restart` refuses restart if boot readiness fails while SMBIOS patch is staged
+  - [x] `install-release.ps1` refuses install when testsigning is off or Secure Boot is enabled
 
-- [ ] **Make verification visible in the app**
-  - [ ] Status shows consistency + leak-audit summary
-  - [ ] Separate “consistency 0 fail” from “old identifiers still readable”
-  - [ ] `verify` is a first-class app/CLI workflow
+- [x] **Make verification visible in the app**
+  - [x] Status shows last consistency result + registry/filesystem leak-audit summary
+  - [x] `-Mode verify` writes `last-verify.txt` and reports consistency separately
+  - [x] `-Mode audit` runs `leak-audit.ps1` + `fs-leak-audit.ps1` when needles exist
+  - [x] GUI Verify consistency button
 
-- [ ] **Finish uninstall / restore UX**
-  - [ ] Restore cleanly reverts all identity surfaces
-  - [ ] Add real app uninstall/remove option
-  - [ ] Remove runtime, shortcuts, service, certificates, and staging files safely
+- [x] **Finish uninstall / restore UX**
+  - [x] Restore cleanly reverts identity surfaces (existing journaled restore path)
+  - [x] `-Mode uninstall` + Restore-tab **Uninstall kaspoof** button:
+    restores originals, removes UEFI loader entry/ESP dir, shortcuts, test certs,
+    and schedules runtime/ProgramData removal
 
-- [ ] **Document residuals and release steps honestly**
+- [x] **Document residuals and release steps honestly** (`docs/release-steps.md`)
 
-## Phase 2 — High-value, low-risk identifiers (after lifecycle is green)
+## Phase 2 — High-value, low-risk identifiers
 
 - [ ] **Permanent NIC MAC leak check/fix**
-  - [ ] Probe `Win32_NetworkAdapter.PermanentAddress` / `OID_802_3_PERMANENT_ADDRESS`
-  - [ ] Fix only if the original MAC actually leaks, with journaled revert
+  - [x] Probed: `Get-NetAdapter PermanentAddress` still reports hardware MAC
+    (`Win32_NetworkAdapter.PermanentAddress` is empty on tested DESKTOP)
+  - [x] Added `INFO nic.permanent_differs` to `consistency-check.ps1`
+  - [ ] Fix: requires NDIS LWF intercepting `OID_802_3_PERMANENT_ADDRESS`
+    (old OemCfgNet lab artifact was negative on the previous approach); deferred
 
 - [ ] **Network profile / interface GUIDs**
   - [ ] `NetworkList\Profiles\*` and `Signatures\*`
   - [ ] Adapter `NetCfgInstanceId` / interface GUIDs
   - [ ] Connection/network profile names
-  - [ ] Journaled, reversible, tested without breaking connectivity
+  - [ ] Deferred: changing interface GUIDs/bindings can break connectivity/remote
+    access; needs dedicated VM test harness before enabling
 
-- [ ] **Windows Update / user IDs**
-  - [ ] `DPId4`
-  - [ ] `SusClientIdValidation`
-  - [ ] `WppRecorder_TraceGuid`
-  - [ ] Per-user Advertising ID (with safe user-hive handling)
+- [x] **Windows Update / user IDs**
+  - [x] Delete `SusClientIdValidation` (journaled) so it is reissued
+  - [x] Derive per-user Advertising ID (`HKCU\...\AdvertisingInfo\Id`) from seed
+  - [ ] `DPId4` / `WppRecorder_TraceGuid`: absent on tested machines; not added
+  - [ ] `SusClientIdValidation` verified deleted; Advertising ID hash changed on apply
 
-- [ ] **Other OEM vendor copies / cached BIOS values**
-  - [ ] `HKLM\HARDWARE\DESCRIPTION\System\BIOS`
-  - [ ] Dell / Lenovo / ASUS / other OEM equivalents to the HP cleanup
-  - [ ] Delete or journaledly align stale OEM identity copies
+- [x] **Other OEM vendor copies / cached BIOS values**
+  - [x] Probed `HKLM\HARDWARE\DESCRIPTION\System\BIOS`: matches current SMBIOS on
+    tested machines; added 6 consistency checks against WMI
+  - [x] HP/Hewlett-Packard `CommonInfo`/`System Properties` copies are deleted
+    journaledly (restore brings them back)
+  - [ ] Dell/Lenovo/ASUS/etc. keys: not present on tested DESKTOP; not added
 
-## Phase 3 — Riskier / higher-effort surfaces (only after measuring leak impact)
+## Phase 3 — Riskier / higher-effort surfaces (not started)
 
 - [ ] **Disk PNP identity**
   - [ ] `Win32_DiskDrive.PNPDeviceID`
@@ -83,3 +94,6 @@
 - [ ] ACPI tables / `MSDM` / firmware NVRAM copies
 - [ ] `DigitalProductId` / Windows activation blobs
 - [ ] Server-side identities (MSA PUID/GDID, activation, remote service registrations)
+- [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` (hardware-backed)
+- [ ] Disk `PNPDeviceID` / Enum\SCSI path (port/miniport-level)
+- [ ] USB serials / Container IDs, Bluetooth radio, display-miniport EDID fields

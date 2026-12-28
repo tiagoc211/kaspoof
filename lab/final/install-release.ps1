@@ -31,13 +31,21 @@ if (-not (Test-Path -LiteralPath (Join-Path $Source 'OemCfgLab\lab\final\kaspoof
 if (-not (Test-Path -LiteralPath (Join-Path $Source 'OemCfgData\cfgctl.exe'))) { throw 'release payload incomplete (OemCfgData\cfgctl.exe missing)' }
 if (-not (Test-Path -LiteralPath (Join-Path $Source 'OemCfgData\procctl.exe'))) { Say 'warning: OemCfgData\procctl.exe missing (process memory/thread-control layer will be unavailable)' }
 
-# 0) environment facts (reported, not changed)
+# 0) environment preconditions (required before installing a test-signed driver)
+$tsVal = 'unknown'
 try {
     $tsLine = @(& bcdedit.exe /enum '{current}' 2>$null | Where-Object { [string]$_ -match '^\s*testsigning\s+(\S+)' } | Select-Object -First 1)
     $tsVal = if ($tsLine -and ([string]$tsLine -match '^\s*testsigning\s+(\S+)')) { $Matches[1] } else { 'not_set' }
     Say ("testsigning=" + $tsVal)
 } catch { Say 'testsigning=unknown' }
-try { $sb = Confirm-SecureBootUEFI -ErrorAction Stop; Say ("secure_boot=" + $sb) } catch { Say 'secure_boot=unknown' }
+$sb = $false
+try { $sb = [bool](Confirm-SecureBootUEFI -ErrorAction Stop); Say ("secure_boot=" + $sb) } catch { Say 'secure_boot=unknown' }
+if ($tsVal -notin @('Yes', 'Sim')) {
+    throw "testsigning is required before installing kaspoof. Run 'bcdedit /set testsigning on', restart Windows, then run setup again."
+}
+if ($sb) {
+    throw 'Secure Boot is enabled. Disable Secure Boot in BIOS/UEFI, then run setup again.'
+}
 if ((Test-Path -LiteralPath (Join-Path $Pd 'cfg-journal.dat')) -or (Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue)) { Say 'existing_install=True (files updated in place; journals/seed are kept)' }
 
 # 1) copy the runtime tree

@@ -381,12 +381,22 @@ struct RegValue {
     Bytes data;
 };
 
+// Registry helpers accept HKLM\... subkeys, plus HKCU\... for current-user
+// values (used for the Advertising ID). 64-bit view is used for HKLM.
 LONG OpenHklm(HKEY* key, const std::wstring& subkey, REGSAM access, bool create = false) {
-    if (create) {
-        return RegCreateKeyExW(HKEY_LOCAL_MACHINE, subkey.c_str(), 0, nullptr, 0,
-                               access | KEY_WOW64_64KEY, nullptr, key, nullptr);
+    HKEY root = HKEY_LOCAL_MACHINE;
+    std::wstring path = subkey;
+    REGSAM view = KEY_WOW64_64KEY;
+    if (subkey.rfind(L"HKCU\\", 0) == 0) {
+        root = HKEY_CURRENT_USER;
+        path = subkey.substr(5);
+        view = 0;
     }
-    return RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.c_str(), 0, access | KEY_WOW64_64KEY, key);
+    if (create) {
+        return RegCreateKeyExW(root, path.c_str(), 0, nullptr, 0,
+                               access | view, nullptr, key, nullptr);
+    }
+    return RegOpenKeyExW(root, path.c_str(), 0, access | view, key);
 }
 
 RegValue RegQueryValue(const std::wstring& subkey, const std::wstring& name) {
@@ -1503,6 +1513,23 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
             if (sus.exists && sus.type == REG_SZ) {
                 const std::string newSus = FormatUuid(DeriveUuid(seedUtf8, "wu-susclientid"), false, false, true);
                 if (WideToUtf8(RegStringFromBytes(sus.data)) != newSus) AddRegPlan(plan, wu, L"SusClientId", newSus);
+            }
+            // SusClientIdValidation is a 348-byte validation blob bound to the
+            // old SusClientId; delete it (journaled) so Windows reissues it.
+            AddRegDeletePlan(plan, wu, L"SusClientIdValidation");
+        }
+        {
+            // Per-user Advertising ID (32-char hex string).
+            const std::wstring adv = L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo";
+            RegValue advId = RegQueryValue(adv, L"Id");
+            if (advId.exists && advId.type == REG_SZ) {
+                const std::string orig = WideToUtf8(RegStringFromBytes(advId.data));
+                if (!orig.empty()) {
+                    Hash32 h = Sha256("hwidlab/adv-id/v1/" + seedUtf8 + ":" + orig);
+                    Bytes raw(h.begin(), h.begin() + 16);
+                    const std::string newId = HexEncode(raw);
+                    if (newId != orig) AddRegPlan(plan, adv, L"Id", newId);
+                }
             }
         }
         // OneSettings cached telemetry device id keeps a copy of the old id.

@@ -22,7 +22,7 @@
 #
 # The package is test-signed by design (Secure Boot off + testsigning on).
 param(
-    [string]$Version = '2.0.5',
+    [string]$Version = '2.0.6',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
     [string]$Cfgctl = '',
@@ -143,7 +143,7 @@ Write-Output ("built_launcher=" + $launcherExe)
 
 # optional docs (copied only when present)
 $docCount = 0
-foreach ($d in @('README.md', 'docs\decisions.md', 'docs\residuals.md', 'docs\threat-model.md', 'docs\token-formats.md', 'docs\signing.md', 'docs\rename-plan.md', 'docs\rnd-notes.md', 'docs\v2-plan.md')) {
+foreach ($d in @('README.md', 'docs\v2-roadmap.md', 'docs\release-steps.md', 'docs\decisions.md', 'docs\residuals.md', 'docs\threat-model.md', 'docs\token-formats.md', 'docs\signing.md', 'docs\rename-plan.md', 'docs\rnd-notes.md', 'docs\v2-plan.md')) {
     $p = Join-Path $Repo $d
     if (Test-Path -LiteralPath $p) {
         $rel = if ($d -eq 'README.md') { 'README.md' } else { 'docs\' + (Split-Path $d -Leaf) }
