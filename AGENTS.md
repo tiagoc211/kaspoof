@@ -1256,3 +1256,14 @@ Rules for VM experiments:
   servicing OEM attributes (`OEMModelSKU`/`OEMModelSystemFamily`). Final audit:
   registry 204 hits (same as post-rename), fs 27 steady (Recent MRU), consistency
   59/0, preflight 5 seed layers unified, loader first in BootOrder (LAB-73).
+
+### LAB-74 — VMiniport phase 2a (RAM-backed writable LUN)
+
+- `lab/vminiport/VMiniport.c`: 32 MiB nonpaged store (`ExAllocatePool2`), READ/
+  WRITE(10/12/16) through the store, WCE=1; INQUIRY identity still from
+  `Parameters`. `lab/vminiport/io-test.ps1` formats MBR+NTFS on the VM, copies
+  `notepad.exe`, writes an 8 MiB random file, chkdsk → clean. `sc stop OemVStore`
+  returns 1052 (Storport VMiniport ignores stop) → replace the .sys and reboot
+  the VM to load a new build. Evidence `runs/spike-vminiport/`.
+- VM note: the RAM disk is volatile (gone after every VM reboot) and the VM
+  still has `OemVStore` installed (disposable, `vmctl reset` clears it).

@@ -94,6 +94,47 @@ real disks — especially the boot disk — is a multi-week project with real da
 loss risk. Recorded as evaluated R&D; the registry leak audit residual
 (~105 disk-PNP hits) stays documented.
 
+### Phase 2a (LAB-74): RAM-backed writable LUN — storage I/O works on the identity disk
+
+Change to `lab/vminiport/VMiniport.c`: the LUN is no longer read-only zeros —
+it owns a 32 MiB non-paged pool store (`ExAllocatePool2`, freed in
+`HwFreeAdapterResources`), READ(10/12/16) copies from it, WRITE(10/12/16)
+copies into it (FUA ignored — the store is memory), LBA range checked, MODE
+SENSE caching page reports WCE=1, capacity 32 MiB (`VM_BLOCKS 0x10000`).
+INQUIRY/VPD identity still comes from `Parameters\{Vendor,Product,Revision,Serial}`.
+Built `/W4 /WX` clean, signed (`sig_status=Valid`), replaced on the VM.
+
+VM test (`lab/vminiport/io-test.ps1`, `runs/spike-vminiport/`):
+
+- `Get-Disk` disk1 = `WDC WD10EZEX-08W`, 33,554,432 B, fw `LQ2S`, serial
+  `VMSPIKE0001XYZ`, PNP `\\?\scsi#disk&ven_ata&prod_wdc_wd10ezex-08w#1&33f589a1&0&000000#...`.
+- `Initialize-Disk -PartitionStyle MBR` → `New-Partition -AssignDriveLetter`
+  → `Format-Volume -FileSystem NTFS` → volume **F:** 32,436,224 B mounted.
+- Copied `notepad.exe` (327,168 B) to `F:\copy.bin`: SHA-256 matches source;
+  wrote an 8 MiB random file (`hash 04FE8F679920…`), deleted it; `chkdsk F:` →
+  "Windows has scanned the file system and found no problems", 0 KB bad
+  sectors. (`chkdsk` also printed its "insufficient storage … shadow copy"
+  banner — VSS on a tiny volume, harmless.) Free space ≈ 25 MB after files.
+- `Get-PhysicalDisk`: friendly/model `WDC WD10EZEX-08W`, serial
+  `VMSPIKE0001XYZ`, bus Fibre Channel. `Win32_DiskDrive` idx 1:
+  `ATA WDC WD10EZEX-08W SCSI Disk Device`, serial `VMSPIKE0001XYZ`, fw `LQ2S`,
+  PNP `SCSI\DISK&VEN_ATA&PROD_WDC_WD10EZEX-08W\1&33F589A1&0&000000`, 1
+  partition. PnP friendly name `ATA WDC WD10EZEX-08W SCSI Disk Device`.
+
+So a virtual miniport can present a **working, formatted, writable volume**
+whose every PnP/WMI/storage view carries the seed-derived identity. The
+driver cannot be stopped (`sc stop` → 1052, Storport VMiniport ignores stop),
+so a new build needs a reboot (file replace works on the running image).
+
+Still missing for product (phase 2b): the store is **volatile RAM** — no
+backing file / physical-disk forwarding yet (needs a PASSIVE worker or a
+second disk as backing); no UNMAP / GET LBA STATUS / WRITE SAME; SCSI
+passthrough is deliberately not forwarded; no boot/dump support; `BusType =
+Fibre Channel`; no multi-LUN; no locking across concurrent overlapping I/O;
+not stress-tested. Product shape: optional identity layer for a **data** disk
+(`OemCfgFilter` keeps covering the boot disk), identity derived from the same
+master seed + catalog rules.
+
 ## Residual prototype ideas (not needed for product, tracked in backlog notes)
 
 None of the evaluated prototypes above has a positive expected value under the

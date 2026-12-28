@@ -8,10 +8,11 @@
 // the INQUIRY data of the miniport below it. A virtual miniport is the layer
 // that *supplies* that INQUIRY data, so the PnP identity is born from it.
 //
-// Spike scope: non-boot, read-only, 64 MiB of zeros. It does NOT forward I/O
-// to a physical disk, so it is not a usable disk yet - it only proves that a
-// free-standing VMiniport enumerates a SCSI disk PDO with the configured
-// identity on the lab VM. See docs/rnd-notes.md (L5 / D3 follow-up).
+// Phase 2a scope (LAB-74): non-boot, 32 MiB RAM-backed read/write LUN (nonpaged
+// pool, zero-initialized, volatile across reboots). It proves the identity
+// miniport can carry real storage I/O (format, files, chkdsk) while every PnP
+// surface is born from the configured identity. It does NOT yet forward I/O to
+// a physical disk or a file - that is phase 2b (see docs/rnd-notes.md).
 //
 // Parameters (REG_SZ, optional; defaults below): Vendor, Product, Revision, Serial
 #pragma warning(push)
@@ -21,7 +22,7 @@
 #pragma warning(pop)
 
 #define VM_TAG 'mvCV'
-#define VM_BLOCKS 0x20000u   // 131072 * 512 = 64 MiB
+#define VM_BLOCKS 0x10000u   // 65536 * 512 = 32 MiB RAM-backed store
 #define VM_BLOCK_SIZE 512u
 
 typedef struct _VM_EXT {
@@ -30,6 +31,7 @@ typedef struct _VM_EXT {
     UCHAR Product[17];   // 16 chars + NUL
     UCHAR Revision[5];   // 4 chars + NUL
     UCHAR Serial[25];    // 24 chars + NUL
+    PUCHAR Data;         // nonpaged backing store (VM_BLOCKS * VM_BLOCK_SIZE)
 } VM_EXT, *PVM_EXT;
 
 static WCHAR g_RegPathBuf[256];
@@ -257,7 +259,7 @@ static VOID VmModeSense(PVOID devExt, PSCSI_REQUEST_BLOCK Srb, UCHAR op)
         len = hdr + 20;
         resp[hdr + 0] = 0x08;   // caching page
         resp[hdr + 1] = 0x12;   // page length 18
-        resp[hdr + 2] = 0x00;   // WCE = 0 (write cache disabled: read-only LUN)
+        resp[hdr + 2] = 0x04;   // WCE = 1 (RAM-backed write-back store)
     }
     if (op == 0x1A) {
         resp[0] = (UCHAR)(len - 1);
@@ -377,7 +379,11 @@ static VOID VmExecuteScsi(PVOID devExt, PSCSI_REQUEST_BLOCK Srb)
         }
         bytes = blocks * VM_BLOCK_SIZE;
         if (bytes > Srb->DataTransferLength) { bytes = Srb->DataTransferLength; }
-        if (data != NULL && bytes > 0) { RtlZeroMemory(data, (SIZE_T)bytes); }
+        if (data != NULL && bytes > 0) {
+            PVM_EXT ext = (PVM_EXT)devExt;
+            if (ext->Data == NULL) { VmSense(Srb, 0x04, 0x44, 0x00); VmComplete(devExt, Srb); return; } // internal target failure
+            RtlCopyMemory(data, ext->Data + (SIZE_T)lba * VM_BLOCK_SIZE, (SIZE_T)bytes);
+        }
         Srb->DataTransferLength = (ULONG)bytes;
         Srb->SrbStatus = SRB_STATUS_SUCCESS;
         Srb->ScsiStatus = SCSISTAT_GOOD;
@@ -387,10 +393,39 @@ static VOID VmExecuteScsi(PVOID devExt, PSCSI_REQUEST_BLOCK Srb)
 
     case 0x2A: // WRITE(10)
     case 0xAA: // WRITE(12)
-    case 0x8A: // WRITE(16)
-        VmSense(Srb, 0x07, 0x27, 0x00);       // data protect / write protected
+    case 0x8A: { // WRITE(16)
+        ULONGLONG lba = 0, blocks = 0;
+        ULONGLONG bytes;
+        PVM_EXT ext = (PVM_EXT)devExt;
+        if (op == 0x2A) {
+            lba = ((ULONG)cdb[2] << 24) | ((ULONG)cdb[3] << 16) | ((ULONG)cdb[4] << 8) | cdb[5];
+            blocks = ((ULONG)cdb[7] << 8) | cdb[8];
+        } else if (op == 0xAA) {
+            lba = ((ULONG)cdb[2] << 24) | ((ULONG)cdb[3] << 16) | ((ULONG)cdb[4] << 8) | cdb[5];
+            blocks = ((ULONG)cdb[6] << 24) | ((ULONG)cdb[7] << 16) | ((ULONG)cdb[8] << 8) | cdb[9];
+        } else {
+            int k;
+            for (k = 0; k < 8; k++) { lba = (lba << 8) | cdb[2 + k]; }
+            for (k = 0; k < 4; k++) { blocks = (blocks << 8) | cdb[10 + k]; }
+        }
+        if (lba + blocks > VM_BLOCKS) {
+            VmSense(Srb, 0x05, 0x21, 0x00);   // LBA out of range
+            VmComplete(devExt, Srb);
+            return;
+        }
+        bytes = blocks * VM_BLOCK_SIZE;
+        if (bytes > Srb->DataTransferLength) { bytes = Srb->DataTransferLength; }
+        if (ext->Data == NULL) { VmSense(Srb, 0x04, 0x44, 0x00); VmComplete(devExt, Srb); return; }
+        if (data != NULL && bytes > 0) {
+            // FUA (cdb[1] & 8) / normal writes go straight to the RAM store
+            RtlCopyMemory(ext->Data + (SIZE_T)lba * VM_BLOCK_SIZE, data, (SIZE_T)bytes);
+        }
+        Srb->DataTransferLength = (ULONG)bytes;
+        Srb->SrbStatus = SRB_STATUS_SUCCESS;
+        Srb->ScsiStatus = SCSISTAT_GOOD;
         VmComplete(devExt, Srb);
         return;
+    }
 
     default:
         break;
@@ -446,13 +481,23 @@ static SCSI_ADAPTER_CONTROL_STATUS VmAdapterControl(PVOID DeviceExtension, SCSI_
 
 static VOID VmFreeAdapterResources(PVOID DeviceExtension)
 {
-    UNREFERENCED_PARAMETER(DeviceExtension);
+    PVM_EXT ext = (PVM_EXT)DeviceExtension;
+    if (ext != NULL && ext->Data != NULL) {
+        ExFreePoolWithTag(ext->Data, VM_TAG);
+        ext->Data = NULL;
+    }
 }
 
 static BOOLEAN VmInitialize(PVOID DeviceExtension)
 {
     PVM_EXT ext = (PVM_EXT)DeviceExtension;
     RtlZeroMemory(ext, sizeof(VM_EXT));
+    ext->Data = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)VM_BLOCKS * VM_BLOCK_SIZE, VM_TAG);
+    if (ext->Data == NULL) {
+        DbgPrint("[VMiniport] backing store allocation failed\n");
+        return FALSE;
+    }
+    RtlZeroMemory(ext->Data, (SIZE_T)VM_BLOCKS * VM_BLOCK_SIZE);
     VmReadString(L"Vendor", ext->Vendor, sizeof(ext->Vendor), "ATA");
     VmReadString(L"Product", ext->Product, sizeof(ext->Product), "WDC WD10EZEX-08W");
     VmReadString(L"Revision", ext->Revision, sizeof(ext->Revision), "01.01");
