@@ -56,7 +56,7 @@ then restart), Memory Integrity/VBS/HVCI OFF, BitLocker OFF or suspended.
 
 - [ ] `build-release.ps1` succeeds with 0 build errors; record `MANIFEST.txt` and `SOURCE-HASHES.txt`.
 - [x] VM lifecycle (ARM64, 2.0.7-arm64): fresh install → apply → reboot → verify → restore → reboot → verify → reapply → upgrade install with seed/journals preserved. Note: on the VM the VirtIO GPU driver resets `HardwareInformation.AdapterString` on every boot, so post-boot verify reports 39 pass / 1 fail (that GPU-only check); `-Mode repair` refreshes it live to 40/0. Real x64 DESKTOP reports 53/0.
-- [ ] Real x64 hardware lifecycle: same sequence; confirm boot does not enter Automatic Repair.
+- [x] Real x64 hardware lifecycle (DESKTOP, 2.0.7): in-place upgrade preserved seed/journals; restore → reboot verified `STATE: ORIGINAL` (61 pass / 0 fail, original name/MACs); reapply same seed → reboot verified 53 pass / 0 fail, `preflight boot_ready=True`; no Automatic Repair.
 - [ ] `consistency-check.ps1` reports 0 failures.
 - [ ] `leak-audit.ps1` / `fs-leak-audit.ps1` run with local needles; review residuals.
 - [ ] `ioctl-fuzz.ps1` + Driver Verifier pass after any driver change.

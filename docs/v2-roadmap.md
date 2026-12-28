@@ -5,6 +5,10 @@
 - [x] **Automated boot/lifecycle test**
   - [x] VM apply → reboot → verify (seed `vm-e2e-20261228-1`, 40 pass / 0 fail)
   - [x] Real x64 DESKTOP apply → reboot → verify (53 pass / 0 fail; preflight boot_ready=True)
+  - [x] Real x64 DESKTOP lifecycle with 2.0.7: upgrade install preserved seed/journals →
+    restore originals → reboot `STATE: ORIGINAL` (61 pass / 0 fail, original computer name
+    and hardware MACs) → reapply same seed (filter reinstalled) → reboot `verify` 53/0,
+    `preflight boot_ready=True`, both NIC Ndi defaults match spoofed NetworkAddress
   - [x] Scripted clean machine → `kaspoof-Setup-2.0.7-arm64.exe` → apply → reboot → verify
     (fresh reset, seed `lifecycle-vm-fresh1`; 39 pass / 1 fail — the single diff is the
     VM-only VirtIO `gpu.name==class.AdapterString` reset after boot; `-Mode repair` heals
