@@ -62,10 +62,25 @@
   raw bytes matched Get-Disk/Get-Partition GUID bytes; verify still 82/2.
   Residual: backup GPT at the end of disk and entry-array-only/partial reads
   are not fully covered.
+- [x] NIC/Wi-Fi/Bluetooth/USB PNP registry/class scrub (4.5.8): CfgCtl `nicpnp`
+  derives network-class (`{4d36e972-e325-11ce-bfc1-08002be10318}`) class key
+  `DriverDesc`/`ProviderName`/`ComponentId`/`MatchingDeviceId`, matching net Enum
+  instances (`DeviceDesc`/`FriendlyName`/`Mfg`/`HardwareID`/`CompatibleIDs` on
+  PCI/USB/BTH/BTHENUM/BTHLE/ACPI buses) and legacy `NetworkCards\*\Description`.
+  Class keys are never renamed and critical binding values (`NetCfgInstanceId`,
+  `Linkage`/`Service`/`Driver`, `Control\Network\...\PnpInstanceID`,
+  `ContainerID`, Enum instance keys) are untouched; changes are journaled
+  (`restore` restores originals) and `scrub-net` rewrites PnP-refreshed Enum
+  values idempotently from the journal. Residual: `PNPDeviceID`/Enum key path
+  (`PCI\VEN_...&DEV_...`, `USB\VID_...&PID_...`, BTH instance paths), actual
+  PCI/USB config-space IDs, `PnpInstanceID`, `ContainerID`, standalone
+  USB/Bluetooth device PnP IDs/serials and Bluetooth radio BD_ADDR remain
+  kernel/bus-enumerated. Local C++ helper compile check + Python tests only;
+  Windows build/selftest and real-hardware validation pending.
 - [ ] Remaining V4 stealth: reduce identity residuals
-  (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
-  GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads), two-phase window, and
-  environment footprint.
+  (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, NIC `PNPDeviceID`/
+  `Enum\PCI`/`Enum\USB` paths, permanent MAC, GPU/TPM/ACPI/CPUID, backup GPT /
+  partial raw reads), two-phase window, and environment footprint.
   `Get-PhysicalDisk.UniqueId` investigation: provider caches it in
   `smphost`/`WmiPrvSE`, ignores `StorageProvider.Discover`, and the only
   device IOCTL it issues is `0x2D118C` (dependent-disk probe, input `2`,
@@ -261,6 +276,11 @@
   - [ ] PnP Device Container IDs
   - Assessed: USBSTOR/USB instance IDs are bus-enumeration strings; a class
     filter cannot rewrite the existing device instance ID. Kept deferred.
+  - 4.5.8 `nicpnp` scrubs safe network-class copies (`DriverDesc`/`DeviceDesc`/
+    `Mfg`/`HardwareID`/`CompatibleIDs`) for USB/BTH-enumerated **network**
+    adapters, but standalone USB/Bluetooth device PnP IDs, ContainerIDs and
+    serials remain kernel-enumerated residuals (direct key rename breaks
+    binding and PnP recreates the original at next boot).
 
 - [ ] **Monitor EDID hardware fields**
   - [x] Manufacturer/product/serial/week/year (`edid-override.ps1` derived EDID
@@ -286,11 +306,12 @@
 - [ ] TPM EK / EK certificate / AIK / measured boot
 - [ ] CPUID / `Win32_Processor.ProcessorId`
 - [ ] GPU PCI ID / `PNPDeviceID` / VBIOS / driver version/date / GPU UUID / board serial
-- [ ] Bluetooth radio `BD_ADDR` / firmware-only MACs
+- [ ] Bluetooth radio `BD_ADDR` / firmware-only MACs (4.5.8 scrubs only network-class display/HardwareID registry copies)
 - [ ] ACPI tables / `MSDM` / firmware NVRAM copies
 - [ ] `DigitalProductId` / Windows activation blobs
 - [ ] Server-side identities (MSA PUID/GDID, activation, remote service registrations)
 - [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` (hardware-backed; LWF OID interception confirmed ineffective — NDIS/CIM cache)
 - [ ] Adapter interface GUIDs / `NetCfgInstanceId` (renaming breaks NDIS miniport add in VM test; not enabled)
+- [ ] Network adapter `PNPDeviceID` / Enum key path / PCI & USB VEN/DEV config-space IDs / `Control\Network\...\PnpInstanceID` / `ContainerID` (`nicpnp` derives class/Enum display, vendor and HardwareID copies only; instance path is kernel-enumerated)
 - [ ] Disk `PNPDeviceID` / Enum\SCSI path (runtime filter intercepts storage IOCTLs only)
-- [ ] USB serials / Container IDs, Bluetooth radio, display-miniport EDID fields
+- [ ] USB serials / Container IDs, standalone USB/Bluetooth PnP IDs, Bluetooth radio, display-miniport EDID fields

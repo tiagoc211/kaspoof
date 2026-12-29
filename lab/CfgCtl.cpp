@@ -18,6 +18,12 @@
 //             {4d36e967-...}): FriendlyName -> disk "product" field token
 //             (same derivation as OemCfgFilter's StorageDeviceProperty ProductId
 //             patch), so Win32_DiskDrive Model/Caption match Get-Disk Model.
+//   nicpnp    network-class PnP device instances/class keys ({4d36e972-...}):
+//             class DriverDesc/ProviderName/ComponentId/MatchingDeviceId and
+//             Enum DeviceDesc/FriendlyName/Mfg/HardwareID/CompatibleIDs and
+//             legacy NetworkCards Description are seed-derived. Key names,
+//             NetCfgInstanceId/Linkage/Service/Driver and hardware-enumerated
+//             PNPDeviceID paths are preserved for driver binding (residual).
 //   volume    NTFS boot-sector serial (8 bytes at offset 0x48) of every fixed
 //             NTFS volume (all drive letters: C:, D:, E:, ...), patched through
 //             \\.\X: (full 512-byte sector write, flushed); the mounted
@@ -36,10 +42,10 @@
 // rolls itself back).  `vmctl reset` discards the whole clone instead.
 //
 // Commands:
-//   apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-arp]
+//   apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-nicpnp] [--skip-arp] [--skip-netprof]
 //   restore
 //   status [--json]
-//   scrub-net [--quiet]   (boot-time cache scrubber: DHCP gateway MAC/suffix)
+//   scrub-net [--quiet]   (boot-time cache scrubber: DHCP gateway MAC/suffix + NIC PnP repair)
 //   selftest
 //   version | help
 //
@@ -1385,6 +1391,10 @@ const std::wstring kEnumPciKey = L"SYSTEM\\CurrentControlSet\\Enum\\PCI";
 const std::wstring kDisplayClassGuid = L"{4d36e968-e325-11ce-bfc1-08002be10318}";
 const std::wstring kEnumScsiKey = L"SYSTEM\\CurrentControlSet\\Enum\\SCSI";
 const std::wstring kDiskClassGuid = L"{4d36e967-e325-11ce-bfc1-08002be10318}";
+const std::wstring kNetClassGuid = L"{4d36e972-e325-11ce-bfc1-08002be10318}";
+const std::wstring kNetClassRoot =
+    L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}";
+const std::wstring kNetCardsRoot = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkCards";
 
 std::string CrockfordToken(const std::string& seed, const std::string& domain) {
     static const char kAlphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -1663,6 +1673,7 @@ struct ApplyOptions {
     bool skipVolume = false;
     bool skipGpu = false;
     bool skipDiskPnp = false;
+    bool skipNicPnp = false;
     bool skipArp = false;
     bool skipNetProf = false;
     std::wstring seed;
@@ -1697,6 +1708,22 @@ void AddRegBinaryPlan(Plan& plan, const std::wstring& subkey, const std::wstring
     change.name = name;
     change.old = std::move(old);
     change.type = REG_BINARY;
+    change.newData = newData;
+    plan.regs.push_back(std::move(change));
+}
+
+void AddRegRawPlan(Plan& plan, const std::wstring& subkey, const std::wstring& name,
+                   DWORD type, const Bytes& newData) {
+    RegValue old = RegQueryValue(subkey, name);
+    if (old.exists && old.type != type) {
+        throw AppError(WideToUtf8(L"unexpected value type " + std::to_wstring(old.type) +
+                                  L" at HKLM\\" + subkey + L"\\" + name));
+    }
+    RegChange change;
+    change.subkey = subkey;
+    change.name = name;
+    change.old = std::move(old);
+    change.type = type;
     change.newData = newData;
     plan.regs.push_back(std::move(change));
 }
@@ -1949,6 +1976,522 @@ void AddNetProfilePlan(Plan& plan, const std::string& seedUtf8, const Mac6& arpS
 
 }
 
+// ---------------------------------------------------------------------------
+// nicpnp: network adapter class/Enum registry scrubbing (user-mode, journaled)
+// ---------------------------------------------------------------------------
+// Network adapters keep their hardware-enumerated PnP instance path
+// (PNPDeviceID = Enum\PCI\VEN_...\... or Enum\USB\VID_...\...). Renaming those
+// keys breaks driver binding and Windows recreates them at next boot. This
+// layer therefore derives the safe registry copies inside the network class
+// keys ({4D36E972-...}\####) and matching network PnP device instances:
+//   class: DriverDesc, ProviderName, ComponentId, MatchingDeviceId
+//   Enum:  DeviceDesc, FriendlyName, Mfg, HardwareID, CompatibleIDs
+//   legacy NetworkCards Description
+// Key names, NetCfgInstanceId/Linkage/Service/Driver, Control\Network
+// PnpInstanceID binding references and ContainerID are left untouched.
+
+bool IsCrockfordChar(char c) {
+    static const char kAlphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    return std::strchr(kAlphabet, c) != nullptr;
+}
+
+bool IsDerivedNicName(const std::string& text) {
+    static const char* const kPrefixes[] = {
+        "Wireless Network Adapter ", "Ethernet Adapter ",
+        "Bluetooth Network Adapter ", "Network Adapter "};
+    for (const char* prefix : kPrefixes) {
+        const size_t n = std::strlen(prefix);
+        if (text.size() != n + 6 || text.compare(0, n, prefix) != 0) continue;
+        bool ok = true;
+        for (size_t i = n; i < text.size(); ++i) {
+            if (!IsCrockfordChar(text[i])) { ok = false; break; }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+std::string DerivedNicName(const std::string& seed, const std::string& orig) {
+    if (orig.empty() || IsDerivedNicName(orig)) return orig;
+    const char* kind = "Network Adapter";
+    if (ContainsFold(orig, "wi-fi") || ContainsFold(orig, "wifi") ||
+        ContainsFold(orig, "wireless") || ContainsFold(orig, "802.11") ||
+        ContainsFold(orig, "wlan")) {
+        kind = "Wireless Network Adapter";
+    } else if (ContainsFold(orig, "bluetooth")) {
+        kind = "Bluetooth Network Adapter";
+    } else if (ContainsFold(orig, "ethernet") || ContainsFold(orig, "gbe") ||
+               ContainsFold(orig, "802.3") || ContainsFold(orig, "nic")) {
+        kind = "Ethernet Adapter";
+    }
+    const std::string token = CrockfordToken(seed, "nic-name:" + orig);
+    return std::string(kind) + " " + token.substr(0, 6);
+}
+
+bool IsDerivedNicVendor(const std::string& text) {
+    static const char kPrefix[] = "Network Components ";
+    const size_t n = sizeof(kPrefix) - 1;
+    if (text.size() != n + 4 || text.compare(0, n, kPrefix) != 0) return false;
+    for (size_t i = n; i < text.size(); ++i) {
+        if (!IsCrockfordChar(text[i])) return false;
+    }
+    return true;
+}
+
+std::string DerivedNicVendor(const std::string& seed, const std::string& orig) {
+    if (orig.empty() || IsDerivedNicVendor(orig)) return orig;
+    const std::string token = CrockfordToken(seed, "nic-vendor:" + orig);
+    return std::string("Network Components ") + token.substr(0, 4);
+}
+
+bool IsHexChar(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+char LowerAsciiChar(char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+bool PrefixAtFold(const std::string& text, size_t pos, const char* prefix, size_t& len) {
+    len = std::strlen(prefix);
+    if (pos + len > text.size()) return false;
+    for (size_t i = 0; i < len; ++i) {
+        if (LowerAsciiChar(text[pos + i]) != LowerAsciiChar(prefix[i])) return false;
+    }
+    return true;
+}
+
+std::string DeriveHexValue(const std::string& seed, const std::string& kind,
+                           const std::string& origLower) {
+    const size_t nbytes = origLower.size() / 2;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        std::string domain = "nicpnp/" + kind + ":" + origLower;
+        if (attempt > 0) domain += ":" + std::to_string(attempt);
+        Bytes raw = Derive(seed, domain, nbytes);
+        const std::string hex = HexEncode(raw);
+        bool allZero = true, allF = true;
+        for (char c : hex) {
+            if (c != '0') allZero = false;
+            if (c != 'f') allF = false;
+        }
+        if (!allZero && !allF && hex != origLower) return hex;
+    }
+    return HexEncode(Derive(seed, "nicpnp/fallback:" + kind + ":" + origLower, nbytes));
+}
+
+std::string HexWithCase(const std::string& lowerHex, bool upper) {
+    if (!upper) return lowerHex;
+    std::string out = lowerHex;
+    for (char& c : out) {
+        if (c >= 'a' && c <= 'f') c = static_cast<char>(c - 'a' + 'A');
+    }
+    return out;
+}
+
+bool PrefixCaseUpper(const std::string& text, size_t pos, const char* prefix) {
+    for (size_t i = 0; prefix[i] != '\0'; ++i) {
+        const char c = text[pos + i];
+        if (c >= 'A' && c <= 'Z') return true;
+        if (c >= 'a' && c <= 'z') return false;
+    }
+    return true;
+}
+
+void ReplaceIdToken(const std::string& seed, const char* kind, const std::string& tokenHex,
+                    bool upper, std::string& out) {
+    std::string lower;
+    lower.reserve(tokenHex.size());
+    for (char c : tokenHex) lower.push_back(LowerAsciiChar(c));
+    out += HexWithCase(DeriveHexValue(seed, kind, lower), upper);
+}
+
+std::string DerivePnpHardwareId(const std::string& seed, const std::string& orig) {
+    static const struct { const char* prefix; const char* kind; size_t hexLen; } kFixed[] = {
+        {"VEN_", "ven", 4}, {"VID_", "vid", 4},
+        {"DEV_", "dev", 4}, {"PID_", "pid", 4},
+        {"SUBSYS_", "subsys", 8}};
+    std::string out;
+    out.reserve(orig.size());
+    size_t i = 0;
+    while (i < orig.size()) {
+        const bool boundary = (i == 0 || orig[i - 1] == '\\' || orig[i - 1] == '&' || orig[i - 1] == '/');
+        bool matched = false;
+        if (boundary) {
+            for (const auto& spec : kFixed) {
+                size_t plen = 0;
+                if (!PrefixAtFold(orig, i, spec.prefix, plen)) continue;
+                const size_t hstart = i + plen;
+                if (hstart + spec.hexLen > orig.size()) continue;
+                bool ok = true;
+                for (size_t k = 0; k < spec.hexLen; ++k) {
+                    if (!IsHexChar(orig[hstart + k])) { ok = false; break; }
+                }
+                if (!ok) continue;
+                if (hstart + spec.hexLen < orig.size() && IsHexChar(orig[hstart + spec.hexLen])) continue;
+                out.append(orig, i, plen);
+                ReplaceIdToken(seed, spec.kind, orig.substr(hstart, spec.hexLen),
+                               PrefixCaseUpper(orig, i, spec.prefix), out);
+                i = hstart + spec.hexLen;
+                matched = true;
+                break;
+            }
+            if (!matched) {
+                size_t plen = 0;
+                if (PrefixAtFold(orig, i, "REV_", plen)) {
+                    const size_t hstart = i + plen;
+                    size_t run = 0;
+                    while (hstart + run < orig.size() && IsHexChar(orig[hstart + run]) && run < 8) ++run;
+                    if (run >= 2 && (run % 2) == 0 &&
+                        (hstart + run == orig.size() || !IsHexChar(orig[hstart + run]))) {
+                        out.append(orig, i, plen);
+                        ReplaceIdToken(seed, "rev", orig.substr(hstart, run),
+                                       PrefixCaseUpper(orig, i, "REV_"), out);
+                        i = hstart + run;
+                        matched = true;
+                    }
+                }
+            }
+        }
+        if (!matched) out.push_back(orig[i++]);
+    }
+    return out;
+}
+
+bool ParseMultiSz(const Bytes& data, std::vector<std::wstring>& items) {
+    items.clear();
+    if (data.size() % sizeof(wchar_t) != 0) return false;
+    const std::wstring text = BytesToWString(data);
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t end = text.find(L'\0', pos);
+        if (end == std::wstring::npos) end = text.size();
+        if (end > pos) items.push_back(text.substr(pos, end - pos));
+        pos = end + 1;
+    }
+    return !items.empty();
+}
+
+Bytes BuildMultiSz(const std::vector<std::wstring>& items) {
+    Bytes out;
+    for (const std::wstring& item : items) {
+        Bytes b = WStringToBytes(item);
+        out.insert(out.end(), b.begin(), b.end());
+        out.push_back(0);
+        out.push_back(0);
+    }
+    out.push_back(0);
+    out.push_back(0);
+    return out;
+}
+
+bool TransformNicMultiSz(const std::string& seed, const Bytes& oldData, Bytes& newData) {
+    std::vector<std::wstring> items;
+    if (!ParseMultiSz(oldData, items)) return false;
+    bool changed = false;
+    for (std::wstring& item : items) {
+        const std::string orig = WideToUtf8(item);
+        const std::string derived = DerivePnpHardwareId(seed, orig);
+        if (derived != orig) {
+            item = Utf8ToWide(derived);
+            changed = true;
+        }
+    }
+    if (!changed) return false;
+    newData = BuildMultiSz(items);
+    return true;
+}
+
+struct NicClassEntry {
+    std::wstring sub;
+    std::wstring path;
+    std::wstring origDesc;
+    std::wstring origVendor;
+    std::string newDesc;
+    std::string newVendor;
+    bool selected = false;
+};
+
+struct NicEnumEntry {
+    std::wstring path;
+    int classIndex = -1;
+};
+
+bool IsNumericSubkey(const std::wstring& s) {
+    if (s.empty() || s.size() > 8) return false;
+    for (wchar_t c : s) {
+        if (c < L'0' || c > L'9') return false;
+    }
+    return true;
+}
+
+bool StartsWithFoldW(const std::wstring& text, const std::wstring& prefix) {
+    if (text.size() < prefix.size()) return false;
+    return _wcsnicmp(text.c_str(), prefix.c_str(), prefix.size()) == 0;
+}
+
+bool LooksLikeHardwareId(const std::string& text) {
+    return ContainsFold(text, "pci\\") || ContainsFold(text, "usb\\") ||
+           ContainsFold(text, "bth") || ContainsFold(text, "acpi\\");
+}
+
+void AddNicPnpPlan(Plan& plan, const std::string& seedUtf8) {
+    std::vector<NicClassEntry> classes;
+    for (const std::wstring& sub : RegEnumSubkeys(kNetClassRoot)) {
+        if (!IsNumericSubkey(sub)) continue;
+        NicClassEntry e;
+        e.sub = sub;
+        e.path = kNetClassRoot + L"\\" + sub;
+        RegValue desc = RegQueryValue(e.path, L"DriverDesc");
+        if (desc.exists && desc.type == REG_SZ) e.origDesc = RegStringFromBytes(desc.data);
+        RegValue vendor = RegQueryValue(e.path, L"ProviderName");
+        if (vendor.exists && vendor.type == REG_SZ) e.origVendor = RegStringFromBytes(vendor.data);
+        for (const wchar_t* vn : {L"ComponentId", L"MatchingDeviceId"}) {
+            RegValue v = RegQueryValue(e.path, vn);
+            if (v.exists && v.type == REG_SZ && LooksLikeHardwareId(WideToUtf8(RegStringFromBytes(v.data)))) {
+                e.selected = true;
+            }
+        }
+        classes.push_back(std::move(e));
+    }
+
+    std::vector<NicEnumEntry> enums;
+    const std::wstring enumRoot = L"SYSTEM\\CurrentControlSet\\Enum";
+    const wchar_t* const kBuses[] = {L"PCI", L"USB", L"BTH", L"BTHENUM", L"BTHLE", L"ACPI"};
+    const std::wstring netPrefix = kNetClassGuid + L"\\";
+    for (const wchar_t* bus : kBuses) {
+        const std::wstring busRoot = enumRoot + L"\\" + bus;
+        for (const std::wstring& dev : RegEnumSubkeys(busRoot)) {
+            const std::wstring devKey = busRoot + L"\\" + dev;
+            for (const std::wstring& inst : RegEnumSubkeys(devKey)) {
+                const std::wstring instKey = devKey + L"\\" + inst;
+                RegValue cls = RegQueryValue(instKey, L"ClassGUID");
+                if (!cls.exists || cls.type != REG_SZ) continue;
+                if (_wcsicmp(RegStringFromBytes(cls.data).c_str(), kNetClassGuid.c_str()) != 0) continue;
+                NicEnumEntry ee;
+                ee.path = instKey;
+                RegValue drv = RegQueryValue(instKey, L"Driver");
+                if (drv.exists && drv.type == REG_SZ) {
+                    const std::wstring drvText = RegStringFromBytes(drv.data);
+                    if (StartsWithFoldW(drvText, netPrefix)) {
+                        const std::wstring sub = drvText.substr(netPrefix.size());
+                        if (sub.find(L'\\') == std::wstring::npos && IsNumericSubkey(sub)) {
+                            for (size_t ci = 0; ci < classes.size(); ++ci) {
+                                if (_wcsicmp(classes[ci].sub.c_str(), sub.c_str()) == 0) {
+                                    ee.classIndex = static_cast<int>(ci);
+                                    classes[ci].selected = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                enums.push_back(std::move(ee));
+            }
+        }
+    }
+
+    for (NicClassEntry& e : classes) {
+        if (!e.selected) continue;
+        if (!e.origDesc.empty()) {
+            e.newDesc = DerivedNicName(seedUtf8, WideToUtf8(e.origDesc));
+            if (e.newDesc != WideToUtf8(e.origDesc)) {
+                AddRegPlan(plan, e.path, L"DriverDesc", e.newDesc);
+            }
+        }
+        if (!e.origVendor.empty()) {
+            e.newVendor = DerivedNicVendor(seedUtf8, WideToUtf8(e.origVendor));
+            if (e.newVendor != WideToUtf8(e.origVendor)) {
+                AddRegPlan(plan, e.path, L"ProviderName", e.newVendor);
+            }
+        }
+        for (const wchar_t* vn : {L"ComponentId", L"MatchingDeviceId"}) {
+            RegValue v = RegQueryValue(e.path, vn);
+            if (!v.exists || v.type != REG_SZ) continue;
+            const std::string orig = WideToUtf8(RegStringFromBytes(v.data));
+            if (orig.empty()) continue;
+            const std::string derived = DerivePnpHardwareId(seedUtf8, orig);
+            if (derived != orig) AddRegPlan(plan, e.path, vn, derived);
+        }
+    }
+
+    for (const NicEnumEntry& ee : enums) {
+        const NicClassEntry* ce = nullptr;
+        if (ee.classIndex >= 0) ce = &classes[static_cast<size_t>(ee.classIndex)];
+        RegValue desc = RegQueryValue(ee.path, L"DeviceDesc");
+        if (desc.exists && desc.type == REG_SZ) {
+            const std::string orig = WideToUtf8(RegStringFromBytes(desc.data));
+            if (!orig.empty()) {
+                const std::string derived = (ce != nullptr && !ce->newDesc.empty())
+                                                ? ce->newDesc
+                                                : DerivedNicName(seedUtf8, orig);
+                if (derived != orig) AddRegPlan(plan, ee.path, L"DeviceDesc", derived);
+            }
+        }
+        RegValue fn = RegQueryValue(ee.path, L"FriendlyName");
+        if (fn.exists && fn.type == REG_SZ) {
+            const std::string orig = WideToUtf8(RegStringFromBytes(fn.data));
+            if (!orig.empty()) {
+                const std::string derived = (ce != nullptr && !ce->newDesc.empty())
+                                                ? ce->newDesc
+                                                : DerivedNicName(seedUtf8, orig);
+                if (derived != orig) AddRegPlan(plan, ee.path, L"FriendlyName", derived);
+            }
+        }
+        RegValue mfg = RegQueryValue(ee.path, L"Mfg");
+        if (mfg.exists && mfg.type == REG_SZ) {
+            const std::string orig = WideToUtf8(RegStringFromBytes(mfg.data));
+            if (!orig.empty()) {
+                const std::string derived = (ce != nullptr && !ce->newVendor.empty())
+                                                ? ce->newVendor
+                                                : DerivedNicVendor(seedUtf8, orig);
+                if (derived != orig) AddRegPlan(plan, ee.path, L"Mfg", derived);
+            }
+        }
+        for (const wchar_t* vn : {L"HardwareID", L"CompatibleIDs"}) {
+            RegValue v = RegQueryValue(ee.path, vn);
+            if (!v.exists) continue;
+            if (v.type == REG_MULTI_SZ) {
+                Bytes nv;
+                if (TransformNicMultiSz(seedUtf8, v.data, nv) && nv != v.data) {
+                    AddRegRawPlan(plan, ee.path, vn, REG_MULTI_SZ, nv);
+                }
+            } else if (v.type == REG_SZ) {
+                const std::string orig = WideToUtf8(RegStringFromBytes(v.data));
+                if (orig.empty()) continue;
+                const std::string derived = DerivePnpHardwareId(seedUtf8, orig);
+                if (derived != orig) AddRegPlan(plan, ee.path, vn, derived);
+            }
+        }
+    }
+
+    for (const std::wstring& sub : RegEnumSubkeys(kNetCardsRoot)) {
+        const std::wstring path = kNetCardsRoot + L"\\" + sub;
+        RegValue desc = RegQueryValue(path, L"Description");
+        if (!desc.exists || desc.type != REG_SZ) continue;
+        const std::string orig = WideToUtf8(RegStringFromBytes(desc.data));
+        if (orig.empty()) continue;
+        const std::string derived = DerivedNicName(seedUtf8, orig);
+        if (derived != orig) AddRegPlan(plan, path, L"Description", derived);
+    }
+}
+
+bool IsNicPnpSubkey(const std::wstring& subkey) {
+    if (StartsWithFoldW(subkey, kNetClassRoot + L"\\") || StartsWithFoldW(subkey, kNetCardsRoot + L"\\")) {
+        return true;
+    }
+    const std::wstring enumPrefix = L"SYSTEM\\CurrentControlSet\\Enum\\";
+    if (StartsWithFoldW(subkey, enumPrefix)) {
+        RegValue cls = RegQueryValue(subkey, L"ClassGUID");
+        if (cls.exists && cls.type == REG_SZ &&
+            _wcsicmp(RegStringFromBytes(cls.data).c_str(), kNetClassGuid.c_str()) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool FindLinkedNicClassPath(const std::wstring& instKey, std::wstring& classPath) {
+    RegValue drv = RegQueryValue(instKey, L"Driver");
+    if (!drv.exists || drv.type != REG_SZ) return false;
+    const std::wstring drvText = RegStringFromBytes(drv.data);
+    const std::wstring prefix = kNetClassGuid + L"\\";
+    if (!StartsWithFoldW(drvText, prefix)) return false;
+    const std::wstring sub = drvText.substr(prefix.size());
+    if (sub.empty() || sub.find(L'\\') != std::wstring::npos || !IsNumericSubkey(sub)) return false;
+    classPath = kNetClassRoot + L"\\" + sub;
+    return true;
+}
+
+// Idempotent boot-time repair: if PnP rewrites a network Enum value back to the
+// original after restart, rewrite it from the journal's recorded original.
+void ScrubNicPnpFromJournal(const std::string& seedUtf8, const JournalFile& journal, int& updated) {
+    for (const JournalRec& rec : journal.recs) {
+        if (rec.kind != RecKind::Reg || rec.c == L"ABSENT") continue;
+        if (!IsNicPnpSubkey(rec.a)) continue;
+        uint64_t typeValue = 0;
+        try {
+            typeValue = ParseUint64(rec.c);
+        } catch (const std::exception&) {
+            continue;
+        }
+        if (typeValue > 0xFFFFFFFFULL) continue;
+        const DWORD type = static_cast<DWORD>(typeValue);
+        Bytes desired;
+        bool haveDesired = false;
+        const bool isName = (rec.b == L"DriverDesc" || rec.b == L"DeviceDesc" ||
+                             rec.b == L"FriendlyName" || rec.b == L"Description");
+        const bool isVendor = (rec.b == L"ProviderName" || rec.b == L"Mfg");
+        if (isName || isVendor) {
+            if (type != REG_SZ) continue;
+            const std::string orig = WideToUtf8(RegStringFromBytes(rec.data));
+            if (orig.empty()) continue;
+            std::string derived;
+            if (isName) {
+                derived = DerivedNicName(seedUtf8, orig);
+                if (rec.b == L"DeviceDesc" || rec.b == L"FriendlyName") {
+                    std::wstring classPath;
+                    if (FindLinkedNicClassPath(rec.a, classPath)) {
+                        RegValue cd = RegQueryValue(classPath, L"DriverDesc");
+                        if (cd.exists && cd.type == REG_SZ) {
+                            const std::string cur = WideToUtf8(RegStringFromBytes(cd.data));
+                            if (!cur.empty()) {
+                                derived = IsDerivedNicName(cur) ? cur : DerivedNicName(seedUtf8, cur);
+                            }
+                        }
+                    }
+                }
+            } else {
+                derived = DerivedNicVendor(seedUtf8, orig);
+                if (rec.b == L"Mfg") {
+                    std::wstring classPath;
+                    if (FindLinkedNicClassPath(rec.a, classPath)) {
+                        RegValue cv = RegQueryValue(classPath, L"ProviderName");
+                        if (cv.exists && cv.type == REG_SZ) {
+                            const std::string cur = WideToUtf8(RegStringFromBytes(cv.data));
+                            if (!cur.empty()) {
+                                derived = IsDerivedNicVendor(cur) ? cur : DerivedNicVendor(seedUtf8, cur);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!derived.empty() && derived != orig) {
+                desired = RegStringBytes(Utf8ToWide(derived));
+                haveDesired = true;
+            }
+        } else if (rec.b == L"ComponentId" || rec.b == L"MatchingDeviceId") {
+            if (type != REG_SZ) continue;
+            const std::string orig = WideToUtf8(RegStringFromBytes(rec.data));
+            if (orig.empty()) continue;
+            const std::string derived = DerivePnpHardwareId(seedUtf8, orig);
+            if (derived != orig) {
+                desired = RegStringBytes(Utf8ToWide(derived));
+                haveDesired = true;
+            }
+        } else if (rec.b == L"HardwareID" || rec.b == L"CompatibleIDs") {
+            if (type == REG_MULTI_SZ) {
+                haveDesired = TransformNicMultiSz(seedUtf8, rec.data, desired);
+            } else if (type == REG_SZ) {
+                const std::string orig = WideToUtf8(RegStringFromBytes(rec.data));
+                if (!orig.empty()) {
+                    const std::string derived = DerivePnpHardwareId(seedUtf8, orig);
+                    if (derived != orig) {
+                        desired = RegStringBytes(Utf8ToWide(derived));
+                        haveDesired = true;
+                    }
+                }
+            }
+        }
+        if (!haveDesired) continue;
+        RegValue cur = RegQueryValue(rec.a, rec.b);
+        if (cur.exists && cur.type == type && cur.data == desired) continue;
+        const bool untouched = !cur.exists || (cur.type == type && cur.data == rec.data);
+        if (!untouched) continue;
+        RegSetValueData(rec.a, rec.b, type, desired);
+        updated++;
+    }
+}
+
 Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
     Plan plan;
     const std::string seedUtf8 = WideToUtf8(seed);
@@ -2134,6 +2677,10 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
     }
 
 
+    if (!options.skipNicPnp) {
+        AddNicPnpPlan(plan, seedUtf8);
+    }
+
     if (!options.skipDiskPnp) {
         for (const std::wstring& dev : RegEnumSubkeys(kEnumScsiKey)) {
             const std::wstring devKey = kEnumScsiKey + L"\\" + dev;
@@ -2318,8 +2865,8 @@ int CmdApply(const ApplyOptions& options) {
                            ": run `CfgCtl.exe restore` first, or rebuild the work VM with vmctl reset",
                        3);
     }
-    if (options.skipRegistry && options.skipVolume && options.skipGpu && options.skipDiskPnp && options.skipArp &&
-        options.skipNetProf) {
+    if (options.skipRegistry && options.skipVolume && options.skipGpu && options.skipDiskPnp &&
+        options.skipNicPnp && options.skipArp && options.skipNetProf) {
         throw AppError("all layers skipped; nothing to do", 2);
     }
     const std::wstring seed = options.seedGiven ? options.seed : RandomSeed();
@@ -2434,6 +2981,7 @@ int CmdApply(const ApplyOptions& options) {
     if (options.skipVolume) Print(L"skipped: volume");
     if (options.skipGpu) Print(L"skipped: gpu");
     if (options.skipDiskPnp) Print(L"skipped: diskpnp");
+    if (options.skipNicPnp) Print(L"skipped: nicpnp");
     if (options.skipArp) Print(L"skipped: arp");
     if (options.skipNetProf) Print(L"skipped: netprof");
     Print(L"apply ok");
@@ -2484,9 +3032,12 @@ std::wstring ScrubDnsSuffix(const std::string& seedUtf8, const std::wstring& old
 int CmdScrubNet(bool quiet) {
     if (!FileExists(kJournalPath)) return 0;
     std::wstring seed;
+    JournalFile journal;
+    bool haveJournal = false;
     try {
-        JournalFile j = ReadJournal();
-        seed = j.seed;
+        journal = ReadJournal();
+        seed = journal.seed;
+        haveJournal = true;
     } catch (const std::exception&) {
         seed.clear();
     }
@@ -2555,10 +3106,19 @@ int CmdScrubNet(bool quiet) {
             }
         }
     }
+    int nicPnpUpdated = 0;
+    if (haveJournal) {
+        try {
+            ScrubNicPnpFromJournal(seedUtf8, journal, nicPnpUpdated);
+        } catch (const std::exception&) {
+            // Keep the DHCP scrubber resilient; a later boot retries the repair.
+        }
+    }
     if (!quiet) {
         Print(L"scrub-net: interfaces=" + std::to_wstring(interfaces) +
               L" gateway_mac_updated=" + std::to_wstring(gwUpdated) +
-              L" domain_updated=" + std::to_wstring(domUpdated));
+              L" domain_updated=" + std::to_wstring(domUpdated) +
+              L" nicpnp_updated=" + std::to_wstring(nicPnpUpdated));
     }
     return 0;
 }
@@ -2863,6 +3423,49 @@ int CmdSelftest() {
     expectThrow([] { ParseMac(L"FE-B2-14-35-BF"); }, "mac short");
     expectThrow([] { ParseMac(L"FE-B2-14-35-BF-GG"); }, "mac bad digit");
 
+    // NIC PnP registry derivation helpers.
+    {
+        const std::string dn1 = DerivedNicName("seed-a", "Intel(R) Wi-Fi 6 AX201 160MHz");
+        check(dn1.rfind("Wireless Network Adapter ", 0) == 0, "nic name kind wireless");
+        check(IsDerivedNicName(dn1) && dn1 == DerivedNicName("seed-a", "Intel(R) Wi-Fi 6 AX201 160MHz"),
+              "nic name deterministic/idempotent");
+        check(dn1 != DerivedNicName("seed-b", "Intel(R) Wi-Fi 6 AX201 160MHz"), "nic name seed separated");
+        check(dn1.find("Intel") == std::string::npos, "nic name vendor scrubbed");
+        check(DerivedNicName("seed-a", "Realtek PCIe GbE Family Controller").rfind("Ethernet Adapter ", 0) == 0,
+              "nic name kind ethernet");
+        const std::string v1 = DerivedNicVendor("seed-a", "Intel");
+        check(IsDerivedNicVendor(v1) && v1 != "Intel" && v1 == DerivedNicVendor("seed-a", "Intel") &&
+                  DerivedNicVendor("seed-a", v1) == v1,
+              "nic vendor deterministic/idempotent");
+        check(v1 != DerivedNicVendor("seed-b", "Intel"), "nic vendor seed separated");
+        const std::string rawPnp = "PCI\\VEN_8086&DEV_02F0&SUBSYS_00848086&REV_00";
+        const std::string h1 = DerivePnpHardwareId("seed-a", rawPnp);
+        check(h1.rfind("PCI\\VEN_", 0) == 0 && h1.find("8086") == std::string::npos &&
+                  h1.find("02F0") == std::string::npos && h1.find("00848086") == std::string::npos &&
+                  h1.find("&REV_00") == std::string::npos,
+              "nic pnp id scrubbed");
+        check(h1 == DerivePnpHardwareId("seed-a", rawPnp) &&
+                  h1 != DerivePnpHardwareId("seed-b", rawPnp),
+              "nic pnp id deterministic/seed separated");
+        check(DerivePnpHardwareId("seed-a", "BTH\\MS_BTHPAN") == "BTH\\MS_BTHPAN",
+              "nic pnp id generic preserved");
+        check(DerivePnpHardwareId("seed-a", "pci\\ven_8086&cc_028000").find("028000") != std::string::npos,
+              "nic pnp id keeps pci class");
+        const std::vector<std::wstring> ids = {L"PCI\\VEN_8086&DEV_02F0", L"PCI\\VEN_8086", L"GenNic"};
+        const Bytes msz = BuildMultiSz(ids);
+        std::vector<std::wstring> parsed;
+        check(ParseMultiSz(msz, parsed) && parsed == ids, "nic multi-sz roundtrip");
+        Bytes changed;
+        check(TransformNicMultiSz("seed-a", msz, changed), "nic multi-sz transform");
+        std::vector<std::wstring> parsed2;
+        check(ParseMultiSz(changed, parsed2) && parsed2.size() == 3 && parsed2[0] != ids[0] &&
+                  parsed2[2] == L"GenNic",
+              "nic multi-sz transformed");
+        Bytes genericChanged;
+        check(!TransformNicMultiSz("seed-a", BuildMultiSz({L"GenNic"}), genericChanged),
+              "nic multi-sz generic unchanged");
+    }
+
     // NetworkList derivation helpers + registry tree serialization.
     {
         const std::wstring pn1 = DeriveNetProfileName("seed-a", L"{11111111-2222-3333-4444-555555555555}");
@@ -3037,10 +3640,12 @@ void PrintHelp() {
     Print(L"CfgCtl " + std::wstring(kVersion) + L" - OemCfg Phase 2 user-mode identifier layer");
     Print(L"");
     Print(L"usage:");
-    Print(L"  CfgCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-arp] [--skip-netprof]");
+    Print(L"  CfgCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-nicpnp] [--skip-arp] [--skip-netprof]");
     Print(L"      Journal original values, then set MachineGuid, hardware profile GUID(s),");
     Print(L"      SQMClient MachineId, NetworkList profile/signature GUIDs/names/dates/");
     Print(L"      gateway MAC/DNS suffix, display consistency (DeviceDesc/Mfg/DriverDesc/ChipType),");
+    Print(L"      network adapter class/Enum PnP display/vendor/ID strings (DriverDesc/ProviderName/");
+    Print(L"      ComponentId/MatchingDeviceId/DeviceDesc/FriendlyName/Mfg/HardwareID/CompatibleIDs),");
     Print(L"      disk PnP FriendlyName, every fixed NTFS volume's");
     Print(L"      boot-sector serial and the default");
     Print(L"      gateway's ARP neighbor to values derived from the seed. Without --seed");
@@ -3097,6 +3702,8 @@ int wmain(int argc, wchar_t** argv) {
                     options.skipGpu = true;
                 } else if (arg == L"--skip-diskpnp") {
                     options.skipDiskPnp = true;
+                } else if (arg == L"--skip-nicpnp") {
+                    options.skipNicPnp = true;
                 } else if (arg == L"--skip-arp") {
                     options.skipArp = true;
                 } else if (arg == L"--skip-netprof") {

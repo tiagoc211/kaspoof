@@ -70,8 +70,11 @@ V3 BYOVD prerequisites (x64):
      serial/model/firmware/UniqueId, `netprof.*`, `monitor.*`, DHCP cache).
      `PNPDeviceID`/`Enum\SCSI` and `Get-PhysicalDisk.UniqueId` remain residual
      (cached provider unique ID; `Get-Disk.UniqueId`, WMI and raw IOCTLs are
-     spoofed). On the QEMU VM the VirtIO GPU quirk and baseline disk firmware
-     diff may remain documented failures.
+     spoofed). Network adapter class/Enum display, vendor and HardwareID copies
+     are derived by CfgCtl `nicpnp`, but NIC `PNPDeviceID`/Enum paths and
+     standalone USB/Bluetooth PnP IDs remain kernel-enumerated residuals. On
+     the QEMU VM the VirtIO GPU quirk and baseline disk firmware diff may remain
+     documented failures.
    - Confirm `Get-NetConnectionProfile` shows the derived profile name and
      internet connectivity still works after the network profile layer is applied
    - `kaspoof -Mode audit` → runs registry + filesystem leak audits if

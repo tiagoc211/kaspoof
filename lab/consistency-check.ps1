@@ -287,6 +287,31 @@ foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { 
     }
 }
 
+# ---------- NIC PnP registry derivation (informational) ----------
+# PNPDeviceID itself is the kernel/hardware-enumerated Enum path and stays a
+# documented residual; only class/Enum descriptive and HardwareID copies are
+# seed-derived by CfgCtl's nicpnp layer.
+try {
+    $netGuid = '{4d36e972-e325-11ce-bfc1-08002be10318}'
+    $netClassRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\' + $netGuid
+    $nameRx = '^(Wireless Network Adapter|Ethernet Adapter|Bluetooth Network Adapter|Network Adapter) [0-9A-HJKMNP-TV-Z]{6}$'
+    $vendorRx = '^Network Components [0-9A-HJKMNP-TV-Z]{4}$'
+    $classCount = 0; $derivedNameCount = 0; $derivedVendorCount = 0; $classIdCount = 0
+    foreach ($ck in @(Get-ChildItem $netClassRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d+$' })) {
+        $p = Get-ItemProperty $ck.PSPath -ErrorAction SilentlyContinue
+        if ($null -eq $p) { continue }
+        $classCount++
+        if ([string]$p.DriverDesc -match $nameRx) { $derivedNameCount++ }
+        if ([string]$p.ProviderName -match $vendorRx) { $derivedVendorCount++ }
+        $cid = [string]$p.ComponentId
+        if ($cid -match '(?i)(?:ven|vid)_([0-9a-f]{4}).*?(?:dev|pid)_([0-9a-f]{4})') { $classIdCount++ }
+    }
+    $pnpPaths = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.PnPDeviceID -and $_.PnPDeviceID -notlike 'ROOT\*' })
+    Write-Output ("INFO nicpnp.class_keys=" + $classCount + " derived_names=" + $derivedNameCount +
+        " derived_vendors=" + $derivedVendorCount + " class_id_values=" + $classIdCount +
+        " pnp_paths_residual=" + $pnpPaths.Count)
+} catch { }
+
 # ---------- NetworkList profiles / signatures ----------
 try {
     $nlBase = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList'
