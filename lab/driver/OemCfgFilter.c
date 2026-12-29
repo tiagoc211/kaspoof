@@ -124,6 +124,8 @@ static OEMCFG_STATS g_Stats = { 0x4F454D53u, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 
 #define OEMCFG_PATCH_DEVICE_ID     4u
 #define OEMCFG_PATCH_SMART_IDENTIFY 5u
 #define OEMCFG_PATCH_FW_INFO       6u
+#define OEMCFG_PATCH_DISK_LAYOUT   8u
+#define OEMCFG_PATCH_PART_INFO     9u
 /* CTL_CODE(IOCTL_STORAGE_BASE=0x2D, 0x0700, METHOD_BUFFERED, FILE_ANY_ACCESS) */
 #define OEMCFG_IOCTL_FW_GET_INFO   0x002D1C00u
 
@@ -922,6 +924,86 @@ static void OemCfgFilterPatchFirmwareInfo(PVOID Buffer, ULONG Length)
     }
 }
 
+/* Disk layout / partition GUIDs: deterministic per-slot-derived GUIDs and
+ * MBR disk signature, so Get-Disk/Get-Partition/MSFT_Disk show no original
+ * GPT/MBR identifiers. PartitionType (e.g. basic data) is preserved. */
+static int OemCfgFilterGuidIsZero(const GUID *g)
+{
+    const u8 *p = (const u8 *)g;
+    int i;
+    for (i = 0; i < 16; ++i) if (p[i] != 0) return 0;
+    return 1;
+}
+
+static void OemCfgFilterDeriveGuid(const char *domain, const GUID *orig, GUID *out)
+{
+    u8 derived[16];
+    int i;
+
+    OemCfgFilterFillBytes(domain, (const char *)orig, 16, derived, 16);
+    /* RFC 4122 version 4 / variant bits. */
+    derived[7] = (u8)((derived[7] & 0x0F) | 0x40);
+    derived[8] = (u8)((derived[8] & 0x3F) | 0x80);
+    for (i = 0; i < 16; ++i) ((u8 *)out)[i] = derived[i];
+}
+
+static void OemCfgFilterPatchPartitionEntry(PARTITION_INFORMATION_EX *pe)
+{
+    GUID orig;
+    GUID out;
+
+    if (pe == NULL || pe->PartitionLength.QuadPart == 0) return;
+    if (pe->PartitionStyle == PARTITION_STYLE_GPT) {
+        if (OemCfgFilterGuidIsZero(&pe->Gpt.PartitionId)) return;
+        RtlCopyMemory(&orig, &pe->Gpt.PartitionId, sizeof(orig));
+        OemCfgFilterDeriveGuid("disk-part", &orig, &out);
+        RtlCopyMemory(&pe->Gpt.PartitionId, &out, sizeof(out));
+    } else if (pe->PartitionStyle == PARTITION_STYLE_MBR) {
+        if (OemCfgFilterGuidIsZero(&pe->Mbr.PartitionId)) return;
+        RtlCopyMemory(&orig, &pe->Mbr.PartitionId, sizeof(orig));
+        OemCfgFilterDeriveGuid("disk-part", &orig, &out);
+        RtlCopyMemory(&pe->Mbr.PartitionId, &out, sizeof(out));
+    }
+}
+
+static void OemCfgFilterPatchDiskLayout(PVOID Buffer, ULONG Length)
+{
+    PDRIVE_LAYOUT_INFORMATION_EX dl;
+    ULONG header;
+    ULONG off;
+    ULONG i;
+
+    if (Buffer == NULL) return;
+    header = FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
+    if (Length < header) return;
+    dl = (PDRIVE_LAYOUT_INFORMATION_EX)Buffer;
+    if (dl->PartitionStyle == PARTITION_STYLE_GPT) {
+        GUID orig;
+        GUID out;
+        if (OemCfgFilterGuidIsZero(&dl->Gpt.DiskId)) return;
+        RtlCopyMemory(&orig, &dl->Gpt.DiskId, sizeof(orig));
+        OemCfgFilterDeriveGuid("disk-id", &orig, &out);
+        RtlCopyMemory(&dl->Gpt.DiskId, &out, sizeof(out));
+    } else if (dl->PartitionStyle == PARTITION_STYLE_MBR) {
+        u8 sig[4];
+        u8 out[4];
+        RtlCopyMemory(sig, &dl->Mbr.Signature, 4);
+        OemCfgFilterFillBytes("disk-sig", (const char *)sig, 4, out, 4);
+        RtlCopyMemory(&dl->Mbr.Signature, out, 4);
+    }
+    off = header;
+    for (i = 0; i < dl->PartitionCount && off + sizeof(PARTITION_INFORMATION_EX) <= Length; ++i) {
+        OemCfgFilterPatchPartitionEntry((PARTITION_INFORMATION_EX *)((u8 *)Buffer + off));
+        off += sizeof(PARTITION_INFORMATION_EX);
+    }
+}
+
+static void OemCfgFilterPatchPartitionInfo(PVOID Buffer, ULONG Length)
+{
+    if (Buffer == NULL || Length < sizeof(PARTITION_INFORMATION_EX)) return;
+    OemCfgFilterPatchPartitionEntry((PARTITION_INFORMATION_EX *)Buffer);
+}
+
 /* STORAGE_PROTOCOL_DATA_DESCRIPTOR reply to StorageDeviceProtocolSpecificProperty /
  * StorageAdapterProtocolSpecificProperty. */
 static void OemCfgFilterPatchProtocolSpecific(PVOID Buffer, ULONG Length)
@@ -1119,7 +1201,7 @@ static NTSTATUS OemCfgFilterPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 
     if (Context != NULL) {
         ULONG_PTR c = (ULONG_PTR)Context;
-        if (c <= OEMCFG_PATCH_FW_INFO) {
+        if (c <= OEMCFG_PATCH_PART_INFO) {
             PVOID sys = Irp->AssociatedIrp.SystemBuffer;
             ULONG len = (ULONG)Irp->IoStatus.Information;
             if (len > 0x100000) len = 0x100000;
@@ -1142,6 +1224,10 @@ static NTSTATUS OemCfgFilterPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp,
                     if (len >= 16 + 512 && ((u8 *)sys)[4] == 0) {
                         OemCfgFilterPatchAtaIdentify((u8 *)sys + 16, 512);
                     }
+                } else if (c == OEMCFG_PATCH_DISK_LAYOUT) {
+                    OemCfgFilterPatchDiskLayout(sys, len);
+                } else if (c == OEMCFG_PATCH_PART_INFO) {
+                    OemCfgFilterPatchPartitionInfo(sys, len);
                 }
             }
         } else {
@@ -1245,6 +1331,10 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
                     completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_PROTOCOL_SPEC;
                 }
             }
+        } else if (code == IOCTL_DISK_GET_DRIVE_LAYOUT_EX) {
+            completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_DISK_LAYOUT;
+        } else if (code == IOCTL_DISK_GET_PARTITION_INFO_EX) {
+            completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_PART_INFO;
         } else if (code == IOCTL_SCSI_PASS_THROUGH && inLen >= sizeof(SCSI_PASS_THROUGH)) {
             PSCSI_PASS_THROUGH s = (PSCSI_PASS_THROUGH)sys;
             if (OemCfgFilterIsScsiInquiry(s->Cdb, s->CdbLength) && s->DataTransferLength > 0 &&

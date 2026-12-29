@@ -46,9 +46,19 @@
   `HKLM\SOFTWARE\OemCfg\Seed` key into an existing Windows key
   (`CurrentVersion\Multimedia\SystemProfile`, value `LastProfileUpdate`);
   legacy `SOFTWARE\OemCfg` is deleted on load/remove and no longer created.
+- [x] Disk layout / partition IDs (4.4.0): filter patches
+  `IOCTL_DISK_GET_DRIVE_LAYOUT_EX` and `IOCTL_DISK_GET_PARTITION_INFO_EX` —
+  GPT `DiskId`, GPT/MBR partition GUIDs (`PartitionId`) and MBR disk
+  `Signature` are seed-derived; `PartitionType` is preserved. Real x64
+  validation: all 2 disk GUIDs and 6 partition GUIDs changed from the captured
+  baseline and matched across `Get-Disk`/`Get-Partition`/`MSFT_Disk`/
+  `MSFT_Partition`; verify still 82/2, `SPOOF ACTIVE`.
+  Residual: raw sector reads of the on-disk GPT/MBR headers still contain the
+  original IDs (not intercepted by the IOCTL filter).
 - [ ] Remaining V4 stealth: reduce identity residuals
   (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
-  GPU/partition IDs), two-phase window, and environment footprint.
+  GPU/TPM/ACPI/CPUID, raw GPT/MBR sector reads), two-phase window, and
+  environment footprint.
   `Get-PhysicalDisk.UniqueId` investigation: provider caches it in
   `smphost`/`WmiPrvSE`, ignores `StorageProvider.Discover`, and the only
   device IOCTL it issues is `0x2D118C` (dependent-disk probe, input `2`,

@@ -26,7 +26,7 @@
 # V3 Free requires Secure Boot OFF only for the unsigned UEFI SMBIOS loader;
 # DSE can stay ON and testsigning is not required.
 param(
-    [string]$Version = '4.3.0',
+    [string]$Version = '4.4.0',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
@@ -228,6 +228,8 @@ $notes = @(
     '  payloads, random executable pool tag per load, no fixed temp/service-name prefix.',
     '  V4.3: disk filter seed moved out of HKLM\SOFTWARE\OemCfg into the existing',
     '  CurrentVersion\Multimedia\SystemProfile key (value LastProfileUpdate); legacy key removed.',
+    '  V4.4: disk/partition layout IOCTLs patched: GPT DiskId, GPT/MBR partition GUIDs and MBR',
+    '  disk signature are seed-derived consistently across Get-Disk/Get-Partition/MSFT_* WMI.',
     '',
     'REQUIREMENTS: UEFI, Secure Boot OFF (unsigned UEFI SMBIOS loader), BitLocker OFF/suspended.',
     'DSE / Driver Signature Enforcement stays ON (testsigning OFF).'

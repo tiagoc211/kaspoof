@@ -22,7 +22,11 @@ at runtime, embedded blobs use a positional rolling XOR, and the executable
 pool tag is randomized per load. No `NtLoadDriver` for the filter, no service
 registration for the filter, no `loader.log`, no `PsLoadedModuleList` module
 entry and no `ci.dll!g_CiOptions` patch (DSE stays enabled the whole time). The
-mapped image remains until reboot.
+mapped image remains until reboot. The filter also patches
+`IOCTL_DISK_GET_DRIVE_LAYOUT_EX` / `IOCTL_DISK_GET_PARTITION_INFO_EX` so GPT
+`DiskId`, GPT/MBR partition GUIDs and the MBR disk signature are derived from
+the seed (while partition type GUIDs are preserved); raw sector reads of the
+on-disk GPT/MBR headers are not intercepted and remain original.
 
 Requirements:
 - x64 Windows, administrator, Secure Boot OFF (unsigned UEFI SMBIOS loader),
