@@ -28,6 +28,25 @@
 # EDID is kept in a DPAPI (machine scope) journal, so revert is exact.
 # Reboot (or monitor re-enumeration) applies the override.
 #
+# v4.5.12 Monitor Enum\DISPLAY registry scrub (best-effort, journaled):
+#   * Derives the Windows monitor hardware ID from the same derived EDID block
+#     0: <derived mfg><derived product hex4> (same as the 0xFC name).
+#   * Active monitor keys: rewrites string values (HardwareID, CompatibleIDs,
+#     DeviceDesc, Mfg, FriendlyName, DriverDesc, MatchingDeviceId, ...) that
+#     contain the original monitor hardware ID, original 0xFC name or original
+#     0xFF serial text to their derived equivalents. Exact originals are stored
+#     in the journal's optional `pnp` section (journal v2; v1 still readable).
+#   * Orphan/stale Enum\DISPLAY model/instance keys not present in PnP are
+#     snapshotted into the journal and deleted when a present-monitor list can
+#     be obtained.
+#   * Kernel/PnP limitation: the live PNPDeviceID and the active
+#     Enum\DISPLAY\<hwid>\<instance> key path are enumerated by Windows from
+#     hardware EDID before this user-mode layer runs. Renaming the active key
+#     path would break EDID_OVERRIDE lookup/device binding, so it is left in
+#     place and reported as residual. PnP re-enumeration may also rewrite the
+#     scrubbed string values; rerun apply/repair after hardware changes.
+#     Device Parameters\EDID/EDID_OVERRIDE remain handled by the existing flow.
+#
 # Actions: status | apply -Seed <s> | revert
 [CmdletBinding()]
 param(
@@ -64,6 +83,368 @@ function ConvertFrom-Pnp([byte]$hi, [byte]$lo) {
 function ConvertTo-Pnp([string]$mfg) {
     return (([int][char]$mfg[0] - 64) -shl 10) -bor (([int][char]$mfg[1] - 64) -shl 5) -bor ([int][char]$mfg[2] - 64)
 }
+$MonitorClassGuid = '{4d36e96e-e325-11ce-bfc1-08002be10318}'
+$EnumDisplaySubKey = 'SYSTEM\CurrentControlSet\Enum\DISPLAY'
+$ClassSubKey = 'SYSTEM\CurrentControlSet\Control\Class'
+
+function Get-EdidTextDescriptor([byte[]]$base, [int]$tag) {
+    if ($null -eq $base -or $base.Length -lt 128) { return '' }
+    for ($s = 0; $s -lt 4; $s++) {
+        $off = 0x36 + 18 * $s
+        if ($base[$off] -ne 0 -or $base[$off + 1] -ne 0 -or $base[$off + 2] -ne 0) { continue }
+        if ([int]$base[$off + 3] -ne $tag) { continue }
+        $chars = @()
+        for ($i = 5; $i -lt 18; $i++) {
+            $c = [int]$base[$off + $i]
+            if ($c -eq 0 -or $c -eq 0x0A) { break }
+            if ($c -ge 0x20 -and $c -lt 0x7F) { $chars += [char]$c }
+        }
+        return (($chars -join '').Trim())
+    }
+    return ''
+}
+
+function Get-MonitorReplacementPairs([string]$origHwid, [string]$derHwid, [string]$origName, [string]$origSerial, [string]$derName, [string]$derSerial) {
+    $pairs = @()
+    $seen = @{}
+    $cands = @(
+        @{ old = $origHwid; new = $derHwid; always = $true; needDigit = $false },
+        @{ old = $origName; new = $derName; always = $false; needDigit = $true },
+        @{ old = $origSerial; new = $derSerial; always = $false; needDigit = $false }
+    )
+    foreach ($c in $cands) {
+        $old = [string]$c.old
+        $new = [string]$c.new
+        if (-not $old -or -not $new -or $old.Length -lt 4) { continue }
+        if (-not $c.always) {
+            if ($old.Length -lt 6) { continue }
+            if ($c.needDigit -and $old -notmatch '[0-9]') { continue }
+        }
+        if (-not ($old -match '^[A-Za-z0-9_-]+$')) { continue }
+        $k = $old.ToLower()
+        if ($seen.ContainsKey($k)) { continue }
+        $seen[$k] = $true
+        $pairs += [pscustomobject]@{ old = $old; new = $new }
+    }
+    return @($pairs | Sort-Object { $_.old.Length } -Descending)
+}
+
+function Convert-MonitorTokenText([string]$text, $pairs) {
+    if ($null -eq $text -or $text.Length -eq 0) { return $text }
+    $out = $text
+    foreach ($p in $pairs) {
+        $old = [string]$p.old
+        $new = [string]$p.new
+        if (-not $old -or -not $new -or $old.Length -lt 4) { continue }
+        if ($old -ieq $new) { continue }
+        $out = [regex]::Replace($out, [regex]::Escape($old), $new, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    }
+    return $out
+}
+
+function Encode-RegData([string]$kind, $val) {
+    switch ($kind) {
+        'String' { if ($null -eq $val) { return '' }; return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes([string]$val)) }
+        'ExpandString' { if ($null -eq $val) { return '' }; return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes([string]$val)) }
+        'MultiString' {
+            $arr = @()
+            if ($null -ne $val) { $arr = @($val | ForEach-Object { [string]$_ }) }
+            $joined = [string]::Join([string][char]0, [string[]]$arr)
+            return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($joined))
+        }
+        'Binary' { if ($val -is [byte[]]) { return [Convert]::ToBase64String($val) }; return '' }
+        'DWord' { if ($null -eq $val) { return '0' }; return ([int64]$val).ToString([Globalization.CultureInfo]::InvariantCulture) }
+        'QWord' { if ($null -eq $val) { return '0' }; return ([int64]$val).ToString([Globalization.CultureInfo]::InvariantCulture) }
+        'None' { return '' }
+        default {
+            if ($val -is [byte[]]) { return [Convert]::ToBase64String($val) }
+            if ($null -eq $val) { return '' }
+            return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes([string]$val))
+        }
+    }
+}
+
+function Decode-RegData([string]$kind, [string]$data) {
+    switch ($kind) {
+        'String' { return [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String([string]$data)) }
+        'ExpandString' { return [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String([string]$data)) }
+        'MultiString' {
+            $joined = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String([string]$data))
+            if ($joined.Length -eq 0) { return ,([string[]]@()) }
+            return ,([string[]]$joined.Split([char[]]@([char]0)))
+        }
+        'Binary' {
+            if (-not $data) { return ,([byte[]]@()) }
+            return ,([Convert]::FromBase64String([string]$data))
+        }
+        'DWord' { return [int]::Parse([string]$data, [Globalization.CultureInfo]::InvariantCulture) }
+        'QWord' { return [int64]::Parse([string]$data, [Globalization.CultureInfo]::InvariantCulture) }
+        'None' { return $null }
+        default {
+            if (-not $data) { return $null }
+            return [Convert]::FromBase64String([string]$data)
+        }
+    }
+}
+
+function Get-RegRawValue($key, [string]$name) {
+    $v = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if ($v -is [byte[]] -or $v -is [string[]]) { return ,$v }
+    return $v
+}
+
+function Set-RegValueRaw([string]$subkey, [string]$name, [string]$kind, $val) {
+    $root = [Microsoft.Win32.Registry]::LocalMachine
+    $k = $root.OpenSubKey($subkey, $true)
+    if (-not $k) { throw 'monitor registry key is not writable' }
+    try {
+        $rk = [Microsoft.Win32.RegistryValueKind]([Enum]::Parse([Microsoft.Win32.RegistryValueKind], $kind, $true))
+        if ($rk -eq [Microsoft.Win32.RegistryValueKind]::MultiString) { $val = [string[]]@($val) }
+        if ($rk -eq [Microsoft.Win32.RegistryValueKind]::Binary) { $val = [byte[]]$val }
+        if ($null -eq $val -and $rk -eq [Microsoft.Win32.RegistryValueKind]::None) {
+            $k.SetValue($name, [byte[]]@(), $rk)
+        } else {
+            $k.SetValue($name, $val, $rk)
+        }
+    } finally { $k.Close() }
+}
+
+function Read-RegTree([string]$subkey) {
+    $root = [Microsoft.Win32.Registry]::LocalMachine
+    $k = $root.OpenSubKey($subkey, $false)
+    if (-not $k) { return $null }
+    try {
+        $vals = New-Object System.Collections.ArrayList
+        foreach ($n in @($k.GetValueNames() | Sort-Object)) {
+            $kn = $k.GetValueKind($n).ToString()
+            $raw = Get-RegRawValue $k ([string]$n)
+            [void]$vals.Add([ordered]@{ name = [string]$n; kind = $kn; data = (Encode-RegData $kn $raw) })
+        }
+        $subs = New-Object System.Collections.ArrayList
+        foreach ($s in @($k.GetSubKeyNames() | Sort-Object)) {
+            $child = Read-RegTree ($subkey + '\' + $s)
+            if ($null -ne $child) {
+                [void]$subs.Add([ordered]@{ name = [string]$s; tree = $child })
+            }
+        }
+        return [ordered]@{ values = @($vals.ToArray()); subkeys = @($subs.ToArray()) }
+    } finally { $k.Close() }
+}
+
+function Delete-RegKeyTree([string]$subkey) {
+    $root = [Microsoft.Win32.Registry]::LocalMachine
+    $k = $root.OpenSubKey($subkey, $false)
+    if (-not $k) { return }
+    $k.Close()
+    $root.DeleteSubKeyTree($subkey)
+}
+
+function Write-RegTree([string]$subkey, $tree) {
+    $root = [Microsoft.Win32.Registry]::LocalMachine
+    $k = $root.CreateSubKey($subkey)
+    if (-not $k) { throw 'unable to create monitor registry key' }
+    try {
+        if ($null -ne $tree -and ($tree.PSObject.Properties.Name -contains 'values')) {
+            foreach ($v in @($tree.values)) {
+                if ($null -eq $v) { continue }
+                $kind = [string]$v.kind
+                $val = Decode-RegData $kind ([string]$v.data)
+                $rk = [Microsoft.Win32.RegistryValueKind]([Enum]::Parse([Microsoft.Win32.RegistryValueKind], $kind, $true))
+                if ($rk -eq [Microsoft.Win32.RegistryValueKind]::MultiString) { $val = [string[]]@($val) }
+                if ($rk -eq [Microsoft.Win32.RegistryValueKind]::Binary) { $val = [byte[]]$val }
+                if ($null -eq $val -and $rk -eq [Microsoft.Win32.RegistryValueKind]::None) {
+                    $k.SetValue([string]$v.name, [byte[]]@(), $rk)
+                } else {
+                    $k.SetValue([string]$v.name, $val, $rk)
+                }
+            }
+        }
+        if ($null -ne $tree -and ($tree.PSObject.Properties.Name -contains 'subkeys')) {
+            foreach ($s in @($tree.subkeys)) {
+                if ($null -eq $s) { continue }
+                Write-RegTree ($subkey + '\' + [string]$s.name) $s.tree
+            }
+        }
+    } finally { $k.Close() }
+}
+
+function Restore-PnpState($pnp) {
+    $res = [ordered]@{ value_edits = 0; orphan_keys = 0; errors = 0 }
+    if ($null -eq $pnp) { return $res }
+    $valueEdits = @()
+    if ($pnp.PSObject.Properties.Name -contains 'valueEdits') { $valueEdits = @($pnp.valueEdits) }
+    foreach ($ve in $valueEdits) {
+        if ($null -eq $ve) { continue }
+        try {
+            $kind = [string]$ve.kind
+            $raw = Decode-RegData $kind ([string]$ve.data)
+            Set-RegValueRaw ([string]$ve.key) ([string]$ve.name) $kind $raw
+            $res.value_edits = [int]$res.value_edits + 1
+        } catch { $res.errors = [int]$res.errors + 1 }
+    }
+    $deletedKeys = @()
+    if ($pnp.PSObject.Properties.Name -contains 'deletedKeys') { $deletedKeys = @($pnp.deletedKeys) }
+    foreach ($dk in $deletedKeys) {
+        if ($null -eq $dk) { continue }
+        try {
+            $keyPath = [string]$dk.key
+            Delete-RegKeyTree $keyPath
+            Write-RegTree $keyPath $dk.tree
+            $res.orphan_keys = [int]$res.orphan_keys + 1
+        } catch { $res.errors = [int]$res.errors + 1 }
+    }
+    return $res
+}
+
+function Get-PresentMonitorIds {
+    $r = @{ ok = $false; ids = @{} }
+    try {
+        $ents = @(Get-CimInstance -ClassName Win32_PnPEntity -ErrorAction Stop | Where-Object {
+            [string]$_.PNPClass -eq 'Monitor' -or ([string]$_.ClassGuid).ToLower() -eq $MonitorClassGuid
+        })
+        $r.ok = $true
+        foreach ($e in $ents) { if ($e.PNPDeviceID) { $r.ids[([string]$e.PNPDeviceID).ToLower()] = $true } }
+    } catch { }
+    try {
+        if (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue) {
+            $ents = @(Get-PnpDevice -Class Monitor -PresentOnly -ErrorAction Stop)
+            $r.ok = $true
+            foreach ($e in $ents) { if ($e.InstanceId) { $r.ids[([string]$e.InstanceId).ToLower()] = $true } }
+        }
+    } catch { }
+    return $r
+}
+
+function Get-OrphanMonitorKeys($present) {
+    $entries = New-Object System.Collections.ArrayList
+    if ($null -eq $present -or -not $present.ok -or $present.ids.Count -eq 0) {
+        return @{ ok = $false; skipped = $true; entries = @() }
+    }
+    $root = [Microsoft.Win32.Registry]::LocalMachine
+    $bk = $root.OpenSubKey($EnumDisplaySubKey, $false)
+    if (-not $bk) { return @{ ok = $true; skipped = $false; entries = @() } }
+    try {
+        foreach ($model in @($bk.GetSubKeyNames() | Sort-Object)) {
+            $mk = $bk.OpenSubKey($model, $false)
+            if (-not $mk) { continue }
+            try {
+                $insts = @($mk.GetSubKeyNames())
+                $anyPresent = $false
+                $orphanInsts = @()
+                foreach ($inst in $insts) {
+                    $id = ('DISPLAY\' + $model + '\' + $inst).ToLower()
+                    if ($present.ids.ContainsKey($id)) { $anyPresent = $true } else { $orphanInsts += $inst }
+                }
+                if ($insts.Count -eq 0) {
+                    $prefix = ('DISPLAY\' + $model + '\').ToLower()
+                    $has = $false
+                    foreach ($id in @($present.ids.Keys)) { if ($id.StartsWith($prefix)) { $has = $true; break } }
+                    if (-not $has) {
+                        $tree = Read-RegTree ($EnumDisplaySubKey + '\' + $model)
+                        if ($null -ne $tree) {
+                            [void]$entries.Add([ordered]@{ key = ($EnumDisplaySubKey + '\' + $model); tree = $tree })
+                        }
+                    }
+                    continue
+                }
+                if ($orphanInsts.Count -eq 0) { continue }
+                if (-not $anyPresent) {
+                    $tree = Read-RegTree ($EnumDisplaySubKey + '\' + $model)
+                    if ($null -ne $tree) {
+                        [void]$entries.Add([ordered]@{ key = ($EnumDisplaySubKey + '\' + $model); tree = $tree })
+                    }
+                } else {
+                    foreach ($inst in $orphanInsts) {
+                        $sub = $EnumDisplaySubKey + '\' + $model + '\' + $inst
+                        $tree = Read-RegTree $sub
+                        if ($null -ne $tree) {
+                            [void]$entries.Add([ordered]@{ key = $sub; tree = $tree })
+                        }
+                    }
+                }
+            } finally { $mk.Close() }
+        }
+    } finally { $bk.Close() }
+    return @{ ok = $true; skipped = $false; entries = @($entries.ToArray()) }
+}
+
+function Scrub-MonitorKeyValues([string]$subkey, $pairs, $edits, $editedSet) {
+    if (-not $subkey) { return 0 }
+    $root = [Microsoft.Win32.Registry]::LocalMachine
+    $k = $root.OpenSubKey($subkey, $false)
+    if (-not $k) { return 0 }
+    $changed = 0
+    try {
+        foreach ($n in @($k.GetValueNames())) {
+            $kind = $k.GetValueKind($n).ToString()
+            if (@('String', 'ExpandString', 'MultiString') -notcontains $kind) { continue }
+            $raw = Get-RegRawValue $k ([string]$n)
+            $didChange = $false
+            if ($kind -eq 'MultiString') {
+                $outArr = @()
+                foreach ($s in @($raw)) {
+                    $t = Convert-MonitorTokenText ([string]$s) $pairs
+                    if ($t -cne [string]$s) { $didChange = $true }
+                    $outArr += $t
+                }
+                $newVal = [string[]]$outArr
+            } else {
+                $s = [string]$raw
+                $t = Convert-MonitorTokenText $s $pairs
+                if ($t -cne $s) { $didChange = $true }
+                $newVal = $t
+            }
+            if (-not $didChange) { continue }
+            $id = ($subkey + '|' + $n).ToLower()
+            if (-not $editedSet.ContainsKey($id)) {
+                [void]$edits.Add([ordered]@{ key = $subkey; name = [string]$n; kind = $kind; data = (Encode-RegData $kind $raw) })
+                $editedSet[$id] = $true
+            }
+            Set-RegValueRaw $subkey ([string]$n) $kind $newVal
+            $changed++
+        }
+    } finally { $k.Close() }
+    return $changed
+}
+
+function Test-MonitorKeyHwidMatches([string]$subkey, [string]$hwid) {
+    if (-not $subkey -or -not $hwid) { return $null }
+    $root = [Microsoft.Win32.Registry]::LocalMachine
+    $k = $root.OpenSubKey($subkey, $false)
+    if (-not $k) { return $null }
+    try {
+        $ids = @()
+        foreach ($vn in @('HardwareID', 'CompatibleIDs')) {
+            $raw = Get-RegRawValue $k $vn
+            if ($null -eq $raw) { continue }
+            foreach ($x in @($raw)) { if ($null -ne $x) { $ids += [string]$x } }
+        }
+        if ($ids.Count -eq 0) { return $null }
+        $rx = '(?i)^(MONITOR|DISPLAY)\\' + [regex]::Escape($hwid) + '$'
+        foreach ($id in $ids) { if ($id -match $rx) { return $true } }
+        return $false
+    } finally { $k.Close() }
+}
+
+function Test-MonitorKeyContainsToken([string]$subkey, [string]$token) {
+    if (-not $subkey -or -not $token -or $token.Length -lt 4) { return $false }
+    $root = [Microsoft.Win32.Registry]::LocalMachine
+    $k = $root.OpenSubKey($subkey, $false)
+    if (-not $k) { return $false }
+    try {
+        foreach ($n in @($k.GetValueNames())) {
+            $kind = $k.GetValueKind($n).ToString()
+            if (@('String', 'ExpandString', 'MultiString') -notcontains $kind) { continue }
+            $raw = Get-RegRawValue $k ([string]$n)
+            foreach ($s in @($raw)) {
+                if ($null -eq $s) { continue }
+                if (([string]$s).IndexOf($token, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+            }
+        }
+    } finally { $k.Close() }
+    return $false
+}
+
 function Get-Monitors {
     $list = @()
     foreach ($m in @(Get-ChildItem -LiteralPath $DisplayRoot -ErrorAction SilentlyContinue)) {
@@ -75,8 +456,25 @@ function Get-Monitors {
                 $drv = ''
                 try { $drv = [string](Get-ItemProperty -LiteralPath $inst.PSPath -Name Driver -ErrorAction Stop).Driver } catch { }
                 $drvKey = ''
-                if ($drv) { $drvKey = Join-Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Class' $drv }
-                $list += @{ PnpId = $m.PSChildName; Inst = $inst.PSChildName; InstPath = ($m.PSChildName + '\' + $inst.PSChildName); EnumKey = $inst.PSPath; DpKey = $dp; DriverKey = $drvKey; Edid = [byte[]]$e }
+                $drvSub = ''
+                if ($drv) {
+                    $drvKey = Join-Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Class' $drv
+                    $drvSub = $ClassSubKey + '\' + ($drv -replace '/', '\')
+                }
+                $rel = $m.PSChildName + '\' + $inst.PSChildName
+                $list += @{
+                    PnpId = $m.PSChildName
+                    Inst = $inst.PSChildName
+                    InstPath = $rel
+                    EnumKey = $inst.PSPath
+                    DpKey = $dp
+                    DriverKey = $drvKey
+                    EnumSubKey = ($EnumDisplaySubKey + '\' + $rel)
+                    ModelSubKey = ($EnumDisplaySubKey + '\' + $m.PSChildName)
+                    DpSubKey = ($EnumDisplaySubKey + '\' + $rel + '\Device Parameters')
+                    DriverSubKey = $drvSub
+                    Edid = [byte[]]$e
+                }
             }
         }
     }
@@ -243,12 +641,16 @@ if ($Action -eq 'status') {
     $j = $null
     try { $j = Read-Journal } catch { Write-Output ("journal_error=" + $_.Exception.Message) }
     Write-Output ("journal=" + $(if ($j) { 'present' } else { 'absent' }) + " seed=" + $(if ($j) { [string]$j.seed } else { '' }))
+    Write-Output ("pnp_policy: active-value-scrub=True orphan-key-delete=True active-keypath-rewritten=False kernel_pnp_residual=True")
     foreach ($m in $mons) {
         $e = $m.Edid
         $st = Get-OverrideState $m
         # do not print raw identifiers: print only lengths + whether EDID equals the journaled spoofed block
         $eqDerived = $false
         $overrideChecksumOk = $false
+        $origHwid = ''
+        $origName = ''
+        $origSerial = ''
         $ov = $null
         try { $ov = (Get-ItemProperty -LiteralPath (Join-Path $m.DpKey 'EDID_OVERRIDE') -Name '0' -ErrorAction Stop).'0' } catch { }
         if ($ov) {
@@ -256,29 +658,71 @@ if ($Action -eq 'status') {
             $overrideChecksumOk = ((@($ov).Length -eq 128) -and (($sum % 256) -eq 0))
         }
         if ($j) {
-            foreach ($je in @($j.entries)) { if ($je.instPath -eq $m.InstPath -and $je.derivedB64) { $d = [Convert]::FromBase64String($je.derivedB64); if ([Convert]::ToBase64String($e[0..127]) -eq [Convert]::ToBase64String($d)) { $eqDerived = $true } } }
+            foreach ($je in @($j.entries)) {
+                if ($je.instPath -eq $m.InstPath) {
+                    if ($je.derivedB64) { $d = [Convert]::FromBase64String($je.derivedB64); if ([Convert]::ToBase64String($e[0..127]) -eq [Convert]::ToBase64String($d)) { $eqDerived = $true } }
+                    if ($je.origB64) {
+                        $ob = [Convert]::FromBase64String($je.origB64)
+                        if ($ob.Length -ge 128) {
+                            $origHwid = (ConvertFrom-Pnp $ob[8] $ob[9]) + ('{0:X4}' -f ([int]$ob[10] -bor ([int]$ob[11] -shl 8)))
+                            $origName = Get-EdidTextDescriptor $ob 0xFC
+                            $origSerial = Get-EdidTextDescriptor $ob 0xFF
+                        }
+                    }
+                }
+            }
         }
+        $curMfg = ConvertFrom-Pnp $e[8] $e[9]
+        $curProd = [int]$e[10] -bor ([int]$e[11] -shl 8)
+        $expHwid = $curMfg + ('{0:X4}' -f $curProd)
+        $hwMatch = Test-MonitorKeyHwidMatches $m.EnumSubKey $expHwid
+        $hwField = if ($null -eq $hwMatch) { 'na' } else { [string]$hwMatch }
+        $origInVals = 'na'
+        if ($j -and $origHwid) {
+            $origInVals = $false
+            foreach ($ks in @($m.EnumSubKey, $m.ModelSubKey, $m.DpSubKey, $m.DriverSubKey)) {
+                if (-not $ks) { continue }
+                if (Test-MonitorKeyContainsToken $ks $origHwid) { $origInVals = $true }
+                if ($origName -and $origName.Length -ge 4 -and (Test-MonitorKeyContainsToken $ks $origName)) { $origInVals = $true }
+                if ($origSerial -and $origSerial.Length -ge 6 -and (Test-MonitorKeyContainsToken $ks $origSerial)) { $origInVals = $true }
+            }
+        }
+        $keyPathMatches = ($m.PnpId -ieq $expHwid)
         $serVal = [uint64]$e[12] -bor ([uint64]$e[13] -shl 8) -bor ([uint64]$e[14] -shl 16) -bor ([uint64]$e[15] -shl 24)
         $serLen = if ($serVal -eq 0) { 0 } else { 8 }
-        Write-Output ("monitor: id_sha8=" + (([BitConverter]::ToString((Get-Sha $m.InstPath)).Replace('-', '').ToLower()).Substring(0, 8)) + " edid_len=" + $e.Length + " override_hkr=" + $st.DriverOverride + " override_enum=" + $st.EnumOverride + " override_dp=" + $st.DpOverride + " override_blk_len=" + $st.DpLen + " override_checksum_ok=" + $overrideChecksumOk + " edid_is_derived=" + $eqDerived + " mfg=" + (ConvertFrom-Pnp $e[8] $e[9]) + " product=" + ('0x{0:X4}' -f ([int]$e[10] -bor ([int]$e[11] -shl 8))) + " serial_len=" + $serLen + " week=" + $e[16] + " year=" + (1990 + $e[17]))
+        Write-Output ("monitor: id_sha8=" + (([BitConverter]::ToString((Get-Sha $m.InstPath)).Replace('-', '').ToLower()).Substring(0, 8)) + " edid_len=" + $e.Length + " override_hkr=" + $st.DriverOverride + " override_enum=" + $st.EnumOverride + " override_dp=" + $st.DpOverride + " override_blk_len=" + $st.DpLen + " override_checksum_ok=" + $overrideChecksumOk + " edid_is_derived=" + $eqDerived + " mfg=" + $curMfg + " product=" + ('0x{0:X4}' -f $curProd) + " serial_len=" + $serLen + " week=" + $e[16] + " year=" + (1990 + $e[17]) + " pnp_hwid_matches_edid=" + $hwField + " pnp_orig_in_values=" + ([string]$origInVals) + " pnp_keypath_matches_edid=" + $keyPathMatches)
     }
     exit 0
 }
 
 if ($Action -eq 'apply') {
     if (-not $Seed) { throw 'apply requires -Seed' }
-    $mons = @(Get-Monitors)
-    if ($mons.Count -eq 0) { Write-Output 'monitors=0 apply_skipped=True'; exit 0 }
-    # originals: from the journal when it exists (re-apply with a new seed), else from the live EDID
     $j = $null
     try { $j = Read-Journal } catch { }
+    if ($j -and ($j.PSObject.Properties.Name -contains 'pnp') -and $j.pnp) {
+        $prior = Restore-PnpState $j.pnp
+        if ($prior.errors -gt 0) { throw 'previous monitor PnP scrub restore failed; journal kept' }
+        Write-Output ("pnp_prior_restored=True values=" + $prior.value_edits + " orphan_keys=" + $prior.orphan_keys)
+    }
+    $mons = @(Get-Monitors)
+    if ($mons.Count -eq 0) { Write-Output 'monitors=0 apply_skipped=True'; exit 0 }
+    $present = Get-PresentMonitorIds
+    if ($present.ok -and $present.ids.Count -gt 0) {
+        $activeMons = @($mons | Where-Object { $present.ids.ContainsKey(('DISPLAY\' + $_.InstPath).ToLower()) })
+        $mons = $activeMons
+        if ($mons.Count -eq 0) { Write-Output 'monitors=0 present_match=False apply_skipped=True'; exit 0 }
+    }
+    # originals: from the journal when it exists (re-apply with a new seed), else from the live EDID
     $entries = @()
+    $pnpValueEdits = New-Object System.Collections.ArrayList
+    $pnpEditedSet = @{}
+    $pnpScrubCount = 0
     foreach ($m in $mons) {
         $origFull = $null
         if ($j) { foreach ($je in @($j.entries)) { if ($je.instPath -eq $m.InstPath) { $origFull = [Convert]::FromBase64String($je.origB64) } } }
         if (-not $origFull) {
             $ov = Get-OverrideState $m
-            if ($ov.EnumOverride -or $ov.DpOverride -or $ov.DriverOverride) { throw ('override present without journal for ' + $m.PnpId) }
+            if ($ov.EnumOverride -or $ov.DpOverride -or $ov.DriverOverride) { throw 'override present without journal for a monitor' }
             $origFull = $m.Edid
         }
         $origBlock = New-Object byte[] 128
@@ -298,6 +742,15 @@ if ($Action -eq 'apply') {
             Set-ItemProperty -LiteralPath $ok -Name '0' -Value $block -Type Binary
         }
         Set-ItemProperty -LiteralPath $m.DpKey -Name 'EDID' -Value $derFull -Type Binary
+        # v4.5.12: scrub persisted monitor Enum\DISPLAY / monitor class strings
+        # that still carry the original hardware ID / EDID name / serial text.
+        $origNameDesc = Get-EdidTextDescriptor $origBlock 0xFC
+        $origSerialDesc = Get-EdidTextDescriptor $origBlock 0xFF
+        $pairs = Get-MonitorReplacementPairs $m.PnpId ([string]$der.name) $origNameDesc $origSerialDesc ([string]$der.name) ([string]$der.serialText)
+        foreach ($ks in @($m.EnumSubKey, $m.ModelSubKey, $m.DpSubKey, $m.DriverSubKey)) {
+            if (-not $ks) { continue }
+            $pnpScrubCount += (Scrub-MonitorKeyValues $ks $pairs $pnpValueEdits $pnpEditedSet)
+        }
         $entries += [ordered]@{
             instPath = $m.InstPath
             origB64 = [Convert]::ToBase64String($origFull)
@@ -307,11 +760,24 @@ if ($Action -eq 'apply') {
         }
         Write-Output ("applied: id_sha8=" + (([BitConverter]::ToString((Get-Sha $m.InstPath)).Replace('-', '').ToLower()).Substring(0, 8)) + " mfg=" + $der.mfg + " product=" + ('0x{0:X4}' -f $der.product) + " week=" + $der.week + " year=" + $der.year + " name=" + $der.name + " name_desc=" + $der.nameDesc + " serial_desc=" + $der.serialDesc + " block_valid=True")
     }
-    $obj = [ordered]@{ format = 'oemcfg-edid-journal-v1'; seed = $Seed; appliedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); entries = $entries }
+    $orphans = Get-OrphanMonitorKeys $present
+    $pnpDeleted = New-Object System.Collections.ArrayList
+    $pnpDeleteFailed = 0
+    foreach ($oe in @($orphans.entries)) {
+        if ($null -eq $oe) { continue }
+        $kp = [string]$oe.key
+        try {
+            Delete-RegKeyTree $kp
+            [void]$pnpDeleted.Add([ordered]@{ key = $kp; tree = $oe.tree })
+        } catch { $pnpDeleteFailed++ }
+    }
+    Write-Output ("pnp_scrub: value_edits=" + $pnpScrubCount + " journaled_values=" + $pnpValueEdits.Count + " orphan_keys_deleted=" + $pnpDeleted.Count + " orphan_delete_failed=" + $pnpDeleteFailed + " orphan_scan_skipped=" + [bool]$orphans.skipped + " active_keypath_rewritten=False kernel_pnp_residual=True")
+    $pnpObj = [ordered]@{ valueEdits = @($pnpValueEdits.ToArray()); deletedKeys = @($pnpDeleted.ToArray()) }
+    $obj = [ordered]@{ format = 'oemcfg-edid-journal-v2'; seed = $Seed; appliedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); entries = $entries; pnp = $pnpObj }
     $dir = Split-Path -Parent $Journal
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
     $tmp = $Journal + '.tmp'
-    Set-Content -LiteralPath $tmp -Value @('OEMCFG-EDID-V1', (Protect-Journal ($obj | ConvertTo-Json -Depth 6 -Compress))) -Encoding ASCII
+    Set-Content -LiteralPath $tmp -Value @('OEMCFG-EDID-V1', (Protect-Journal ($obj | ConvertTo-Json -Depth 20 -Compress))) -Encoding ASCII
     Move-Item -LiteralPath $tmp -Destination $Journal -Force
     Write-Output ("override_written=True entries=" + $entries.Count + " reboot_required=True")
     exit 0
@@ -338,6 +804,16 @@ if ($Action -eq 'revert') {
         $st = Get-OverrideState $m
         $cur = (Get-ItemProperty -LiteralPath $m.DpKey -Name EDID -ErrorAction SilentlyContinue).EDID
         Write-Output ("reverted: id_sha8=" + (([BitConverter]::ToString((Get-Sha $m.InstPath)).Replace('-', '').ToLower()).Substring(0, 8)) + " orig_restored=" + $restored + " override_enum=" + $st.EnumOverride + " override_dp=" + $st.DpOverride + " mfg=" + (ConvertFrom-Pnp $cur[8] $cur[9]) + " week=" + $cur[16] + " year=" + (1990 + $cur[17]))
+    }
+    $pnpValues = 0; $pnpKeys = 0; $pnpErrors = 0
+    if ($j -and ($j.PSObject.Properties.Name -contains 'pnp') -and $j.pnp) {
+        $pr = Restore-PnpState $j.pnp
+        $pnpValues = [int]$pr.value_edits; $pnpKeys = [int]$pr.orphan_keys; $pnpErrors = [int]$pr.errors
+    }
+    Write-Output ("pnp_reverted: values=" + $pnpValues + " orphan_keys=" + $pnpKeys + " errors=" + $pnpErrors + " active_keypath_rewritten=False kernel_pnp_residual=True")
+    if ($pnpErrors -gt 0) {
+        Write-Output ("journal_removed=False pnp_error=True reboot_required=True")
+        exit 1
     }
     if (Test-Path -LiteralPath $Journal) { Remove-Item -LiteralPath $Journal -Force }
     Write-Output ("journal_removed=" + (-not (Test-Path -LiteralPath $Journal)) + " reboot_required=True")
