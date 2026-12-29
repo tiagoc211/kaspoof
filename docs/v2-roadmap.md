@@ -82,14 +82,181 @@
   instance breaks live `Get-Disk`, and PnP re-enumerates the original path at
   reboot (LAB-45/71); a port/miniport-level stack is required.
 - [ ] Remaining V4 stealth: reduce identity residuals
-  (`Get-PhysicalDisk.UniqueId`, disk `PNPDeviceID`/instance ID, permanent MAC,
-  GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads), two-phase window, and
-  environment footprint.
+  (`Get-PhysicalDisk.UniqueId`, disk/network/GPU/monitor `PNPDeviceID` and PnP
+  instance paths, permanent NIC MAC, hardware TPM EK/TPM2, ACPI/MSDM tables,
+  CPUID/hardware CPU specs, direct RAM SPD SMBus, GPU NVAPI/NVML/PCI config,
+  partial/buffered raw disk reads), two-phase window, and environment
+  footprint.
   `Get-PhysicalDisk.UniqueId` update (v4.5.1): provider caches it in
   `smphost`/`WmiPrvSE` from the spaceport cached drive record rather than a
   live disk IOCTL; the filter now patches `IOCTL_SPACEPORT_GET_DRIVE_INFO` /
   `GET_DRIVES` replies and `load-driver` refreshes the provider cache. Real
   hardware validation and non-EUI/NAA provider formats remain residual.
+
+## V4.5 identity surface expansion (4.5.1–4.5.17)
+
+Each point was implemented on an isolated branch/worktree as `4.5.N` against
+the `4.5.0` baseline and then merged in order into the combined `4.5.17`
+release. Host-side vector/selftest coverage is present where applicable; the
+combined Windows x64/arm64 build and real-hardware/VM validation status is
+tracked in `docs/release-steps.md`.
+
+- [x] **4.5.1 — `Get-PhysicalDisk.UniqueId`**: filter attaches above
+  `\Device\spaceport` and derives cached ASCII/UTF-16/raw identifier copies in
+  `IOCTL_SPACEPORT_GET_DRIVE_INFO` (0xE70408) / `GET_DRIVES` (0xE70404)
+  replies with the `uid-id` derivation matching `StorageDeviceIdProperty`;
+  `load-driver` refreshes the provider cache twice and restarts `smphost` on
+  mismatch. Residuals: non-EUI/NAA identifier formats and hosts where the
+  spaceport device is absent/denied; check `OemCfgLoader stats`
+  (`spaceport_attached`, `spaceport_patched`).
+- [x] **4.5.2 — Disk PnP `Enum\SCSI` value surfaces**: CfgCtl `diskpnp`
+  derives `FriendlyName`, `DeviceDesc`, `HardwareID`, `CompatibleIDs`, `Mfg`
+  and model-bearing disk class strings from the mirror model token/canonical
+  revision; `REG_MULTI_SZ` journaled/restored; generic `SCSI\GenDisk`/
+  `GenDisk`/`SCSI\Disk` preserved. Residual: kernel-enumerated
+  `PNPDeviceID`/`Enum\SCSI` instance key path and
+  `Services\disk|partmgr|EhStorClass\Enum` cannot be renamed safely in user
+  mode (breaks live disk/PnP binding; needs port/miniport stack).
+- [x] **4.5.3 — NTFS backup boot sector**: CfgCtl parses/bounds NTFS BPB
+  geometry, patches the volume serial at 0x48 in the primary VBR and the backup
+  boot sector (last logical sector), verifies both full-sector writes, and
+  journals/restores both (`volume-backup`; old `volume`-only journals still
+  restore the primary). Residuals: BitLocker must be unlocked; geometry change
+  between apply and restore fails safely with journal kept; pre-4.5.3 journals
+  only restore the primary VBR.
+- [x] **4.5.4 — MountedDevices volume-GUID aliases**: fixed GPT/MBR
+  `\??\Volume{GUID}` value names renamed to seed-derived GUIDs (GPT uses the
+  filter's `disk-part` derivation, MBR a `volume-guid` domain), journaled as
+  ordinary `reg` records; `\DosDevices\*` letters and binary `DMIO:ID:` data
+  untouched so boot-time mount matching works; new aliases visible after
+  reboot. Residual: original partition/signature bytes remain in MountedDevices
+  data, `Enum\STORAGE\Volume`, DeviceClasses/volsnap/service Enum PnP paths
+  and per-user `MountPoints2` keep original volume GUIDs.
+- [x] **4.5.5 — Raw GPT/MBR read extension**: raw disk reads now also patch a
+  validated backup GPT header (`MyLBA != 1`, `AlternateLBA = 1`, valid header
+  CRC/sector-size relation) and full primary/backup entry arrays in the same
+  buffer as their header (partition GUIDs + both GPT CRCs), plus a validated
+  MBR-only sector-0 disk signature. Residual: partial/entry-array-only reads,
+  buffered (non-MDL) or chained-MDL reads are left unchanged to preserve GPT
+  CRC consistency.
+- [x] **4.5.6 — Storage controllers / extra storage properties**: filter derives
+  storage adapter serial (wide ASCII), ASCII FRU IDs, NVMe namespace NGUID/
+  EUI64 (`CNS=0`), `StorageAdapterProtocolSpecificPropertyEx` and
+  `StorageDeviceProtocolSpecificPropertyEx`; CfgCtl adds a journaled
+  `storagectrl` layer scrubbing identifier-named `REG_SZ` values on storage
+  controller (`SCSIAdapter`/`HDC`) class/Enum keys only. Residual: controller
+  PCI VEN/DEV/SUBSYS/REV IDs, PnP instance paths, `HardwareID`/`CompatibleIDs`
+  and driver `Enum` caches stay hardware/boot-enumerated; non-ASCII adapter
+  serials, binary/checksummed FRUs, topology/health properties and direct
+  controller-handle queries stay original.
+- [x] **4.5.7 — Permanent NIC MAC mitigation/reporting**: `netcfg` scrubs and
+  journals exact original-MAC copies (text/binary formats) in adapter
+  class/Ndi tree, Enum device key, `Control\Network`, Tcpip/Tcpip6 interface
+  keys and `NetworkCards`; `kaspoof` status/verify/consistency report
+  `permanent_differs` / `permanent_mac_residual=N` without printing the MAC.
+  Residual: `Get-NetAdapter.PermanentAddress` / `MSFT_NetAdapterHardwareInfo`
+  still return the NDIS miniport cached hardware MAC; changing it needs a
+  signed NDIS miniport/filter driver or WMI provider.
+- [x] **4.5.8 — NIC/Wi-Fi/Bluetooth/USB network-class scrub**: CfgCtl `nicpnp`
+  derives network-class (`{4d36e972-...}`) `DriverDesc`/`ProviderName`/
+  `ComponentId`/`MatchingDeviceId`, matching net Enum instances
+  (`DeviceDesc`/`FriendlyName`/`Mfg`/`HardwareID`/`CompatibleIDs` on
+  PCI/USB/BTH/BTHENUM/BTHLE/ACPI buses) and legacy `NetworkCards\*\Description`;
+  binding values (`NetCfgInstanceId`, `Linkage`/`Service`/`Driver`,
+  `PnpInstanceID`, `ContainerID`) and instance keys untouched; journaled and
+  re-applied by `scrub-net`. Residual: NIC `PNPDeviceID`/Enum key paths, PCI/USB
+  config-space IDs, standalone USB/Bluetooth PnP IDs/serials and Bluetooth
+  radio `BD_ADDR` remain kernel/bus-enumerated.
+- [x] **4.5.9 — MAC/serial copies/history + targeted deep-clean**: apply
+  journals adapter `Ndi\Params\NetworkAddress\default` sync and scrubs
+  per-interface `Dhcpv6DUID`; `scrub-net` rebuilds stale/new NetworkList
+  signature `DefaultGatewayMac` (direct ARP for active gateway) and `DnsSuffix`;
+  `deep-clean` adds targeted SetupAPI logs, best-effort protected
+  `Setup\Upgrade\PnP` values/children, TeamViewer `LastMACUsed` and
+  `scrub-net`; full event-log wipe is opt-in via `-PurgeEventLogs` only.
+  Residual: disk/network PnP instance paths and HardwareID/DeviceDesc copies in
+  `Enum\SCSI`/`Services`/`DeviceClasses`/`DeviceContainers`/`SWD\*`,
+  ACL-protected `Setup\Upgrade\PnP`, user MRU/jumplists, WMI repository
+  caches, permanent MAC and hardware TPM/GPU/CPUID/SPD.
+- [x] **4.5.10 — GPU PCI registry decoy identity**: CfgCtl derives
+  deterministic format-valid `VEN_/DEV_/SUBSYS_/REV_` values per display device
+  and rewrites `Enum\PCI\*` `HardwareID`/`CompatibleIDs` and display-class
+  `MatchingDeviceId` (journaled), alongside existing DeviceDesc/Mfg/class
+  alignment. Residual: kernel/PnP `PNPDeviceID`/`Enum\PCI` key path and PCI
+  config space remain hardware; PnP may refresh values on re-enumeration;
+  derived decoy IDs do not match INF strings/real GPU; VBIOS/driver
+  version/date/GPU UUID/board serial remain original.
+- [x] **4.5.11 — GPU VBIOS registry values**: CfgCtl derives display-class
+  `HardwareInformation.BiosString`, `VideoBiosVersion`, `VideoBiosDate` and the
+  volatile `HARDWARE\DESCRIPTION\System` cache with a format-preserving
+  version/date transform; journaled/restored, and boot task `OemCfgNetScrub`
+  re-derives volatile values. Residual: direct NVAPI/NVML/NV-SMI
+  VBIOS/UUID/board-serial queries, PCI config space,
+  `Win32_VideoController.PNPDeviceID` and driver version/date remain
+  hardware/vendor-driver backed.
+- [x] **4.5.12 — Monitor `Enum\DISPLAY` registry scrub**: `edid-override.ps1`
+  derives monitor hardware ID from derived EDID block 0 and rewrites matching
+  string values in active `Enum\DISPLAY` instance/model/Device Parameters and
+  monitor class keys (`HardwareID`/`CompatibleIDs`/`DeviceDesc`/`Mfg`/
+  `FriendlyName`/`DriverDesc`/`MatchingDeviceId`), journaled in journal v2
+  (`pnp` section; v1 readable) and restored by `revert`; stale orphan
+  `Enum\DISPLAY` model/instance keys snapshotted/deleted when the
+  present-monitor list is available. Residual: live kernel `PNPDeviceID` and
+  active `Enum\DISPLAY\<hwid>\<instance>` key path remain EDID/hardware
+  keyed; PnP re-enumeration may rewrite values (re-run apply/repair).
+- [x] **4.5.13 — TPM EK registry caches**: CfgCtl removes cached leaf EK
+  certificates (`Endorsement\EKCertStore` / `EKCertStoreECC` `Certificates\*`)
+  and cached `EKPub` under
+  `SYSTEM\CurrentControlSet\Services\TPM\WMI\Endorsement` via journaled
+  keytree/value records (restorable; `--skip-tpm` available), without issuing
+  TPM commands. Residual: hardware EK/EKPub/EK cert remain readable via
+  TPM/`Get-TpmEndorsementKeyInfo`, OS may repopulate caches, TPM NV EK cert,
+  AIK/SRK, owner/endorsement auth, measured boot/PCR logs and root/intermediate
+  stores untouched/hardware-backed.
+- [x] **4.5.14 — SMBIOS/OEM tables/IDs + cached OEM/UUID scrub**: UEFI loader
+  fixes Type 3 serial offset (0x06), derives Type 2/3 asset tags, Type 4
+  processor serial/asset/part, Type 22 battery serial and Type 11 OEM strings
+  only where known serial/UUID tokens occur; CfgCtl aligns cached
+  `SystemInformation`/`HardwareConfig\Current`/`HARDWARE\DESCRIPTION\System\BIOS`
+  OEM fields with live SMBIOS, journaled-deletes CHID caches and Secure Boot
+  servicing `OEMModelSKU`/`OEMModelSystemFamily`, removes stale HardwareConfig
+  UUID keys and refreshes `mssmbios\Data\SMBiosData` copy via
+  `scrub-net`/`scrub-oem`; consistency-check compares Type 2/3 vs WMI and
+  reports ACPI/MSDM presence (hashes/lengths only). Residual: ACPI tables
+  themselves (`MSDM` key, DSDT/SSDT, FADT/xSDT OEM IDs) and ACPI PnP `ACPI\...`
+  IDs are not modified at runtime (boot-critical to replace XSDT/RSDP).
+- [x] **4.5.15 — CPU registry/WMI cosmetic caches**: CfgCtl derives
+  `ProcessorNameString` under
+  `HARDWARE\DESCRIPTION\System\CentralProcessor\<N>` from a seed-selected
+  real-CPU catalog preserving vendor/tier and clock suffix, and derives
+  `Update Revision` / `Previous Update Revision` microcode cache blobs when
+  present (journaled/restored); `scrub-net` re-applies volatile HARDWARE-hive
+  values after boot; consistency-check reports
+  `INFO cpu.name_cache_matches_wmi`. Residual: direct CPUID,
+  `Win32_Processor.ProcessorId`, vendor/family/model/stepping, cores/threads/
+  clock/cache, actual microcode revision, `PROCESSOR_*` environment and SMBIOS
+  Type 4 stay hardware; WMI may read CPUID directly.
+- [x] **4.5.16 — RAM SPD / SMBIOS Type 17**: UEFI loader derives every populated
+  DIMM identity field — manufacturer, serial, asset tag, part number, firmware
+  version and module/controller JEDEC IDs — using per-DIMM index and
+  format-preserving domains (`memory-manufacturer:<n>`, `memory-serial:<n>`,
+  `memory-asset:<n>`, `memory-part:<n>`, `memory-firmware:<n>`,
+  `memory-mfg-id:<n>`, `memory-prod-id:<n>`, `memory-ctrl-*:<n>`); existing
+  serial/part values/domains unchanged; empty slots (`Size==0`), placeholders,
+  capacity/speed/voltage/technology and slot labels preserved. Residual: direct
+  SPD EEPROM reads over SMBus/I2C (0x50–0x57) bypass SMBIOS and remain
+  hardware-original (SPD write is unsafe/not done; filter sees no SMBus I/O).
+- [x] **4.5.17 — SMBIOS/ACPI leftover UUID coverage + UEFI footprint**: UEFI
+  loader derives Type 2 asset, Type 3 asset (0x07) and 4-byte OEM-defined field
+  (0x0D, when set), plus Type 1/3/17 fields above; verbose `report.txt` and
+  raw-before/after dumps are opt-in (`report=1`/`raw=1`, off by default), stale
+  diagnostics removed at boot and by `stage-uefi.ps1`, leaving only
+  `oemcfg.efi` + `config.txt`; firmware boot entry uses generic description
+  `Windows Boot Manager` (legacy `OEM Configuration Table Loader` entries
+  migrated). Residual: ESP path `\EFI\OemCfg\oemcfg.efi` remains visible in
+  firmware NVRAM/`bcdedit /enum firmware` and `config.txt` holds mode/seed
+  (unavoidable for unsigned UEFI app); ACPI tables (MSDM/SLIC/OEM/AML) are
+  intentionally not rewritten.
 
 ## V3 BYOVD architecture (3.2.x, x64)
 
@@ -310,14 +477,67 @@
 
 ## Documented residuals — do not chase unless a target requires them
 
-- [ ] TPM EK / EK certificate / AIK / measured boot
-- [ ] CPUID / `Win32_Processor.ProcessorId`
-- [ ] GPU PCI ID / `PNPDeviceID` / VBIOS / driver version/date / GPU UUID / board serial
-- [ ] Bluetooth radio `BD_ADDR` / firmware-only MACs
-- [ ] ACPI tables / `MSDM` / firmware NVRAM copies
+- [ ] TPM EK / EK certificate / AIK / measured boot — hardware-backed; 4.5.13
+  scrubs only Windows registry EK leaf-cert caches (`EKCertStore`/
+  `EKCertStoreECC`) and `EKPub` journaledly. TPM NV EK cert, EK key pair,
+  AIK/SRK, owner/endorsement auth and PCR/measured-boot logs are untouched;
+  OS may repopulate the caches and attestation stays hardware-rooted.
+- [ ] CPUID / `Win32_Processor.ProcessorId` / CPU vendor-family-model-stepping,
+  core/clock/cache specs, actual microcode revision (4.5.15 only derives
+  cosmetic `ProcessorNameString` + microcode registry caches; full CPUID/MSR
+  spoofing needs hypervisor/firmware support)
+- [ ] GPU PCI ID / `PNPDeviceID` / VBIOS / driver version/date / GPU UUID / board
+  serial — 4.5.10 derived registry PCI ID copies (`HardwareID`/`CompatibleIDs`/
+  `MatchingDeviceId` as decoys) and 4.5.11 derived registry VBIOS strings
+  (`BiosString`/`VideoBiosVersion`/`VideoBiosDate` + volatile cache); direct
+  NVAPI/NVML/NV-SMI queries, PCI config space, kernel `PNPDeviceID`/`Enum\PCI`
+  path, GPU UUID/board serial and driver version/date remain hardware/vendor
+  backed.
+- [ ] Bluetooth radio `BD_ADDR` / firmware-only MACs (4.5.8 scrubs only
+  network-class/Enum display, vendor and HardwareID registry copies; radio
+  address and standalone Bluetooth/USB PnP paths/config IDs remain
+  kernel/bus-enumerated)
+- [ ] ACPI tables / `MSDM` / ACPI PnP OEM IDs / firmware NVRAM copies — 4.5.14
+  and 4.5.17 cover SMBIOS Type 2/3/4/11/22 fields, OEM-string token copies,
+  cached Windows OEM/UUID registry values and the generic UEFI boot entry
+  description; actual ACPI XSDT/RSDP/MSDM/SLIC/AML table replacement is not
+  implemented (boot-critical) and the ESP path `\EFI\OemCfg\oemcfg.efi`
+  remains visible in firmware NVRAM/`bcdedit /enum firmware` (4.5.17).
+- [ ] Direct RAM SPD EEPROM reads over SMBus/I2C (0x50–0x57): SMBIOS Type 17 is
+  spoofed (4.5.16) but hardware SPD stays original; SPD writes are unsafe and
+  the runtime filter sees only storage IOCTLs/IRPs, not chipset SMBus I/O.
 - [ ] `DigitalProductId` / Windows activation blobs
 - [ ] Server-side identities (MSA PUID/GDID, activation, remote service registrations)
-- [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` (hardware-backed; LWF OID interception confirmed ineffective — NDIS/CIM cache)
+- [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` /
+  `MSFT_NetAdapterHardwareInfo` (hardware-backed NDIS miniport cache; LWF OID
+  interception confirmed ineffective; 4.5.7 scrubs/journals registry/NDI copies
+  and reports `permanent_differs` as residual, but cannot change the NDIS value
+  without a signed miniport/filter driver or WMI provider)
 - [ ] Adapter interface GUIDs / `NetCfgInstanceId` (renaming breaks NDIS miniport add in VM test; not enabled)
-- [ ] Disk `PNPDeviceID` / Enum\SCSI instance path and `Services\disk|partmgr|EhStorClass\Enum` (kernel/bus-enumerated; 4.5.2 derives the Enum\SCSI value surfaces, runtime filter intercepts storage IOCTLs only)
-- [ ] USB serials / Container IDs, Bluetooth radio, display-miniport EDID fields
+- [ ] Disk `PNPDeviceID` / `Enum\SCSI` instance key path and
+  `Services\disk|partmgr|EhStorClass\Enum` (kernel/bus-enumerated; 4.5.2
+  derives the `Enum\SCSI` value surfaces, 4.5.6 derives
+  controller identifier-named registry values, runtime filter intercepts
+  storage IOCTLs only; renaming instance keys breaks PnP/binding)
+- [ ] NIC/Wi-Fi `PNPDeviceID` / Enum key paths / PCI & USB VEN_DEV config-space
+  IDs / `Control\Network\...\PnpInstanceID` / `ContainerID` (4.5.8 `nicpnp`
+  derives class/Enum display, vendor and HardwareID copies only; instance
+  paths are kernel-enumerated)
+- [ ] GPU/monitor active PnP key paths and live kernel `PNPDeviceID`
+  (`Enum\PCI`, `Enum\DISPLAY\<hwid>\<instance>`), `Win32_VideoController` and
+  WMI monitor fields; 4.5.10/4.5.12 mitigate only persisted registry copies.
+- [ ] MountedDevices binary volume IDs (`DMIO:ID:` partition GUID/signature
+  bytes), `Enum\STORAGE\Volume` / DeviceClasses / volsnap PnP keys and
+  per-user `MountPoints2` volume-GUID entries (4.5.4 renames only the journaled
+  `\??\Volume{GUID}` aliases; binary IDs must match boot-time on-disk
+  partitions and renaming Enum keys breaks volume PnP).
+- [ ] USB serials / Container IDs, standalone USB/Bluetooth PnP IDs, Bluetooth
+  radio, display-miniport EDID fields
+- [ ] Raw disk reads: partial / entry-array-only reads, buffered (non-MDL) or
+  chained-MDL reads are left unchanged (4.5.0/4.5.5 patch validated primary/
+  backup GPT headers and full entry arrays in the same buffer plus MBR-only
+  sector 0; preserving GPT CRC consistency is intentional).
+- [ ] Windows validation status: `docs/release-steps.md` tracks the combined
+  `4.5.17` x64/arm64 build/reproducibility and real-hardware/VM E2E status;
+  host-side tests cover SMBIOS/UEFI vectors, driver derivation vectors and
+  CfgCtl selftest where applicable.

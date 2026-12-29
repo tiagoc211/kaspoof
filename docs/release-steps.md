@@ -32,7 +32,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.1 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.17 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -68,13 +68,23 @@ V3 BYOVD prerequisites (x64):
    - `kaspoof -Mode status` → `unified : YES`
    - `kaspoof -Mode verify` → `SUMMARY pass=N fail=0` (includes disk raw
      serial/model/firmware/UniqueId, `netprof.*`, `monitor.*`, DHCP cache).
-     `PNPDeviceID`/`Enum\SCSI` remain residual. `Get-PhysicalDisk.UniqueId` is
-     synced in 4.5.1 by patching `\Device\spaceport` drive-info replies plus a
-     storage-provider cache refresh (`smphost` restart only on mismatch); check
-     `OemCfgLoader stats` shows `spaceport_attached=1` and `spaceport_patched>0`.
-     Non-EUI/NAA identifier formats, or a missing/inaccessible spaceport device,
-     remain residual. On the QEMU VM the VirtIO GPU quirk and baseline disk
-     firmware diff may remain documented failures.
+     The combined V4.5.17 release includes all 17 `4.5.x` surfaces documented
+     in `docs/v2-roadmap.md`: disk PnP value surfaces (`diskpnp`), NTFS backup
+     VBR serial, MountedDevices volume-GUID aliases, extended raw GPT/MBR
+     patching, extra storage properties/controller scrubs, permanent-MAC
+     residual reporting, NIC/Wi-Fi/Bluetooth/USB class scrub, MAC/serial copy
+     and DUID scrubs, GPU PCI/VBIOS registry values, monitor `Enum\DISPLAY`
+     scrub, TPM EK cache scrub, SMBIOS/OEM ID + cached OEM/UUID scrub, CPU
+     cosmetic registry caches, SMBIOS Type 17 memory identity and UEFI quiet
+     staging. `PNPDeviceID`/Enum instance key paths, hardware TPM/ACPI/CPUID/
+     SPD and direct GPU vendor queries remain documented residuals.
+     `Get-PhysicalDisk.UniqueId` is synced in 4.5.1 by patching
+     `\Device\spaceport` drive-info replies plus a storage-provider cache
+     refresh (`smphost` restart only on mismatch); check `OemCfgLoader stats`
+     shows `spaceport_attached=1` and `spaceport_patched>0`. Non-EUI/NAA
+     identifier formats, or a missing/inaccessible spaceport device, remain
+     residual. On the QEMU VM the VirtIO GPU quirk and baseline disk firmware
+     diff may remain documented failures.
    - Confirm `Get-NetConnectionProfile` shows the derived profile name and
      internet connectivity still works after the network profile layer is applied
    - `kaspoof -Mode audit` → runs registry + filesystem leak audits if
@@ -126,7 +136,27 @@ hardware must report `fail=0`.
 - [ ] `leak-audit.ps1` / `fs-leak-audit.ps1` run with local needles; review residuals.
 - [x] `ioctl-fuzz.ps1` / Driver Verifier: VM ARM64 V3 Free has no kernel driver; x64 BYOVD runtime filter still needs driver-verifier/fuzz pass.
 - [x] x64 BYOVD real hardware E2E (LAPTOP, 3.2.0 final; V4.0.0 stealth + V4.1.0 trace cleanup/randomized device + V4.2.0 loader obfuscation/random pool tag/rolling XOR + V4.4.0 disk/partition GUIDs + V4.5.0 raw GPT/MBR read patching re-verified: all 4 kernel trace cleanups=cleaned, no .sys/loader.log/service, seed in existing SystemProfile registry value, SPOOF ACTIVE 82/2): original 88/0 → apply + reboot → PHASE 2 PENDING with 8 disk verify diffs → load-driver (storage cache refresh) → SPOOF ACTIVE, 82/2 (UniqueId residual) → restore + reboot → ORIGINAL 88/0, service/task/journal gone. ARM64 release build also passes (no BYOVD payload).
-- [ ] x64 V4.5.1 re-verification: `Get-PhysicalDisk.UniqueId` == `Get-Disk.UniqueId` after `load-driver` (spaceport drive-info interception + provider cache refresh); verify `OemCfgLoader stats` reports `spaceport_attached=1`, `spaceport_info>0`, `spaceport_patched>0`, and verify drops from 82/2 to 84/0.
+- [x] Host-side validation of combined V4.5.17: `python3 -m pytest -q tests/test_driver_vectors.py tests/test_uefi_vectors.py tests/test_uefi_smbios.py` and full `PYTHONPATH=src python3 -m pytest -q` pass (SMBIOS/UEFI vectors incl. Type 2/3/4/11/17/22, placeholder and Type 17 empty-slot cases; driver derivation/volume/journal vectors).
+- [ ] Combined V4.5.17 Windows x64 + arm64 build with `build-release.ps1 -Version 4.5.17` and `verify-reproducible-build.ps1` double-build match (MSVC CfgCtl/ProcCtl/filter/loader/UEFI); pending until run on the Windows build VM.
+- [ ] Combined V4.5.17 real x64 hardware (LAPTOP) re-validation of all 17 surfaces, restore/reapply cycle and 4.5.1 UniqueId (`Get-PhysicalDisk.UniqueId` == `Get-Disk.UniqueId` after `load-driver`, `OemCfgLoader stats` reports `spaceport_attached=1`, `spaceport_patched>0`, verify drops from 82/2 to 84/0); ARM64 VM E2E for user-mode layers. Pending.
+- [ ] Per-surface hardware/VM validation checklist for 4.5.17:
+  - 4.5.1 spaceport `UniqueId` sync + provider cache refresh on `load-driver`.
+  - 4.5.2 disk PnP `Enum\SCSI` value surfaces derived/journaled; instance path residual documented.
+  - 4.5.3 NTFS primary+backup VBR serial patched/verified/restored (BitLocker unlocked).
+  - 4.5.4 MountedDevices volume-GUID aliases renamed after reboot, drive letters/mounts intact, restore returns originals.
+  - 4.5.5 raw disk reads: primary/backup GPT headers, full entry arrays, MBR-only signature; partial/buffered reads unchanged; GPT CRCs valid.
+  - 4.5.6 storage adapter serial/FRU/NVMe NS properties + controller identifier registry scrub; topology/health untouched.
+  - 4.5.7 permanent-MAC residual reporting (`permanent_differs`) and registry/NDI copy scrub/restore; `Get-NetAdapter.PermanentAddress` remains residual.
+  - 4.5.8 NIC/Wi-Fi/Bluetooth/USB network-class/Enum display/HardwareID scrub; binding values/instance paths untouched.
+  - 4.5.9 DUID/NDI default/NetworkList signature/DNS scrub; `deep-clean` targeted cleanup; event-log wipe only with `-PurgeEventLogs`.
+  - 4.5.10 GPU registry PCI decoy IDs journaled/restored; `PNPDeviceID`/driver binding intact.
+  - 4.5.11 GPU VBIOS registry values derived/restored and re-scrubbed after boot.
+  - 4.5.12 monitor `Enum\DISPLAY` value scrub + orphan keys; EDID override/device binding intact; `revert` restores journal v2.
+  - 4.5.13 TPM EK leaf cert/EKPub cache scrub + restore; `--skip-tpm` honored; TPM functions unaffected.
+  - 4.5.14 SMBIOS Type 2/3/4/11/22 + cached OEM/UUID scrub; `scrub-oem` idempotent; ACPI/MSDM residual reported by consistency-check.
+  - 4.5.15 CPU ProcessorNameString/microcode registry caches derived, post-boot re-scrubbed, restored.
+  - 4.5.16 SMBIOS Type 17 populated DIMM fields + JEDEC IDs derived; empty slots/placeholders/locator labels preserved; SPD SMBus residual documented.
+  - 4.5.17 UEFI quiet diagnostics (no `report.txt`/`raw-*.bin` by default), generic `Windows Boot Manager` entry, legacy entry migration, SMBIOS Type 2/3 asset + Type 3 OEM, stale diagnostic cleanup.
 - [ ] Package hashes recorded in release notes.
 - Note: the unsigned test-signed setup can trigger a Windows Defender heuristic
   (`Trojan:Win32/Wacatac.B!ml` false positive) on some builds; add a local
@@ -149,6 +179,51 @@ Remaining residuals:
   `\Device\spaceport` and provider cache invalidation in `kaspoof load-driver`;
   identifier formats other than EUI/NAA hex tokens are not rewritten, and a
   missing/denied spaceport device leaves the cached provider UniqueId original.
+- Disk/network/GPU/monitor PnP instance key paths (`PNPDeviceID`) and
+  `Services\disk|partmgr|EhStorClass\Enum` remain kernel/bus-enumerated;
+  4.5.2/4.5.6/4.5.8/4.5.10/4.5.12 derive only the safe value surfaces.
+- Storage-controller PCI VEN/DEV/SUBSYS/REV IDs, non-ASCII adapter serials,
+  binary/checksummed FRU blobs, topology/health storage properties and direct
+  controller-handle queries remain original (4.5.6 only derives printable
+  ASCII serial/FRU, NVMe NS NGUID/EUI64, Ex protocol-specific replies and
+  identifier-named controller registry strings).
+- Permanent NIC MAC (`Get-NetAdapter.PermanentAddress`/NDIS miniport cache),
+  Bluetooth radio `BD_ADDR`, standalone USB/Bluetooth PnP IDs/serials and
+  `ContainerID`s remain hardware/bus-backed (4.5.7/4.5.8 scrub only registry
+  copies and report `permanent_differs`).
+- GPU direct vendor queries (NVAPI/NVML/NV-SMI VBIOS/UUID/board serial), PCI
+  config space, driver version/date and monitor kernel `PNPDeviceID` remain
+  hardware/vendor-driver backed (4.5.10/4.5.11/4.5.12 cover persisted registry
+  copies only).
+- TPM hardware EK/EKPub/EK certificate, NV EK cert, AIK/SRK, measured boot/PCRs
+  and root/intermediate stores remain hardware-backed; 4.5.13 only scrubs
+  Windows registry caches and Windows may repopulate them (`--skip-tpm` opts
+  out).
+- CPUID, `Win32_Processor.ProcessorId`, vendor/family/model/stepping,
+  cores/threads/clock/cache, actual microcode revision and `PROCESSOR_*`
+  environment remain hardware; 4.5.15 derives only cosmetic
+  `ProcessorNameString`/microcode registry caches.
+- Direct RAM SPD EEPROM reads over SMBus/I2C (0x50–0x57) bypass SMBIOS Type 17
+  and remain hardware-original; SPD writes are unsafe/not attempted (4.5.16).
+- ACPI tables (`MSDM` product key, DSDT/SSDT/FADT/xSDT OEM IDs) and ACPI PnP
+  `ACPI\...` OEM IDs remain unpatched; SMBIOS/OEM IDs and cached OEM/UUID
+  registry copies are covered (4.5.14), but replacing ACPI XSDT/RSDP from the
+  pre-boot app is boot-critical and needs loader/boot changes.
+- Raw disk reads that are partial/entry-array-only, buffered (non-MDL) or
+  chained-MDL are left unchanged to keep GPT CRC consistency; only validated
+  primary/backup GPT headers + full entry arrays in the same buffer and
+  MBR-only sector 0 are patched (4.5.0/4.5.5).
+- MountedDevices binary volume IDs (`DMIO:ID:`), `Enum\STORAGE\Volume`/
+  DeviceClasses/volsnap PnP keys and per-user `MountPoints2` keep original
+  volume-GUID bytes; 4.5.4 renames only journaled `\??\Volume{GUID}` aliases
+  (binary IDs must match boot-time partitions and renaming Enum keys breaks
+  volume PnP).
+- UEFI SMBIOS loader artifact: firmware boot entry uses generic description
+  `Windows Boot Manager` but ESP path `\EFI\OemCfg\oemcfg.efi` remains
+  visible in NVRAM/`bcdedit /enum firmware`, and ESP `config.txt` holds mode +
+  seed (unavoidable for an unsigned UEFI boot application). Verbose
+  `report.txt`/raw dumps are opt-in and stale copies are removed at boot and by
+  `stage-uefi.ps1` (4.5.17).
 
 ## Recovery notes
 

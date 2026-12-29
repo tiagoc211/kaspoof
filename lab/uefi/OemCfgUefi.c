@@ -8,8 +8,8 @@
 //          write a text report + raw table to the ESP, then chainload Windows.
 //   patch  Same, then deterministically rewrite a copy of the table from seed:
 //            Type 1  Serial Number, UUID, SKU Number, Family
-//            Type 2  Serial Number, Asset Tag  (only if the firmware has one)
-//            Type 3  Serial Number, Asset Tag
+//            Type 2  Serial Number, Asset Tag  (fields present in firmware)
+//            Type 3  Serial Number, Asset Tag, 4-byte OEM-defined field
 //            Type 4  Processor Serial Number, Asset Tag, Part Number (if present)
 //            Type 11 OEM Strings: only tokens matching a known original identity
 //                    string/UUID are replaced (unrelated OEM strings are kept)
@@ -17,10 +17,9 @@
 //                    Firmware Version and module/controller JEDEC IDs (each
 //                    populated DIMM/device, index-based; Size == 0 empty slots
 //                    are skipped; locator labels/geometry are preserved)
-//            Type 22 Battery Serial Number (if present)
-//          re-serialize, build new SMBIOS 3.0 and/or 2.1 entry points, replace
-//          the UEFI configuration tables via InstallConfigurationTable, write
-//          the report + raw before/after tables, then chainload Windows.
+//            Type 22 Battery Serial Number (if present)//          re-serialize, build new SMBIOS 3.0 and/or 2.1 entry points, replace
+//          the UEFI configuration tables via InstallConfigurationTable, then
+//          chainload Windows. Diagnostic report/raw files are opt-in.
 //   copy   Diagnostic: re-install an unchanged relocated copy of the table
 //          (isolates Windows acceptance of a relocated table from content).
 //
@@ -31,12 +30,14 @@
 //
 // Optional config keys:
 //   fields=<decimal bitmask>  limits what patch rewrites (1=T1 strings,
-//                             2=T1 UUID, 4=T3 strings, 8=T17, 16=T2 strings,
+//                             2=T1 UUID, 4=T3 strings/OEM, 8=T17, 16=T2 strings,
 //                             32=T4 strings, 64=T11 OEM token scrub,
 //                             128=T22 battery serial; default 255)
-//   chain=skip                diagnostic: write the report and return to the
-//                             firmware instead of chainloading Windows
-//
+//   report=1                  write verbose report.txt (default 0: no report;
+//                             stale diagnostic files are deleted at boot)
+//   raw=1                     write raw-before/raw-after.bin diagnostic dumps
+//   chain=skip                diagnostic: return to the firmware instead of
+//                             chainloading Windows//
 // Derivation (mirrors CfgCtl.cpp conventions):
 //   hash   = SHA-256("hwidlab/smbios/v1/" + domain + ":" + seed)
 //   UUID   = first 16 hash bytes, RFC 4122 version 4 / variant bits, stored
@@ -49,23 +50,30 @@
 //            system-family additionally keeps pure-letter words (e.g. "HP OMEN")
 //            and only derives code tokens containing digits/underscores/dashes.
 //            OEM placeholder strings ("Chassis Serial Number", "Default string",
-//            "To Be Filled By O.E.M.", "Not Specified", ...) are left unchanged.
+//            "To Be Filled By O.E.M.", "Not Specified", "Chassis Asset Tag", ...)
+//            are left unchanged.
 //   domains: system-uuid, system-serial, system-sku, system-family,
 //            baseboard-serial, baseboard-asset, chassis-serial, chassis-asset,
 //            processor-serial, processor-asset, processor-part,
 //            memory-manufacturer:<n>, memory-serial:<n>, memory-asset:<n>,
 //            memory-part:<n>, memory-firmware:<n>, memory-mfg-id:<n>,
 //            memory-prod-id:<n>, memory-ctrl-mfg-id:<n>,
-//            memory-ctrl-prod-id:<n>, battery-serial
+//            memory-ctrl-prod-id:<n>, chassis-oem, battery-serial
 //
+// ACPI tables are intentionally not modified: no standard ACPI table carries
+// the SMBIOS Type 1 system UUID (ACPI _DSM UUIDs are static interface IDs, not
+// per-machine identity), and vendor ACPI tables (MSDM/SLIC/OEM) are functional
+// firmware/licensing data that must not be rewritten blindly. ACPI/AML device
+// instance paths also come from firmware tables, not from the SMBIOS table.//
 // Firmware changes are volatile: the original table lives in firmware memory
 // and is restored on every normal boot; `vmctl reset` discards the clone.
 //
-// Output files (on the ESP, \EFI\OemCfg\):
-//   report.txt      human-readable log of the run
-//   raw-before.bin  raw structure table as the firmware provided it
-//   raw-after.bin   rebuilt table (patch mode only)
+// Output files (on the ESP, \EFI\OemCfg\), opt-in diagnostics:
+//   report.txt      human-readable log of the run (only when report=1)
+//   raw-before.bin  raw structure table as the firmware provided it (raw=1)
+//   raw-after.bin   rebuilt table (raw=1, patch mode only)
 //   chainload-failed.txt  only if LoadImage/StartImage of bootmgfw failed
+// Stale copies of these files are deleted at boot and by stage-uefi staging.
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -385,9 +393,9 @@ static int is_placeholder(const char *s) {
         "System Product Name", "Base Board Serial Number", "Baseboard Serial Number",
         "Baseboard Asset Tag", "Base Board Asset Tag",
         "Chassis Serial Number", "Chassis Serial", "Chassis Asset Tag",
-        "Asset Tag", "Asset Tag Number", "No Asset Tag",
-        "Serial Number", "Part Number",
-        "0123456789", "123456789", "00000000", "XXXXXXXX", "OEM", "O.E.M.",
+        "System Asset Tag", "Asset Tag", "Asset Tag Number", "Asset-1234567890",
+        "No Asset Tag", "OEM Asset Tag", "Not Applicable", "Not Present",
+        "Not Known", "Serial Number", "Part Number",        "0123456789", "123456789", "00000000", "XXXXXXXX", "OEM", "O.E.M.",
         "Notebook", "x.x", "0"
     };
     for (u32 i = 0; i < sizeof(kPh) / sizeof(kPh[0]); ++i) {
@@ -523,11 +531,25 @@ static u32 read_file(const u16 *name, u8 *buf, u32 cap) {
     return total;
 }
 
+static EFI_STATUS delete_file(const u16 *name) {
+    FILE_PROTO *f = 0;
+    EFI_STATUS st = g_root->Open(g_root, (void **)&f, (u16 *)name, 3ULL, 0);
+    if (st != EFI_SUCCESS || !f) return st;
+    return f->Delete(f);
+}
+
 static const u16 kCfgPath[] = L"\\EFI\\OemCfg\\config.txt";
 static const u16 kReportPath[] = L"\\EFI\\OemCfg\\report.txt";
 static const u16 kRawBeforePath[] = L"\\EFI\\OemCfg\\raw-before.bin";
 static const u16 kRawAfterPath[] = L"\\EFI\\OemCfg\\raw-after.bin";
 static const u16 kChainFailPath[] = L"\\EFI\\OemCfg\\chainload-failed.txt";
+
+static void remove_diag_files(void) {
+    delete_file(kReportPath);
+    delete_file(kRawBeforePath);
+    delete_file(kRawAfterPath);
+    delete_file(kChainFailPath);
+}
 
 // ---------------------------------------------------------------------------
 // SMBIOS structures / entry points
@@ -892,12 +914,13 @@ static EFI_STATUS chainload_windows(EFI_HANDLE ImageHandle) {
 
 // ---------------------------------------------------------------------------
 // Config file: "mode=probe|patch", "seed=<text>", "fields=<bitmask>",
-// "chain=skip", "raw=1" (dump raw SMBIOS before/after tables to the ESP; off by
-// default because raw-before.bin is the ORIGINAL firmware table) (one per line)
+// "chain=skip", "report=1", "raw=1" (report/raw are opt-in diagnostics; stale
+// diagnostic files are deleted on every run) (one per line)
 // ---------------------------------------------------------------------------
 static u8 g_cfg_found;
-static u32 g_fields = 0xFF; // 1=T1 strings, 2=T1 UUID, 4=T3 strings, 8=T17, 16=T2 strings, 32=T4 strings, 64=T11 token scrub, 128=T22 serial
+static u32 g_fields = 0xFF; // 1=T1 strings, 2=T1 UUID, 4=T3 strings/OEM, 8=T17, 16=T2 strings, 32=T4 strings, 64=T11 token scrub, 128=T22 serial
 static u8 g_chain = 1;     // 0 when "chain=skip" (do not chainload Windows)
+static u8 g_report = 0;    // 1 when "report=1" (write verbose report.txt to the ESP)
 static u8 g_rawdump = 0;   // 1 when "raw=1" (write raw-before/raw-after tables to the ESP)
 
 static u32 parse_uint(const char *s, u32 len) {
@@ -918,6 +941,7 @@ static void load_config(char *mode, u32 modecap, char *seed, u32 seedcap) {
     g_cfg_found = 0;
     g_fields = 0xFF;
     g_chain = 1;
+    g_report = 0;
     g_rawdump = 0;
     u32 n = read_file(kCfgPath, g_cfg, sizeof(g_cfg));
     if (n == 0xFFFFFFFFu || n == 0) return;
@@ -936,6 +960,7 @@ static void load_config(char *mode, u32 modecap, char *seed, u32 seedcap) {
         else if (len > 5 && mem_cmp(g_cfg + s, "seed=", 5) == 0) copy_span(seed, seedcap, (const char *)(g_cfg + s + 5), len - 5);
         else if (len > 7 && mem_cmp(g_cfg + s, "fields=", 7) == 0) g_fields = parse_uint((const char *)(g_cfg + s + 7), len - 7);
         else if (len > 6 && mem_cmp(g_cfg + s, "chain=", 6) == 0 && len - 6 == 4 && mem_cmp(g_cfg + s + 6, "skip", 4) == 0) g_chain = 0;
+        else if (len > 7 && mem_cmp(g_cfg + s, "report=", 7) == 0) g_report = (parse_uint((const char *)(g_cfg + s + 7), len - 7) != 0) ? 1 : 0;
         else if (len > 4 && mem_cmp(g_cfg + s, "raw=", 4) == 0 && parse_uint((const char *)(g_cfg + s + 4), len - 4) != 0) g_rawdump = 1;
     }
 }
@@ -1025,6 +1050,29 @@ static void patch_mem_id16(STRUC *s, const char *seed, const char *dom_base, u32
     *applied += 1;
 }
 
+static int patch_pattern_string(STRUC *s, u32 off, const char *seed, const char *domain,
+                                const char *label, u32 *applied, u32 *skipped) {
+    char orig[STR_MAX + 1];
+    char val[STR_MAX + 1];
+    if (off >= (u32)s->fmt[1]) {
+        r_s("patch type="); r_dec(s->fmt[0]);
+        r_s(" handle=0x"); r_hex(s->handle, 4);
+        r_s(" "); r_s(label); r_s(": (field absent at len="); r_dec(s->fmt[1]); r_s(") skipped\r\n");
+        *skipped += 1;
+        return 0;
+    }
+    if (get_string(s, off, orig, sizeof(orig)) && !is_placeholder(orig)) {
+        derive_pattern(seed, domain, orig, val);
+        set_string_logged(s, off, val, label, applied);
+        return 1;
+    }
+    r_s("patch type="); r_dec(s->fmt[0]);
+    r_s(" handle=0x"); r_hex(s->handle, 4);
+    r_s(" "); r_s(label); r_s(": placeholder/empty original kept\r\n");
+    *skipped += 1;
+    return 0;
+}
+
 static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
     u32 mem_idx = 0;
     char val[STR_MAX + 1];
@@ -1090,16 +1138,7 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                     r_s(" baseboard-serial: placeholder/empty original kept\r\n");
                     *skipped += 1;
                 }
-                if ((u32)s->fmt[1] > 0x08) {
-                    if (get_string(s, 0x08, orig, sizeof(orig)) && !is_placeholder(orig)) {
-                        derive_pattern(seed, "baseboard-asset", orig, val);
-                        set_string_logged(s, 0x08, val, "baseboard-asset", applied);
-                    } else {
-                        r_s("patch type=2 handle=0x"); r_hex(s->handle, 4);
-                        r_s(" baseboard-asset: placeholder/empty original kept\r\n");
-                        *skipped += 1;
-                    }
-                }
+                patch_pattern_string(s, 0x08, seed, "baseboard-asset", "baseboard-asset", applied, skipped);
             }
         } else if (type == 3) {
             if (g_fields & 4) {
@@ -1123,6 +1162,33 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                         r_s(" chassis-asset: placeholder/empty original kept\r\n");
                         *skipped += 1;
                     }
+                }
+                if ((u32)s->fmt[1] >= 0x11) {
+                    u8 oem[4];
+                    int set = 0;
+                    for (int k = 0; k < 4; ++k) {
+                        oem[k] = s->fmt[0x0D + k];
+                        if (oem[k] != 0x00 && oem[k] != 0xFF) set = 1;
+                    }
+                    if (set) {
+                        u8 h[32];
+                        u8 derived[4];
+                        derive_hash(seed, "chassis-oem", h);
+                        mem_copy(derived, h, 4);
+                        r_s("patch type=3 handle=0x"); r_hex(s->handle, 4);
+                        r_s(" chassis-oem: "); r_hex(rd32(oem), 8);
+                        r_s(" -> "); r_hex(rd32(derived), 8); r_s("\r\n");
+                        mem_copy(s->fmt + 0x0D, derived, 4);
+                        *applied += 1;
+                    } else {
+                        r_s("patch type=3 handle=0x"); r_hex(s->handle, 4);
+                        r_s(" chassis-oem: unset (0/FF) kept\r\n");
+                        *skipped += 1;
+                    }
+                } else {
+                    r_s("patch type=3 handle=0x"); r_hex(s->handle, 4);
+                    r_s(" chassis-oem: (field absent at len="); r_dec(s->fmt[1]); r_s(") skipped\r\n");
+                    *skipped += 1;
                 }
             }
         } else if (type == 4) {
@@ -1253,10 +1319,14 @@ EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
     load_config(mode, sizeof(mode), seed, sizeof(seed));
     int is_patch = s_eq(mode, "patch") ? 1 : 0;
     int is_copy = s_eq(mode, "copy") ? 1 : 0;
+    // Remove stale diagnostic files from earlier boots/staging versions before
+    // doing anything else; only opt-in diagnostics are recreated below.
+    remove_diag_files();
     r_s("mode="); r_s(mode); r_s(is_patch ? " (patch)" : (is_copy ? " (copy)" : " (probe)")); r_s("\r\n");
     r_s("seed="); r_s(seed); r_s("\r\n");
     r_s("fields=0x"); r_hex((u64)g_fields, 2); r_s("\r\n");
-    r_s("chain="); r_s(g_chain ? "windows" : "skip"); r_s(" rawdump="); r_dec((u64)g_rawdump); r_s("\r\n");
+    r_s("chain="); r_s(g_chain ? "windows" : "skip"); r_s(" report="); r_dec((u64)g_report);
+    r_s(" rawdump="); r_dec((u64)g_rawdump); r_s("\r\n");
     r_s("config_file="); r_s(g_cfg_found ? "found" : "missing (defaults used)"); r_s("\r\n");
     r_s("sha256_selftest="); r_s(sha256_selftest() ? "ok" : "FAILED"); r_s("\r\n");
 
@@ -1431,8 +1501,10 @@ EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
     else r_s("result=OK (probe only)\r\n");
     if (g_chain) r_s("chainload: calling LoadImage/StartImage bootmgfw.efi\r\n");
     else r_s("chainload: skipped by config (returning to firmware)\r\n");
-    EFI_STATUS wr = write_file(kReportPath, g_rep, g_rep_len);
-    if (wr != 0) return 0x10 + wr;
+    if (g_report) {
+        EFI_STATUS wr = write_file(kReportPath, g_rep, g_rep_len);
+        if (wr != 0) return 0x10 + wr;
+    }
     if (!g_chain) return EFI_SUCCESS;
 
     EFI_STATUS cr = chainload_windows(ImageHandle);

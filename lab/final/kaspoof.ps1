@@ -58,6 +58,8 @@ $ProcJournal = 'C:\ProgramData\OemCfg\procctl-journal.dat'
 $ProcCtl = 'C:\ProgramData\OemCfg\procctl.exe'
 $EdidScript = Join-Path $Repo 'lab\edid-override.ps1'
 $SavedSmbios = 'C:\ProgramData\OemCfg\config.original.txt'
+$UefiEntryPath = '\EFI\OemCfg\oemcfg.efi'
+$LegacyUefiEntryDesc = 'OEM Configuration Table Loader'
 
 function Test-Admin {
     return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -90,7 +92,7 @@ function Get-SmbiosConfig {
 }
 
 function Set-SmbiosConfig([string]$newMode, [string]$newSeed) {
-    $lines = @("mode=$newMode", "seed=$newSeed")
+    $lines = @("mode=$newMode", "seed=$newSeed", "report=0")
     $mounted = $false
     try {
         & mountvol.exe S: /s *> $null
@@ -513,7 +515,7 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     $stageUefi = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
     if (Test-Path -LiteralPath $stageUefi) {
         # stage-uefi writes the ESP config and re-arms the one-shot firmware boot entry
-        $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stageUefi -Mode 'patch' -Seed $newSeed 2>&1 | Out-String
+        $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stageUefi -Mode 'patch' -Seed $newSeed -NoReport 2>&1 | Out-String
         $log.Add('[smbios] staged via stage-uefi (rc=' + $LASTEXITCODE + ') ESP config mode=patch seed=' + $newSeed + ' (active after restart)')
     } else {
         Set-SmbiosConfig -newMode 'patch' -newSeed $newSeed
@@ -695,7 +697,7 @@ function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
         $seed = if ($cfg -and $cfg.seed) { $cfg.seed } else { 'restored' }
         $stageUefi = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
         if (Test-Path -LiteralPath $stageUefi) {
-            $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stageUefi -Mode 'probe' -Seed $seed 2>&1 | Out-String
+            $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stageUefi -Mode 'probe' -Seed $seed -NoReport 2>&1 | Out-String
             $log.Add('[smbios] staged via stage-uefi mode=probe (rc=' + $LASTEXITCODE + ') (UEFI app stops patching -> original SMBIOS after restart)')
         } else {
             Set-SmbiosConfig -newMode 'probe' -newSeed $seed
@@ -945,6 +947,21 @@ function Clear-DeepTraces {
         }
     }
     $done.Add('uefi_out_cleared=' + $uo)
+    $uefiDiag = 0
+    try {
+        & mountvol.exe S: /s *> $null
+        if ($LASTEXITCODE -eq 0) {
+            foreach ($f in @('report.txt', 'raw-before.bin', 'raw-after.bin', 'chainload-failed.txt')) {
+                $p = Join-Path 'S:\EFI\OemCfg' $f
+                if (Test-Path -LiteralPath $p) {
+                    Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+                    if (-not (Test-Path -LiteralPath $p)) { $uefiDiag++ }
+                }
+            }
+            & mountvol.exe S: /d *> $null
+        }
+    } catch { }
+    $done.Add('uefi_diag_removed=' + $uefiDiag)
     $tp = 0
     Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object {
         $td = Join-Path $_.FullName 'AppData\Local\Temp'
@@ -1057,7 +1074,8 @@ function Get-FwBootState {
             if ($t -match '^\s*path\s+(.+?)\s*$') { $cur.path = $Matches[1].Trim(); continue }
         }
         if ($cur) { $entries += $cur }
-        $ours = @($entries | Where-Object { $_.desc -eq 'OEM Configuration Table Loader' }) | Select-Object -First 1
+        $ours = @($entries | Where-Object { $_.path -ieq $UefiEntryPath }) | Select-Object -First 1
+        if (-not $ours) { $ours = @($entries | Where-Object { $_.desc -ieq $LegacyUefiEntryDesc }) | Select-Object -First 1 }
         if ($ours) { $r.entryId = $ours.id; $r.entryPath = $ours.path }
         $ord = @(& bcdedit.exe /enum '{fwbootmgr}' 2>$null)
         $collect = $false
@@ -1073,7 +1091,7 @@ function Get-FwBootState {
             $r.oursInOrder = ($r.order -contains $r.entryId)
             if ($r.order.Count -gt 0) { $r.oursFirst = ($r.order[0] -eq $r.entryId) }
             # ok requires our loader FIRST in BootOrder: it then runs (and patches SMBIOS) at every boot
-            $r.ok = ($r.oursInOrder -and $r.oursFirst -and ($r.entryPath -eq '\EFI\OemCfg\oemcfg.efi'))
+            $r.ok = ($r.oursInOrder -and $r.oursFirst -and ($r.entryPath -ieq $UefiEntryPath))
         }
     } catch { }
     return $r
@@ -1142,7 +1160,7 @@ function Invoke-Repair {
     $stage = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
     if (-not $fw.ok) {
         if (Test-Path -LiteralPath $stage) {
-            $null = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stage -Mode 'patch' -Seed $expected 2>&1 | Out-String
+            $null = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stage -Mode 'patch' -Seed $expected -NoReport 2>&1 | Out-String
             $L.Add('[smbios] boot entry/order repaired via stage-uefi (rc=' + $LASTEXITCODE + ')')
             $needReboot = $true
         } else { $L.Add('[smbios] boot entry/order wrong and stage-uefi.ps1 missing') }
@@ -1413,7 +1431,7 @@ function Test-BootReadiness {
         if (-not $fw.entryId) { $failures += 'uefi_entry_missing' }
         else {
             if (-not $fw.oursInOrder) { $failures += 'uefi_entry_not_in_order' }
-            if ($fw.entryPath -ne '\EFI\OemCfg\oemcfg.efi') { $failures += 'uefi_entry_path_bad' }
+            if ($fw.entryPath -ine $UefiEntryPath) { $failures += 'uefi_entry_path_bad' }
         }
     }
     try {

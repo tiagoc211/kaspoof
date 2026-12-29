@@ -28,8 +28,15 @@ mapped image remains until reboot. The filter also patches
 the seed (while partition type GUIDs are preserved). Raw low-offset disk reads
 (IRP_MJ_READ) containing a valid primary GPT header are also patched in the
 filter: GPT DiskGUID, partition GUIDs when the complete entry array is in the
-same buffer, the MBR signature, and both GPT CRCs. Raw reads of the backup GPT
-or partial entry-array-only reads are not fully covered. In v4.5.1 the filter
+same buffer, the MBR signature, and both GPT CRCs. V4.5.5 extends this to a
+validated backup GPT header (`MyLBA != 1`, `AlternateLBA = 1`, valid header CRC
+and sector-size relation) and full primary/backup entry arrays in the same
+buffer as their header, plus a validated MBR-only sector-0 signature; partial
+or entry-array-only reads, buffered (non-MDL) and chained-MDL reads are left
+unchanged so GPT CRCs stay consistent. V4.5.6 also derives printable ASCII
+storage-adapter serial (wide), ASCII FRU IDs, NVMe namespace NGUID/EUI64
+(`CNS=0`) and Ex protocol-specific replies; topology/health properties and
+binary/checksummed FRUs are preserved. In v4.5.1 the filter
 also attaches above `\Device\spaceport` and derives cached identifier tokens in
 `IOCTL_SPACEPORT_GET_DRIVE_INFO` (0xE70408) / `GET_DRIVES` (0xE70404) replies
 with the same `uid-id` derivation as `StorageDeviceIdProperty`, so
@@ -58,3 +65,17 @@ Requirements:
 
 The filter is two-phase: apply + reboot stages SMBIOS/user-mode layers and the
 disk filter is loaded on demand after each boot (`kaspoof -Mode load-driver`).
+
+UEFI SMBIOS loader footprint (v4.5.17): the firmware entry uses the generic
+description `Windows Boot Manager`; `stage-uefi.ps1` migrates legacy
+`OEM Configuration Table Loader` entries and removes leftover staging files so
+only `oemcfg.efi` + `config.txt` remain on the ESP. Verbose `report.txt` and
+raw dumps are opt-in diagnostics (`report=1`/`raw=1`) and stale copies are
+cleaned at boot and deep-clean. The loader derives SMBIOS Type 1
+serial/UUID/SKU/Family, Type 2 serial/asset, Type 3 serial/asset/OEM-defined,
+Type 4 serial/asset/part, Type 11 known-token OEM strings, Type 17 memory
+manufacturer/serial/asset/part/firmware/JEDEC IDs (populated DIMMs only) and
+Type 22 battery serial; ACPI/AML tables (including `MSDM`/`SLIC`) are not
+rewritten. Residual: the ESP path `\EFI\OemCfg\oemcfg.efi` stays visible in
+firmware NVRAM/`bcdedit /enum firmware` and `config.txt` holds mode/seed —
+unavoidable for an unsigned UEFI boot application.

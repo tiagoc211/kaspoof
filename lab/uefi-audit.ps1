@@ -154,7 +154,8 @@ public static class UefiAudit
         }
     }
 
-    // Extra SMBIOS types that can carry identity but are not patched today (B1 audit).
+    // SMBIOS fields that can carry identity (T2/T3 asset tags + T3 OEM-defined
+    // are derived by the UEFI loader since v4.5.17; others remain audit-only).
     // Returns only field hashes/lengths (never raw strings).
     public static string ExtraTypes()
     {
@@ -175,10 +176,16 @@ public static class UefiAudit
             {
                 sb.Append("T0{bios_vendor=" + Sha8(Str(b, s, e, b[p + 4])) + ",bios_ver=" + Sha8(Str(b, s, e, b[p + 5])) + ",date=" + Sha8(Str(b, s, e, b[p + 8])) + "} ");
             }
-            else if (type == 3 && slen >= 0x07)
+            else if (type == 2 && slen >= 0x09)
+            {
+                string asset = slen > 0x08 ? Str(b, s, e, b[p + 0x08]) : "";
+                sb.Append("T2{serial=" + Sha8(Str(b, s, e, b[p + 0x07])) + ",asset=" + Sha8(asset) + "} ");
+            }
+            else if (type == 3 && slen >= 0x08)
             {
                 string asset = slen > 0x07 ? Str(b, s, e, b[p + 0x07]) : "";
-                sb.Append("T3{serial=" + Sha8(Str(b, s, e, b[p + 0x06])) + ",asset=" + Sha8(asset) + "} ");
+                string oem = slen >= 0x11 ? BitConverter.ToString(b, p + 0x0D, 4) : "";
+                sb.Append("T3{serial=" + Sha8(Str(b, s, e, b[p + 0x06])) + ",asset=" + Sha8(asset) + ",oem=" + Sha8(oem) + "} ");
             }
             else if (type == 4 && slen >= 0x1A)
             {

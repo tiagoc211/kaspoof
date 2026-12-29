@@ -69,10 +69,11 @@ static void build_identity_table(void) {
     static const char *const s2[] = { "HP", "BoardProd", "A.1", "BOARD123", "BASSET99" };
     add_struct(2, 0x200, t2, sizeof(t2), s2, 5);
 
-    /* Type 3: serial at 0x06, asset tag at 0x07. */
+    /* Type 3: serial at 0x06, asset tag at 0x07, OEM-defined at 0x0D. */
     u8 t3[0x15];
     mem_zero(t3, sizeof(t3));
     t3[4] = 1; t3[5] = 2; t3[6] = 3; t3[7] = 4;
+    t3[0x0D] = 0x11; t3[0x0E] = 0x22; t3[0x0F] = 0x33; t3[0x10] = 0x44;
     static const char *const s3[] = { "HP", "ChassisVer", "CHASS123", "CASSET77" };
     add_struct(3, 0x300, t3, sizeof(t3), s3, 4);
 
@@ -95,13 +96,16 @@ static void build_identity_table(void) {
     };
     add_struct(11, 0xB00, t11, sizeof(t11), s11, 7);
 
-    /* Type 17: populated DIMM (Size at 0x0C), serial 0x18, part 0x1A. */
-    u8 t17[0x1B];
+    /* Type 17: populated DIMM (Size at 0x0C), manufacturer 0x17, serial 0x18,
+       asset 0x19, part 0x1A, firmware 0x2B. */
+    u8 t17[0x2C];
     mem_zero(t17, sizeof(t17));
     t17[0x0C] = 0x00; t17[0x0D] = 0x20; /* 8192 MB */
-    t17[0x18] = 1; t17[0x1A] = 2;
-    static const char *const s17[] = { "MEM12345", "PART-12345" };
-    add_struct(17, 0x1100, t17, sizeof(t17), s17, 2);
+    t17[0x17] = 3; t17[0x18] = 1; t17[0x19] = 4; t17[0x1A] = 2; t17[0x2B] = 5;
+    static const char *const s17[] = {
+        "MEM12345", "PART-12345", "MEMORY-MFG", "MEM-ASSET", "FW-1.2"
+    };
+    add_struct(17, 0x1100, t17, sizeof(t17), s17, 5);
 
     /* Type 22: battery serial at 0x07. */
     u8 t22[0x1A];

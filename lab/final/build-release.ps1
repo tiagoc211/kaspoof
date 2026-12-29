@@ -26,7 +26,7 @@
 # V3 Free requires Secure Boot OFF only for the unsigned UEFI SMBIOS loader;
 # DSE can stay ON and testsigning is not required.
 param(
-    [string]$Version = '4.5.16',
+    [string]$Version = '4.5.17',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
@@ -233,6 +233,23 @@ $notes = @(
     '  V4.5: raw low-offset disk reads containing a primary GPT header are patched in the filter',
     '  (DiskGUID, partition GUIDs when full entry array present, MBR signature, GPT CRCs fixed).',
     '  V4.5.1: filter also patches Storage Spaces spaceport drive-info replies so Get-PhysicalDisk.UniqueId matches Get-Disk; load-driver refreshes the provider cache.',
+    '  V4.5.2: CfgCtl diskpnp derives Enum\SCSI value surfaces (FriendlyName/DeviceDesc/HardwareID/',
+    '  CompatibleIDs/Mfg) from the mirror model; PnP instance ID/Enum key path remains residual.',
+    '  V4.5.3: NTFS backup boot sector volume serial (last logical sector) patched, verified, journaled and restored with the primary VBR.',
+    '  V4.5.4: MountedDevices \??\Volume{GUID} aliases renamed to seed-derived GUIDs (drive letters and DMIO data unchanged).',
+    '  V4.5.5: raw disk reads also patch validated backup GPT headers/full entry arrays and MBR-only sector 0; partial arrays untouched.',
+    '  V4.5.6: filter derives storage adapter serial/FRU/NVMe namespace IDs; CfgCtl scrubs identifier-named storage controller registry values.',
+    '  V4.5.7: permanent NIC MAC reported as residual; exact MAC copies in adapter/NDI/Enum/Control/NetworkCards registry scrubbed and journaled.',
+    '  V4.5.8: CfgCtl nicpnp derives network-class/Enum display, vendor and HardwareID copies (binding values untouched).',
+    '  V4.5.9: DUID, NDI defaults, stale NetworkList signature MAC/DNS suffix scrubbed; deep-clean targeted cleanup, event-log wipe opt-in.',
+    '  V4.5.10: GPU registry PCI identity copies (HardwareID/CompatibleIDs/MatchingDeviceId) derived as decoys; PNPDeviceID/Enum path residual.',
+    '  V4.5.11: GPU VBIOS registry values (BiosString/VideoBiosVersion/VideoBiosDate) derived and re-scrubbed after boot; NVAPI/PCI residual.',
+    '  V4.5.12: monitor Enum\DISPLAY registry values and stale keys scrubbed from derived EDID; active PnP key path/kernel PNPDeviceID residual.',
+    '  V4.5.13: cached TPM EK leaf certificates (EKCertStore/EKCertStoreECC) and EKPub registry caches scrubbed journaledly; hardware TPM residual.',
+    '  V4.5.14: SMBIOS Type 2/3/4/11/22 fields, cached OEM registry copies and stale UUID keys scrubbed; ACPI/MSDM tables remain unmodified.',
+    '  V4.5.15: cosmetic CPU ProcessorNameString and microcode registry caches derived and re-scrubbed after boot; CPUID/hardware specs residual.',
+    '  V4.5.16: SMBIOS Type 17 memory manufacturer/serial/asset/part/firmware/JEDEC IDs derived; direct SPD SMBus reads remain original.',
+    '  V4.5.17: SMBIOS Type 2/3 asset + Type 3 OEM field derived; UEFI report/raw diagnostics opt-in and stale files removed; generic boot description.',
     '',
     'REQUIREMENTS: UEFI, Secure Boot OFF (unsigned UEFI SMBIOS loader), BitLocker OFF/suspended.',
     'DSE / Driver Signature Enforcement stays ON (testsigning OFF).'

@@ -2,45 +2,84 @@
 # {bootmgr} + path override, entry made FIRST in the firmware boot order (so
 # the app runs at every boot: patch SMBIOS, chainload bootmgfw.efi) and
 # bootsequence set for the immediate next boot.
+#
+# The entry uses a generic description ("Windows Boot Manager") to blend in
+# with the normal firmware entry; existing legacy entries named "OEM
+# Configuration Table Loader" are recognized and renamed in place. The ESP
+# path \EFI\OemCfg\oemcfg.efi remains visible in NVRAM/bcdedit (unavoidable:
+# firmware must load an actual file from the ESP). Stale diagnostic/staging
+# files in \EFI\OemCfg are removed leaving only oemcfg.efi + config.txt.
+#
 # -Mode probe|patch, -Seed <text>, -Fields <decimal bitmask> (optional),
-# -Chain skip (diagnostic: app writes its report and returns to the firmware
-# instead of chainloading Windows; recovery is `vmctl stop --vm work --kill`
-# followed by `vmctl start --vm work`, because bootsequence is already consumed).
+# -Chain skip (diagnostic: app returns to firmware instead of chainloading;
+# recovery is `vmctl stop --vm work --kill` followed by `vmctl start --vm work`,
+# because bootsequence is already consumed), -NoReport (do not write ESP
+# diagnostic report.txt; production uses this).
 param(
     [string]$Mode = 'probe',
     [string]$Seed = 'phase3-lab07-vm',
     [string]$Fields = '',
-    [string]$Chain = ''
+    [string]$Chain = '',
+    [switch]$NoReport
 )
 $ErrorActionPreference = 'Stop'
 $uefiDir = 'C:\ProgramData\OemCfg\uefi'
-$desc = 'OEM Configuration Table Loader'
+$desc = 'Windows Boot Manager'
+$legacyDesc = 'OEM Configuration Table Loader'
+$entryPath = '\EFI\OemCfg\oemcfg.efi'
+$espDir = 'S:\EFI\OemCfg'
+$keepFiles = @('oemcfg.efi', 'config.txt')
 
 & mountvol S: /s
 if ($LASTEXITCODE -ne 0) { throw "mountvol /s failed: $LASTEXITCODE" }
 try {
-    New-Item -ItemType Directory -Force -Path 'S:\EFI\OemCfg' | Out-Null
-    Copy-Item (Join-Path $uefiDir 'oemcfg.efi') 'S:\EFI\OemCfg\oemcfg.efi' -Force
-    foreach ($f in 'report.txt', 'raw-before.bin', 'raw-after.bin', 'chainload-failed.txt') {
-        Remove-Item (Join-Path 'S:\EFI\OemCfg' $f) -ErrorAction SilentlyContinue
-    }
+    New-Item -ItemType Directory -Force -Path $espDir | Out-Null
+    # Clean up leftover diagnostic/staging files from earlier boots/versions.
+    Get-ChildItem -LiteralPath $espDir -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { $keepFiles -notcontains $_.Name } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    Copy-Item (Join-Path $uefiDir 'oemcfg.efi') (Join-Path $espDir 'oemcfg.efi') -Force
     Remove-Item 'S:\startup.nsh' -ErrorAction SilentlyContinue
     $cfg = "mode=$Mode`r`nseed=$Seed`r`n"
     if ($Fields -ne '') { $cfg += "fields=$Fields`r`n" }
     if ($Chain -eq 'skip') { $cfg += "chain=skip`r`n" }
-    [IO.File]::WriteAllText('S:\EFI\OemCfg\config.txt', $cfg, [Text.Encoding]::ASCII)
-    Get-ChildItem 'S:\EFI\OemCfg' | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Output
+    if ($NoReport) { $cfg += "report=0`r`n" } else { $cfg += "report=1`r`n" }
+    [IO.File]::WriteAllText((Join-Path $espDir 'config.txt'), $cfg, [Text.Encoding]::ASCII)
+    Get-ChildItem $espDir | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Output
     Write-Output ("config: " + $cfg.Trim() -replace "`r`n", ' | ')
 } finally {
     & mountvol S: /d
 }
 
-# Reuse an existing entry with our description, else copy {bootmgr}.
-$fw = & bcdedit.exe /enum firmware
-$id = $null; $cur = $null
+# Reuse an existing entry (matched by our path or the legacy description), else
+# copy {bootmgr} with the generic description.
+$fw = @(& bcdedit.exe /enum firmware)
+$entries = @(); $cur = $null
 foreach ($line in $fw) {
-    if ($line -match '^\s*identifier\s+(\{[0-9a-fA-F\-]+\})') { $cur = $Matches[1] }
-    elseif ($line -match ('^\s*description\s+' + [regex]::Escape($desc) + '\s*$')) { $id = $cur; break }
+    $t = [string]$line
+    if ($t -match '^\s*identifier\s+(\{[^}]+\})') {
+        if ($cur) { $entries += $cur }
+        $cur = @{ id = $Matches[1]; desc = ''; path = '' }
+        continue
+    }
+    if ($null -eq $cur) { continue }
+    if ($t -match '^\s*description\s+(.+?)\s*$') { $cur.desc = $Matches[1].Trim(); continue }
+    if ($t -match '^\s*path\s+(.+?)\s*$') { $cur.path = $Matches[1].Trim(); continue }
+}
+if ($cur) { $entries += $cur }
+$existing = @($entries | Where-Object { $_.path -ieq $entryPath }) | Select-Object -First 1
+if (-not $existing) { $existing = @($entries | Where-Object { $_.desc -ieq $legacyDesc }) | Select-Object -First 1 }
+$id = $null
+if ($existing) {
+    $id = $existing.id
+    if ($existing.path -ine $entryPath) {
+        & bcdedit.exe /set $id path $entryPath | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'bcdedit /set path failed' }
+    }
+    if ($existing.desc -ine $desc) {
+        & bcdedit.exe /set $id description $desc | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'bcdedit /set description failed' }
+    }
 }
 if (-not $id) {
     $out = (& bcdedit.exe /copy '{bootmgr}' /d $desc) -join "`n"
@@ -48,8 +87,10 @@ if (-not $id) {
     if ($LASTEXITCODE -ne 0) { throw 'bcdedit /copy failed' }
     if ($out -notmatch '(\{[0-9a-fA-F\-]{36}\})') { throw "could not parse new id from: $out" }
     $id = $Matches[1]
-    & bcdedit.exe /set $id path '\EFI\OemCfg\oemcfg.efi'
+    & bcdedit.exe /set $id path $entryPath | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'bcdedit /set path failed' }
+    & bcdedit.exe /set $id description $desc | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'bcdedit /set description failed' }
 }
 Write-Output "entry: $id"
 & bcdedit.exe /enum $id
@@ -62,5 +103,5 @@ if ($LASTEXITCODE -ne 0) { throw 'bcdedit displayorder /addfirst failed' }
 & bcdedit.exe /set '{fwbootmgr}' bootsequence $id
 if ($LASTEXITCODE -ne 0) { throw 'bcdedit bootsequence failed' }
 & bcdedit.exe /enum '{fwbootmgr}'
-Write-Output '--- firmware entries mentioning HWID ---'
-& bcdedit.exe /enum firmware | Select-String -Pattern 'OEM Configuration' -Context 2,2
+Write-Output '--- firmware entries referencing our ESP path ---'
+& bcdedit.exe /enum firmware | Select-String -Pattern 'OemCfg|OEM Configuration' -Context 2,2
