@@ -22,7 +22,7 @@
 #
 # The package is test-signed by design (Secure Boot off + testsigning on).
 param(
-    [string]$Version = '2.1.2',
+    [string]$Version = '2.1.3',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
@@ -126,24 +126,41 @@ Require-File $iconFile
 Copy-Into $iconFile 'OemCfgLab\lab\final\kaspoof.ico'
 
 # normal-app launcher (WinExe, requireAdministrator, no console)
+# Prefer Roslyn csc from VS Build Tools so /deterministic works; fall back to
+# the .NET Framework csc only if Roslyn is not installed.
 $csc = $null
-foreach ($cand in @(
-    (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
-    (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
-)) {
-    if (Test-Path -LiteralPath $cand) { $csc = $cand; break }
+$cscDeterministic = $false
+$vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+if (Test-Path -LiteralPath $vswhere) {
+    $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+    if ($vs) {
+        foreach ($rel in @('MSBuild\Current\Bin\Roslyn\csc.exe', 'MSBuild\Current\Bin\Roslyn\bincore\csc.exe')) {
+            $cand = Join-Path $vs $rel
+            if (Test-Path -LiteralPath $cand) { $csc = $cand; $cscDeterministic = $true; break }
+        }
+    }
+}
+if (-not $csc) {
+    foreach ($cand in @(
+        (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
+        (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
+    )) {
+        if (Test-Path -LiteralPath $cand) { $csc = $cand; break }
+    }
 }
 if (-not $csc) { throw 'csc.exe (.NET Framework 4.x) not found; cannot build kaspoof.exe launcher' }
+$cscFlags = @('/nologo')
+if ($cscDeterministic) { $cscFlags += '/deterministic+'; $cscFlags += '/debug-' }
 $launcherSrc = Join-Path $Repo 'lab\final\KaspoofLauncher.cs'
 $launcherManifest = Join-Path $Repo 'lab\final\KaspoofLauncher.manifest'
 Require-File $launcherSrc
 Require-File $launcherManifest
 $launcherExe = Join-Path $stage 'OemCfgLab\kaspoof.exe'
-$cout = & $csc /nologo /target:winexe /optimize+ "/win32manifest:$launcherManifest" "/win32icon:$iconFile" /r:System.Windows.Forms.dll "/out:$launcherExe" $launcherSrc 2>&1 | Out-String
+$cout = & $csc @cscFlags /target:winexe /optimize+ "/win32manifest:$launcherManifest" "/win32icon:$iconFile" /r:System.Windows.Forms.dll "/out:$launcherExe" $launcherSrc 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $launcherExe)) {
     throw ("launcher build failed: " + $cout.Trim())
 }
-Write-Output ("built_launcher=" + $launcherExe)
+Write-Output ("built_launcher=" + $launcherExe + " csc=" + (Split-Path $csc -Leaf) + " deterministic=" + $cscDeterministic)
 
 # optional docs (copied only when present)
 $docCount = 0
@@ -169,7 +186,7 @@ Set-Content -LiteralPath (Join-Path $stage 'SOURCE-HASHES.txt') -Value $sourceHa
 
 $notes = @(
     ('kaspoof ' + $Version + ' - HWID Lab v2 release'),
-    ('built ' + (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')),
+    'built: reproducible (source hashes in SOURCE-HASHES.txt)',
     '',
     'REQUIREMENTS: Secure Boot OFF, testsigning ON (self-signed test driver), VBS/HVCI OFF, BitLocker off/suspended.',
     'The filter driver ships UNSIGNED; install-release.ps1 signs it on the target machine with a fresh local',
@@ -192,16 +209,39 @@ $notes = @(
 Set-Content -LiteralPath (Join-Path $stage 'RELEASE-NOTES.txt') -Value $notes -Encoding UTF8
 
 $manifest = @()
-Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName | ForEach-Object {
-    $rel = $_.FullName.Substring($stage.Length).TrimStart('\')
-    $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower()
-    $manifest += ($h + '  ' + $rel)
+$stageFiles = @(Get-ChildItem -LiteralPath $stage -Recurse -File | ForEach-Object {
+    [pscustomobject]@{ File = $_; Rel = $_.FullName.Substring($stage.Length).TrimStart('\') }
+} | Sort-Object Rel)
+foreach ($sf in $stageFiles) {
+    $h = (Get-FileHash -LiteralPath $sf.File.FullName -Algorithm SHA256).Hash.ToLower()
+    $manifest += ($h + '  ' + $sf.Rel)
 }
 Set-Content -LiteralPath (Join-Path $stage 'MANIFEST.txt') -Value $manifest -Encoding ASCII
 
 $zip = Join-Path $OutDir ($name + '.zip')
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
-Compress-Archive -Path $stage -DestinationPath $zip -Force
+# Deterministic zip: sorted entries, normalized forward slashes, fixed timestamp,
+# fixed deflate level. Compress-Archive embeds file mtimes and is not reproducible.
+Add-Type -AssemblyName System.IO.Compression
+$fixedZipTime = [DateTimeOffset]::Parse('2000-01-01T00:00:00+00:00')
+$zipEntries = @(Get-ChildItem -LiteralPath $stage -Recurse -File | ForEach-Object {
+    [pscustomobject]@{ File = $_; Rel = ($name + '/' + $_.FullName.Substring($stage.Length).TrimStart('\').Replace('\', '/')) }
+} | Sort-Object Rel)
+$zipFs = [IO.File]::Open($zip, [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+try {
+    $zipArc = New-Object IO.Compression.ZipArchive($zipFs, [IO.Compression.ZipArchiveMode]::Create, $false)
+    try {
+        foreach ($ze in $zipEntries) {
+            $entry = $zipArc.CreateEntry($ze.Rel, [IO.Compression.CompressionLevel]::Optimal)
+            $entry.LastWriteTime = $fixedZipTime
+            $in = [IO.File]::OpenRead($ze.File.FullName)
+            try {
+                $out = $entry.Open()
+                try { $in.CopyTo($out) } finally { $out.Dispose() }
+            } finally { $in.Dispose() }
+        }
+    } finally { $zipArc.Dispose() }
+} finally { $zipFs.Dispose() }
 $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
 Set-Content -LiteralPath ($zip + '.sha256') -Value ($zipHash + '  ' + $name + '.zip') -Encoding ASCII
 
@@ -212,7 +252,7 @@ Require-File $setupSrc
 Require-File $setupManifest
 $setupExe = Join-Path $OutDir ('kaspoof-Setup-' + $Version + $suffix + '.exe')
 if (Test-Path -LiteralPath $setupExe) { Remove-Item -LiteralPath $setupExe -Force }
-$sout = & $csc /nologo /target:winexe /optimize+ "/win32manifest:$setupManifest" "/win32icon:$iconFile" /r:System.Windows.Forms.dll /r:System.IO.Compression.FileSystem.dll "/resource:$zip,KaspoofPayload.zip" "/out:$setupExe" $setupSrc 2>&1 | Out-String
+$sout = & $csc @cscFlags /target:winexe /optimize+ "/win32manifest:$setupManifest" "/win32icon:$iconFile" /r:System.Windows.Forms.dll /r:System.IO.Compression.FileSystem.dll "/resource:$zip,KaspoofPayload.zip" "/out:$setupExe" $setupSrc 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $setupExe)) {
     throw ("setup build failed: " + $sout.Trim())
 }

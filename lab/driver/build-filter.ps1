@@ -33,12 +33,12 @@ foreach ($p in $kmInclude, $sharedInclude, $kmLib) {
 }
 $obj = [IO.Path]::ChangeExtension($Out, '.obj')
 if (Test-Path $Out) { Remove-Item -Force $Out }
-$cl = '/nologo /c /GS- /Od /W4 /WX /Zl ' + $defs +
+$cl = '/nologo /Brepro /c /GS- /Od /W4 /WX /Zl ' + $defs +
     ' /I"' + $kmInclude + '" /I"' + $sharedInclude + '" /Fo:"' + $obj + '" "' + $Src + '"'
 $cmdline = 'call "' + $devcmd + '" -arch=' + $vsArch + ' -host_arch=' + $vsArch + ' -no_logo && cl ' + $cl
 & cmd.exe /c $cmdline
 if ($LASTEXITCODE -ne 0) { throw "cl failed: $LASTEXITCODE" }
-$lnk = '/NOLOGO /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /MACHINE:' + $machine +
+$lnk = '/NOLOGO /Brepro /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /MACHINE:' + $machine +
     ' /LIBPATH:"' + $kmLib + '" /OUT:"' + $Out + '" "' + $obj + '" ntoskrnl.lib'
 $cmdline2 = 'call "' + $devcmd + '" -arch=' + $vsArch + ' -host_arch=' + $vsArch + ' -no_logo && link ' + $lnk
 & cmd.exe /c $cmdline2

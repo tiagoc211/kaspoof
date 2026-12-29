@@ -25,6 +25,15 @@
     `Invoke-NewIdentity` reverts the staged UEFI/filter/MAC layers to `STATE: ORIGINAL`;
     fixed Windows PowerShell 5.1 native-stderr termination that skipped the rollback.
     Recovery: normal `new-identity` → reboot → verify 39/1 VM GPU quirk, disk/MAC/seed pass.)
+  - [x] Deterministic builds: MSVC `/Brepro` across cfgctl/procctl/driver/UEFI,
+    Roslyn `csc /deterministic+ /debug-`, fixed release notes and deterministic
+    sorted zip payload; `verify-reproducible-build.ps1` double-build hash check
+    passes on ARM64 + x64 (2.1.3 repeated builds matched zip/setup SHA-256:
+    arm64 setup `14c471cf…`, x64 setup `59a5d155…`).
+  - [x] Automated VM E2E harness: `lab/final/e2e_vm.py` covers fresh install,
+    apply/reboot/verify, restore/reboot ORIGINAL, failed-apply rollback, reapply,
+    upgrade preserving seed/journals/task, uninstall/reboot clean. Verified on
+    ARM64 VM: `[e2e] OK`, all seven phases.
   - [x] Fixed lifecycle bugs found during the run:
     - `Invoke-NewIdentity` now reinstalls `OemCfgFilter` when restore/uninstall removed it
     - `netcfg.ps1` keeps `Ndi\Params\NetworkAddress\default` synced to the current seed

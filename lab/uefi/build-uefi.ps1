@@ -24,11 +24,11 @@ if (-not $vsPath) { throw "VS $Arch tools not found" }
 $devcmd = Join-Path $vsPath 'Common7\Tools\VsDevCmd.bat'
 $obj = [IO.Path]::ChangeExtension($Out, '.obj')
 if (Test-Path $Out) { Remove-Item -Force $Out }
-$cl = '/nologo /c /GS- /Od /Oi- /W4 /WX /Zl "' + $Src + '" /Fo:"' + $obj + '"'
+$cl = '/nologo /Brepro /c /GS- /Od /Oi- /W4 /WX /Zl "' + $Src + '" /Fo:"' + $obj + '"'
 $cmdline = 'call "' + $devcmd + '" -arch=' + $vsArch + ' -host_arch=' + $vsArch + ' -no_logo && cl ' + $cl
 & cmd.exe /c $cmdline
 if ($LASTEXITCODE -ne 0) { throw "cl failed: $LASTEXITCODE" }
-$lnk = '/NOLOGO /SUBSYSTEM:EFI_APPLICATION /ENTRY:UefiMain /NODEFAULTLIB /FIXED:NO /MACHINE:' + $machine + ' /OUT:"' + $Out + '" "' + $obj + '"'
+$lnk = '/NOLOGO /Brepro /SUBSYSTEM:EFI_APPLICATION /ENTRY:UefiMain /NODEFAULTLIB /FIXED:NO /MACHINE:' + $machine + ' /OUT:"' + $Out + '" "' + $obj + '"'
 $cmdline2 = 'call "' + $devcmd + '" -arch=' + $vsArch + ' -host_arch=' + $vsArch + ' -no_logo && link ' + $lnk
 & cmd.exe /c $cmdline2
 if ($LASTEXITCODE -ne 0) { throw "link failed: $LASTEXITCODE" }

@@ -45,7 +45,7 @@ if (Test-Path $exe) { Remove-Item -Force $exe }
 if (Test-Path $obj) { Remove-Item -Force $obj }
 
 Write-Output "== build ($Arch) =="
-$clArgs = '/nologo /std:c++17 /EHsc /W4 /WX /O2 "' + $src + '" /Fe:"' + $exe + '" /Fo:"' + $obj + '"'
+$clArgs = '/nologo /Brepro /std:c++17 /EHsc /W4 /WX /O2 "' + $src + '" /Fe:"' + $exe + '" /Fo:"' + $obj + '"'
 $cmdline = 'call "' + $devcmd + '" -arch=' + $targetArch + ' -host_arch=' + $hostArch + ' -no_logo && cl ' + $clArgs
 & cmd.exe /c $cmdline
 if ($LASTEXITCODE -ne 0) { throw "cl failed with exit code $LASTEXITCODE" }
