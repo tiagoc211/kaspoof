@@ -27,7 +27,7 @@
 # V3 Free requires Secure Boot OFF only for the unsigned UEFI SMBIOS loader;
 # DSE can stay ON and testsigning is not required.
 param(
-    [string]$Version = '3.1.0',
+    [string]$Version = '3.1.1',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
@@ -226,9 +226,9 @@ $notes = @(
 )
 if ($byovd) {
     $notes += @(
-        'x64 BYOVD extras: Memory Integrity/HVCI OFF, VBS OFF recommended, Vulnerable Driver Blocklist OFF.',
-        '  Set HKLM\SYSTEM\CurrentControlSet\Control\CI\Config\VulnerableDriverBlocklistEnable=0 and reboot before Phase 2.',
-        '  Add Defender/AV exclusions for C:\OemCfgLab and C:\ProgramData\OemCfg (third-party signed driver risk).',
+        'x64 BYOVD extras auto-configured before restart: VulnerableDriverBlocklistEnable=0, HVCI/VBS OFF,',
+        '  Defender exclusions for C:\OemCfgLab + C:\ProgramData\OemCfg. Secure Boot must still be disabled',
+        '  manually in BIOS/UEFI (unsigned UEFI SMBIOS loader). Third-party AV/EDR may need an exclusion.',
         '',
         'INSTALL (elevated PowerShell, from the extracted folder):',
         '  .\install-release.ps1            # copies files to C:\OemCfgLab + C:\ProgramData\OemCfg',

@@ -1,6 +1,6 @@
 # kaspoof v2 roadmap
 
-## V3 BYOVD architecture (3.0.0, x64)
+## V3 BYOVD architecture (3.1.x, x64)
 
 - [x] Runtime disk filter `OemCfgFilter.sys` loaded on demand through a signed
   vulnerable driver (BYOVD, x64 iqvw64e.sys) with **DSE ON**:

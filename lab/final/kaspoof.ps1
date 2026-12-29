@@ -240,6 +240,30 @@ function Add-ProcCtlRestoreLog([System.Collections.Generic.List[string]]$Log) {
 function Get-DiskSeed {
     try { return [string](Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\OemCfgFilter\Parameters' -Name Seed -ErrorAction Stop).Seed } catch { return '' }
 }
+function Set-ByovdEnvironment([System.Collections.Generic.List[string]]$Log) {
+    if (-not (Test-Path -LiteralPath $DiskLoader)) { return }
+    try {
+        $ciKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config'
+        if (-not (Test-Path -LiteralPath $ciKey)) { New-Item -Path $ciKey -Force | Out-Null }
+        Set-ItemProperty -Path $ciKey -Name 'VulnerableDriverBlocklistEnable' -Value ([int]0) -Type DWord
+        $Log.Add('[env] VulnerableDriverBlocklistEnable=0 (active after restart)')
+    } catch { $Log.Add('[env] blocklist set failed: ' + $_.Exception.Message) }
+    try {
+        $hvciKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity'
+        if (-not (Test-Path -LiteralPath $hvciKey)) { New-Item -Path $hvciKey -Force | Out-Null }
+        Set-ItemProperty -Path $hvciKey -Name 'Enabled' -Value ([int]0) -Type DWord
+        try { Set-ItemProperty -Path $hvciKey -Name 'Locked' -Value ([int]0) -Type DWord -ErrorAction SilentlyContinue } catch { }
+        $dgKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard'
+        if (-not (Test-Path -LiteralPath $dgKey)) { New-Item -Path $dgKey -Force | Out-Null }
+        Set-ItemProperty -Path $dgKey -Name 'EnableVirtualizationBasedSecurity' -Value ([int]0) -Type DWord
+        $Log.Add('[env] HVCI/VBS disabled (active after restart)')
+    } catch { $Log.Add('[env] HVCI/VBS set failed: ' + $_.Exception.Message) }
+    try {
+        Add-MpPreference -ExclusionPath $Repo, 'C:\ProgramData\OemCfg' -ErrorAction Stop
+        $Log.Add('[env] Defender exclusions=True')
+    } catch { $Log.Add('[env] Defender exclusions=False: ' + $_.Exception.Message) }
+}
+
 function Invoke-DiskLoader([string[]]$LoaderArgs) {
     if (-not (Test-Path -LiteralPath $DiskLoader)) { throw ('disk loader not found: ' + $DiskLoader) }
     $out = & $DiskLoader @LoaderArgs 2>&1 | Out-String
@@ -403,6 +427,9 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     }
     # 1b) clean up any legacy V2 boot filter registration
     if (Remove-LegacyDiskFilter) { $log.Add('[legacy-filter] removed=True') }
+
+    # 1c) auto-configure x64 BYOVD prerequisites (applied on the upcoming restart)
+    Set-ByovdEnvironment $log
 
     # 2) stage boot-time layers for the next boot
     $stageUefi = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
@@ -932,6 +959,8 @@ function Invoke-Preflight {
     $di = Get-DiskDriverInfo
     $L.Add('disk_loader=' + $di.loader + ' disk_filter=' + $di.filter + ' vuln_driver=' + $di.vuln)
     $L.Add('disk_driver_loaded=' + $di.loaded)
+    try { $L.Add('blocklist_enable=' + [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' -Name VulnerableDriverBlocklistEnable -ErrorAction SilentlyContinue).VulnerableDriverBlocklistEnable) } catch { $L.Add('blocklist_enable=unknown') }
+    try { $L.Add('hvci_registry_enable=' + [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' -Name Enabled -ErrorAction SilentlyContinue).Enabled) } catch { $L.Add('hvci_registry_enable=unknown') }
     $L.Add('cfgctl_journal=' + (Test-Path -LiteralPath $HwidJournal))
     $L.Add('procctl_present=' + (Test-Path -LiteralPath $ProcCtl))
     $L.Add('procctl_journal=' + (Test-Path -LiteralPath $ProcJournal))
@@ -969,6 +998,7 @@ function Invoke-Repair {
         if ($smb -and $smb.mode -eq 'patch' -and [string]$smb.seed -eq $expected) { $L.Add('[smbios] ok (mode=patch, seed matches, boot entry ' + $(if ($fw.oursFirst) { 'first' } else { 'in order' }) + ')') }
         else { Set-SmbiosConfig -newMode 'patch' -newSeed $expected; $L.Add('[smbios] ESP config rewritten to mode=patch with expected seed'); $needReboot = $true }
     }
+    Set-ByovdEnvironment $L
     if (Test-Path -LiteralPath $DiskLoader) {
         $di = Get-DiskDriverInfo
         if (-not $di.loaded -or $di.seed -ne $expected) {
