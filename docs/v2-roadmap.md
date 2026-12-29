@@ -62,10 +62,26 @@
   raw bytes matched Get-Disk/Get-Partition GUID bytes; verify still 82/2.
   Residual: backup GPT at the end of disk and entry-array-only/partial reads
   are not fully covered.
+- [x] GPU PCI identity registry layer (4.5.10): `CfgCtl` derives deterministic,
+  format-valid `VEN_/DEV_/SUBSYS_/REV_` values per display device (seed +
+  original PCI ID) and rewrites the registry copies — `Enum\PCI\*` instance
+  `HardwareID`/`CompatibleIDs` (REG_MULTI_SZ, order/type preserved) and display
+  class `MatchingDeviceId` — journaled via the existing generic restore records,
+  alongside the existing DeviceDesc/Mfg/class string alignment. The `Enum\PCI`
+  device instance key path (`PNPDeviceID`), `Driver`/`Service`/`ClassGUID`/
+  `Parent`, and class driver binding are intentionally untouched so PnP/driver
+  enumeration keeps working. Residual: the kernel/PnP-enumerated
+  `PNPDeviceID`/`Enum\PCI` instance key path is still derived from real PCI
+  config space and remains original (and PnP may overwrite the registry
+  `HardwareID`/`CompatibleIDs` values on re-enumeration/reboot); the derived
+  registry PCI IDs are decoy copies that do not correspond to a real GPU model
+  (INF-derived display strings stay aligned with each other, not with the
+  decoy IDs); VBIOS, driver version/date, GPU UUID and board serial are also
+  still original.
 - [ ] Remaining V4 stealth: reduce identity residuals
   (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
-  GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads), two-phase window, and
-  environment footprint.
+  GPU PNPDeviceID/VBIOS/TPM/ACPI/CPUID, backup GPT / partial raw reads),
+  two-phase window, and environment footprint.
   `Get-PhysicalDisk.UniqueId` investigation: provider caches it in
   `smphost`/`WmiPrvSE`, ignores `StorageProvider.Discover`, and the only
   device IOCTL it issues is `0x2D118C` (dependent-disk probe, input `2`,
@@ -286,6 +302,9 @@
 - [ ] TPM EK / EK certificate / AIK / measured boot
 - [ ] CPUID / `Win32_Processor.ProcessorId`
 - [ ] GPU PCI ID / `PNPDeviceID` / VBIOS / driver version/date / GPU UUID / board serial
+  (4.5.10 derives the registry `HardwareID`/`CompatibleIDs`/`MatchingDeviceId`
+  copies as decoys; kernel-enumerated `PNPDeviceID`/`Enum\PCI` key path, VBIOS,
+  driver version/date, GPU UUID and board serial remain original)
 - [ ] Bluetooth radio `BD_ADDR` / firmware-only MACs
 - [ ] ACPI tables / `MSDM` / firmware NVRAM copies
 - [ ] `DigitalProductId` / Windows activation blobs
