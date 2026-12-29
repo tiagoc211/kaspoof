@@ -1,4 +1,4 @@
-﻿# kaspoof.ps1 - kaspoof desktop app (WinForms UI + CLI core).
+# kaspoof.ps1 - kaspoof desktop app (WinForms UI + CLI core).
 #
 # Flow (all layers share one master seed):
 #   New identity : generate random seed -> revert old -> stage SMBIOS ESP seed,
@@ -238,7 +238,7 @@ function Add-ProcCtlRestoreLog([System.Collections.Generic.List[string]]$Log) {
 }
 
 function Get-DiskSeed {
-    try { return [string](Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\OemCfgFilter\Parameters' -Name Seed -ErrorAction Stop).Seed } catch { return '' }
+    try { return [string](Get-ItemProperty -Path 'HKLM:\SOFTWARE\OemCfg' -Name Seed -ErrorAction Stop).Seed } catch { return '' }
 }
 function Set-ByovdEnvironment([System.Collections.Generic.List[string]]$Log) {
     if (-not (Test-Path -LiteralPath $DiskLoader)) { return }
@@ -279,15 +279,15 @@ function Get-DiskDriverInfo {
             $loaded = [bool]($r.out -match 'driver_loaded=True')
         } catch { }
     }
-    return @{ loaded = $loaded; seed = $seed; loader = $loader; filter = (Test-Path -LiteralPath $DiskFilter); vuln = (Test-Path -LiteralPath $VulnDriver) }
+    return @{ loaded = $loaded; seed = $seed; loader = $loader; payload = $loader; filter = (Test-Path -LiteralPath $DiskFilter); vuln = (Test-Path -LiteralPath $VulnDriver) }
 }
 function Invoke-LoadDiskDriver([string]$seedText) {
     if (-not (Test-Admin)) { throw 'Administrator rights are required.' }
     if (-not (Test-Path -LiteralPath $DiskLoader)) { throw ('disk loader not found: ' + $DiskLoader) }
-    foreach ($f in @($VulnDriver, $DiskFilter)) { if (-not (Test-Path -LiteralPath $f)) { throw ('disk driver payload missing: ' + $f) } }
     if (-not $seedText) { $seedText = Get-CurrentSeed }
+    if (-not $seedText) { $seedText = Get-DiskSeed }
     if (-not $seedText) { throw 'no active seed found (apply a new identity first)' }
-    $r = Invoke-DiskLoader @('load', $VulnDriver, $DiskFilter, $seedText)
+    $r = Invoke-DiskLoader @('load', $seedText)
     if ($r.rc -ne 0) { throw ('disk driver load failed (rc=' + $r.rc + '): ' + $r.out) }
     $cacheLine = 'storage_cache=not_refreshed'
     try {
@@ -360,7 +360,7 @@ function Get-StatusReport {
 
     $L.Add('=== SEED ===')
     $L.Add('smbios   : mode=' + $smbMode + ' seed=' + $(if ($smbSeed) { $smbSeed } else { '<none>' }))
-    $L.Add('diskdrv  : loaded=' + $diskInfo.loaded + ' loader=' + $diskInfo.loader + ' payload=' + ($diskInfo.filter -and $diskInfo.vuln) + ' seed=' + $(if ($diskInfo.seed) { $diskInfo.seed } else { '<none>' }))
+    $L.Add('diskdrv  : loaded=' + $diskInfo.loaded + ' loader=' + $diskInfo.loader + ' payload=' + $diskInfo.payload + ' seed=' + $(if ($diskInfo.seed) { $diskInfo.seed } else { '<none>' }))
     $L.Add('cfgctl  : journal=' + $(if ($ctlJournal) { 'present' } else { 'absent' }) + ' seed=' + $(if ($ctlSeed) { $ctlSeed } else { '<none>' }))
     $L.Add('proc    : journal=' + $(if ($procInfo.exists) { 'present' } else { 'absent' }) + ' patches=' + $(if ($procInfo.exists) { [string]$procInfo.records } else { '0' }) + $(if ($procInfo.error) { ' error=' + $procInfo.error } else { '' }))
     $L.Add('mac      : journal=' + $(if (Test-Path -LiteralPath $MacJournal) { 'present' } else { 'absent' }) + ' entries=' + $macEntries.Count + ' seed=' + $(if ($macSeed) { $macSeed } else { '<none>' }))
@@ -645,7 +645,7 @@ function Clear-Artifacts {
         'C:\ProgramData\OemCfg\CfgCtl.cpp', 'C:\ProgramData\OemCfg\ProcCtl.cpp', 'C:\ProgramData\OemCfg\procctl.obj',
         'C:\ProgramData\OemCfg\procctl-journal.dat.tmp', 'C:\ProgramData\OemCfg\OemCfgNet.c', 'C:\ProgramData\OemCfg\OemCfgNet.inf',
         'C:\ProgramData\OemCfg\OemCfgFilter.c', 'C:\ProgramData\OemCfg\OemCfgNet.sys', 'C:\ProgramData\OemCfg\OemCfgNet.cat',
-        'C:\ProgramData\OemCfg\CfgEcho.sys', 'C:\ProgramData\OemCfg\disk-probe.ps1', 'C:\ProgramData\OemCfg\nvme_variants.ps1',
+        'C:\ProgramData\OemCfg\loader.log', 'C:\ProgramData\OemCfg\CfgEcho.sys', 'C:\ProgramData\OemCfg\disk-probe.ps1', 'C:\ProgramData\OemCfg\nvme_variants.ps1',
         'C:\ProgramData\OemCfg\mac-apply-run.ps1', 'C:\ProgramData\OemCfg\mac-apply.log',
         'C:\ProgramData\OemCfg\mac-revert-run.ps1', 'C:\ProgramData\OemCfg\mac-revert.log',
         'C:\ProgramData\OemCfg\cfgctl.obj', 'C:\ProgramData\OemCfg\Inventory.cpp', 'C:\ProgramData\OemCfg\inventory.exe',
@@ -957,7 +957,7 @@ function Invoke-Preflight {
     $uniq = @($seeds | Sort-Object -Unique)
     $L.Add('seed_layers=' + $seeds.Count + ' distinct=' + $uniq.Count + ' unified=' + (($seeds.Count -ge 2) -and ($uniq.Count -eq 1)))
     $di = Get-DiskDriverInfo
-    $L.Add('disk_loader=' + $di.loader + ' disk_filter=' + $di.filter + ' vuln_driver=' + $di.vuln)
+    $L.Add('disk_loader=' + $di.loader + ' disk_payload_embedded=' + $di.payload)
     $L.Add('disk_driver_loaded=' + $di.loaded)
     try { $L.Add('blocklist_enable=' + [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' -Name VulnerableDriverBlocklistEnable -ErrorAction SilentlyContinue).VulnerableDriverBlocklistEnable) } catch { $L.Add('blocklist_enable=unknown') }
     try { $L.Add('hvci_registry_enable=' + [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' -Name Enabled -ErrorAction SilentlyContinue).Enabled) } catch { $L.Add('hvci_registry_enable=unknown') }
@@ -1264,10 +1264,7 @@ function Test-BootReadiness {
     try {
         if (Confirm-SecureBootUEFI -ErrorAction Stop) { $failures += 'secure_boot_on' }
     } catch { }
-    if (Test-Path -LiteralPath $DiskLoader) {
-        if (-not (Test-Path -LiteralPath $VulnDriver)) { $failures += 'disk_vuln_driver_missing' }
-        if (-not (Test-Path -LiteralPath $DiskFilter)) { $failures += 'disk_filter_missing' }
-    }
+    if (-not (Test-Path -LiteralPath $DiskLoader)) { $failures += 'disk_loader_missing' }
     return @{ ok = ($failures.Count -eq 0); failures = $failures }
 }
 

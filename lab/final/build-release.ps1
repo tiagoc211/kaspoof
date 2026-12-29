@@ -17,9 +17,8 @@
 #   OemCfgData\cfgctl.exe    user-mode identity layer
 #   OemCfgData\procctl.exe   process memory / thread-control layer
 #   OemCfgData\uefi\oemcfg-<arch>.efi       UEFI SMBIOS loader
-#   OemCfgData\OemCfgLoader.exe             BYOVD runtime loader (x64)
-#   OemCfgData\driver\OemCfgFilter.sys      unsigned runtime disk filter (x64)
-#   OemCfgData\driver\iqvw64e.sys           signed vulnerable driver (x64)
+#   OemCfgData\OemCfgLoader.exe             BYOVD runtime loader (x64, embeds XORed
+#                                           filter + vulnerable driver; no plain .sys)
 #   SOURCE-HASHES.txt        sha256 of the source inputs used for this build
 #   RELEASE-NOTES.txt
 #   MANIFEST.txt             sha256 per packaged file
@@ -27,7 +26,7 @@
 # V3 Free requires Secure Boot OFF only for the unsigned UEFI SMBIOS loader;
 # DSE can stay ON and testsigning is not required.
 param(
-    [string]$Version = '3.2.0',
+    [string]$Version = '4.0.0',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
@@ -103,7 +102,7 @@ if ($UsePrebuilt) {
     Invoke-BuildStep 'uefi' (Join-Path $Repo 'lab\uefi\build-uefi.ps1') @('-Arch', $Arch, '-Src', (Join-Path $BuildDir 'uefi\OemCfgUefi.c'), '-Out', (Join-Path $BuildDir $uefiOutName))
     if ($byovd) {
         Invoke-BuildStep 'filter' (Join-Path $Repo 'lab\driver\build-filter.ps1') @('-Src', $srcFilter, '-Out', (Join-Path $BuildDir 'OemCfgFilter.sys'), '-Arch', 'x64')
-        Invoke-BuildStep 'loader' (Join-Path $Repo 'lab\driver\byovd\build-loader.ps1') @('-Src', $srcLoader, '-Out', (Join-Path $BuildDir 'OemCfgLoader.exe'), '-Arch', 'x64')
+        Invoke-BuildStep 'loader' (Join-Path $Repo 'lab\driver\byovd\build-loader.ps1') @('-Src', $srcLoader, '-Out', (Join-Path $BuildDir 'OemCfgLoader.exe'), '-FilterSys', (Join-Path $BuildDir 'OemCfgFilter.sys'), '-VulnSys', $srcVuln, '-Arch', 'x64')
     }
 
     $Cfgctl = Join-Path $BuildDir 'cfgctl.exe'
@@ -149,8 +148,6 @@ Copy-Into $Procctl 'OemCfgData\procctl.exe'
 Copy-Into $UefiX64 ('OemCfgData\uefi\oemcfg-' + $Arch + '.efi')
 if ($byovd) {
     Copy-Into $Loader 'OemCfgData\OemCfgLoader.exe'
-    Copy-Into $FilterDriver 'OemCfgData\driver\OemCfgFilter.sys'
-    Copy-Into $VulnDriver 'OemCfgData\driver\iqvw64e.sys'
 }
 $iconFile = Join-Path $Repo 'lab\final\kaspoof.ico'
 Require-File $iconFile
@@ -220,7 +217,10 @@ Set-Content -LiteralPath (Join-Path $stage 'SOURCE-HASHES.txt') -Value $sourceHa
 $notes = @(
     ('kaspoof ' + $Version + ' - HWID Lab release (' + $(if ($byovd) { 'x64 BYOVD experimental' } else { 'ARM64 V3 Free user-mode only' }) + ')'),
     'built: reproducible (source hashes in SOURCE-HASHES.txt)',
-    'x64 loader: manual mapping (no service/NtLoadDriver for OemCfgFilter; DSE never toggled).',
+    'x64 loader V4: manual mapping (no service/NtLoadDriver for OemCfgFilter; DSE never toggled).',
+    'x64 stealth: filter/vulnerable driver embedded XOR in loader (no plain .sys installed),',
+    '  no loader.log, random temp file + service name for the vulnerable driver, wipe/delete,',
+    '  mapped filter PE header wiped in kernel memory, seed at HKLM\SOFTWARE\OemCfg\Seed.',
     '',
     'REQUIREMENTS: UEFI, Secure Boot OFF (unsigned UEFI SMBIOS loader), BitLocker OFF/suspended.',
     'DSE / Driver Signature Enforcement stays ON (testsigning OFF).'
@@ -246,7 +246,7 @@ if ($byovd) {
         'RESTORE / UNLOAD: kaspoof -Mode restore (then reboot). unload-driver removes the service but the runtime',
         '  filter stays attached until restart; there is no safe live detach from the storage stack.',
         '',
-        'THIRD-PARTY: driver\iqvw64e.sys is an Intel-signed vulnerable driver extracted from TheCruZ/kdmapper',
+        'THIRD-PARTY: embedded iqvw64e.sys is an Intel-signed vulnerable driver extracted from TheCruZ/kdmapper',
         '  (MIT project resource); redistribution/licensing and AV/blocklist behaviour must be reviewed.',
         '  It is NOT our code and may be blocked by future Windows/AV updates. Use on machines you control.'
     )
@@ -269,7 +269,7 @@ $notes += @(
     'CLI: status | verify | new-identity | load-driver | unload-driver | restore | deep-clean | preflight | repair | backup-seed | restore-seed | profile-*',
     'GUI: English.',
     '',
-    'FILES: OemCfgLab\lab (runtime tree), OemCfgData (cfgctl.exe, procctl.exe, UEFI SMBIOS app' + $(if ($byovd) { ', OemCfgLoader.exe, driver\OemCfgFilter.sys, driver\iqvw64e.sys' } else { '' }) + '), SOURCE-HASHES.txt, MANIFEST.txt.'
+    'FILES: OemCfgLab\lab (runtime tree), OemCfgData (cfgctl.exe, procctl.exe, UEFI SMBIOS app' + $(if ($byovd) { ', OemCfgLoader.exe (embedded encrypted filter/vulnerable driver)' } else { '' }) + '), SOURCE-HASHES.txt, MANIFEST.txt.'
 )
 Set-Content -LiteralPath (Join-Path $stage 'RELEASE-NOTES.txt') -Value $notes -Encoding UTF8
 

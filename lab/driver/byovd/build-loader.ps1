@@ -1,8 +1,10 @@
 # Build the user-mode BYOVD loader (OemCfgLoader.exe) for Windows.
-# The vulnerable signed driver (iqvw64e.sys) is packaged only for x64.
+# Embeds XOR-obfuscated iqvw64e.sys + OemCfgFilter.sys so no .sys files are installed.
 param(
     [string]$Src = 'C:\OemCfgLab\lab\driver\byovd\OemCfgLoader.cpp',
     [string]$Out = 'C:\ProgramData\OemCfg\OemCfgLoader.exe',
+    [string]$FilterSys = '',
+    [string]$VulnSys = '',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64'
 )
 $ErrorActionPreference = 'Stop'
@@ -21,8 +23,28 @@ $objDir = Split-Path -Parent $Out
 if (-not (Test-Path -LiteralPath $objDir)) { New-Item -ItemType Directory -Force -Path $objDir | Out-Null }
 $obj = [IO.Path]::ChangeExtension($Out, '.obj')
 if (Test-Path -LiteralPath $Out) { Remove-Item -Force -LiteralPath $Out }
-foreach ($p in @($Src)) { if (-not (Test-Path -LiteralPath $p)) { throw "missing source: $p" } }
-$cl = '/nologo /Brepro /O2 /W3 /EHsc /std:c++17 /DUNICODE /D_UNICODE /Fo:"' + $obj + '" /Fe:"' + $Out + '" "' + $Src + '" /link /NOLOGO /Brepro /SUBSYSTEM:CONSOLE advapi32.lib ntdll.lib'
+if (-not $VulnSys) { $VulnSys = Join-Path (Split-Path -Parent $Src) 'iqvw64e.sys' }
+if (-not $FilterSys) { throw 'FilterSys path is required for embedded filter image' }
+foreach ($p in @($Src, $VulnSys, $FilterSys)) { if (-not (Test-Path -LiteralPath $p)) { throw "missing input: $p" } }
+$genDir = Join-Path $objDir 'oemcfg-generated'
+if (-not (Test-Path -LiteralPath $genDir)) { New-Item -ItemType Directory -Force -Path $genDir | Out-Null }
+function Write-Blob([string]$name, [byte[]]$bytes) {
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('static const unsigned char ' + $name + '[] = {')
+    for ($i = 0; $i -lt $bytes.Length; $i++) {
+        if ($i -gt 0) { [void]$sb.Append(',') }
+        if ($i % 24 -eq 0) { [void]$sb.Append("`n  ") }
+        [void]$sb.Append(('0x{0:X2}' -f ($bytes[$i] -bxor 0x5A)))
+    }
+    [void]$sb.Append("`n};`n")
+    [void]$sb.Append('static const unsigned int ' + $name + 'Size = ' + $bytes.Length + ';' + "`n")
+    return $sb.ToString()
+}
+$vbytes = [IO.File]::ReadAllBytes($VulnSys)
+$fbytes = [IO.File]::ReadAllBytes($FilterSys)
+$hdr = "#pragma once`n" + (Write-Blob 'kEmbeddedVuln' $vbytes) + (Write-Blob 'kEmbeddedFilter' $fbytes)
+Set-Content -LiteralPath (Join-Path $genDir 'oemcfg_blobs.h') -Value $hdr -Encoding ASCII
+$cl = '/nologo /Brepro /O2 /W3 /EHsc /std:c++17 /DUNICODE /D_UNICODE /I"' + $genDir + '" /Fo:"' + $obj + '" /Fe:"' + $Out + '" "' + $Src + '" /link /NOLOGO /Brepro /SUBSYSTEM:CONSOLE advapi32.lib ntdll.lib'
 $cmdline = 'call "' + $devcmd + '" -arch=' + $vsArch + ' -host_arch=' + $vsArch + ' -no_logo && cl ' + $cl
 & cmd.exe /c $cmdline
 if ($LASTEXITCODE -ne 0) { throw "cl/link failed: $LASTEXITCODE" }

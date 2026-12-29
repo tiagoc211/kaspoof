@@ -1,5 +1,27 @@
 # kaspoof v2 roadmap
 
+## V4 stealth block (4.0.0, x64)
+
+- [x] Embed XOR-obfuscated `iqvw64e.sys` + `OemCfgFilter.sys` in
+  `OemCfgLoader.exe`; installer/package no longer ships plain `.sys` files and
+  removes legacy copies.
+- [x] Stop writing `loader.log`; loader deletes legacy `loader.log`.
+- [x] Random temporary vulnerable-driver file path and random service name;
+  overwrite/delete the temp file and remove the service key after use.
+- [x] Wipe the mapped filter PE header in kernel memory after `IoCreateDriver`.
+- [x] Move disk seed from `Services\OemCfgFilter\Parameters` to
+  `HKLM\SOFTWARE\OemCfg` value `Seed`; no filter service key is created.
+- [x] Real x64 hardware E2E (LAPTOP, 4.0.0 loader): manual map succeeded
+  (`attached=2`), `STATE: SPOOF ACTIVE`, verify 82/2 (only
+  `Get-PhysicalDisk.UniqueId`), no `.sys`, no `loader.log`, no
+  `Services\OemCfgFilter`, no `Services\OemCfgByovd`, seed at
+  `HKLM\SOFTWARE\OemCfg`.
+- [ ] Remaining V4 stealth: clean `MmUnloadedDrivers`/`PiDDBCacheTable`/
+  `g_KernelHashBucketList`/`WdFilter` traces, obfuscate/randomize mapped filter
+  strings and device/symlink names, reduce identity residuals
+  (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
+  GPU/partition IDs) and two-phase window.
+
 ## V3 BYOVD architecture (3.2.x, x64)
 
 - [x] Runtime disk filter `OemCfgFilter.sys` loaded on demand through a signed

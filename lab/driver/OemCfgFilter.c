@@ -237,9 +237,8 @@ static void OemCfgFilterReadSeed(VOID)
     OBJECT_ATTRIBUTES oa;
     HANDLE hKey = NULL;
     NTSTATUS status;
-    ULONG l = 0;
 
-    RtlInitUnicodeString(&keyName, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\OemCfgFilter\\Parameters");
+    RtlInitUnicodeString(&keyName, L"\\Registry\\Machine\\Software\\OemCfg");
     InitializeObjectAttributes(&oa, &keyName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     status = ZwOpenKey(&hKey, KEY_READ, &oa);
     if (NT_SUCCESS(status)) {
@@ -262,8 +261,6 @@ static void OemCfgFilterReadSeed(VOID)
         }
         ZwClose(hKey);
     }
-    while (g_Seed[l] != 0) ++l;
-    DbgPrint("[OemCfgFilter] seed loaded (len=%u)\n", l);
 }
 #endif
 
@@ -1333,7 +1330,6 @@ static NTSTATUS OemCfgFilterAttachToTarget(PDRIVER_OBJECT DriverObject, PDEVICE_
 
     filterDevice->Flags &= ~DO_DEVICE_INITIALIZING;
     InterlockedIncrement(&g_AttachedCount);
-    DbgPrint("[OemCfgFilter] filter attached\n");
     return STATUS_SUCCESS;
 }
 
@@ -1382,7 +1378,6 @@ static VOID OemCfgFilterAttachOne(PDRIVER_OBJECT DriverObject, const WCHAR* name
     if (NT_SUCCESS(status) && targetDevice != NULL) {
         NTSTATUS ast = OemCfgFilterAttachToTarget(DriverObject, targetDevice);
         if (!NT_SUCCESS(ast)) {
-            DbgPrint("[OemCfgFilter] attach failed status=0x%08X\n", (unsigned)ast);
         }
         if (fileObject != NULL) {
             ObDereferenceObject(fileObject);
@@ -1408,7 +1403,6 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(RegistryPath);
-    DbgPrint("[OemCfgFilter] DriverEntry\n");
 
     OemCfgFilterReadSeed();
 
@@ -1440,7 +1434,6 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         }
     }
     if (g_ControlDevice == NULL) {
-        DbgPrint("[OemCfgFilter] control device creation failed\n");
         return STATUS_UNSUCCESSFUL;
     }
 

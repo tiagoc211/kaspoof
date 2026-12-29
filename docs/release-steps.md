@@ -23,7 +23,8 @@ The script builds the selected arch `cfgctl.exe`, `procctl.exe`, and
 `oemcfg-<arch>.efi` from source, compiles `kaspoof.exe` (UAC-elevated launcher)
 and `kaspoof-Setup-<version>[-arm64].exe` (embedded payload), and writes
 `SOURCE-HASHES.txt` + `MANIFEST.txt`. On x64 it also builds `OemCfgFilter.sys`
-and `OemCfgLoader.exe` and packages `iqvw64e.sys`; no driver signing is required.
+and then `OemCfgLoader.exe`, embedding XOR-obfuscated copies of the filter and
+`iqvw64e.sys` (no plain `.sys` files are packaged); no driver signing is required.
 
 Builds are deterministic: MSVC `/Brepro`, Roslyn `csc /deterministic+ /debug-`
 (found under VS Build Tools), fixed release-note text, and a deterministic
@@ -31,7 +32,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 3.2.0 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.0.0 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -49,7 +50,8 @@ V3 BYOVD prerequisites (x64):
 
 1. Run `kaspoof-Setup-<version>.exe` as administrator.
    - Copies files to `C:\OemCfgLab` + `C:\ProgramData\OemCfg` including the
-     BYOVD loader and driver payload on x64 (no boot driver install)
+     V4 BYOVD loader with embedded filter/vulnerable payload on x64 (no plain
+     `.sys` files, no boot driver install)
    - Cleans a legacy V2 `OemCfgFilter` filter/certificate if upgrading
    - Disables leftover `testsigning` if enabled (takes effect on next restart)
    - Creates `kaspoof` Desktop + Start Menu shortcuts and launches the app
@@ -120,7 +122,7 @@ hardware must report `fail=0`.
 - [ ] `consistency-check.ps1` reports 0 failures.
 - [ ] `leak-audit.ps1` / `fs-leak-audit.ps1` run with local needles; review residuals.
 - [x] `ioctl-fuzz.ps1` / Driver Verifier: VM ARM64 V3 Free has no kernel driver; x64 BYOVD runtime filter still needs driver-verifier/fuzz pass.
-- [x] x64 BYOVD real hardware E2E (LAPTOP, 3.2.0 final): original 88/0 → apply + reboot → PHASE 2 PENDING with 8 disk verify diffs → load-driver (storage cache refresh) → SPOOF ACTIVE, 82/2 (UniqueId residual) → restore + reboot → ORIGINAL 88/0, service/task/journal gone. ARM64 release build also passes (no BYOVD payload).
+- [x] x64 BYOVD real hardware E2E (LAPTOP, 3.2.0 final; V4 4.0.0 loader re-verified: no .sys/loader.log/service, seed at HKLM\SOFTWARE\OemCfg, SPOOF ACTIVE 82/2): original 88/0 → apply + reboot → PHASE 2 PENDING with 8 disk verify diffs → load-driver (storage cache refresh) → SPOOF ACTIVE, 82/2 (UniqueId residual) → restore + reboot → ORIGINAL 88/0, service/task/journal gone. ARM64 release build also passes (no BYOVD payload).
 - [ ] Package hashes recorded in release notes.
 - Note: the unsigned test-signed setup can trigger a Windows Defender heuristic
   (`Trojan:Win32/Wacatac.B!ml` false positive) on some builds; add a local

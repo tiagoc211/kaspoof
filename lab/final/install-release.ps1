@@ -1,4 +1,4 @@
-﻿# install-release.ps1 - V3 BYOVD installer for Windows x64 / ARM64.
+﻿# install-release.ps1 - V4 BYOVD installer for Windows x64 / ARM64.
 #
 # V3 BYOVD uses user-mode layers, the UEFI SMBIOS loader, and (on x64) a runtime
 # disk filter loaded through a signed vulnerable driver:
@@ -9,7 +9,7 @@
 #
 # What it does:
 #   1. copies OemCfgLab\ -> C:\OemCfgLab (runtime tree) and OemCfgData\ ->
-#      C:\ProgramData\OemCfg (cfgctl.exe, procctl.exe, UEFI app, loader, driver payload)
+#      C:\ProgramData\OemCfg (cfgctl.exe, procctl.exe, UEFI app, loader with embedded payload)
 #   2. cleans up a legacy V2 OemCfgFilter driver registration/cert if present
 #   3. creates the normal-app shortcut to kaspoof.exe
 # Then run:  C:\OemCfgLab\kaspoof.exe  ->  New identity -> Apply -> Restart -> Load disk driver (Phase 2)
@@ -95,6 +95,11 @@ foreach ($d in $Repo, $Pd, (Join-Path $Pd 'uefi'), (Join-Path $Pd 'profiles')) {
 Copy-Item -Path (Join-Path $Source 'OemCfgLab\*') -Destination $Repo -Recurse -Force
 Copy-Item -Path (Join-Path $Source 'OemCfgData\*') -Destination $Pd -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $Pd ('uefi\' + $uefiLeaf)) -Destination (Join-Path $Pd 'uefi\oemcfg.efi') -Force
+# v4: the loader embeds the filter/vulnerable payload; remove legacy plain .sys copies
+foreach ($oldSys in @((Join-Path $Pd 'driver\OemCfgFilter.sys'), (Join-Path $Pd 'driver\iqvw64e.sys'))) {
+    if (Test-Path -LiteralPath $oldSys) { Remove-Item -LiteralPath $oldSys -Force -ErrorAction SilentlyContinue }
+}
+if (Test-Path -LiteralPath (Join-Path $Pd 'loader.log')) { Remove-Item -LiteralPath (Join-Path $Pd 'loader.log') -Force -ErrorAction SilentlyContinue }
 Say ("repo_files=" + @(Get-ChildItem -LiteralPath $Repo -Recurse -File).Count + " pd_files=" + ((Get-ChildItem -LiteralPath $Pd | ForEach-Object Name) -join ','))
 
 # 2) clean up legacy V2 kernel filter/cert if upgrading from 2.x
