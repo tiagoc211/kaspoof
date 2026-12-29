@@ -32,7 +32,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.0 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.13 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -68,9 +68,11 @@ V3 BYOVD prerequisites (x64):
    - `kaspoof -Mode status` → `unified : YES`
    - `kaspoof -Mode verify` → `SUMMARY pass=N fail=0` (includes disk raw
      serial/model/firmware/UniqueId, `netprof.*`, `monitor.*`, DHCP cache).
-     `PNPDeviceID`/`Enum\SCSI` and `Get-PhysicalDisk.UniqueId` remain residual
-     (cached provider unique ID; `Get-Disk.UniqueId`, WMI and raw IOCTLs are
-     spoofed). On the QEMU VM the VirtIO GPU quirk and baseline disk firmware
+     `PNPDeviceID`/`Enum\SCSI`, `Get-PhysicalDisk.UniqueId` and hardware TPM
+     EK/TPM2 identity remain residual (cached provider unique ID; `Get-Disk.UniqueId`,
+     WMI and raw IOCTLs are spoofed; 4.5.13 scrubs only the registry EK leaf-cert
+     caches `EKCertStore`/`EKCertStoreECC` and `EKPub` journaledly, and Windows may
+     repopulate them). On the QEMU VM the VirtIO GPU quirk and baseline disk firmware
      diff may remain documented failures.
    - Confirm `Get-NetConnectionProfile` shows the derived profile name and
      internet connectivity still works after the network profile layer is applied

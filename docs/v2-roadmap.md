@@ -62,6 +62,16 @@
   raw bytes matched Get-Disk/Get-Partition GUID bytes; verify still 82/2.
   Residual: backup GPT at the end of disk and entry-array-only/partial reads
   are not fully covered.
+- [x] TPM EK registry cache scrub (4.5.13): user-mode `CfgCtl` removes cached
+  leaf EK certificates (`Endorsement\EKCertStore` / `EKCertStoreECC`
+  `Certificates\*`) and the cached `EKPub` value under
+  `HKLM\SYSTEM\CurrentControlSet\Services\TPM\WMI\Endorsement` via journaled
+  keytree/value records (restore brings them back; `--skip-tpm` available).
+  Hardware EK/TPM2 identity, TPM NV EK certificates, AIK/SRK, owner/endorsement
+  auth values and intermediate/root CA stores are untouched; no TPM commands
+  are issued. Residual: hardware EK/EKPub/EK cert remain readable through
+  TPM/`Get-TpmEndorsementKeyInfo`, Windows may repopulate the cache, and
+  measured boot/PCRs/AIK attestation remain hardware-backed.
 - [ ] Remaining V4 stealth: reduce identity residuals
   (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
   GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads), two-phase window, and
@@ -283,7 +293,12 @@
 
 ## Documented residuals — do not chase unless a target requires them
 
-- [ ] TPM EK / EK certificate / AIK / measured boot
+- [ ] TPM EK / EK certificate / AIK / measured boot — hardware-backed; 4.5.13
+  scrubs only the Windows registry EK leaf-cert caches (`EKCertStore`/
+  `EKCertStoreECC`) and `EKPub` journaledly. TPM NV EK cert, EK key pair,
+  AIK/SRK, owner/endorsement auth and PCR/measured-boot logs cannot be derived
+  safely from user mode without dangerous TPM command tampering; OS may re-cache
+  EK cert and attestation remains hardware-rooted.
 - [ ] CPUID / `Win32_Processor.ProcessorId`
 - [ ] GPU PCI ID / `PNPDeviceID` / VBIOS / driver version/date / GPU UUID / board serial
 - [ ] Bluetooth radio `BD_ADDR` / firmware-only MACs

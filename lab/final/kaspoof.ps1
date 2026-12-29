@@ -368,6 +368,15 @@ function Get-StatusReport {
     $L.Add('unified  : ' + $(if ($unified) { 'YES' } else { 'NO' }))
     $L.Add('verify   : ' + (Get-LastVerifySummary))
     $L.Add('leak     : ' + (Get-LeakAuditSummary))
+    $tpmCache = 0; $tpmEkPub = $false
+    try {
+        foreach ($ts in @('EKCertStore', 'EKCertStoreECC')) {
+            $tp = 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Endorsement\' + $ts + '\Certificates'
+            if (Test-Path -LiteralPath $tp) { $tpmCache += @(Get-ChildItem -LiteralPath $tp -ErrorAction SilentlyContinue).Count }
+        }
+        $tpmEkPub = $null -ne (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Endorsement' -Name EKPub -ErrorAction SilentlyContinue)
+    } catch { }
+    $L.Add('tpm      : ek_cert_cache_entries=' + $tpmCache + ' ekpub_present=' + $tpmEkPub + ' (registry cache only; hardware EK residual)')
     $L.Add('')
 
     $L.Add('=== CURRENT VIEW (derived values) ===')
@@ -456,7 +465,7 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     } finally {
         $ErrorActionPreference = $prevEap
     }
-    $tail = ($r -split "`r?`n" | Where-Object { $_ -match 'journal:|apply ok|already exists|error' } | Select-Object -Last 2) -join ' | '
+    $tail = ($r -split "`r?`n" | Where-Object { $_ -match 'journal:|apply ok|already exists|error|^tpm:' } | Select-Object -Last 3) -join ' | '
     $log.Add('[cfgctl apply] rc=' + $rc + ' ' + $tail)
     if ($rc -ne 0) {
         # cfgctl rolls its own journal back; now undo the boot-time layers we
