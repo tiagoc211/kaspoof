@@ -924,6 +924,107 @@ static void OemCfgFilterPatchFirmwareInfo(PVOID Buffer, ULONG Length)
     }
 }
 
+#ifndef OEMCFG_HOST_TEST
+/* Raw GPT/MBR read patching: patch the primary GPT header DiskGUID and, when
+ * the full entry array is present in the same read, partition GUIDs + both
+ * GPT CRCs; also patch the NT disk signature in the same buffer when present.
+ * Only called for low-offset reads containing a valid primary GPT header. */
+static int OemCfgFilterGuidIsZero(const GUID *g);
+static void OemCfgFilterDeriveGuid(const char *domain, const GUID *orig, GUID *out);
+
+static u32 OemCfgFilterCrc32(const u8 *p, ULONG len)
+{
+    u32 crc = 0xFFFFFFFFu;
+    ULONG i;
+    int b;
+    for (i = 0; i < len; ++i) {
+        crc ^= p[i];
+        for (b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+static u32 OemCfgFilterRd32(const u8 *p)
+{
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+static u64 OemCfgFilterRd64(const u8 *p)
+{
+    return (u64)OemCfgFilterRd32(p) | ((u64)OemCfgFilterRd32(p + 4) << 32);
+}
+
+static void OemCfgFilterWr32(u8 *p, u32 v)
+{
+    p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24);
+}
+
+static void OemCfgFilterPatchRawDiskRead(PVOID Buffer, ULONG Length, u64 AbsOffset)
+{
+    u8 *buf = (u8 *)Buffer;
+    ULONG pos;
+
+    if (buf == NULL || Length < 92 || AbsOffset > 0x10000ULL) return;
+
+    for (pos = 0; pos + 92 <= Length; ++pos) {
+        u32 rev, hsz;
+        u64 myLba, hdrAbs, sectorSize;
+        if (buf[pos] != 'E' || buf[pos + 1] != 'F' || buf[pos + 2] != 'I' ||
+            buf[pos + 3] != ' ' || buf[pos + 4] != 'P' || buf[pos + 5] != 'A' ||
+            buf[pos + 6] != 'R' || buf[pos + 7] != 'T') continue;
+        rev = OemCfgFilterRd32(buf + pos + 8);
+        hsz = OemCfgFilterRd32(buf + pos + 12);
+        myLba = OemCfgFilterRd64(buf + pos + 24);
+        if (rev != 0x00010000u || hsz < 92 || hsz > 512 || pos + hsz > Length) continue;
+        if (myLba != 1) continue;
+        hdrAbs = AbsOffset + (u64)pos;
+        if (hdrAbs < 512 || hdrAbs > 4096 || (hdrAbs & (hdrAbs - 1)) != 0) continue;
+        sectorSize = hdrAbs;
+        {
+            GUID orig, out;
+            RtlCopyMemory(&orig, buf + pos + 56, 16);
+            if (!OemCfgFilterGuidIsZero(&orig)) {
+                OemCfgFilterDeriveGuid("disk-id", &orig, &out);
+                RtlCopyMemory(buf + pos + 56, &out, 16);
+            }
+        }
+        {
+            u64 entryLba = OemCfgFilterRd64(buf + pos + 72);
+            u32 numEnt = OemCfgFilterRd32(buf + pos + 80);
+            u32 entSize = OemCfgFilterRd32(buf + pos + 84);
+            if (numEnt > 0 && numEnt <= 1024 && entSize >= 128 && entSize <= 512 &&
+                (u64)numEnt * entSize <= 1024u * 1024u && entryLba > 0 && entryLba <= 2048) {
+                u64 entAbs = entryLba * sectorSize;
+                u64 total = (u64)numEnt * entSize;
+                if (entAbs >= AbsOffset && entAbs + total <= AbsOffset + (u64)Length) {
+                    u32 entOff = (u32)(entAbs - AbsOffset);
+                    u32 i;
+                    for (i = 0; i < numEnt; ++i) {
+                        u8 *e = buf + entOff + (u64)i * entSize;
+                        GUID typeGuid, orig, out;
+                        RtlCopyMemory(&typeGuid, e, 16);
+                        if (OemCfgFilterGuidIsZero(&typeGuid)) continue;
+                        RtlCopyMemory(&orig, e + 16, 16);
+                        if (OemCfgFilterGuidIsZero(&orig)) continue;
+                        OemCfgFilterDeriveGuid("disk-part", &orig, &out);
+                        RtlCopyMemory(e + 16, &out, 16);
+                    }
+                    OemCfgFilterWr32(buf + pos + 88, OemCfgFilterCrc32(buf + entOff, (ULONG)total));
+                }
+            }
+        }
+        OemCfgFilterWr32(buf + pos + 16, 0);
+        OemCfgFilterWr32(buf + pos + 16, OemCfgFilterCrc32(buf + pos, hsz));
+        if (AbsOffset == 0 && Length >= 0x1BC) {
+            u8 sig[4], out[4];
+            RtlCopyMemory(sig, buf + 0x1B8, 4);
+            OemCfgFilterFillBytes("disk-sig", (const char *)sig, 4, out, 4);
+            RtlCopyMemory(buf + 0x1B8, out, 4);
+        }
+        break;
+    }
+}
+
 /* Disk layout / partition GUIDs: deterministic per-slot-derived GUIDs and
  * MBR disk signature, so Get-Disk/Get-Partition/MSFT_Disk show no original
  * GPT/MBR identifiers. PartitionType (e.g. basic data) is preserved. */
@@ -1003,6 +1104,8 @@ static void OemCfgFilterPatchPartitionInfo(PVOID Buffer, ULONG Length)
     if (Buffer == NULL || Length < sizeof(PARTITION_INFORMATION_EX)) return;
     OemCfgFilterPatchPartitionEntry((PARTITION_INFORMATION_EX *)Buffer);
 }
+
+#endif /* OEMCFG_HOST_TEST */
 
 /* STORAGE_PROTOCOL_DATA_DESCRIPTOR reply to StorageDeviceProtocolSpecificProperty /
  * StorageAdapterProtocolSpecificProperty. */
@@ -1250,6 +1353,57 @@ static NTSTATUS OemCfgFilterPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp,
         IoMarkIrpPending(Irp);
     }
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS OemCfgFilterReadComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    if (Irp->PendingReturned) IoMarkIrpPending(Irp);
+    if (!NT_SUCCESS(Irp->IoStatus.Status) || Irp->MdlAddress == NULL || Irp->IoStatus.Information == 0) {
+        return STATUS_SUCCESS;
+    }
+    if (Irp->MdlAddress->Next != NULL) return STATUS_SUCCESS;
+    {
+        ULONG len = (ULONG)Irp->IoStatus.Information;
+        u8 *buf = (u8 *)MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
+        if (buf != NULL && len > 0) {
+            OemCfgFilterPatchRawDiskRead(buf, len, (u64)(ULONG_PTR)Context);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS OemCfgFilterDispatchRead(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    PDEVICE_EXTENSION devExt;
+    PIO_STACK_LOCATION irpSp;
+    LARGE_INTEGER off;
+    ULONG len;
+
+    if (DeviceObject == g_ControlDevice) {
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+    devExt = (PDEVICE_EXTENSION)DeviceObject->DeviceExtension;
+    if (devExt == NULL || devExt->LowerDeviceObject == NULL) {
+        Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    irpSp = IoGetCurrentIrpStackLocation(Irp);
+    off = irpSp->Parameters.Read.ByteOffset;
+    len = irpSp->Parameters.Read.Length;
+    if (Irp->MdlAddress != NULL && len > 0 && off.QuadPart >= 0 && off.QuadPart < 0x10000LL) {
+        IoCopyCurrentIrpStackLocationToNext(Irp);
+        IoSetCompletionRoutine(Irp, OemCfgFilterReadComplete,
+                               (PVOID)(ULONG_PTR)off.QuadPart, TRUE, TRUE, TRUE);
+        return IoCallDriver(devExt->LowerDeviceObject, Irp);
+    }
+    IoSkipCurrentIrpStackLocation(Irp);
+    return IoCallDriver(devExt->LowerDeviceObject, Irp);
 }
 
 static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
@@ -1591,6 +1745,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = OemCfgFilterDispatchControl;
     DriverObject->MajorFunction[IRP_MJ_PNP] = OemCfgFilterDispatchPnp;
     DriverObject->MajorFunction[IRP_MJ_POWER] = OemCfgFilterDispatchPower;
+    DriverObject->MajorFunction[IRP_MJ_READ] = OemCfgFilterDispatchRead;
 
     {
         WCHAR ctlName[17];

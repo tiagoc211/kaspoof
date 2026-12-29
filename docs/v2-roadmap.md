@@ -53,11 +53,18 @@
   validation: all 2 disk GUIDs and 6 partition GUIDs changed from the captured
   baseline and matched across `Get-Disk`/`Get-Partition`/`MSFT_Disk`/
   `MSFT_Partition`; verify still 82/2, `SPOOF ACTIVE`.
-  Residual: raw sector reads of the on-disk GPT/MBR headers still contain the
-  original IDs (not intercepted by the IOCTL filter).
+- [x] Raw GPT/MBR read patching (4.5.0): filter intercepts low-offset
+  `IRP_MJ_READ` completions; when a valid primary GPT header is present it
+  derives DiskGUID, derives partition GUIDs if the full entry array is in the
+  same buffer, derives the MBR signature, and recomputes both GPT CRCs. Real
+  x64 validation: raw `\\.\PhysicalDrive0` first 64KB read changed DiskGUID,
+  both partition GUIDs and MBR signature; header/entry-array CRC32 both valid;
+  raw bytes matched Get-Disk/Get-Partition GUID bytes; verify still 82/2.
+  Residual: backup GPT at the end of disk and entry-array-only/partial reads
+  are not fully covered.
 - [ ] Remaining V4 stealth: reduce identity residuals
   (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
-  GPU/TPM/ACPI/CPUID, raw GPT/MBR sector reads), two-phase window, and
+  GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads), two-phase window, and
   environment footprint.
   `Get-PhysicalDisk.UniqueId` investigation: provider caches it in
   `smphost`/`WmiPrvSE`, ignores `StorageProvider.Discover`, and the only

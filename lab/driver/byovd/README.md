@@ -25,8 +25,11 @@ entry and no `ci.dll!g_CiOptions` patch (DSE stays enabled the whole time). The
 mapped image remains until reboot. The filter also patches
 `IOCTL_DISK_GET_DRIVE_LAYOUT_EX` / `IOCTL_DISK_GET_PARTITION_INFO_EX` so GPT
 `DiskId`, GPT/MBR partition GUIDs and the MBR disk signature are derived from
-the seed (while partition type GUIDs are preserved); raw sector reads of the
-on-disk GPT/MBR headers are not intercepted and remain original.
+the seed (while partition type GUIDs are preserved). Raw low-offset disk reads
+(IRP_MJ_READ) containing a valid primary GPT header are also patched in the
+filter: GPT DiskGUID, partition GUIDs when the complete entry array is in the
+same buffer, the MBR signature, and both GPT CRCs. Raw reads of the backup GPT
+or partial entry-array-only reads are not fully covered.
 
 Requirements:
 - x64 Windows, administrator, Secure Boot OFF (unsigned UEFI SMBIOS loader),
