@@ -62,6 +62,18 @@
   raw bytes matched Get-Disk/Get-Partition GUID bytes; verify still 82/2.
   Residual: backup GPT at the end of disk and entry-array-only/partial reads
   are not fully covered.
+- [x] NTFS backup boot sector volume serial (4.5.3): CfgCtl parses and bounds
+  the NTFS BPB geometry (bytes/sector, sectors/cluster, total sectors,
+  volume-size cross-check), patches the serial at 0x48 in both the primary VBR
+  (sector 0) and the backup boot sector at the last logical sector, writes full
+  sectors, verifies both copies, and journals/restores both (`volume-backup`
+  record; old journals with only the primary `volume` record still restore).
+  Selftest covers geometry/overflow rejection and journal compatibility.
+  Residual: no Windows build or real-hardware/VM E2E run in this environment
+  yet; BitLocker volumes must be unlocked, and if volume geometry changes
+  between apply and restore the backup restore fails safely with the journal
+  kept for manual recovery. Old pre-4.5.3 journals only restore the primary VBR
+  (older builds never patched the backup).
 - [ ] Remaining V4 stealth: reduce identity residuals
   (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
   GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads), two-phase window, and

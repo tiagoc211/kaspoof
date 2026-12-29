@@ -20,8 +20,11 @@
 //             patch), so Win32_DiskDrive Model/Caption match Get-Disk Model.
 //   volume    NTFS boot-sector serial (8 bytes at offset 0x48) of every fixed
 //             NTFS volume (all drive letters: C:, D:, E:, ...), patched through
-//             \\.\X: (full 512-byte sector write, flushed); the mounted
-//             filesystem shows it after the next reboot.
+//             \\.\X: at both the primary VBR (sector 0) and the backup boot
+//             sector (last logical sector, located from the NTFS BPB geometry),
+//             full-sector write, flushed and verified; the mounted filesystem
+//             shows it after the next reboot. Both original serials are
+//             journaled and restored.
 //   netprof   NetworkList profiles + signatures: rename profile keys to
 //             derived UUIDs, rewrite ProfileGuid references, profile names,
 //             created/last-connected dates, signature gateway MAC (matching the
@@ -106,6 +109,7 @@ const wchar_t* const kSqmKey = L"SOFTWARE\\Microsoft\\SQMClient";
 const wchar_t* const kSqmMachineIdName = L"MachineId";
 
 const size_t kSectorSize = 512;
+const size_t kMaxBootSectorSize = 4096;
 const size_t kSerialOffset = 0x48;
 const size_t kSerialLen = 8;
 
@@ -745,7 +749,8 @@ void TreeSetString(RegTree& tree, const std::wstring& name, const std::wstring& 
 }
 
 // ---------------------------------------------------------------------------
-// Volume helpers: NTFS VBR serial at offset 0x48 through \\.\X:
+// Volume helpers: NTFS VBR serial at offset 0x48 through \\.\X:, including
+// the backup boot sector at the last logical sector of the volume.
 // ---------------------------------------------------------------------------
 
 std::wstring VolumeDevicePath(const std::wstring& drive) { return L"\\\\.\\" + drive; }
@@ -755,6 +760,120 @@ void CheckNtfsBootSector(const Bytes& sector, const std::wstring& drive) {
     if (std::memcmp(sector.data() + 3, "NTFS    ", 8) != 0) {
         throw AppError(WideToUtf8(L"volume " + drive +
                                   L" does not present an NTFS boot sector at offset 0 (not patching)"));
+    }
+}
+
+void CheckNtfsBootSectorFull(const Bytes& sector, const std::wstring& drive) {
+    if (sector.size() < kSectorSize || sector.size() > kMaxBootSectorSize) {
+        throw AppError("invalid NTFS boot sector size", 1);
+    }
+    if (std::memcmp(sector.data() + 3, "NTFS    ", 8) != 0) {
+        throw AppError(WideToUtf8(L"volume " + drive +
+                                  L" does not present a valid NTFS boot sector (not patching)"));
+    }
+    if (sector[510] != 0x55 || sector[511] != 0xAA) {
+        throw AppError(WideToUtf8(L"volume " + drive +
+                                  L" NTFS boot sector end signature is invalid (not patching)"));
+    }
+}
+
+uint16_t ReadLe16(const uint8_t* p) {
+    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
+                                 (static_cast<uint16_t>(p[1]) << 8));
+}
+
+uint64_t ReadLe64(const uint8_t* p) {
+    uint64_t value = 0;
+    for (size_t i = 0; i < 8; ++i) value |= static_cast<uint64_t>(p[i]) << (8 * i);
+    return value;
+}
+
+bool IsValidNtfsSectorSize(uint64_t size) {
+    return size == 512 || size == 1024 || size == 2048 || size == 4096;
+}
+
+bool IsPowerOfTwo(uint64_t value) { return value != 0 && (value & (value - 1)) == 0; }
+
+struct NtfsBootGeometry {
+    uint64_t bytesPerSector = 0;
+    uint64_t totalSectors = 0;
+    uint64_t backupSectorOffset = 0;
+};
+
+NtfsBootGeometry ParseNtfsBootGeometry(const Bytes& sector, const std::wstring& drive) {
+    CheckNtfsBootSector(sector, drive);
+    CheckNtfsBootSectorFull(sector, drive);
+    NtfsBootGeometry geo;
+    geo.bytesPerSector = ReadLe16(sector.data() + 0x0B);
+    if (!IsValidNtfsSectorSize(geo.bytesPerSector)) {
+        throw AppError(WideToUtf8(L"volume " + drive +
+                                  L" has an unsupported NTFS bytes-per-sector geometry"));
+    }
+    const uint64_t sectorsPerCluster = sector[0x0D];
+    if (!IsPowerOfTwo(sectorsPerCluster) || sectorsPerCluster > 128) {
+        throw AppError(WideToUtf8(L"volume " + drive + L" has an invalid NTFS sectors-per-cluster value"));
+    }
+    geo.totalSectors = ReadLe64(sector.data() + 0x28);
+    if (geo.totalSectors < 2ULL) {
+        throw AppError(WideToUtf8(L"volume " + drive +
+                                  L" NTFS total-sector count is too small for a backup boot sector"));
+    }
+    const uint64_t lastSector = geo.totalSectors - 1;
+    if (lastSector > static_cast<uint64_t>(INT64_MAX) / geo.bytesPerSector) {
+        throw AppError(WideToUtf8(L"volume " + drive + L" NTFS geometry overflows the seek range"));
+    }
+    geo.backupSectorOffset = lastSector * geo.bytesPerSector;
+    if (geo.backupSectorOffset < geo.bytesPerSector ||
+        geo.backupSectorOffset > static_cast<uint64_t>(INT64_MAX) - geo.bytesPerSector) {
+        throw AppError(WideToUtf8(L"volume " + drive +
+                                  L" NTFS backup boot-sector offset is out of range"));
+    }
+    return geo;
+}
+
+Bytes ReadVolumeBytesAt(const std::wstring& drive, uint64_t offset, size_t length) {
+    if (length == 0 || length > kMaxBootSectorSize) throw AppError("invalid volume read size", 1);
+    if (offset > static_cast<uint64_t>(INT64_MAX) ||
+        static_cast<uint64_t>(length) > static_cast<uint64_t>(INT64_MAX) - offset) {
+        throw AppError("volume read offset out of range", 1);
+    }
+    const std::wstring path = VolumeDevicePath(drive);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        throw AppError(WideToUtf8(Win32ErrorText(L"open " + path, GetLastError())));
+    }
+    LARGE_INTEGER pos{};
+    pos.QuadPart = static_cast<LONGLONG>(offset);
+    Bytes buf(length, 0);
+    DWORD got = 0;
+    if (!SetFilePointerEx(h, pos, nullptr, FILE_BEGIN) ||
+        !ReadFile(h, buf.data(), static_cast<DWORD>(length), &got, nullptr) ||
+        got != static_cast<DWORD>(length)) {
+        DWORD err = GetLastError();
+        CloseHandle(h);
+        throw AppError(WideToUtf8(Win32ErrorText(L"read volume " + drive + L" sector", err)));
+    }
+    CloseHandle(h);
+    return buf;
+}
+
+void ValidateVolumeSizeMatchesGeometry(const std::wstring& drive, const NtfsBootGeometry& geo) {
+    const std::wstring path = VolumeDevicePath(drive);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        throw AppError(WideToUtf8(Win32ErrorText(L"open " + path, GetLastError())));
+    }
+    LARGE_INTEGER size{};
+    const BOOL ok = GetFileSizeEx(h, &size);
+    CloseHandle(h);
+    if (!ok || size.QuadPart <= 0) return;  // BPB geometry remains authoritative
+    const uint64_t volumeBytes = static_cast<uint64_t>(size.QuadPart);
+    const uint64_t expectedBytes = geo.totalSectors * geo.bytesPerSector;
+    if (volumeBytes != expectedBytes) {
+        throw AppError(WideToUtf8(L"volume " + drive +
+                                  L" size does not match its NTFS boot-sector geometry (not patching)"));
     }
 }
 
@@ -790,11 +909,17 @@ void ApplySectorPatch(Bytes& sector, size_t offset, const Bytes& replacement) {
               sector.begin() + static_cast<std::ptrdiff_t>(offset));
 }
 
-// Read the first sector, replace [offset, offset+replacement.size()) and write
-// the full 512-byte sector back, flush, then read and verify.  Returns the new
-// sector.  Works through the unlocked BitLocker view of C: in this VM.
-Bytes PatchVolumeBytes(const std::wstring& drive, size_t offset, const Bytes& replacement) {
-    if (offset > kSectorSize || replacement.size() > kSectorSize - offset) {
+// Read one boot sector at sectorOffset, replace [patchOffset, patchOffset+size),
+// write the full sector back, flush, then read back and verify.  Returns the
+// patched sector.  Works for 512-byte and 4Kn (up to 4096-byte) NTFS sectors.
+Bytes PatchVolumeBootSectorAt(const std::wstring& drive, uint64_t sectorOffset, size_t sectorSize,
+                              size_t patchOffset, const Bytes& replacement) {
+    if (!IsValidNtfsSectorSize(sectorSize)) throw AppError("invalid NTFS boot sector size", 1);
+    if (sectorOffset > static_cast<uint64_t>(INT64_MAX) ||
+        sectorSize > static_cast<uint64_t>(INT64_MAX) - sectorOffset) {
+        throw AppError("volume boot sector offset out of range", 1);
+    }
+    if (patchOffset > sectorSize || replacement.size() > sectorSize - patchOffset) {
         throw AppError("volume patch out of range", 1);
     }
     const std::wstring path = VolumeDevicePath(drive);
@@ -804,25 +929,23 @@ Bytes PatchVolumeBytes(const std::wstring& drive, size_t offset, const Bytes& re
     if (h == INVALID_HANDLE_VALUE) {
         throw AppError(WideToUtf8(Win32ErrorText(L"open " + path + L" for write", GetLastError())));
     }
-    LARGE_INTEGER zero{};
-    Bytes sector(kSectorSize, 0);
+    LARGE_INTEGER pos{};
+    pos.QuadPart = static_cast<LONGLONG>(sectorOffset);
+    Bytes sector(sectorSize, 0);
     DWORD got = 0;
-    if (!SetFilePointerEx(h, zero, nullptr, FILE_BEGIN) ||
-        !ReadFile(h, sector.data(), static_cast<DWORD>(kSectorSize), &got, nullptr) ||
-        got != kSectorSize) {
+    if (!SetFilePointerEx(h, pos, nullptr, FILE_BEGIN) ||
+        !ReadFile(h, sector.data(), static_cast<DWORD>(sectorSize), &got, nullptr) ||
+        got != static_cast<DWORD>(sectorSize)) {
         DWORD err = GetLastError();
         CloseHandle(h);
         throw AppError(WideToUtf8(Win32ErrorText(L"read boot sector of " + drive, err)));
     }
-    if (std::memcmp(sector.data() + 3, "NTFS    ", 8) != 0) {
-        CloseHandle(h);
-        CheckNtfsBootSector(sector, drive);
-    }
-    ApplySectorPatch(sector, offset, replacement);
+    CheckNtfsBootSectorFull(sector, drive);
+    ApplySectorPatch(sector, patchOffset, replacement);
     DWORD wrote = 0;
-    if (!SetFilePointerEx(h, zero, nullptr, FILE_BEGIN) ||
-        !WriteFile(h, sector.data(), static_cast<DWORD>(kSectorSize), &wrote, nullptr) ||
-        wrote != kSectorSize) {
+    if (!SetFilePointerEx(h, pos, nullptr, FILE_BEGIN) ||
+        !WriteFile(h, sector.data(), static_cast<DWORD>(sectorSize), &wrote, nullptr) ||
+        wrote != static_cast<DWORD>(sectorSize)) {
         DWORD err = GetLastError();
         CloseHandle(h);
         throw AppError(WideToUtf8(Win32ErrorText(L"write boot sector of " + drive, err)));
@@ -832,11 +955,11 @@ Bytes PatchVolumeBytes(const std::wstring& drive, size_t offset, const Bytes& re
         CloseHandle(h);
         throw AppError(WideToUtf8(Win32ErrorText(L"flush boot sector of " + drive, err)));
     }
-    Bytes check(kSectorSize, 0);
+    Bytes check(sectorSize, 0);
     DWORD got2 = 0;
-    if (!SetFilePointerEx(h, zero, nullptr, FILE_BEGIN) ||
-        !ReadFile(h, check.data(), static_cast<DWORD>(kSectorSize), &got2, nullptr) ||
-        got2 != kSectorSize) {
+    if (!SetFilePointerEx(h, pos, nullptr, FILE_BEGIN) ||
+        !ReadFile(h, check.data(), static_cast<DWORD>(sectorSize), &got2, nullptr) ||
+        got2 != static_cast<DWORD>(sectorSize)) {
         DWORD err = GetLastError();
         CloseHandle(h);
         throw AppError(WideToUtf8(Win32ErrorText(L"verify boot sector of " + drive, err)));
@@ -846,10 +969,62 @@ Bytes PatchVolumeBytes(const std::wstring& drive, size_t offset, const Bytes& re
     return sector;
 }
 
-void PatchVolumeSerial(const std::wstring& drive, const Bytes& serial) {
+// Primary-sector patch helper retained for old journal records: offsets are
+// relative to the start of the primary VBR, which is still at offset 0.
+Bytes PatchVolumeBytes(const std::wstring& drive, size_t offset, const Bytes& replacement) {
+    if (offset > kSectorSize || replacement.size() > kSectorSize - offset) {
+        throw AppError("volume patch out of range", 1);
+    }
+    Bytes primary = ReadVolumeSector(drive);
+    CheckNtfsBootSector(primary, drive);
+    const uint64_t bps = ReadLe16(primary.data() + 0x0B);
+    if (!IsValidNtfsSectorSize(bps)) throw AppError("invalid NTFS bytes-per-sector geometry", 1);
+    return PatchVolumeBootSectorAt(drive, 0, static_cast<size_t>(bps), offset, replacement);
+}
+
+Bytes ReadVolumeGeometrySector(const std::wstring& drive, NtfsBootGeometry* geometry) {
+    Bytes primary = ReadVolumeSector(drive);
+    NtfsBootGeometry geo = ParseNtfsBootGeometry(primary, drive);
+    ValidateVolumeSizeMatchesGeometry(drive, geo);
+    if (geometry != nullptr) *geometry = geo;
+    return primary;
+}
+
+Bytes PatchVolumeBootSectorSerial(const std::wstring& drive, uint64_t sectorOffset, size_t sectorSize,
+                                  const Bytes& serial) {
     if (serial.size() != kSerialLen) throw AppError("serial must be 8 bytes", 1);
-    Bytes sector = PatchVolumeBytes(drive, kSerialOffset, serial);
-    CheckNtfsBootSector(sector, drive);
+    Bytes sector = PatchVolumeBootSectorAt(drive, sectorOffset, sectorSize, kSerialOffset, serial);
+    if (std::memcmp(sector.data() + kSerialOffset, serial.data(), kSerialLen) != 0) {
+        throw AppError("volume boot sector serial verification failed", 1);
+    }
+    return sector;
+}
+
+void PatchVolumeSerial(const std::wstring& drive, uint64_t bytesPerSector, uint64_t backupSectorOffset,
+                       const Bytes& serial) {
+    if (serial.size() != kSerialLen) throw AppError("serial must be 8 bytes", 1);
+    const size_t bps = static_cast<size_t>(bytesPerSector);
+    PatchVolumeBootSectorSerial(drive, 0, bps, serial);
+    PatchVolumeBootSectorSerial(drive, backupSectorOffset, bps, serial);
+    // Independent post-write verification of both copies on the volume.
+    const Bytes primary = ReadVolumeBytesAt(drive, 0, bps);
+    const Bytes backup = ReadVolumeBytesAt(drive, backupSectorOffset, bps);
+    CheckNtfsBootSectorFull(primary, drive);
+    CheckNtfsBootSectorFull(backup, drive);
+    if (std::memcmp(primary.data() + kSerialOffset, serial.data(), kSerialLen) != 0 ||
+        std::memcmp(backup.data() + kSerialOffset, serial.data(), kSerialLen) != 0) {
+        throw AppError("volume primary/backup boot sector serial verification failed", 1);
+    }
+}
+
+void RestoreVolumeBackupSerial(const std::wstring& drive, uint64_t backupSectorOffset, const Bytes& serial) {
+    if (serial.size() != kSerialLen) throw AppError("serial must be 8 bytes", 1);
+    NtfsBootGeometry geo{};
+    ReadVolumeGeometrySector(drive, &geo);
+    if (backupSectorOffset != geo.backupSectorOffset) {
+        throw AppError("volume backup boot-sector geometry changed since apply; not restoring");
+    }
+    PatchVolumeBootSectorSerial(drive, geo.backupSectorOffset, static_cast<size_t>(geo.bytesPerSector), serial);
 }
 
 // ---------------------------------------------------------------------------
@@ -1002,14 +1177,15 @@ void RemoveStaticGatewayNeighbor(uint32_t ifIndex, const std::wstring& gateway, 
 // Journal (tab-separated, hex-encoded original data)
 // ---------------------------------------------------------------------------
 
-enum class RecKind { Reg, Volume, Arp, KeyTree };
+enum class RecKind { Reg, Volume, VolumeBackup, Arp, KeyTree };
 
 struct JournalRec {
     RecKind kind = RecKind::Reg;
     std::wstring a;  // reg: subkey       volume: drive   arp: ifIndex
-    std::wstring b;  // reg: value name   volume: offset  arp: gateway IP
-    std::wstring c;  // reg: type|ABSENT  volume: length  arp: spoof MAC
-    Bytes data;      // reg: old bytes    volume: old bytes
+    std::wstring b;  // reg: value name   volume: offset  volume-backup: absolute sector offset
+                     //                   arp: gateway IP
+    std::wstring c;  // reg: type|ABSENT  volume/backup: length  arp: spoof MAC
+    Bytes data;      // reg: old bytes    volume/backup: old serial bytes
 };
 
 struct JournalFile {
@@ -1118,6 +1294,7 @@ std::string JournalEncode(const std::wstring& seed, const std::vector<JournalRec
     for (const JournalRec& rec : recs) {
         const char* kind = "reg";
         if (rec.kind == RecKind::Volume) kind = "volume";
+        if (rec.kind == RecKind::VolumeBackup) kind = "volume-backup";
         if (rec.kind == RecKind::Arp) kind = "arp";
         if (rec.kind == RecKind::KeyTree) kind = "keytree";
         body += kind;
@@ -1186,6 +1363,8 @@ JournalFile JournalDecodeV1(const std::string& text) {
             rec.kind = RecKind::Reg;
         } else if (f[0] == "volume") {
             rec.kind = RecKind::Volume;
+        } else if (f[0] == "volume-backup") {
+            rec.kind = RecKind::VolumeBackup;
         } else if (f[0] == "arp") {
             rec.kind = RecKind::Arp;
         } else if (f[0] == "keytree") {
@@ -1345,6 +1524,9 @@ struct VolumeChange {
     std::wstring drive = L"C:";
     Bytes oldSector;
     Bytes oldSerial;
+    Bytes oldBackupSerial;
+    uint64_t bytesPerSector = 512;
+    uint64_t backupSectorOffset = 0;
     Bytes newSerial;
 };
 
@@ -2156,11 +2338,25 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
             VolumeChange vc;
             vc.enabled = true;
             vc.drive = drive;
-            vc.oldSector = ReadVolumeSector(drive);
+            NtfsBootGeometry geo{};
+            vc.oldSector = ReadVolumeGeometrySector(drive, &geo);
             CheckNtfsBootSector(vc.oldSector, drive);
+            vc.bytesPerSector = geo.bytesPerSector;
+            vc.backupSectorOffset = geo.backupSectorOffset;
             vc.oldSerial.assign(vc.oldSector.begin() + static_cast<std::ptrdiff_t>(kSerialOffset),
                                 vc.oldSector.begin() +
                                     static_cast<std::ptrdiff_t>(kSerialOffset + kSerialLen));
+            const Bytes backup = ReadVolumeBytesAt(drive, geo.backupSectorOffset,
+                                                   static_cast<size_t>(geo.bytesPerSector));
+            CheckNtfsBootSectorFull(backup, drive);
+            if (static_cast<uint64_t>(ReadLe16(backup.data() + 0x0B)) != geo.bytesPerSector ||
+                ReadLe64(backup.data() + 0x28) != geo.totalSectors) {
+                throw AppError(WideToUtf8(L"volume " + drive +
+                                          L" backup boot sector geometry does not match primary (not patching)"));
+            }
+            vc.oldBackupSerial.assign(backup.begin() + static_cast<std::ptrdiff_t>(kSerialOffset),
+                                      backup.begin() +
+                                          static_cast<std::ptrdiff_t>(kSerialOffset + kSerialLen));
             vc.newSerial = DeriveSerial(seedUtf8, WideToUtf8(drive));
             if (vc.newSerial == vc.oldSerial) {
                 vc.newSerial[0] = static_cast<uint8_t>(vc.newSerial[0] ^ 0x5A);
@@ -2226,6 +2422,13 @@ std::vector<JournalRec> PlanToRecords(const Plan& plan) {
         rec.c = std::to_wstring(kSerialLen);
         rec.data = volume.oldSerial;
         recs.push_back(std::move(rec));
+        JournalRec backupRec;
+        backupRec.kind = RecKind::VolumeBackup;
+        backupRec.a = volume.drive;
+        backupRec.b = std::to_wstring(volume.backupSectorOffset);
+        backupRec.c = std::to_wstring(kSerialLen);
+        backupRec.data = volume.oldBackupSerial;
+        recs.push_back(std::move(backupRec));
     }
     if (plan.arp.enabled) {
         JournalRec rec;
@@ -2280,6 +2483,15 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                     detail = L" VBR serial restored (original hidden; mounted view updates on reboot)";
                 }
                 Print(L"restore volume: " + rec.a + detail);
+            } else if (rec.kind == RecKind::VolumeBackup) {
+                uint64_t sectorOffset = ParseUint64(rec.b);
+                uint64_t length = ParseUint64(rec.c);
+                if (sectorOffset < kSectorSize || length != kSerialLen || length != rec.data.size()) {
+                    throw AppError("volume backup journal record is out of range", 1);
+                }
+                RestoreVolumeBackupSerial(rec.a, sectorOffset, rec.data);
+                Print(L"restore volume: " + rec.a +
+                      L" backup boot-sector serial restored (original hidden; mounted view updates on reboot)");
             } else {
                 uint64_t ifIndex = ParseUint64(rec.a);
                 if (ifIndex > 0xFFFFFFFFULL) throw AppError("interface index out of range", 1);
@@ -2393,9 +2605,10 @@ int CmdApply(const ApplyOptions& options) {
         }
         for (const VolumeChange& volume : plan.volumes) {
             if (!volume.enabled) continue;
-            PatchVolumeSerial(volume.drive, volume.newSerial);
-            Print(L"volume: " + volume.drive + L" VBR serial -> 0x" + FormatSerial64(volume.newSerial) +
-                  L" (takes effect after reboot; original hidden)");
+            PatchVolumeSerial(volume.drive, volume.bytesPerSector, volume.backupSectorOffset,
+                              volume.newSerial);
+            Print(L"volume: " + volume.drive + L" VBR + backup boot-sector serial -> 0x" +
+                  FormatSerial64(volume.newSerial) + L" (both verified; takes effect after reboot; original hidden)");
             tick();
         }
         if (plan.arp.enabled) {
@@ -2614,6 +2827,8 @@ struct StatusSnapshot {
     std::wstring volumeError;
     std::wstring vbrSerial;
     std::wstring vbrLow;
+    std::wstring vbrBackupSerial;
+    bool vbrBackupMatches = false;
     std::wstring win32Serial;
 
     std::wstring netError;
@@ -2668,6 +2883,15 @@ StatusSnapshot CollectStatus() {
                      sector.begin() + static_cast<std::ptrdiff_t>(kSerialOffset + kSerialLen));
         s.vbrSerial = FormatSerial64(serial);
         s.vbrLow = s.vbrSerial.substr(8, 8);
+        const NtfsBootGeometry geo = ParseNtfsBootGeometry(sector, L"C:");
+        ValidateVolumeSizeMatchesGeometry(L"C:", geo);
+        const Bytes backup = ReadVolumeBytesAt(L"C:", geo.backupSectorOffset,
+                                               static_cast<size_t>(geo.bytesPerSector));
+        CheckNtfsBootSectorFull(backup, L"C:");
+        Bytes backupSerial(backup.begin() + static_cast<std::ptrdiff_t>(kSerialOffset),
+                           backup.begin() + static_cast<std::ptrdiff_t>(kSerialOffset + kSerialLen));
+        s.vbrBackupSerial = FormatSerial64(backupSerial);
+        s.vbrBackupMatches = (backupSerial == serial);
         s.win32Serial = Win32VolumeSerial(L'C');
     } catch (const std::exception& exc) {
         s.volumeErrorDetail = Utf8ToWide(exc.what());
@@ -2725,6 +2949,8 @@ int CmdStatus(bool asJson) {
         } else {
             out += "\"drive\": \"C:\", \"vbrSerial\": " + JsonQuote(s.vbrSerial);
             out += ", \"vbrSerialLow\": " + JsonQuote(s.vbrLow);
+            out += ", \"vbrBackupSerial\": " + JsonQuote(s.vbrBackupSerial);
+            out += ", \"vbrBackupMatches\": " + std::string(s.vbrBackupMatches ? "true" : "false");
             out += ", \"win32Serial\": " + JsonQuote(s.win32Serial);
         }
         out += "},\n";
@@ -2765,8 +2991,9 @@ int CmdStatus(bool asJson) {
     if (!s.volumeErrorDetail.empty()) {
         Print(L"volume: ERROR " + s.volumeErrorDetail);
     } else {
-        Print(L"volume: C: vbrSerial=0x" + s.vbrSerial + L" (low " + s.vbrLow + L"), win32Serial=" +
-              s.win32Serial);
+        Print(L"volume: C: vbrSerial=0x" + s.vbrSerial + L" (low " + s.vbrLow + L"), backup=0x" +
+              s.vbrBackupSerial + (s.vbrBackupMatches ? L" (match)" : L" (MISMATCH)") +
+              L", win32Serial=" + s.win32Serial);
     }
     if (!s.netErrorDetail.empty()) {
         Print(L"arp: ERROR " + s.netErrorDetail);
@@ -2931,6 +3158,13 @@ int CmdSelftest() {
     vol.c = L"8";
     vol.data = Bytes{1, 2, 3, 4, 5, 6, 7, 8};
     recs.push_back(vol);
+    JournalRec volBackup;
+    volBackup.kind = RecKind::VolumeBackup;
+    volBackup.a = L"C:";
+    volBackup.b = L"511488";
+    volBackup.c = L"8";
+    volBackup.data = Bytes{9, 10, 11, 12, 13, 14, 15, 16};
+    recs.push_back(volBackup);
     JournalRec arp;
     arp.kind = RecKind::Arp;
     arp.a = L"4";
@@ -2979,6 +3213,18 @@ int CmdSelftest() {
         check(leg.seed == journalSeed && leg.recs.size() == 1, "journal v2 legacy decode");
     }
     {
+        // old journals contain only the primary "volume" record; new code must
+        // keep decoding/restoring it unchanged (backup record is absent there).
+        const std::string oldV1 = std::string(kJournalMagic) + "\n" +
+                                  "# seed " + HexEncode(StringToBytes(WideToUtf8(journalSeed))) + "\n" +
+                                  "volume\tC:\t72\t8\t0102030405060708\n";
+        const JournalFile leg = JournalDecode(oldV1);
+        check(leg.recs.size() == 1 && leg.recs[0].kind == RecKind::Volume &&
+                  leg.recs[0].a == L"C:" && leg.recs[0].b == L"72" && leg.recs[0].c == L"8" &&
+                  leg.recs[0].data == (Bytes{1, 2, 3, 4, 5, 6, 7, 8}),
+              "journal old primary volume decode");
+    }
+    {
         // legacy v3 container (pre-rename outer + inner v2 magic, same DPAPI entropy) must still decode
         const std::string inner = "# hwidctl journal v2\n# seed " + HexEncode(StringToBytes(WideToUtf8(journalSeed))) + "\n" +
                                   JournalBase64(JournalXor(WideToUtf8(journalSeed), "reg\tA\tB\tC\t0102\n")) + "\n";
@@ -3018,6 +3264,44 @@ int CmdSelftest() {
     expectThrow([] { ParseUint64(L"7a"); }, "parse non-decimal");
     expectThrow([] { ParseUint64(L"99999999999999999999999"); }, "parse overflow");
 
+    // NTFS boot-sector geometry: backup sector = (total_sectors - 1) * bytes_per_sector.
+    {
+        auto makeBoot = [](uint16_t bps, uint8_t spc, uint64_t total) {
+            Bytes boot(512, 0);
+            std::memcpy(boot.data() + 3, "NTFS    ", 8);
+            boot[0x0B] = static_cast<uint8_t>(bps & 0xFF);
+            boot[0x0C] = static_cast<uint8_t>((bps >> 8) & 0xFF);
+            boot[0x0D] = spc;
+            for (size_t i = 0; i < 8; ++i) {
+                boot[0x28 + i] = static_cast<uint8_t>((total >> (8 * i)) & 0xFF);
+            }
+            boot[510] = 0x55;
+            boot[511] = 0xAA;
+            return boot;
+        };
+        const Bytes boot512 = makeBoot(512, 8, 1000);
+        const NtfsBootGeometry geo512 = ParseNtfsBootGeometry(boot512, L"C:");
+        check(geo512.bytesPerSector == 512 && geo512.totalSectors == 1000 &&
+                  geo512.backupSectorOffset == 999ULL * 512ULL,
+              "ntfs geometry 512 backup offset");
+        const Bytes boot4k = makeBoot(4096, 1, 12345);
+        const NtfsBootGeometry geo4k = ParseNtfsBootGeometry(boot4k, L"C:");
+        check(geo4k.bytesPerSector == 4096 && geo4k.totalSectors == 12345 &&
+                  geo4k.backupSectorOffset == 12344ULL * 4096ULL,
+              "ntfs geometry 4k backup offset");
+        Bytes badBps = makeBoot(777, 8, 1000);
+        expectThrow([&] { ParseNtfsBootGeometry(badBps, L"C:"); }, "ntfs geometry bad bytes-per-sector");
+        Bytes badSpc = makeBoot(512, 0, 1000);
+        expectThrow([&] { ParseNtfsBootGeometry(badSpc, L"C:"); }, "ntfs geometry bad sectors-per-cluster");
+        Bytes oneSector = makeBoot(512, 8, 1);
+        expectThrow([&] { ParseNtfsBootGeometry(oneSector, L"C:"); }, "ntfs geometry one sector");
+        Bytes overflow = makeBoot(512, 8, UINT64_MAX);
+        expectThrow([&] { ParseNtfsBootGeometry(overflow, L"C:"); }, "ntfs geometry overflow");
+        Bytes badSig = makeBoot(512, 8, 1000);
+        badSig[510] = 0;
+        expectThrow([&] { ParseNtfsBootGeometry(badSig, L"C:"); }, "ntfs geometry end signature");
+    }
+
     // Sector patch helper: replaces exactly the requested slice.
     Bytes sector(512, 0xAA);
     const Bytes replacement{1, 2, 3, 4, 5, 6, 7, 8};
@@ -3029,7 +3313,7 @@ int CmdSelftest() {
     expectThrow([&] { ApplySectorPatch(sector, 510, replacement); }, "sector patch bounds");
 
     Print(L"PASS: " + std::to_wstring(passed) +
-          L" checks (hex, utf8, uuid, derive, serial, mac, journal, registry strings, decimal, sector patch)");
+          L" checks (hex, utf8, uuid, derive, serial, mac, journal, registry strings, decimal, ntfs geometry, sector patch)");
     return 0;
 }
 
@@ -3041,7 +3325,7 @@ void PrintHelp() {
     Print(L"      Journal original values, then set MachineGuid, hardware profile GUID(s),");
     Print(L"      SQMClient MachineId, NetworkList profile/signature GUIDs/names/dates/");
     Print(L"      gateway MAC/DNS suffix, display consistency (DeviceDesc/Mfg/DriverDesc/ChipType),");
-    Print(L"      disk PnP FriendlyName, every fixed NTFS volume's");
+    Print(L"      disk PnP FriendlyName, every fixed NTFS volume's primary + backup");
     Print(L"      boot-sector serial and the default");
     Print(L"      gateway's ARP neighbor to values derived from the seed. Without --seed");
     Print(L"      a random 16-byte hex seed is generated. Volume serial shows after reboot.");
