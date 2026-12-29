@@ -1,34 +1,32 @@
 # build-release.ps1 - build and package a versioned kaspoof release (G6/v2).
 # Produces OutDir\kaspoof-<version>\ , kaspoof-<version>.zip, kaspoof-Setup-<version>.exe and sha256 files.
 #
-# By default all four x64 binaries are built from source under -Repo:
-#   lab\CfgCtl.cpp, lab\ProcCtl.cpp, lab\driver\OemCfgFilter.c, lab\uefi\OemCfgUefi.c
+# V3 Free: user-mode layers + UEFI SMBIOS loader; no kernel driver/testsigning.
+# Built from source under -Repo:
+#   lab\CfgCtl.cpp, lab\ProcCtl.cpp, lab\uefi\OemCfgUefi.c
 # Use -UsePrebuilt to package existing binaries instead (or pass explicit paths).
 #
 # Layout of kaspoof-<version>\ (deployed by install-release.ps1):
 #   install-release.ps1
 #   OemCfgLab\lab\...        runtime tree: kaspoof.ps1, edid-override.ps1,
-#                            netcfg.ps1, audits/probes, driver\ (INF + install/
-#                            sign scripts), uefi\ (stage-uefi.ps1, collect-uefi.ps1)
-#   OemCfgData\cfgctl.exe    x64 user-mode identity layer
-#   OemCfgData\procctl.exe   x64 process memory / thread-control layer
-#   OemCfgData\driver\OemCfgFilter-x64.sys   x64 DiskDrive filter (UNSIGNED: the
-#                            installer signs it on the target with a fresh local
-#                            test cert; the private key never ships)
-#   OemCfgData\uefi\oemcfg-x64.efi           x64 UEFI SMBIOS loader
+#                            netcfg.ps1, audits/probes, uefi\ (stage-uefi.ps1,
+#                            collect-uefi.ps1)
+#   OemCfgData\cfgctl.exe    user-mode identity layer
+#   OemCfgData\procctl.exe   process memory / thread-control layer
+#   OemCfgData\uefi\oemcfg-<arch>.efi       UEFI SMBIOS loader
 #   SOURCE-HASHES.txt        sha256 of the source inputs used for this build
 #   RELEASE-NOTES.txt
 #   MANIFEST.txt             sha256 per packaged file
 #
-# The package is test-signed by design (Secure Boot off + testsigning on).
+# V3 Free requires Secure Boot OFF only for the unsigned UEFI SMBIOS loader;
+# DSE can stay ON and testsigning is not required.
 param(
-    [string]$Version = '2.1.5',
+    [string]$Version = '3.0.0',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
     [string]$Cfgctl = '',
     [string]$Procctl = '',
-    [string]$DriverX64 = '',
     [string]$UefiX64 = '',
     [string]$BuildDir = 'C:\ProgramData\OemCfg\release-build',
     [switch]$UsePrebuilt,
@@ -45,27 +43,23 @@ function Require-File([string]$path) {
 if ($UsePrebuilt) {
     if (-not $Cfgctl) { $Cfgctl = 'C:\ProgramData\OemCfg\cfgctl.exe' }
     if (-not $Procctl) { $Procctl = 'C:\ProgramData\OemCfg\procctl.exe' }
-    if (-not $DriverX64) { $DriverX64 = 'C:\ProgramData\OemCfg\driver\OemCfgFilter-' + $Arch + '.sys' }
     if (-not $UefiX64) { $UefiX64 = 'C:\ProgramData\OemCfg\uefi\oemcfg-' + $Arch + '.efi' }
-    foreach ($p in @($Cfgctl, $Procctl, $DriverX64, $UefiX64)) { Require-File $p }
+    foreach ($p in @($Cfgctl, $Procctl, $UefiX64)) { Require-File $p }
 } else {
     $srcCfgCtl = Join-Path $Repo 'lab\CfgCtl.cpp'
     $srcProcCtl = Join-Path $Repo 'lab\ProcCtl.cpp'
-    $srcDriver = Join-Path $Repo 'lab\driver\OemCfgFilter.c'
     $srcUefi = Join-Path $Repo 'lab\uefi\OemCfgUefi.c'
-    foreach ($p in @($srcCfgCtl, $srcProcCtl, $srcDriver, $srcUefi)) { Require-File $p }
+    foreach ($p in @($srcCfgCtl, $srcProcCtl, $srcUefi)) { Require-File $p }
     foreach ($b in @(
         (Join-Path $Repo 'lab\build-cfgctl.ps1'),
         (Join-Path $Repo 'lab\build-procctl.ps1'),
-        (Join-Path $Repo 'lab\driver\build-filter.ps1'),
         (Join-Path $Repo 'lab\uefi\build-uefi.ps1')
     )) { Require-File $b }
 
     if (Test-Path -LiteralPath $BuildDir) { Remove-Item -LiteralPath $BuildDir -Recurse -Force }
-    New-Item -ItemType Directory -Force -Path $BuildDir, (Join-Path $BuildDir 'driver'), (Join-Path $BuildDir 'uefi') | Out-Null
+    New-Item -ItemType Directory -Force -Path $BuildDir, (Join-Path $BuildDir 'uefi') | Out-Null
     Copy-Item -LiteralPath $srcCfgCtl -Destination (Join-Path $BuildDir 'CfgCtl.cpp') -Force
     Copy-Item -LiteralPath $srcProcCtl -Destination (Join-Path $BuildDir 'ProcCtl.cpp') -Force
-    Copy-Item -LiteralPath $srcDriver -Destination (Join-Path $BuildDir 'driver\OemCfgFilter.c') -Force
     Copy-Item -LiteralPath $srcUefi -Destination (Join-Path $BuildDir 'uefi\OemCfgUefi.c') -Force
 
     function Invoke-BuildStep([string]$label, [string]$script, [string[]]$scriptArgs) {
@@ -75,18 +69,15 @@ if ($UsePrebuilt) {
         Write-Output ("build[" + $label + "]: " + $(if ($last.Count) { $last[0].Trim() } else { 'ok' }))
     }
 
-    $driverOutName = 'OemCfgFilter-' + $Arch + '.sys'
     $uefiOutName = 'oemcfg-' + $Arch + '.efi'
     Invoke-BuildStep 'cfgctl' (Join-Path $Repo 'lab\build-cfgctl.ps1') @('-Arch', $Arch, '-Root', $BuildDir)
     Invoke-BuildStep 'procctl' (Join-Path $Repo 'lab\build-procctl.ps1') @('-Arch', $Arch, '-Root', $BuildDir)
-    Invoke-BuildStep 'driver' (Join-Path $Repo 'lab\driver\build-filter.ps1') @('-Arch', $Arch, '-Src', (Join-Path $BuildDir 'driver\OemCfgFilter.c'), '-Out', (Join-Path $BuildDir $driverOutName))
     Invoke-BuildStep 'uefi' (Join-Path $Repo 'lab\uefi\build-uefi.ps1') @('-Arch', $Arch, '-Src', (Join-Path $BuildDir 'uefi\OemCfgUefi.c'), '-Out', (Join-Path $BuildDir $uefiOutName))
 
     $Cfgctl = Join-Path $BuildDir 'cfgctl.exe'
     $Procctl = Join-Path $BuildDir 'procctl.exe'
-    $DriverX64 = Join-Path $BuildDir ('OemCfgFilter-' + $Arch + '.sys')
     $UefiX64 = Join-Path $BuildDir ('oemcfg-' + $Arch + '.efi')
-    foreach ($p in @($Cfgctl, $Procctl, $DriverX64, $UefiX64)) { Require-File $p }
+    foreach ($p in @($Cfgctl, $Procctl, $UefiX64)) { Require-File $p }
 }
 
 $stage = Join-Path $OutDir $name
@@ -109,9 +100,6 @@ Copy-Into (Join-Path $Repo 'lab\final\kaspoof.ps1') 'OemCfgLab\lab\final\kaspoof
 foreach ($t in 'edid-override.ps1', 'netcfg.ps1', 'consistency-check.ps1', 'leak-audit.ps1', 'fs-leak-audit.ps1', 'uefi-audit.ps1', 'ioctl-fuzz.ps1', 'wow64-probe.ps1', 'disk-probe.ps1') {
     Copy-Into (Join-Path $Repo ('lab\' + $t)) ('OemCfgLab\lab\' + $t)
 }
-foreach ($t in 'install-filter.ps1', 'sign-filter.ps1', 'OemCfgFilter.inf') {
-    Copy-Into (Join-Path $Repo ('lab\driver\' + $t)) ('OemCfgLab\lab\driver\' + $t)
-}
 foreach ($t in 'stage-uefi.ps1', 'collect-uefi.ps1') {
     Copy-Into (Join-Path $Repo ('lab\uefi\' + $t)) ('OemCfgLab\lab\uefi\' + $t)
 }
@@ -119,7 +107,6 @@ foreach ($t in 'stage-uefi.ps1', 'collect-uefi.ps1') {
 # binaries (x64)
 Copy-Into $Cfgctl 'OemCfgData\cfgctl.exe'
 Copy-Into $Procctl 'OemCfgData\procctl.exe'
-Copy-Into $DriverX64 ('OemCfgData\driver\OemCfgFilter-' + $Arch + '.sys')
 Copy-Into $UefiX64 ('OemCfgData\uefi\oemcfg-' + $Arch + '.efi')
 $iconFile = Join-Path $Repo 'lab\final\kaspoof.ico'
 Require-File $iconFile
@@ -175,7 +162,7 @@ foreach ($d in @('README.md', 'docs\v2-roadmap.md', 'docs\release-steps.md', 'do
 if ($NotesFile -and (Test-Path -LiteralPath $NotesFile)) { Copy-Into $NotesFile 'RELEASE-NOTES.md' }
 
 $sourceHashLines = @()
-foreach ($s in @('lab\CfgCtl.cpp', 'lab\ProcCtl.cpp', 'lab\driver\OemCfgFilter.c', 'lab\uefi\OemCfgUefi.c', 'lab\final\kaspoof.ps1', 'lab\final\kaspoof.ico', 'lab\netcfg.ps1', 'lab\edid-override.ps1', 'lab\consistency-check.ps1')) {
+foreach ($s in @('lab\CfgCtl.cpp', 'lab\ProcCtl.cpp', 'lab\uefi\OemCfgUefi.c', 'lab\final\kaspoof.ps1', 'lab\final\kaspoof.ico', 'lab\netcfg.ps1', 'lab\edid-override.ps1', 'lab\consistency-check.ps1')) {
     $sp = Join-Path $Repo $s
     if (Test-Path -LiteralPath $sp) {
         $h = (Get-FileHash -LiteralPath $sp -Algorithm SHA256).Hash.ToLower()
@@ -188,12 +175,11 @@ $notes = @(
     ('kaspoof ' + $Version + ' - HWID Lab v2 release'),
     'built: reproducible (source hashes in SOURCE-HASHES.txt)',
     '',
-    'REQUIREMENTS: Secure Boot OFF, testsigning ON (self-signed test driver), VBS/HVCI OFF, BitLocker off/suspended.',
-    'The filter driver ships UNSIGNED; install-release.ps1 signs it on the target machine with a fresh local',
-    'test certificate (CN=OEM Configuration Filter).',
+    'REQUIREMENTS: Secure Boot OFF (unsigned UEFI SMBIOS loader), BitLocker off/suspended.',
+    'DSE / Driver Signature Enforcement can stay ON; no kernel driver or testsigning is used.',
     '',
     'INSTALL (elevated PowerShell, from the extracted folder):',
-    '  .\install-release.ps1            # copies files to C:\OemCfgLab + C:\ProgramData\OemCfg, signs driver, installs filter',
+    '  .\install-release.ps1            # copies files to C:\OemCfgLab + C:\ProgramData\OemCfg (no driver install)',
     '  C:\OemCfgLab\kaspoof.exe                # GUI -> New identity -> Apply -> Restart now',
     '  or:  powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode new-identity',
     '',
@@ -204,7 +190,7 @@ $notes = @(
     'CLI: status | verify | new-identity | restore | deep-clean | preflight | repair | backup-seed | restore-seed | profile-*',
     'GUI: English.',
     '',
-    'FILES: OemCfgLab\lab (runtime tree), OemCfgData (cfgctl.exe, procctl.exe, unsigned x64 driver, x64 UEFI app), SOURCE-HASHES.txt, MANIFEST.txt.'
+    'FILES: OemCfgLab\lab (runtime tree), OemCfgData (cfgctl.exe, procctl.exe, UEFI SMBIOS app), SOURCE-HASHES.txt, MANIFEST.txt.'
 )
 Set-Content -LiteralPath (Join-Path $stage 'RELEASE-NOTES.txt') -Value $notes -Encoding UTF8
 
@@ -267,5 +253,4 @@ Write-Output ('setup_sha256=' + $setupHash)
 Write-Output ('files=' + ((Get-ChildItem -LiteralPath $stage -Recurse -File | ForEach-Object { $_.FullName.Substring($stage.Length).TrimStart('\') }) -join ','))
 Write-Output ('manifest_lines=' + $manifest.Count)
 Write-Output ('docs_copied=' + $docCount)
-Write-Output ('driver_sha256=' + (Get-FileHash -LiteralPath (Join-Path $stage ('OemCfgData\driver\OemCfgFilter-' + $Arch + '.sys')) -Algorithm SHA256).Hash.ToLower())
 Write-Output ('uefi_sha256=' + (Get-FileHash -LiteralPath (Join-Path $stage ('OemCfgData\uefi\oemcfg-' + $Arch + '.efi')) -Algorithm SHA256).Hash.ToLower())

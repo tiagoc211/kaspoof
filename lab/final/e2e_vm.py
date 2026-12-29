@@ -94,7 +94,7 @@ class E2E:
     def run(self) -> None:
         if self.do_reset:
             log("reset work VM")
-            summary = self.lab.reset_work(timeout=self.cfg.start_timeout_s)
+            summary = self.lab.reset_work(test_signing=False, timeout=self.cfg.start_timeout_s)
             log(f"reset run: {summary.get('run_dir')}")
         else:
             log("using current work VM (skip reset)")
@@ -121,12 +121,13 @@ class E2E:
         out, _ = self.ps(
             "Write-Output ('app=' + (Test-Path 'C:\\OemCfgLab\\kaspoof.exe')); "
             "Write-Output ('svc=' + [bool](Get-Service OemCfgFilter -ErrorAction SilentlyContinue)); "
-            "Write-Output ('upper=' + ((Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4D36E967-E325-11CE-BFC1-08002BE10318}').UpperFilters -join ','))",
+            "Write-Output ('upper=' + ((Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4D36E967-E325-11CE-BFC1-08002BE10318}').UpperFilters -join ',')); "
+            "Write-Output ('sys=' + (Test-Path 'C:\\Windows\\System32\\drivers\\OemCfgFilter.sys'))",
             label="e2e-install-check",
         )
         self.assert_contains(out, "app=True", "app installed")
-        self.assert_contains(out, "svc=True", "filter service installed")
-        self.assert_contains(out, "OemCfgFilter", "UpperFilters")
+        self.assert_contains(out, "svc=False", "no kernel filter service in V3")
+        self.assert_contains(out, "sys=False", "no kernel filter driver in V3")
         self.done.append("fresh install")
 
         # 2) apply + reboot + verify
@@ -136,11 +137,19 @@ class E2E:
         self.assert_contains(out, "[net-scrub] task registered=True", "net-scrub task")
         out, _ = self.kaspoof(["-Mode", "preflight"])
         self.assert_contains(out, "boot_ready=True", "preflight boot_ready")
+        if "testsigning=Yes" in out or "testsigning=Sim" in out:
+            raise AssertionError("testsigning is enabled; V3 E2E must run with DSE on:\n" + out)
         self.reboot()
         time.sleep(15)
         data = self.verify_json(expect_ok=False)
         fails = data.get("failures", [])
-        if len(fails) != 1 or "gpu.name==class.AdapterString" not in fails[0]:
+        allowed_active = (
+            "gpu.name==class.AdapterString",
+            "disk0.fw.wmi==getdisk",
+            "disk0.fw.wmi==getphysicaldisk",
+        )
+        unexpected = [f for f in fails if not any(a in f for a in allowed_active)]
+        if unexpected:
             raise AssertionError(f"unexpected post-apply failures: {fails}")
         out, _ = self.ps(
             "$t = Get-ScheduledTask -TaskName OemCfgNetScrub -ErrorAction SilentlyContinue; "
@@ -174,12 +183,14 @@ class E2E:
         out, _ = self.ps(
             "Write-Output ('computer=' + (Get-CimInstance Win32_ComputerSystem).Name); "
             "Write-Output ('svc=' + [bool](Get-Service OemCfgFilter -ErrorAction SilentlyContinue)); "
+            "Write-Output ('upper_ok=' + (((Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4D36E967-E325-11CE-BFC1-08002BE10318}' -ErrorAction SilentlyContinue).UpperFilters -join ',') -notmatch 'OemCfgFilter')); "
             "Write-Output ('task=' + [bool](Get-ScheduledTask -TaskName OemCfgNetScrub -ErrorAction SilentlyContinue)); "
             "Write-Output ('journal=' + (Test-Path 'C:\\ProgramData\\OemCfg\\cfg-journal.dat'))",
             label="e2e-original-check",
         )
         self.assert_contains(out, "computer=" + self.original_computer, "original computer name")
         self.assert_contains(out, "svc=False", "service absent after restore")
+        self.assert_contains(out, "upper_ok=True", "UpperFilters restored after restore")
         self.assert_contains(out, "task=False", "task absent after restore")
         self.assert_contains(out, "journal=False", "cfg journal absent after restore")
         data = self.verify_json(expect_ok=False)
@@ -220,13 +231,18 @@ class E2E:
         # 5) reapply same seed + reboot + verify
         log("reapply same seed")
         out, _ = self.kaspoof(["-Mode", "new-identity", "-Seed", self.seed, "-NoReboot"])
-        self.assert_contains(out, "filter reinstalled", "filter reinstall")
         self.assert_contains(out, "unified seed now: YES", "unified seed")
         self.assert_contains(out, "[net-scrub] task registered=True", "task registered")
         self.reboot()
         data = self.verify_json(expect_ok=False)
         fails = data.get("failures", [])
-        if len(fails) != 1 or "gpu.name==class.AdapterString" not in fails[0]:
+        allowed_active = (
+            "gpu.name==class.AdapterString",
+            "disk0.fw.wmi==getdisk",
+            "disk0.fw.wmi==getphysicaldisk",
+        )
+        unexpected = [f for f in fails if not any(a in f for a in allowed_active)]
+        if unexpected:
             raise AssertionError(f"unexpected post-reapply failures: {fails}")
         self.done.append("reapply/reboot/verify")
 
@@ -239,7 +255,8 @@ class E2E:
         )
         self.assert_contains(out, "setup_exit=0", "upgrade setup exit")
         out, _ = self.ps(
-            "Write-Output ('seed=' + (Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\OemCfgFilter\\Parameters').Seed); "
+            "$j = (& 'C:\\ProgramData\\OemCfg\\cfgctl.exe' status --json | Out-String | ConvertFrom-Json); "
+            "Write-Output ('seed=' + $j.journal.seed); "
             "Write-Output ('task=' + [bool](Get-ScheduledTask -TaskName OemCfgNetScrub -ErrorAction SilentlyContinue)); "
             "Write-Output ('journal=' + (Test-Path 'C:\\ProgramData\\OemCfg\\cfg-journal.dat'))",
             label="e2e-upgrade-check",
@@ -260,11 +277,15 @@ class E2E:
             "Write-Output ('task=' + [bool](Get-ScheduledTask -TaskName OemCfgNetScrub -ErrorAction SilentlyContinue)); "
             "Write-Output ('repo=' + (Test-Path 'C:\\OemCfgLab')); "
             "Write-Output ('pd=' + (Test-Path 'C:\\ProgramData\\OemCfg')); "
+            "Write-Output ('upper_ok=' + (((Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4D36E967-E325-11CE-BFC1-08002BE10318}' -ErrorAction SilentlyContinue).UpperFilters -join ',') -notmatch 'OemCfgFilter')); "
+            "Write-Output ('driver_sys=' + (Test-Path 'C:\\Windows\\System32\\drivers\\OemCfgFilter.sys')); "
             "Write-Output ('certs=' + @(Get-ChildItem Cert:\\LocalMachine\\My,Cert:\\LocalMachine\\Root -ErrorAction SilentlyContinue | Where-Object { $_.Subject -eq 'CN=OEM Configuration Filter' }).Count)",
             label="e2e-uninstall-check",
         )
         self.assert_contains(out, "computer=" + self.original_computer, "original computer name after uninstall")
         self.assert_contains(out, "svc=False", "service absent after uninstall")
+        self.assert_contains(out, "upper_ok=True", "UpperFilters clean after uninstall")
+        self.assert_contains(out, "driver_sys=False", "driver sys absent after uninstall")
         self.assert_contains(out, "task=False", "task absent after uninstall")
         self.assert_contains(out, "repo=False", "runtime dir removed after uninstall")
         self.assert_contains(out, "pd=False", "ProgramData dir removed after uninstall")

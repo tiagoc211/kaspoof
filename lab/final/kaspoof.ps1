@@ -2,15 +2,17 @@
 #
 # Flow (all layers share one master seed):
 #   New identity : generate random seed -> revert old -> stage SMBIOS ESP seed,
-#                  OemCfgFilter service seed -> cfgctl apply --seed (registry incl.
-#                  computer name/ProductId/InstallDate, GPU, disk PnP FriendlyName,
-#                  all fixed NTFS volumes) -> mac-spoof apply (Wi-Fi 2, Ethernet
-#                  2, no restart) -> prompt Restart. One reboot activates SMBIOS
-#                  (UEFI pre-boot), OemCfgFilter (boot driver), computer name, MACs
-#                  and refreshes mounted volume serials.
+#                  cfgctl apply --seed (registry incl. computer name/ProductId/
+#                  InstallDate, GPU, NetworkList profiles, all fixed NTFS volumes)
+#                  -> mac-spoof apply (Wi-Fi 2, Ethernet 2, no restart) -> prompt
+#                  Restart. One reboot activates SMBIOS (UEFI pre-boot), computer
+#                  name, MACs and refreshes mounted volume serials.
 #   Status       : compares the four layer seeds and prints derived tokens.
 #   Restore      : cfgctl restore, mac-spoof revert, SMBIOS config -> probe,
-#                  OemCfgFilter uninstall -> prompt Restart (originals return).
+#                  legacy disk-filter cleanup -> prompt Restart (originals return).
+#   V3 Free      : user-mode layers only (no kernel driver / no testsigning; DSE
+#                  stays on). Secure Boot must remain OFF for the unsigned UEFI
+#                  SMBIOS loader.
 #
 # Modes: -Mode gui (default) | status | verify | audit | new-identity | restore |
 #        uninstall | deep-clean | preflight | repair | backup-seed | restore-seed |
@@ -41,8 +43,6 @@ $AppTitle = 'kaspoof'
 $Repo = 'C:\OemCfgLab'
 $Hwidctl = 'C:\ProgramData\OemCfg\cfgctl.exe'
 $MacSpoof = Join-Path $Repo 'lab\netcfg.ps1'
-$DiskInstall = Join-Path $Repo 'lab\driver\install-filter.ps1'
-$SvcKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\OemCfgFilter'
 $HwidJournal = 'C:\ProgramData\OemCfg\cfg-journal.dat'
 $MacJournal = 'C:\ProgramData\OemCfg\netcfg-journal.dat'
 $EdidJournal = 'C:\ProgramData\OemCfg\edid-journal.dat'
@@ -101,9 +101,6 @@ function Set-SmbiosConfig([string]$newMode, [string]$newSeed) {
     }
 }
 
-function Get-DiskSeed {
-    try { return [string](Get-ItemProperty -Path (Join-Path $SvcKey 'Parameters') -Name Seed -ErrorAction Stop).Seed } catch { return '' }
-}
 function Get-HwidctlSeed {
     if (-not (Test-Path -LiteralPath $HwidJournal)) { return '' }
     try {
@@ -274,20 +271,17 @@ function Get-StatusReport {
     $smb = Get-SmbiosConfig
     $smbSeed = if ($smb -and $smb.mode -eq 'patch') { [string]$smb.seed } else { '' }
     $smbMode = if ($smb) { $smb.mode } else { '(no config)' }
-    $diskSeed = Get-DiskSeed
     $ctlSeed = Get-HwidctlSeed
     $procInfo = Get-ProcCtlInfo
     $macSeed = Get-MacSeed
     $macEntries = @(Get-MacEntries)
     $edidSeed = Get-EdidSeed
-    $svc = Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue
     $ctlJournal = Test-Path -LiteralPath $HwidJournal
-    $seeds = @($smbSeed, $diskSeed, $ctlSeed, $macSeed, $edidSeed) | Where-Object { $_ -ne '' }
+    $seeds = @($smbSeed, $ctlSeed, $macSeed, $edidSeed) | Where-Object { $_ -ne '' }
     $unified = ($seeds.Count -ge 2) -and (@($seeds | Sort-Object -Unique).Count -eq 1)
 
     $L.Add('=== SEED ===')
     $L.Add('smbios   : mode=' + $smbMode + ' seed=' + $(if ($smbSeed) { $smbSeed } else { '<none>' }))
-    $L.Add('oemcfgfilter : service=' + $(if ($svc) { [string]$svc.Status } else { 'Absent' }) + ' seed=' + $(if ($diskSeed) { $diskSeed } else { '<none>' }))
     $L.Add('cfgctl  : journal=' + $(if ($ctlJournal) { 'present' } else { 'absent' }) + ' seed=' + $(if ($ctlSeed) { $ctlSeed } else { '<none>' }))
     $L.Add('proc    : journal=' + $(if ($procInfo.exists) { 'present' } else { 'absent' }) + ' patches=' + $(if ($procInfo.exists) { [string]$procInfo.records } else { '0' }) + $(if ($procInfo.error) { ' error=' + $procInfo.error } else { '' }))
     $L.Add('mac      : journal=' + $(if (Test-Path -LiteralPath $MacJournal) { 'present' } else { 'absent' }) + ' entries=' + $macEntries.Count + ' seed=' + $(if ($macSeed) { $macSeed } else { '<none>' }))
@@ -348,21 +342,10 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
         $r = & $Hwidctl restore 2>&1 | Out-String
         $log.Add('[cfgctl restore] rc=' + $LASTEXITCODE + ' ' + (($r -split "`r?`n" | Select-Object -Last 1)))
     }
-    # 1b) ensure the disk filter is installed: restore/uninstall removes the
-    #     service and UpperFilters entry, and a new identity must re-arm it
-    $upper = @()
-    try { $upper = @((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E967-E325-11CE-BFC1-08002BE10318}' -ErrorAction SilentlyContinue).UpperFilters | Where-Object { $_ }) } catch { }
-    $filterSvc = Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue
-    if (-not $filterSvc -or ($upper -notcontains 'OemCfgFilter')) {
-        if (-not (Test-Path -LiteralPath $DiskInstall)) { throw 'OemCfgFilter is missing and install-filter.ps1 was not found' }
-        $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $DiskInstall -Action install -Seed $newSeed 2>&1 | Out-String
-        $okUpper = ($r -match 'upper_filters_ok=True')
-        $log.Add('[oemcfgfilter] filter reinstalled (rc=' + $LASTEXITCODE + ') upper_filters_ok=' + $okUpper)
-        if ($LASTEXITCODE -ne 0 -or -not $okUpper) { throw ('OemCfgFilter install failed: ' + $r) }
-    }
+    # 1b) V3 Free has no kernel driver; clean up any legacy V2 filter first
+    if (Remove-LegacyDiskFilter) { $log.Add('[legacy-filter] removed=True (V3 uses user-mode layers only)') }
+
     # 2) stage boot-time layers for the next boot
-    Set-PropertyChecked -Path (Join-Path $SvcKey 'Parameters') -Name 'Seed' -Value $newSeed
-    $log.Add('[oemcfgfilter] Parameters\Seed = ' + $newSeed + ' (active after restart)')
     $stageUefi = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
     if (Test-Path -LiteralPath $stageUefi) {
         # stage-uefi writes the ESP config and re-arms the one-shot firmware boot entry
@@ -424,7 +407,7 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     Clear-Artifacts
     if (-not $NoRebootFlag) {
         $log.Add('')
-        $log.Add('RESTART REQUIRED: SMBIOS (pre-boot), OemCfgFilter, computer name, MACs and mounted volume serials activate after a restart.')
+        $log.Add('RESTART REQUIRED: SMBIOS (pre-boot), computer name, MACs and mounted volume serials activate after a restart.')
     }
     return ($log -join [Environment]::NewLine)
 }
@@ -485,6 +468,34 @@ function Invoke-Uninstall([switch]$NoRebootFlag) {
     return ($log -join [Environment]::NewLine)
 }
 
+function Remove-LegacyDiskFilter {
+    # V3 Free removed the kernel disk filter. Clean up a V2 OemCfgFilter
+    # registration/files if upgrading; harmless no-op on clean V3 systems.
+    $changed = $false
+    $classKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E967-E325-11CE-BFC1-08002BE10318}'
+    try {
+        $upper = @((Get-ItemProperty -Path $classKey -ErrorAction SilentlyContinue).UpperFilters | Where-Object { $_ })
+        $kept = @($upper | Where-Object { $_ -ne 'OemCfgFilter' })
+        if ($kept.Count -ne $upper.Count) {
+            if ($kept.Count -eq 0) { Remove-ItemProperty -Path $classKey -Name UpperFilters -ErrorAction SilentlyContinue }
+            else { Set-ItemProperty -Path $classKey -Name UpperFilters -Value ([string[]]$kept) -Type MultiString }
+            $changed = $true
+        }
+    } catch { }
+    try {
+        if (Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue) {
+            & sc.exe delete OemCfgFilter *> $null
+            $changed = $true
+        }
+    } catch { }
+    foreach ($f in @('C:\Windows\System32\drivers\OemCfgFilter.sys')) {
+        if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue; $changed = $true }
+    }
+    $drvDir = 'C:\ProgramData\OemCfg\driver'
+    if (Test-Path -LiteralPath $drvDir) { Remove-Item -LiteralPath $drvDir -Recurse -Force -ErrorAction SilentlyContinue; $changed = $true }
+    return $changed
+}
+
 function Set-PropertyChecked([string]$Path, [string]$Name, $Value) {
     if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force | Out-Null }
     Set-ItemProperty -Path $Path -Name $Name -Value $Value -Type String
@@ -525,14 +536,11 @@ function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
             $log.Add('[smbios] ESP config mode=probe (UEFI app stops patching -> original SMBIOS after restart)')
         }
     } catch { $log.Add('[smbios] ESP update failed: ' + $_.Exception.Message) }
-    if (Test-Path -LiteralPath $DiskInstall) {
-        $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $DiskInstall -Action uninstall 2>&1 | Out-String
-        $log.Add('[oemcfgfilter uninstall] ' + (($r -split "`r?`n" | Where-Object { $_ -match 'removed_from_upper|reboot_required' } | ForEach-Object { $_.Trim() }) -join ' | '))
-    }
+    if (Remove-LegacyDiskFilter) { $log.Add('[legacy-filter] removed=True') }
     Clear-Artifacts
     if (-not $NoRebootFlag) {
         $log.Add('')
-        $log.Add('RESTART REQUIRED to finish restoring originals (SMBIOS, disk filter, computer name, MACs).')
+        $log.Add('RESTART REQUIRED to finish restoring originals (SMBIOS, computer name, MACs).')
     }
     return ($log -join [Environment]::NewLine)
 }
@@ -836,7 +844,6 @@ function Get-CurrentSeed {
     $smb = Get-SmbiosConfig
     $cands = @()
     if ($smb -and $smb.mode -eq 'patch' -and $smb.seed) { $cands += [string]$smb.seed }
-    $ds = Get-DiskSeed; if ($ds) { $cands += $ds }
     $cs = Get-HwidctlSeed; if ($cs) { $cands += $cs }
     if (-not $cands.Count) { return '' }
     return ($cands | Group-Object | Sort-Object Count -Descending | Select-Object -First 1).Name
@@ -849,30 +856,14 @@ function Invoke-Preflight {
     $L.Add('smbios_config=' + $(if ($smb) { 'mode=' + $smb.mode + ' seed_present=' + [bool]$smb.seed } else { 'missing' }))
     $fw = Get-FwBootState
     $L.Add('fw_boot_entry=' + [bool]$fw.entryId + ' in_order=' + $fw.oursInOrder + ' first=' + $fw.oursFirst)
-    $svc = Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue
-    $L.Add('oemcfgfilter_service=' + $(if ($svc) { [string]$svc.Status } else { 'Absent' }))
-    $upper = @()
-    try { $upper = @((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E967-E325-11CE-BFC1-08002BE10318}' -ErrorAction SilentlyContinue).UpperFilters | Where-Object { $_ }) } catch { }
-    $L.Add('upper_filters_has_oemcfgfilter=' + ($upper -contains 'OemCfgFilter'))
-    $drv = 'C:\Windows\System32\drivers\OemCfgFilter.sys'
-    $L.Add('driver_file=' + (Test-Path -LiteralPath $drv))
-    if (Test-Path -LiteralPath $drv) {
-        $sig = Get-AuthenticodeSignature -LiteralPath $drv -ErrorAction SilentlyContinue
-        $L.Add('driver_signature=' + $(if ($sig) { [string]$sig.Status } else { 'unknown' }))
-    }
     try {
         $cur = @(& bcdedit.exe /enum '{current}' 2>$null)
         $tsline = @($cur | Where-Object { [string]$_ -match '^\s*testsigning\s+(\S+)' } | Select-Object -First 1)
         $tsv = if ($tsline.Count -and ([string]$tsline[0] -match '^\s*testsigning\s+(\S+)')) { $Matches[1] } else { 'not_set' }
         $L.Add('testsigning=' + $tsv)
     } catch { $L.Add('testsigning=unknown') }
-    try {
-        $tc = @(Get-ChildItem 'Cert:\LocalMachine\TrustedPublisher', 'Cert:\LocalMachine\Root' -ErrorAction SilentlyContinue | Where-Object { $_.Subject -eq 'CN=OEM Configuration Filter' })
-        $L.Add('test_cert_trusted=' + ($tc.Count -gt 0))
-    } catch { $L.Add('test_cert_trusted=unknown') }
     $seeds = @()
     if ($smb -and $smb.seed -and $smb.mode -eq 'patch') { $seeds += [string]$smb.seed }
-    $ds = Get-DiskSeed; if ($ds) { $seeds += $ds }
     $cs = Get-HwidctlSeed; if ($cs) { $seeds += $cs }
     $mu = Get-MacSeed; if ($mu) { $seeds += $mu }
     $es = Get-EdidSeed; if ($es) { $seeds += $es }
@@ -899,9 +890,9 @@ function Invoke-Repair {
     $L = New-Object System.Collections.Generic.List[string]
     $needReboot = $false
     $smb = Get-SmbiosConfig
-    $ds = Get-DiskSeed; $cs = Get-HwidctlSeed; $ms = Get-MacSeed; $eds = Get-EdidSeed
+    $cs = Get-HwidctlSeed; $ms = Get-MacSeed; $eds = Get-EdidSeed
     $expected = Get-CurrentSeed
-    if (-not $expected) { throw 'no seed found in any layer (SMBIOS config, OemCfgFilter, cfgctl, MAC journal)' }
+    if (-not $expected) { throw 'no seed found in any layer (SMBIOS config, cfgctl, MAC journal)' }
     $L.Add('expected_seed=' + $expected)
     $fw = Get-FwBootState
     $stage = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
@@ -915,27 +906,14 @@ function Invoke-Repair {
         if ($smb -and $smb.mode -eq 'patch' -and [string]$smb.seed -eq $expected) { $L.Add('[smbios] ok (mode=patch, seed matches, boot entry ' + $(if ($fw.oursFirst) { 'first' } else { 'in order' }) + ')') }
         else { Set-SmbiosConfig -newMode 'patch' -newSeed $expected; $L.Add('[smbios] ESP config rewritten to mode=patch with expected seed'); $needReboot = $true }
     }
-    $upper = @()
-    try { $upper = @((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E967-E325-11CE-BFC1-08002BE10318}' -ErrorAction SilentlyContinue).UpperFilters | Where-Object { $_ }) } catch { }
-    $svc = Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue
-    if (-not $svc -or ($upper -notcontains 'OemCfgFilter')) {
-        if (Test-Path -LiteralPath $DiskInstall) {
-            $null = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $DiskInstall -Action 'install' -Seed $expected 2>&1 | Out-String
-            $L.Add('[oemcfgfilter] filter reinstalled (rc=' + $LASTEXITCODE + ')')
-            $needReboot = $true
-        } else { $L.Add('[oemcfgfilter] missing service/UpperFilters and install script missing') }
-    } elseif ($ds -ne $expected) {
-        Set-ItemProperty -Path (Join-Path $SvcKey 'Parameters') -Name Seed -Value $expected -Type String
-        $L.Add('[oemcfgfilter] Parameters\Seed aligned to expected (active after restart)')
-        $needReboot = $true
-    } else { $L.Add('[oemcfgfilter] ok (service present, seed matches)') }
+    if (Remove-LegacyDiskFilter) { $L.Add('[legacy-filter] removed=True') }
     try {
         $cur = @(& bcdedit.exe /enum '{current}' 2>$null)
         $tsline = @($cur | Where-Object { [string]$_ -match '^\s*testsigning\s+(\S+)' } | Select-Object -First 1)
         $tsVal = if ($tsline.Count -and ([string]$tsline[0] -match '^\s*testsigning\s+(\S+)')) { $Matches[1] } else { 'not_set' }
-        if (@('Yes', 'Sim') -notcontains $tsVal) {
-            & bcdedit.exe /set testsigning on *> $null
-            $L.Add('[test-signing] testsigning was ' + $tsVal + ' -> enabled (takes effect after restart)')
+        if (@('Yes', 'Sim') -contains $tsVal) {
+            & bcdedit.exe /set testsigning off *> $null
+            $L.Add('[test-signing] testsigning was ' + $tsVal + ' -> disabled (normal DSE; takes effect after restart)')
             $needReboot = $true
         } else { $L.Add('[test-signing] testsigning=' + $tsVal) }
     } catch { $L.Add('[test-signing] check failed: ' + $_.Exception.Message) }
@@ -1010,7 +988,6 @@ function Invoke-RestoreSeed([string]$InPath, [switch]$NoRebootFlag) {
 function Get-StatusJson {
     $text = Get-StatusReport
     $smb = Get-SmbiosConfig
-    $svc = Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue
     $state = (($text -split "`r?`n" | Where-Object { $_ -match '^STATE:' } | Select-Object -First 1) + '')
     $procInfo = Get-ProcCtlInfo
     $obj = [ordered]@{
@@ -1020,7 +997,6 @@ function Get-StatusJson {
         unified = [bool]($text -match 'unified  : YES')
         state = $state.Trim()
         smbios = @{ mode = $(if ($smb) { $smb.mode } else { '' }); seed = $(if ($smb) { [string]$smb.seed } else { '' }) }
-        oemcfgfilter = @{ service = $(if ($svc) { [string]$svc.Status } else { 'Absent' }); seed = (Get-DiskSeed) }
         cfgctl = @{ journal = (Test-Path -LiteralPath $HwidJournal); seed = (Get-HwidctlSeed) }
         procctl = @{ present = (Test-Path -LiteralPath $ProcCtl); journal = $procInfo.exists; records = $procInfo.records; error = $procInfo.error }
         mac = @{ journal = (Test-Path -LiteralPath $MacJournal); entries = @(Get-MacEntries).Count; seed = (Get-MacSeed) }
@@ -1154,33 +1130,15 @@ function Get-NewIdentityPlan([string]$SeedIn) {
     $L.Add('plan_2=cfgctl restore (if a journal exists)')
     $L.Add('plan_3=cfgctl apply --seed ' + $useSeed + ' --skip-arp')
     $L.Add('plan_4=SMBIOS ESP config -> mode=patch seed=' + $useSeed + ' (active after restart)')
-    $L.Add('plan_5=' + $(if (Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue) { 'OemCfgFilter Parameters\Seed -> ' + $useSeed + ' (active after restart)' } else { 'OemCfgFilter service absent: install driver first' }))
     $ap = @(Get-SpoofAdapterNames | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
-    $L.Add('plan_6=mac-spoof apply on adapters=' + $(if ($ap.Count) { $ap -join ',' } else { '(none present)' }))
-    $L.Add('plan_7=EDID override (monitor identity, block 0) seed=' + $useSeed)
+    $L.Add('plan_5=mac-spoof apply on adapters=' + $(if ($ap.Count) { $ap -join ',' } else { '(none present)' }))
+    $L.Add('plan_6=EDID override (monitor identity, block 0) seed=' + $useSeed)
     $L.Add('reboot_required=True')
     return ($L -join [Environment]::NewLine)
 }
 
 function Test-BootReadiness {
     $failures = @()
-    $svcKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\OemCfgFilter'
-    $svc = Get-ItemProperty -Path $svcKey -ErrorAction SilentlyContinue
-    if ($null -eq $svc) {
-        $failures += 'service_missing'
-    } elseif ($null -ne $svc.Start -and [int]$svc.Start -ne 0) {
-        $failures += 'service_start_not_boot'
-    }
-    $upper = @()
-    try { $upper = @((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E967-E325-11CE-BFC1-08002BE10318}' -ErrorAction SilentlyContinue).UpperFilters | Where-Object { $_ }) } catch { }
-    if ($upper -notcontains 'OemCfgFilter') { $failures += 'upper_filters_missing' }
-    $drv = 'C:\Windows\System32\drivers\OemCfgFilter.sys'
-    if (-not (Test-Path -LiteralPath $drv)) {
-        $failures += 'driver_file_missing'
-    } else {
-        $sig = Get-AuthenticodeSignature -LiteralPath $drv -ErrorAction SilentlyContinue
-        if (-not $sig -or [string]$sig.Status -ne 'Valid') { $failures += 'driver_signature_invalid' }
-    }
     $smb = Get-SmbiosConfig
     if ($smb -and $smb.mode -eq 'patch') {
         $fw = Get-FwBootState
@@ -1194,7 +1152,7 @@ function Test-BootReadiness {
         $cur = @(& bcdedit.exe /enum '{current}' 2>$null)
         $tsline = @($cur | Where-Object { [string]$_ -match '^\s*testsigning\s+(\S+)' } | Select-Object -First 1)
         $tsv = if ($tsline.Count -and ([string]$tsline[0] -match '^\s*testsigning\s+(\S+)')) { $Matches[1] } else { 'not_set' }
-        if (@('Yes', 'Sim') -notcontains $tsv) { $failures += 'testsigning_off' }
+        if (@('Yes', 'Sim') -contains $tsv) { $failures += 'testsigning_enabled' }
     } catch { $failures += 'testsigning_unknown' }
     try {
         if (Confirm-SecureBootUEFI -ErrorAction Stop) { $failures += 'secure_boot_on' }
@@ -1346,7 +1304,7 @@ $script:Str = @{
     btn_gen            = 'Generate random seed'
     btn_apply          = 'Apply new identity'
     btn_restart        = 'Restart now'
-    lbl_restore        = 'Undo every layer: cfgctl restore, MAC revert, SMBIOS app -> probe mode, EDID override revert, OemCfgFilter uninstall.'
+    lbl_restore        = 'Undo every layer: cfgctl restore, MAC revert, SMBIOS app -> probe mode, EDID override revert.'
     btn_restore_go     = 'Restore originals'
     btn_uninstall      = 'Uninstall kaspoof'
     btn_purge_traces   = 'Purge VSS + USN traces'

@@ -1,5 +1,25 @@
 # kaspoof v2 roadmap
 
+## V3 Free architecture (3.0.0)
+
+- [x] Kernel disk filter `OemCfgFilter.sys` removed from the product:
+  no driver build/package/install, no Driver Verifier/filter preflight,
+  no `UpperFilters` manipulation; legacy V2 service/driver/cert cleanup on
+  install/restore/uninstall.
+- [x] No `testsigning` requirement: V3 runs with **DSE ON**. Secure Boot must
+  stay **OFF** only because the SMBIOS loader `oemcfg.efi` is unsigned.
+- [x] User-mode layers kept: `CfgCtl` (registry, GPU consistency, NetworkList
+  `netprof`, volumes/VBR, ARP, OEM/WU/ad-ID, `scrub-net`), `netcfg` MAC,
+  `edid-override`, `procctl`, `OemCfgNetScrub`.
+- [x] CfgCtl disk PnP `FriendlyName` spoof removed with the kernel layer; raw
+  disk identity is documented as residual (see below).
+- [x] Seed layers are now 4: SMBIOS, cfgctl, MAC, EDID (no OemCfgFilter seed).
+- [x] V3 Free E2E verified on ARM64 VM: `[e2e] OK` (testsigning OFF / DSE normal;
+  no kernel filter service/UpperFilters/driver; restore/rollback/upgrade/uninstall clean).
+- [ ] Full kernel disk identity remains a paid-path option (Microsoft
+  attestation/WHQL EV signing) — not part of V3 Free.
+
+
 ## Phase 1 — Product hardening
 
 - [x] **Automated boot/lifecycle test**
@@ -181,5 +201,5 @@
 - [ ] Server-side identities (MSA PUID/GDID, activation, remote service registrations)
 - [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` (hardware-backed; LWF OID interception confirmed ineffective — NDIS/CIM cache)
 - [ ] Adapter interface GUIDs / `NetCfgInstanceId` (renaming breaks NDIS miniport add in VM test; not enabled)
-- [ ] Disk `PNPDeviceID` / Enum\SCSI path (port/miniport-level)
+- [ ] Disk raw identity in V3 Free: serial/model/firmware/UniqueId/`PNPDeviceID`/Enum\SCSI path (needs Microsoft-signed kernel filter)
 - [ ] USB serials / Container IDs, Bluetooth radio, display-miniport EDID fields
