@@ -3,8 +3,9 @@
 # Flow (all layers share one master seed):
 #   New identity : generate random seed -> revert old -> stage SMBIOS ESP seed,
 #                  cfgctl apply --seed (registry incl. computer name/ProductId/
-#                  InstallDate, GPU, NetworkList profiles, MountedDevices
-#                  volume-GUID aliases, all fixed NTFS volumes)
+#                  InstallDate, GPU name + VBIOS registry values, NetworkList
+#                  profiles, MountedDevices volume-GUID aliases, all fixed
+#                  NTFS volumes)
 #                  -> mac-spoof apply (Wi-Fi 2, Ethernet 2, no restart) -> prompt
 #                  Restart. One reboot activates SMBIOS (UEFI pre-boot), computer
 #                  name, MACs, mounted volume serials and volume-GUID aliases.
@@ -976,7 +977,7 @@ function Ensure-NetScrubTask {
         $xml = @'
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>OEM Configuration network cache scrub</Description></RegistrationInfo>
+  <RegistrationInfo><Description>OEM Configuration network cache and GPU VBIOS scrub</Description></RegistrationInfo>
   <Triggers>
     <BootTrigger><Enabled>true</Enabled></BootTrigger>
     <LogonTrigger><Enabled>true</Enabled></LogonTrigger>

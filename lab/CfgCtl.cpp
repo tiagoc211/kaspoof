@@ -317,6 +317,47 @@ Bytes RegMultiStringBytes(const std::vector<std::wstring>& items) {
     return out;
 }
 
+bool BytesLookLikeUtf16String(const Bytes& data) {
+    if (data.size() < 2 || data.size() % sizeof(wchar_t) != 0) return false;
+    const std::wstring text = BytesToWString(data);
+    size_t end = text.find(L'\0');
+    if (end == std::wstring::npos) end = text.size();
+    if (end == 0) return false;
+    for (size_t i = 0; i < end; ++i) {
+        const wchar_t c = text[i];
+        if ((c < 0x20 && c != L'\t') || c == 0x7F) return false;
+    }
+    return true;
+}
+
+std::vector<std::wstring> ParseMultiSzBytes(const Bytes& data) {
+    std::vector<std::wstring> items;
+    if (data.size() < 2 || data.size() % sizeof(wchar_t) != 0) return items;
+    const std::wstring text = BytesToWString(data);
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t end = text.find(L'\0', pos);
+        if (end == std::wstring::npos) end = text.size();
+        if (end == pos) break;
+        items.push_back(text.substr(pos, end - pos));
+        pos = end + 1;
+    }
+    return items;
+}
+
+Bytes MultiSzToBytes(const std::vector<std::wstring>& items) {
+    Bytes out;
+    for (const std::wstring& item : items) {
+        const Bytes b = WStringToBytes(item);
+        out.insert(out.end(), b.begin(), b.end());
+        out.push_back(0);
+        out.push_back(0);
+    }
+    out.push_back(0);
+    out.push_back(0);
+    return out;
+}
+
 std::wstring FormatMac(const Mac6& mac, wchar_t sep = L'-') {
     static const wchar_t* digits = L"0123456789ABCDEF";
     std::wstring out;
@@ -675,6 +716,20 @@ bool RegKeyWritable(const std::wstring& subkey) {
     if (rc != ERROR_SUCCESS) return false;
     RegCloseKey(key);
     return true;
+}
+
+bool DecodeRegText(const RegValue& v, std::wstring& out) {
+    if (!v.exists) return false;
+    if (v.type == REG_SZ || v.type == REG_EXPAND_SZ) {
+        out = RegStringFromBytes(v.data);
+        return true;
+    }
+    if (v.type == REG_BINARY) {
+        if (!BytesLookLikeUtf16String(v.data)) return false;
+        out = RegStringFromBytes(v.data);
+        return !out.empty();
+    }
+    return false;
 }
 
 void RegSetValueData(const std::wstring& subkey, const std::wstring& name, DWORD type,
@@ -2553,6 +2608,218 @@ std::wstring RewritePciIdentityText(const std::wstring& text, const GpuPciId& or
     return out;
 }
 
+bool IsAsciiDigitCh(char c) { return c >= '0' && c <= '9'; }
+bool IsAsciiUpperCh(char c) { return c >= 'A' && c <= 'Z'; }
+bool IsAsciiLowerCh(char c) { return c >= 'a' && c <= 'z'; }
+bool IsAsciiAlnumCh(char c) { return IsAsciiDigitCh(c) || IsAsciiUpperCh(c) || IsAsciiLowerCh(c); }
+bool IsHexLetterCh(char c) { return (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'); }
+
+// Format-preserving VBIOS token transform: only alphanumeric tokens that
+// contain at least one digit (version/part-number tokens) are rewritten;
+// pure words ("Version", "Intel", "GOP") and punctuation/separators stay.
+// Digits stay digits, hex-only tokens stay uppercase/lowercase hex, other
+// alphanumeric tokens keep their letter/digit classes. Derivation depends on
+// the token itself, so the same version string derives identically wherever
+// it appears (class key vs HARDWARE\DESCRIPTION\System).
+std::string DeriveGpuToken(const std::string& seed, const std::string& domain, const std::string& token) {
+    bool hasDigit = false;
+    bool hexOnly = true;
+    for (char c : token) {
+        if (IsAsciiDigitCh(c)) {
+            hasDigit = true;
+        } else if (!IsHexLetterCh(c)) {
+            hexOnly = false;
+        }
+    }
+    if (!hasDigit) return token;
+    Hash32 h = Sha256("hwidlab/gpu-fw/v2/" + domain + ":" + seed + ":" + token);
+    std::string out = token;
+    size_t byteIdx = 0;
+    auto nextByte = [&]() -> unsigned int {
+        if (byteIdx >= h.size()) {
+            h = Sha256(std::string(reinterpret_cast<const char*>(h.data()), h.size()));
+            byteIdx = 0;
+        }
+        return static_cast<unsigned int>(h[byteIdx++]);
+    };
+    for (size_t i = 0; i < token.size(); ++i) {
+        const char c = token[i];
+        const unsigned int b = nextByte();
+        if (IsAsciiDigitCh(c)) {
+            out[i] = static_cast<char>('0' + static_cast<int>(b % 10u));
+        } else if (hexOnly && IsHexLetterCh(c)) {
+            const char base = IsAsciiUpperCh(c) ? 'A' : 'a';
+            out[i] = static_cast<char>(static_cast<int>(base) + static_cast<int>(b % 6u));
+        } else if (IsAsciiUpperCh(c)) {
+            out[i] = static_cast<char>('A' + static_cast<int>(b % 26u));
+        } else if (IsAsciiLowerCh(c)) {
+            out[i] = static_cast<char>('a' + static_cast<int>(b % 26u));
+        }
+    }
+    if (out == token) {
+        for (size_t i = 0; i < out.size(); ++i) {
+            const char c = out[i];
+            if (IsAsciiDigitCh(c)) {
+                out[i] = static_cast<char>('0' + static_cast<int>((static_cast<unsigned int>(c - '0') + 1u) % 10u));
+                break;
+            }
+            if (hexOnly && IsHexLetterCh(c)) {
+                const char base = IsAsciiUpperCh(c) ? 'A' : 'a';
+                const unsigned int idx = static_cast<unsigned int>(c - base);
+                out[i] = static_cast<char>(static_cast<int>(base) + static_cast<int>((idx + 1u) % 6u));
+                break;
+            }
+            if (IsAsciiUpperCh(c)) {
+                out[i] = static_cast<char>('A' + static_cast<int>((static_cast<unsigned int>(c - 'A') + 1u) % 26u));
+                break;
+            }
+            if (IsAsciiLowerCh(c)) {
+                out[i] = static_cast<char>('a' + static_cast<int>((static_cast<unsigned int>(c - 'a') + 1u) % 26u));
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+std::string DeriveGpuFormatPreserving(const std::string& seed, const std::string& domain,
+                                      const std::string& original) {
+    if (original.empty()) return original;
+    std::string out;
+    out.reserve(original.size());
+    bool changed = false;
+    for (size_t i = 0; i < original.size();) {
+        if (!IsAsciiAlnumCh(original[i])) {
+            out.push_back(original[i]);
+            ++i;
+            continue;
+        }
+        size_t j = i;
+        while (j < original.size() && IsAsciiAlnumCh(original[j])) ++j;
+        const std::string token = original.substr(i, j - i);
+        const std::string repl = DeriveGpuToken(seed, domain, token);
+        if (repl != token) changed = true;
+        out += repl;
+        i = j;
+    }
+    return changed ? out : original;
+}
+
+std::string DeriveGpuBiosVersion(const std::string& seed, const std::string& original) {
+    return DeriveGpuFormatPreserving(seed, "vbios-version", original);
+}
+
+bool ReadDateDigits(const std::string& text, size_t start, size_t len, uint32_t& value) {
+    if (len == 0 || len > 4 || start > text.size() || len > text.size() - start) return false;
+    uint32_t v = 0;
+    for (size_t i = 0; i < len; ++i) {
+        const char c = text[start + i];
+        if (!IsAsciiDigitCh(c)) return false;
+        v = v * 10u + static_cast<uint32_t>(static_cast<unsigned char>(c - '0'));
+    }
+    value = v;
+    return true;
+}
+
+// VBIOS date derivation preserves the surrounding text, separator characters,
+// field order (MM/DD/YYYY vs YYYY-MM-DD) and zero padding, deriving a plausible
+// month/day/year from the seed. Falls back to format-preserving token rewrite.
+std::string DeriveGpuBiosDate(const std::string& seed, const std::string& original) {
+    if (original.empty()) return original;
+    size_t start = 0, end = 0;
+    size_t pos[3] = {0, 0, 0};
+    size_t len[3] = {0, 0, 0};
+    char sep1 = 0, sep2 = 0;
+    bool found = false;
+    for (size_t i = 0; i < original.size() && !found; ++i) {
+        if (!IsAsciiDigitCh(original[i])) continue;
+        if (i > 0 && IsAsciiDigitCh(original[i - 1])) continue;
+        size_t a = i;
+        while (a < original.size() && IsAsciiDigitCh(original[a])) ++a;
+        const size_t l1 = a - i;
+        if (l1 < 1 || l1 > 4 || a >= original.size()) continue;
+        const char s1 = original[a];
+        if (s1 != '/' && s1 != '-' && s1 != '.') continue;
+        size_t b = a + 1;
+        const size_t bStart = b;
+        while (b < original.size() && IsAsciiDigitCh(original[b])) ++b;
+        const size_t l2 = b - bStart;
+        if (l2 < 1 || l2 > 2 || b >= original.size()) continue;
+        const char s2 = original[b];
+        if (s2 != s1) continue;
+        size_t c = b + 1;
+        const size_t cStart = c;
+        while (c < original.size() && IsAsciiDigitCh(original[c])) ++c;
+        const size_t l3 = c - cStart;
+        if (l3 < 1 || l3 > 4) continue;
+        start = i;
+        end = c;
+        pos[0] = i; len[0] = l1;
+        pos[1] = bStart; len[1] = l2;
+        pos[2] = cStart; len[2] = l3;
+        sep1 = s1;
+        sep2 = s2;
+        found = true;
+    }
+    if (!found) return DeriveGpuFormatPreserving(seed, "vbios-date", original);
+    int yearIdx = -1;
+    if (len[0] == 4 && len[1] <= 2 && len[2] <= 2) yearIdx = 0;
+    else if (len[2] >= 2 && len[2] <= 4 && len[0] <= 2 && len[1] <= 2) yearIdx = 2;
+    if (yearIdx < 0) return DeriveGpuFormatPreserving(seed, "vbios-date", original);
+    const int monthIdx = (yearIdx == 0) ? 1 : 0;
+    const int dayIdx = (yearIdx == 0) ? 2 : 1;
+    uint32_t origYear = 0, origMonth = 0, origDay = 0;
+    if (!ReadDateDigits(original, pos[yearIdx], len[yearIdx], origYear) ||
+        !ReadDateDigits(original, pos[monthIdx], len[monthIdx], origMonth) ||
+        !ReadDateDigits(original, pos[dayIdx], len[dayIdx], origDay)) {
+        return DeriveGpuFormatPreserving(seed, "vbios-date", original);
+    }
+    if (len[yearIdx] == 1 || len[yearIdx] == 3) {
+        return DeriveGpuFormatPreserving(seed, "vbios-date", original);
+    }
+    const Hash32 h = Sha256("hwidlab/gpu-fw/v2/vbios-date:" + seed + ":" +
+                            std::to_string(origYear) + "-" + std::to_string(origMonth) + "-" +
+                            std::to_string(origDay));
+    uint32_t year = 0;
+    if (len[yearIdx] == 4) year = 2012u + (static_cast<uint32_t>(h[0]) % 13u);
+    else year = 12u + (static_cast<uint32_t>(h[0]) % 13u);
+    const uint32_t month = (len[monthIdx] == 1) ? (1u + (static_cast<uint32_t>(h[1]) % 9u))
+                                                : (1u + (static_cast<uint32_t>(h[1]) % 12u));
+    uint32_t day = (len[dayIdx] == 1) ? (1u + (static_cast<uint32_t>(h[2]) % 9u))
+                                      : (1u + (static_cast<uint32_t>(h[2]) % 28u));
+    auto fmtPart = [](uint32_t value, size_t width) -> std::string {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%0*u", static_cast<int>(width), static_cast<unsigned>(value));
+        return std::string(buf);
+    };
+    auto build = [&](uint32_t y, uint32_t mo, uint32_t d) -> std::string {
+        std::string out = original.substr(0, start);
+        std::string groups[3];
+        groups[yearIdx] = fmtPart(y, len[yearIdx]);
+        groups[monthIdx] = fmtPart(mo, len[monthIdx]);
+        groups[dayIdx] = fmtPart(d, len[dayIdx]);
+        out += groups[0];
+        out.push_back(sep1);
+        out += groups[1];
+        out.push_back(sep2);
+        out += groups[2];
+        out += original.substr(end);
+        return out;
+    };
+    std::string out = build(year, month, day);
+    if (out == original) {
+        day = (len[dayIdx] == 1) ? ((day % 9u) + 1u) : ((day % 28u) + 1u);
+        out = build(year, month, day);
+    }
+    return out;
+}
+
+std::string DeriveGpuVbiosTextValue(const std::string& seed, const std::wstring& valueName,
+                                    const std::string& original) {
+    if (_wcsicmp(valueName.c_str(), L"VideoBiosDate") == 0) return DeriveGpuBiosDate(seed, original);
+    return DeriveGpuBiosVersion(seed, original);
+}
+
 // Synthetic SMBIOS identity layer: Windows reads the BIOS-derived catalog via
 // GetSystemFirmwareTable('RSMB', 0, ...) and presents it as a Type 1 SMBIOS
 // record. The fields (serial, uuid, sku, family, product) are all derived from
@@ -2856,6 +3123,81 @@ void AddGpuClassPciPlan(Plan& plan, const std::wstring& clsKey, const std::strin
     if (!derived.valid) return;
     const std::wstring repl = RewritePciIdentityText(text, orig, derived);
     if (repl != text) AddRegTypedPlan(plan, clsKey, L"MatchingDeviceId", REG_SZ, RegStringBytes(repl));
+}
+
+// Plans a string update for an existing value, preserving REG_SZ/REG_EXPAND_SZ
+// or binary UTF-16 (REG_BINARY) representation. Missing/unsupported values are
+// left alone (used for optional GPU VBIOS fields).
+bool AddRegStringLikePlan(Plan& plan, const std::wstring& subkey, const std::wstring& name,
+                          const std::wstring& newText) {
+    RegValue old = RegQueryValue(subkey, name);
+    if (!old.exists) return false;
+    DWORD newType = REG_NONE;
+    Bytes newData;
+    if (old.type == REG_SZ || old.type == REG_EXPAND_SZ) {
+        newType = old.type;
+        newData = RegStringBytes(newText);
+    } else if (old.type == REG_BINARY && BytesLookLikeUtf16String(old.data)) {
+        newType = REG_BINARY;
+        newData = WStringToBytes(newText);
+        const bool hadNul = old.data.size() >= 2 && old.data[old.data.size() - 1] == 0 &&
+                            old.data[old.data.size() - 2] == 0;
+        if (hadNul) {
+            newData.push_back(0);
+            newData.push_back(0);
+        }
+    } else {
+        return false;
+    }
+    if (newType == old.type && newData == old.data) return false;
+    RegChange change;
+    change.subkey = subkey;
+    change.name = name;
+    change.type = newType;
+    change.newData = std::move(newData);
+    change.old = std::move(old);
+    plan.regs.push_back(std::move(change));
+    return true;
+}
+
+bool AddRegMultiSzPlan(Plan& plan, const std::wstring& subkey, const std::wstring& name,
+                       const std::string& seedUtf8) {
+    RegValue old = RegQueryValue(subkey, name);
+    if (!old.exists) return false;
+    if (old.type == REG_MULTI_SZ) {
+        const std::vector<std::wstring> items = ParseMultiSzBytes(old.data);
+        if (items.empty()) return false;
+        std::vector<std::wstring> derived;
+        derived.reserve(items.size());
+        bool changed = false;
+        for (const std::wstring& item : items) {
+            const std::string orig = WideToUtf8(item);
+            const std::string repl = DeriveGpuVbiosTextValue(seedUtf8, name, orig);
+            std::wstring w = Utf8ToWide(repl);
+            if (w != item) changed = true;
+            derived.push_back(std::move(w));
+        }
+        if (!changed) return false;
+        Bytes newData = MultiSzToBytes(derived);
+        if (newData == old.data) return false;
+        RegChange change;
+        change.subkey = subkey;
+        change.name = name;
+        change.type = REG_MULTI_SZ;
+        change.newData = std::move(newData);
+        change.old = std::move(old);
+        plan.regs.push_back(std::move(change));
+        return true;
+    }
+    if (old.type == REG_SZ || old.type == REG_EXPAND_SZ || old.type == REG_BINARY) {
+        std::wstring text;
+        if (!DecodeRegText(old, text) || text.empty()) return false;
+        const std::string orig = WideToUtf8(text);
+        const std::string repl = DeriveGpuVbiosTextValue(seedUtf8, name, orig);
+        if (repl == orig) return false;
+        return AddRegStringLikePlan(plan, subkey, name, Utf8ToWide(repl));
+    }
+    return false;
 }
 
 const wchar_t* const kNetworkListKey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList";
@@ -3860,20 +4202,23 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 if (_wcsicmp(RegStringFromBytes(cls.data).c_str(), kDisplayClassGuid.c_str()) != 0) continue;
                 RegValue desc = RegQueryValue(instKey, L"DeviceDesc");
                 RegValue mfg = RegQueryValue(instKey, L"Mfg");
-                const std::string origDesc = (desc.exists && desc.type == REG_SZ) ? WideToUtf8(RegStringFromBytes(desc.data)) : std::string();
-                const std::string origMfg = (mfg.exists && mfg.type == REG_SZ) ? WideToUtf8(RegStringFromBytes(mfg.data)) : std::string();
+                std::wstring descText, mfgText;
+                const std::string origDesc = DecodeRegText(desc, descText) ? WideToUtf8(descText) : std::string();
+                const std::string origMfg = DecodeRegText(mfg, mfgText) ? WideToUtf8(mfgText) : std::string();
                 const std::string name = DerivedGpuName(seedUtf8, origDesc);
                 const std::string vendor = DerivedGpuMfg(seedUtf8, origMfg, origDesc);
                 if (canonicalGpu.empty() && !origDesc.empty() && name != CrockfordToken(seedUtf8, "gpu-desc:" + origDesc))
                     canonicalGpu = name;
-                if (desc.exists && desc.type == REG_SZ && name != origDesc) AddRegPlan(plan, instKey, L"DeviceDesc", name);
-                if (mfg.exists && mfg.type == REG_SZ && vendor != origMfg) AddRegPlan(plan, instKey, L"Mfg", vendor);
+                if (!origDesc.empty() && name != origDesc)
+                    AddRegStringLikePlan(plan, instKey, L"DeviceDesc", Utf8ToWide(name));
+                if (!origMfg.empty() && vendor != origMfg)
+                    AddRegStringLikePlan(plan, instKey, L"Mfg", Utf8ToWide(vendor));
                 AddGpuInstancePciPlan(plan, instKey, dev, seedUtf8);
             }
         }
         // Align the display class key's driver strings with the canonical
         // model name (Win32_VideoController VideoProcessor = ChipType/AdapterString)
-        // and derive the MatchingDeviceId PCI identity copy.
+        // and derive the MatchingDeviceId PCI identity copy, plus VBIOS strings/dates.
         {
             const std::wstring classRoot = std::wstring(L"SYSTEM\\CurrentControlSet\\Control\\Class\\") + kDisplayClassGuid;
             for (const std::wstring& sub : RegEnumSubkeys(classRoot)) {
@@ -3883,11 +4228,51 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 if (!canonicalGpu.empty()) {
                     for (const wchar_t* vn : {L"DriverDesc", L"HardwareInformation.AdapterString", L"HardwareInformation.ChipType", L"VideoProcessor"}) {
                         RegValue v = RegQueryValue(clsKey, vn);
-                        if (!v.exists || v.type != REG_SZ) continue;
-                        const std::string cur = WideToUtf8(RegStringFromBytes(v.data));
-                        if (!cur.empty() && cur != canonicalGpu) AddRegPlan(plan, clsKey, vn, canonicalGpu);
+                        std::wstring curText;
+                        if (!DecodeRegText(v, curText)) continue;
+                        const std::string cur = WideToUtf8(curText);
+                        if (!cur.empty() && cur != canonicalGpu)
+                            AddRegStringLikePlan(plan, clsKey, vn, Utf8ToWide(canonicalGpu));
                     }
                 }
+                if (!RegKeyWritable(clsKey)) continue;
+                {
+                    RegValue bios = RegQueryValue(clsKey, L"HardwareInformation.BiosString");
+                    std::wstring biosText;
+                    if (DecodeRegText(bios, biosText) && !biosText.empty()) {
+                        const std::string orig = WideToUtf8(biosText);
+                        const std::string repl = DeriveGpuBiosVersion(seedUtf8, orig);
+                        if (repl != orig)
+                            AddRegStringLikePlan(plan, clsKey, L"HardwareInformation.BiosString", Utf8ToWide(repl));
+                    }
+                }
+                {
+                    RegValue vbv = RegQueryValue(clsKey, L"VideoBiosVersion");
+                    if (vbv.exists) AddRegMultiSzPlan(plan, clsKey, L"VideoBiosVersion", seedUtf8);
+                }
+                {
+                    RegValue vbd = RegQueryValue(clsKey, L"VideoBiosDate");
+                    std::wstring dateText;
+                    if (DecodeRegText(vbd, dateText) && !dateText.empty()) {
+                        const std::string orig = WideToUtf8(dateText);
+                        const std::string repl = DeriveGpuBiosDate(seedUtf8, orig);
+                        if (repl != orig)
+                            AddRegStringLikePlan(plan, clsKey, L"VideoBiosDate", Utf8ToWide(repl));
+                    }
+                }
+            }
+        }
+        const std::wstring hwSys = L"HARDWARE\\DESCRIPTION\\System";
+        if (RegKeyWritable(hwSys)) {
+            RegValue hwVer = RegQueryValue(hwSys, L"VideoBiosVersion");
+            if (hwVer.exists) AddRegMultiSzPlan(plan, hwSys, L"VideoBiosVersion", seedUtf8);
+            RegValue hwDate = RegQueryValue(hwSys, L"VideoBiosDate");
+            std::wstring dateText;
+            if (DecodeRegText(hwDate, dateText) && !dateText.empty()) {
+                const std::string orig = WideToUtf8(dateText);
+                const std::string repl = DeriveGpuBiosDate(seedUtf8, orig);
+                if (repl != orig)
+                    AddRegStringLikePlan(plan, hwSys, L"VideoBiosDate", Utf8ToWide(repl));
             }
         }
     }
@@ -4399,14 +4784,118 @@ struct JournalSigSuffix {
     std::wstring suffix;
 };
 
+bool FindJournalRegOriginal(const std::vector<JournalRec>& recs, const std::wstring& subkey,
+                            const std::wstring& name, RegValue& out) {
+    const std::wstring wantKey = LowerAscii(subkey);
+    const std::wstring wantName = LowerAscii(name);
+    for (const JournalRec& rec : recs) {
+        if (rec.kind != RecKind::Reg) continue;
+        if (LowerAscii(rec.a) != wantKey || LowerAscii(rec.b) != wantName) continue;
+        if (rec.c == L"ABSENT") continue;
+        uint64_t typeValue = 0;
+        try {
+            typeValue = ParseUint64(rec.c);
+        } catch (const std::exception&) {
+            continue;
+        }
+        if (typeValue > 0xFFFFFFFFULL) continue;
+        out.exists = true;
+        out.type = static_cast<DWORD>(typeValue);
+        out.data = rec.data;
+        return true;
+    }
+    return false;
+}
+
+bool BuildDerivedVbiosData(const std::string& seedUtf8, const std::wstring& name,
+                           const RegValue& original, DWORD& outType, Bytes& outData) {
+    if (original.type == REG_MULTI_SZ) {
+        const std::vector<std::wstring> items = ParseMultiSzBytes(original.data);
+        if (items.empty()) return false;
+        std::vector<std::wstring> derived;
+        derived.reserve(items.size());
+        bool changed = false;
+        for (const std::wstring& item : items) {
+            const std::string orig = WideToUtf8(item);
+            const std::string repl = DeriveGpuVbiosTextValue(seedUtf8, name, orig);
+            std::wstring w = Utf8ToWide(repl);
+            if (w != item) changed = true;
+            derived.push_back(std::move(w));
+        }
+        if (!changed) return false;
+        outType = REG_MULTI_SZ;
+        outData = MultiSzToBytes(derived);
+        return true;
+    }
+    if (original.type == REG_SZ || original.type == REG_EXPAND_SZ || original.type == REG_BINARY) {
+        std::wstring text;
+        if (!DecodeRegText(original, text) || text.empty()) return false;
+        const std::string orig = WideToUtf8(text);
+        const std::string repl = DeriveGpuVbiosTextValue(seedUtf8, name, orig);
+        if (repl == orig) return false;
+        outType = original.type;
+        if (original.type == REG_BINARY) {
+            outData = WStringToBytes(Utf8ToWide(repl));
+            const bool hadNul = original.data.size() >= 2 && original.data[original.data.size() - 1] == 0 &&
+                                original.data[original.data.size() - 2] == 0;
+            if (hadNul) {
+                outData.push_back(0);
+                outData.push_back(0);
+            }
+        } else {
+            outData = RegStringBytes(Utf8ToWide(repl));
+        }
+        return true;
+    }
+    return false;
+}
+
+int ScrubGpuVbiosRegistry(const std::string& seedUtf8, const std::vector<JournalRec>& recs) {
+    int updated = 0;
+    auto scrubValue = [&](const std::wstring& subkey, const std::wstring& name) {
+        try {
+            RegValue original;
+            if (!FindJournalRegOriginal(recs, subkey, name, original)) return;
+            RegValue current = RegQueryValue(subkey, name);
+            if (!current.exists) return;
+            DWORD wantType = REG_NONE;
+            Bytes wantData;
+            if (!BuildDerivedVbiosData(seedUtf8, name, original, wantType, wantData)) return;
+            if (current.type == wantType && current.data == wantData) return;
+            RegSetValueData(subkey, name, wantType, wantData);
+            ++updated;
+        } catch (const std::exception&) {
+            // Volatile/optional VBIOS values: leave untouched if not writable.
+        }
+    };
+    try {
+        const std::wstring classRoot = std::wstring(L"SYSTEM\\CurrentControlSet\\Control\\Class\\") + kDisplayClassGuid;
+        for (const std::wstring& sub : RegEnumSubkeys(classRoot)) {
+            if (sub.empty() || sub[0] < L'0' || sub[0] > L'9') continue;
+            const std::wstring clsKey = classRoot + L"\\" + sub;
+            for (const wchar_t* vn : {L"HardwareInformation.BiosString", L"VideoBiosVersion", L"VideoBiosDate"}) {
+                scrubValue(clsKey, vn);
+            }
+        }
+    } catch (const std::exception&) {
+    }
+    const std::wstring hwSys = L"HARDWARE\\DESCRIPTION\\System";
+    for (const wchar_t* vn : {L"VideoBiosVersion", L"VideoBiosDate"}) {
+        scrubValue(hwSys, vn);
+    }
+    return updated;
+}
+
 int CmdScrubNet(bool quiet) {
     if (!FileExists(kJournalPath)) return 0;
     std::wstring seed;
+    std::vector<JournalRec> journalRecs;
     JournalFile journal;
     bool haveJournal = false;
     try {
         journal = ReadJournal();
         seed = journal.seed;
+        journalRecs = journal.recs;
         haveJournal = true;
     } catch (const std::exception&) {
         seed.clear();
@@ -4633,6 +5122,7 @@ int CmdScrubNet(bool quiet) {
         }
     }
 
+    const int gpuUpdated = journalRecs.empty() ? 0 : ScrubGpuVbiosRegistry(seedUtf8, journalRecs);
     if (!quiet) {
         Print(L"scrub-net: interfaces=" + std::to_wstring(interfaces) +
               L" gateway_mac_updated=" + std::to_wstring(gwUpdated) +
@@ -4641,7 +5131,8 @@ int CmdScrubNet(bool quiet) {
               L" nic_default_updated=" + std::to_wstring(nicDefaultUpdated) +
               L" duid_updated=" + std::to_wstring(duidUpdated) +
               L" sig_gw_updated=" + std::to_wstring(sigGwUpdated) +
-              L" sig_suffix_updated=" + std::to_wstring(sigSuffixUpdated));
+              L" sig_suffix_updated=" + std::to_wstring(sigSuffixUpdated) +
+              L" gpu_vbios_updated=" + std::to_wstring(gpuUpdated));
     }
     return 0;
 }
@@ -5071,6 +5562,40 @@ int CmdSelftest() {
                   duid1 != duid2 && DeriveDhcpv6Duid("seed-a", 4).size() == 10,
               "dhcpv6 duid derived locally administered");
 
+        // GPU VBIOS version/date derivation (format preserving).
+        const std::string gpuVer = DeriveGpuBiosVersion("seed-a", "Version 86.06.3C.00.1B");
+        check(gpuVer != "Version 86.06.3C.00.1B" && gpuVer.size() == 22 &&
+                  gpuVer.compare(0, 8, "Version ") == 0 &&
+                  gpuVer == DeriveGpuBiosVersion("seed-a", "Version 86.06.3C.00.1B") &&
+                  gpuVer != DeriveGpuBiosVersion("seed-b", "Version 86.06.3C.00.1B"),
+              "gpu vbios version derived deterministic");
+        check(gpuVer.substr(8) == DeriveGpuBiosVersion("seed-a", "86.06.3C.00.1B"),
+              "gpu vbios version token cross-view");
+        bool sepsKept = true;
+        for (size_t i = 0; i < gpuVer.size(); ++i) {
+            const bool alnum = IsAsciiAlnumCh("Version 86.06.3C.00.1B"[i]);
+            if (alnum != IsAsciiAlnumCh(gpuVer[i])) sepsKept = false;
+        }
+        check(sepsKept, "gpu vbios version shape preserved");
+        check(DeriveGpuBiosVersion("seed-a", "AMDGPU-WDDM") == "AMDGPU-WDDM",
+              "gpu vbios version no-digit unchanged");
+        const std::string gpuDate = DeriveGpuBiosDate("seed-a", "03/26/09");
+        check(gpuDate.size() == 8 && gpuDate[2] == '/' && gpuDate[5] == '/' &&
+                  gpuDate != "03/26/09" && gpuDate == DeriveGpuBiosDate("seed-a", "03/26/09"),
+              "gpu vbios date shape deterministic");
+        const unsigned int gm = static_cast<unsigned int>((gpuDate[0] - '0') * 10 + (gpuDate[1] - '0'));
+        const unsigned int gd = static_cast<unsigned int>((gpuDate[3] - '0') * 10 + (gpuDate[4] - '0'));
+        const unsigned int gy = static_cast<unsigned int>((gpuDate[6] - '0') * 10 + (gpuDate[7] - '0'));
+        check(gm >= 1 && gm <= 12 && gd >= 1 && gd <= 28 && gy >= 12 && gy <= 24,
+              "gpu vbios date plausible");
+        const std::string gpuDate4 = DeriveGpuBiosDate("seed-a", "10/07/2021");
+        check(gpuDate4.size() == 10 && gpuDate4[2] == '/' && gpuDate4[5] == '/' &&
+                  gpuDate4 != "10/07/2021" && gpuDate4 != DeriveGpuBiosDate("seed-b", "10/07/2021"),
+              "gpu vbios 4-digit date derived");
+        const std::vector<std::wstring> multiItems = {L"Version 86.06.3C.00.1B", L"secondary"};
+        check(ParseMultiSzBytes(MultiSzToBytes(multiItems)) == multiItems,
+              "multisz bytes roundtrip");
+
         RegTree tree;
         RegTreeValue v;
         v.name = L"";
@@ -5386,6 +5911,7 @@ void PrintHelp() {
     Print(L"      gateway MAC/DNS suffix, display consistency (DeviceDesc/Mfg/DriverDesc/ChipType),");
     Print(L"      display registry PCI identity copies (Enum HardwareID/CompatibleIDs and");
     Print(L"      class MatchingDeviceId VEN/DEV/SUBSYS/REV; kernel PNPDeviceID stays),");
+    Print(L"      GPU VBIOS registry strings/dates,");
     Print(L"      network adapter class/Enum PnP display/vendor/ID strings (DriverDesc/ProviderName/");
     Print(L"      ComponentId/MatchingDeviceId/DeviceDesc/FriendlyName/Mfg/HardwareID/CompatibleIDs),");
     Print(L"      disk PnP FriendlyName/DeviceDesc/HardwareID/CompatibleIDs and model-bearing");
@@ -5402,7 +5928,8 @@ void PrintHelp() {
     Print(L"      Read-only report of current identifiers, journal and gateway neighbor.");
     Print(L"  CfgCtl.exe scrub-net [--quiet]");
     Print(L"      Idempotently align DHCP gateway MAC/DNS cache, NDI NetworkAddress default,");
-    Print(L"      DHCPv6 DUID and stale NetworkList signature MAC/suffix with the active seed.");
+    Print(L"      DHCPv6 DUID, stale NetworkList signature MAC/suffix and GPU VBIOS registry");
+    Print(L"      values with the active seed.");
     Print(L"  CfgCtl.exe selftest");
     Print(L"  CfgCtl.exe version | help");
     Print(L"");
