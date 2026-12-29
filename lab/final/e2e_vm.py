@@ -39,6 +39,7 @@ class E2E:
         self.do_reset = do_reset
         self.done: list[str] = []
         self.original_computer = ""
+        self.loader_present = False
 
     # -- guest helpers -----------------------------------------------------
     def ps(self, command: str, *, timeout: float = 120, expect_rc: int | None = 0, label: str = "e2e-ps"):
@@ -90,6 +91,14 @@ class E2E:
         if needle not in text:
             raise AssertionError(f"missing {what}: expected {needle!r}")
 
+    def load_driver_if_present(self) -> None:
+        if not self.loader_present:
+            return
+        log("phase 2: load disk driver")
+        out, _ = self.kaspoof(["-Mode", "load-driver"])
+        self.assert_contains(out, "driver_loaded=True", "disk driver loaded")
+        self.done.append("load-driver/phase2")
+
     # -- steps -------------------------------------------------------------
     def run(self) -> None:
         if self.do_reset:
@@ -128,6 +137,8 @@ class E2E:
         self.assert_contains(out, "app=True", "app installed")
         self.assert_contains(out, "svc=False", "no kernel filter service in V3")
         self.assert_contains(out, "sys=False", "no kernel filter driver in V3")
+        out, _ = self.ps("Write-Output ('loader=' + (Test-Path 'C:\\ProgramData\\OemCfg\\OemCfgLoader.exe'))", label="e2e-loader-check")
+        self.loader_present = "loader=True" in out
         self.done.append("fresh install")
 
         # 2) apply + reboot + verify
@@ -141,9 +152,14 @@ class E2E:
             raise AssertionError("testsigning is enabled; V3 E2E must run with DSE on:\n" + out)
         self.reboot()
         time.sleep(15)
+        self.load_driver_if_present()
         data = self.verify_json(expect_ok=False)
         fails = data.get("failures", [])
         allowed_active = (
+            "gpu.name==class.AdapterString",
+            "disk0.uniqueId.getdisk==getphysicaldisk",
+            "disk1.uniqueId.getdisk==getphysicaldisk",
+        ) if self.loader_present else (
             "gpu.name==class.AdapterString",
             "disk0.fw.wmi==getdisk",
             "disk0.fw.wmi==getphysicaldisk",
@@ -234,9 +250,14 @@ class E2E:
         self.assert_contains(out, "unified seed now: YES", "unified seed")
         self.assert_contains(out, "[net-scrub] task registered=True", "task registered")
         self.reboot()
+        self.load_driver_if_present()
         data = self.verify_json(expect_ok=False)
         fails = data.get("failures", [])
         allowed_active = (
+            "gpu.name==class.AdapterString",
+            "disk0.uniqueId.getdisk==getphysicaldisk",
+            "disk1.uniqueId.getdisk==getphysicaldisk",
+        ) if self.loader_present else (
             "gpu.name==class.AdapterString",
             "disk0.fw.wmi==getdisk",
             "disk0.fw.wmi==getphysicaldisk",

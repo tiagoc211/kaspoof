@@ -1,8 +1,8 @@
-# verify-reproducible-build.ps1 - build the same release twice and compare hashes.
+﻿# verify-reproducible-build.ps1 - build the same release twice and compare hashes.
 # Requires the same prerequisites as build-release.ps1 (VS Build Tools + WDK).
 param(
     [string]$Repo = 'C:\OemCfgLab',
-    [string]$Version = '3.0.0',
+    [string]$Version = '3.1.0',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'arm64',
     [string]$WorkRoot = 'C:\ProgramData\OemCfg\repro-check'
 )

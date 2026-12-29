@@ -10,9 +10,10 @@
 #   Status       : compares the four layer seeds and prints derived tokens.
 #   Restore      : cfgctl restore, mac-spoof revert, SMBIOS config -> probe,
 #                  legacy disk-filter cleanup -> prompt Restart (originals return).
-#   V3 Free      : user-mode layers only (no kernel driver / no testsigning; DSE
-#                  stays on). Secure Boot must remain OFF for the unsigned UEFI
-#                  SMBIOS loader.
+#   V3 BYOVD     : user-mode layers + UEFI SMBIOS loader + unsigned disk filter
+#                  loaded at runtime through a signed vulnerable driver (BYOVD).
+#                  DSE stays ON; Secure Boot stays OFF (unsigned UEFI loader).
+#                  Two-phase: apply -> restart -> Load disk driver (Phase 2).
 #
 # Modes: -Mode gui (default) | status | verify | audit | new-identity | restore |
 #        uninstall | deep-clean | preflight | repair | backup-seed | restore-seed |
@@ -25,7 +26,7 @@
 #        -Json (with status/verify) / -NoReboot (CLI: do not schedule Restart)
 #        -PurgeVss / -PurgeUsn (with deep-clean: destructive opt-in trace cleanup)
 param(
-    [ValidateSet('gui', 'status', 'verify', 'audit', 'new-identity', 'restore', 'uninstall', 'deep-clean', 'preflight', 'repair', 'backup-seed', 'restore-seed', 'profile-save', 'profile-list', 'profile-apply', 'profile-delete')]
+    [ValidateSet('gui', 'status', 'verify', 'audit', 'new-identity', 'restore', 'uninstall', 'deep-clean', 'preflight', 'repair', 'load-driver', 'unload-driver', 'backup-seed', 'restore-seed', 'profile-save', 'profile-list', 'profile-apply', 'profile-delete')]
     [string]$Mode = 'gui',
     [string]$Seed = '',
     [string]$Path = '',
@@ -42,6 +43,9 @@ $ErrorActionPreference = 'Stop'
 $AppTitle = 'kaspoof'
 $Repo = 'C:\OemCfgLab'
 $Hwidctl = 'C:\ProgramData\OemCfg\cfgctl.exe'
+$DiskLoader = 'C:\ProgramData\OemCfg\OemCfgLoader.exe'
+$DiskFilter = 'C:\ProgramData\OemCfg\driver\OemCfgFilter.sys'
+$VulnDriver = 'C:\ProgramData\OemCfg\driver\iqvw64e.sys'
 $MacSpoof = Join-Path $Repo 'lab\netcfg.ps1'
 $HwidJournal = 'C:\ProgramData\OemCfg\cfg-journal.dat'
 $MacJournal = 'C:\ProgramData\OemCfg\netcfg-journal.dat'
@@ -233,6 +237,52 @@ function Add-ProcCtlRestoreLog([System.Collections.Generic.List[string]]$Log) {
     $Log.Add('[procctl restore] rc=' + $LASTEXITCODE + ' ' + (($tail + '').Trim()))
 }
 
+function Get-DiskSeed {
+    try { return [string](Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\OemCfgFilter\Parameters' -Name Seed -ErrorAction Stop).Seed } catch { return '' }
+}
+function Invoke-DiskLoader([string[]]$LoaderArgs) {
+    if (-not (Test-Path -LiteralPath $DiskLoader)) { throw ('disk loader not found: ' + $DiskLoader) }
+    $out = & $DiskLoader @LoaderArgs 2>&1 | Out-String
+    return @{ rc = $LASTEXITCODE; out = $out.Trim() }
+}
+function Get-DiskDriverInfo {
+    $seed = Get-DiskSeed
+    $loaded = $false
+    $loader = Test-Path -LiteralPath $DiskLoader
+    if ($loader) {
+        try {
+            $r = Invoke-DiskLoader @('status')
+            $loaded = [bool]($r.out -match 'driver_loaded=True')
+        } catch { }
+    }
+    return @{ loaded = $loaded; seed = $seed; loader = $loader; filter = (Test-Path -LiteralPath $DiskFilter); vuln = (Test-Path -LiteralPath $VulnDriver) }
+}
+function Invoke-LoadDiskDriver([string]$seedText) {
+    if (-not (Test-Admin)) { throw 'Administrator rights are required.' }
+    if (-not (Test-Path -LiteralPath $DiskLoader)) { throw ('disk loader not found: ' + $DiskLoader) }
+    foreach ($f in @($VulnDriver, $DiskFilter)) { if (-not (Test-Path -LiteralPath $f)) { throw ('disk driver payload missing: ' + $f) } }
+    if (-not $seedText) { $seedText = Get-CurrentSeed }
+    if (-not $seedText) { throw 'no active seed found (apply a new identity first)' }
+    $r = Invoke-DiskLoader @('load', $VulnDriver, $DiskFilter, $seedText)
+    if ($r.rc -ne 0) { throw ('disk driver load failed (rc=' + $r.rc + '): ' + $r.out) }
+    $cacheLine = 'storage_cache=not_refreshed'
+    try {
+        if (Get-Command Update-StorageProviderCache -ErrorAction SilentlyContinue) {
+            Update-StorageProviderCache -DiscoveryLevel Full -ErrorAction SilentlyContinue | Out-Null
+            $cacheLine = 'storage_cache=refreshed'
+        } else {
+            $cacheLine = 'storage_cache=cmdlet_missing'
+        }
+    } catch { $cacheLine = 'storage_cache=error:' + $_.Exception.Message }
+    return ($r.out + [Environment]::NewLine + $cacheLine)
+}
+function Invoke-UnloadDiskDriver([switch]$RemoveService) {
+    if (-not (Test-Path -LiteralPath $DiskLoader)) { return @{ ok = $false; out = 'loader_missing=True' } }
+    $cmd = if ($RemoveService) { 'remove' } else { 'unload' }
+    $r = Invoke-DiskLoader @($cmd)
+    return @{ ok = ($r.rc -eq 0); out = $r.out }
+}
+
 function Get-DerivedNetMac([string]$seed, [string]$orig12) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
@@ -276,12 +326,17 @@ function Get-StatusReport {
     $macSeed = Get-MacSeed
     $macEntries = @(Get-MacEntries)
     $edidSeed = Get-EdidSeed
+    $diskInfo = Get-DiskDriverInfo
+    $diskExpected = $diskInfo.loader
     $ctlJournal = Test-Path -LiteralPath $HwidJournal
-    $seeds = @($smbSeed, $ctlSeed, $macSeed, $edidSeed) | Where-Object { $_ -ne '' }
+    $seedList = @(@($smbSeed, $ctlSeed, $macSeed, $edidSeed) | Where-Object { $_ -ne '' })
+    if ($diskInfo.loaded -and $diskInfo.seed) { $seedList += $diskInfo.seed }
+    $seeds = @($seedList)
     $unified = ($seeds.Count -ge 2) -and (@($seeds | Sort-Object -Unique).Count -eq 1)
 
     $L.Add('=== SEED ===')
     $L.Add('smbios   : mode=' + $smbMode + ' seed=' + $(if ($smbSeed) { $smbSeed } else { '<none>' }))
+    $L.Add('diskdrv  : loaded=' + $diskInfo.loaded + ' loader=' + $diskInfo.loader + ' payload=' + ($diskInfo.filter -and $diskInfo.vuln) + ' seed=' + $(if ($diskInfo.seed) { $diskInfo.seed } else { '<none>' }))
     $L.Add('cfgctl  : journal=' + $(if ($ctlJournal) { 'present' } else { 'absent' }) + ' seed=' + $(if ($ctlSeed) { $ctlSeed } else { '<none>' }))
     $L.Add('proc    : journal=' + $(if ($procInfo.exists) { 'present' } else { 'absent' }) + ' patches=' + $(if ($procInfo.exists) { [string]$procInfo.records } else { '0' }) + $(if ($procInfo.error) { ' error=' + $procInfo.error } else { '' }))
     $L.Add('mac      : journal=' + $(if (Test-Path -LiteralPath $MacJournal) { 'present' } else { 'absent' }) + ' entries=' + $macEntries.Count + ' seed=' + $(if ($macSeed) { $macSeed } else { '<none>' }))
@@ -314,7 +369,9 @@ function Get-StatusReport {
         $gpu = Get-CimInstance Win32_VideoController -ErrorAction Stop | Select-Object -First 1
         $L.Add('gpu      : ' + $gpu.Name + ' / ' + $gpu.AdapterCompatibility)
     } catch { }
-    if ($unified) { $L.Add(''); $L.Add('STATE: SPOOF ACTIVE (all layer seeds match)') }
+    if ($diskInfo.loaded -and -not $diskInfo.seed) { $L.Add(''); $L.Add('STATE: RESTART REQUIRED (runtime disk filter still attached until restart)') }
+    elseif ($unified -and $diskExpected -and -not $diskInfo.loaded) { $L.Add(''); $L.Add('STATE: PHASE 2 PENDING (run Load disk driver to activate disk identity)') }
+    elseif ($unified) { $L.Add(''); $L.Add('STATE: SPOOF ACTIVE (all layer seeds match)') }
     elseif ($seeds.Count -eq 0) { $L.Add(''); $L.Add('STATE: ORIGINAL (no layer spoofer active)') }
     else { $L.Add(''); $L.Add('STATE: PARTIAL / PENDING SEED (restart required or layers out of sync)') }
     return ($L -join [Environment]::NewLine)
@@ -338,12 +395,14 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
 
     # 1) undo any existing spoof (originals become the baseline again)
     Add-ProcCtlRestoreLog $log
+    $du = Invoke-UnloadDiskDriver -RemoveService
+    if ($du.out -notmatch 'loader_missing') { $log.Add('[oemcfgfilter] detach skipped at runtime (filter stays attached until restart)') }
     if (Test-Path -LiteralPath $HwidJournal) {
         $r = & $Hwidctl restore 2>&1 | Out-String
         $log.Add('[cfgctl restore] rc=' + $LASTEXITCODE + ' ' + (($r -split "`r?`n" | Select-Object -Last 1)))
     }
-    # 1b) V3 Free has no kernel driver; clean up any legacy V2 filter first
-    if (Remove-LegacyDiskFilter) { $log.Add('[legacy-filter] removed=True (V3 uses user-mode layers only)') }
+    # 1b) clean up any legacy V2 boot filter registration
+    if (Remove-LegacyDiskFilter) { $log.Add('[legacy-filter] removed=True') }
 
     # 2) stage boot-time layers for the next boot
     $stageUefi = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
@@ -363,7 +422,9 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $r = & $Hwidctl apply --seed $newSeed --skip-arp 2>&1 | Out-String
+        $applyArgs = @('apply', '--seed', $newSeed, '--skip-arp')
+        if (-not (Test-Path -LiteralPath $DiskLoader)) { $applyArgs += '--skip-diskpnp' }
+        $r = & $Hwidctl @applyArgs 2>&1 | Out-String
         $rc = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
@@ -407,7 +468,11 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     Clear-Artifacts
     if (-not $NoRebootFlag) {
         $log.Add('')
-        $log.Add('RESTART REQUIRED: SMBIOS (pre-boot), computer name, MACs and mounted volume serials activate after a restart.')
+        if (Test-Path -LiteralPath $DiskLoader) {
+            $log.Add('RESTART REQUIRED: SMBIOS (pre-boot), computer name, MACs and mounted volume serials activate after a restart. Then run Load disk driver (Phase 2).')
+        } else {
+            $log.Add('RESTART REQUIRED: SMBIOS (pre-boot), computer name, MACs and mounted volume serials activate after a restart.')
+        }
     }
     return ($log -join [Environment]::NewLine)
 }
@@ -469,8 +534,9 @@ function Invoke-Uninstall([switch]$NoRebootFlag) {
 }
 
 function Remove-LegacyDiskFilter {
-    # V3 Free removed the kernel disk filter. Clean up a V2 OemCfgFilter
-    # registration/files if upgrading; harmless no-op on clean V3 systems.
+    # Clean up a legacy V2 boot-start class filter registration/file if present.
+    # The BYOVD payload under C:\ProgramData\OemCfg\driver is kept intact; the
+    # runtime service key is removed by OemCfgLoader.exe remove/unload.
     $changed = $false
     $classKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E967-E325-11CE-BFC1-08002BE10318}'
     try {
@@ -482,17 +548,9 @@ function Remove-LegacyDiskFilter {
             $changed = $true
         }
     } catch { }
-    try {
-        if (Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue) {
-            & sc.exe delete OemCfgFilter *> $null
-            $changed = $true
-        }
-    } catch { }
     foreach ($f in @('C:\Windows\System32\drivers\OemCfgFilter.sys')) {
         if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue; $changed = $true }
     }
-    $drvDir = 'C:\ProgramData\OemCfg\driver'
-    if (Test-Path -LiteralPath $drvDir) { Remove-Item -LiteralPath $drvDir -Recurse -Force -ErrorAction SilentlyContinue; $changed = $true }
     return $changed
 }
 
@@ -536,11 +594,13 @@ function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
             $log.Add('[smbios] ESP config mode=probe (UEFI app stops patching -> original SMBIOS after restart)')
         }
     } catch { $log.Add('[smbios] ESP update failed: ' + $_.Exception.Message) }
+    $du = Invoke-UnloadDiskDriver -RemoveService
+    if ($du.out -notmatch 'loader_missing') { $log.Add('[oemcfgfilter] service removed; runtime filter stays attached until restart') }
     if (Remove-LegacyDiskFilter) { $log.Add('[legacy-filter] removed=True') }
     Clear-Artifacts
     if (-not $NoRebootFlag) {
         $log.Add('')
-        $log.Add('RESTART REQUIRED to finish restoring originals (SMBIOS, computer name, MACs).')
+        $log.Add('RESTART REQUIRED to finish restoring originals (SMBIOS, runtime disk filter, computer name, MACs).')
     }
     return ($log -join [Environment]::NewLine)
 }
@@ -869,6 +929,9 @@ function Invoke-Preflight {
     $es = Get-EdidSeed; if ($es) { $seeds += $es }
     $uniq = @($seeds | Sort-Object -Unique)
     $L.Add('seed_layers=' + $seeds.Count + ' distinct=' + $uniq.Count + ' unified=' + (($seeds.Count -ge 2) -and ($uniq.Count -eq 1)))
+    $di = Get-DiskDriverInfo
+    $L.Add('disk_loader=' + $di.loader + ' disk_filter=' + $di.filter + ' vuln_driver=' + $di.vuln)
+    $L.Add('disk_driver_loaded=' + $di.loaded)
     $L.Add('cfgctl_journal=' + (Test-Path -LiteralPath $HwidJournal))
     $L.Add('procctl_present=' + (Test-Path -LiteralPath $ProcCtl))
     $L.Add('procctl_journal=' + (Test-Path -LiteralPath $ProcJournal))
@@ -906,6 +969,16 @@ function Invoke-Repair {
         if ($smb -and $smb.mode -eq 'patch' -and [string]$smb.seed -eq $expected) { $L.Add('[smbios] ok (mode=patch, seed matches, boot entry ' + $(if ($fw.oursFirst) { 'first' } else { 'in order' }) + ')') }
         else { Set-SmbiosConfig -newMode 'patch' -newSeed $expected; $L.Add('[smbios] ESP config rewritten to mode=patch with expected seed'); $needReboot = $true }
     }
+    if (Test-Path -LiteralPath $DiskLoader) {
+        $di = Get-DiskDriverInfo
+        if (-not $di.loaded -or $di.seed -ne $expected) {
+            $null = Invoke-UnloadDiskDriver -RemoveService
+            try {
+                $null = Invoke-LoadDiskDriver -seedText $expected
+                $L.Add('[oemcfgfilter] runtime filter loaded with expected seed')
+            } catch { $L.Add('[oemcfgfilter] load failed: ' + $_.Exception.Message) }
+        } else { $L.Add('[oemcfgfilter] ok (runtime filter loaded, seed matches)') }
+    }
     if (Remove-LegacyDiskFilter) { $L.Add('[legacy-filter] removed=True') }
     try {
         $cur = @(& bcdedit.exe /enum '{current}' 2>$null)
@@ -917,12 +990,14 @@ function Invoke-Repair {
             $needReboot = $true
         } else { $L.Add('[test-signing] testsigning=' + $tsVal) }
     } catch { $L.Add('[test-signing] check failed: ' + $_.Exception.Message) }
+    $repairApply = @('apply', '--seed', $expected, '--skip-arp')
+    if (-not (Test-Path -LiteralPath $DiskLoader)) { $repairApply += '--skip-diskpnp' }
     if (Test-Path -LiteralPath $HwidJournal) {
         & $Hwidctl restore *> $null
-        & $Hwidctl apply --seed $expected --skip-arp *> $null
+        & $Hwidctl @repairApply *> $null
         $L.Add('[cfgctl] refreshed with expected seed (rc=' + $LASTEXITCODE + ')')
     } else {
-        & $Hwidctl apply --seed $expected --skip-arp *> $null
+        & $Hwidctl @repairApply *> $null
         $L.Add('[cfgctl] journal missing -> applied expected seed (rc=' + $LASTEXITCODE + ')')
     }
     $present = @(Get-SpoofAdapterNames | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
@@ -997,6 +1072,7 @@ function Get-StatusJson {
         unified = [bool]($text -match 'unified  : YES')
         state = $state.Trim()
         smbios = @{ mode = $(if ($smb) { $smb.mode } else { '' }); seed = $(if ($smb) { [string]$smb.seed } else { '' }) }
+        disk = @{ loaded = (Get-DiskDriverInfo).loaded; seed = (Get-DiskSeed); loader_present = (Test-Path -LiteralPath $DiskLoader) }
         cfgctl = @{ journal = (Test-Path -LiteralPath $HwidJournal); seed = (Get-HwidctlSeed) }
         procctl = @{ present = (Test-Path -LiteralPath $ProcCtl); journal = $procInfo.exists; records = $procInfo.records; error = $procInfo.error }
         mac = @{ journal = (Test-Path -LiteralPath $MacJournal); entries = @(Get-MacEntries).Count; seed = (Get-MacSeed) }
@@ -1128,11 +1204,12 @@ function Get-NewIdentityPlan([string]$SeedIn) {
     $L.Add('current_seed=' + (Get-CurrentSeed))
     $L.Add('plan_1=procctl restore (if a journal exists)')
     $L.Add('plan_2=cfgctl restore (if a journal exists)')
-    $L.Add('plan_3=cfgctl apply --seed ' + $useSeed + ' --skip-arp')
+    $L.Add('plan_3=cfgctl apply --seed ' + $useSeed + ' --skip-arp' + $(if (Test-Path -LiteralPath $DiskLoader) { '' } else { ' --skip-diskpnp' }))
     $L.Add('plan_4=SMBIOS ESP config -> mode=patch seed=' + $useSeed + ' (active after restart)')
     $ap = @(Get-SpoofAdapterNames | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
     $L.Add('plan_5=mac-spoof apply on adapters=' + $(if ($ap.Count) { $ap -join ',' } else { '(none present)' }))
     $L.Add('plan_6=EDID override (monitor identity, block 0) seed=' + $useSeed)
+    if (Test-Path -LiteralPath $DiskLoader) { $L.Add('plan_7=after restart: OemCfgLoader load (BYOVD runtime disk filter, Phase 2)') }
     $L.Add('reboot_required=True')
     return ($L -join [Environment]::NewLine)
 }
@@ -1157,6 +1234,10 @@ function Test-BootReadiness {
     try {
         if (Confirm-SecureBootUEFI -ErrorAction Stop) { $failures += 'secure_boot_on' }
     } catch { }
+    if (Test-Path -LiteralPath $DiskLoader) {
+        if (-not (Test-Path -LiteralPath $VulnDriver)) { $failures += 'disk_vuln_driver_missing' }
+        if (-not (Test-Path -LiteralPath $DiskFilter)) { $failures += 'disk_filter_missing' }
+    }
     return @{ ok = ($failures.Count -eq 0); failures = $failures }
 }
 
@@ -1181,6 +1262,18 @@ function Start-Restart([switch]$Gui) {
 # ---------------------------------------------------------------------------
 # CLI modes
 # ---------------------------------------------------------------------------
+if ($Mode -eq 'load-driver') {
+    try { Write-Output (Invoke-LoadDiskDriver -seedText $Seed) }
+    catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+    exit 0
+}
+if ($Mode -eq 'unload-driver') {
+    try {
+        $r = Invoke-UnloadDiskDriver -RemoveService
+        Write-Output $r.out
+        exit $(if ($r.ok) { 0 } else { 1 })
+    } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+}
 if ($Mode -eq 'status') {
     if ($Json) { Write-Output (Get-StatusJson) } else { Write-Output (Get-StatusReport) }
     exit 0
@@ -1303,6 +1396,10 @@ $script:Str = @{
     lbl_seed           = 'Master seed (leave empty to generate a random one):'
     btn_gen            = 'Generate random seed'
     btn_apply          = 'Apply new identity'
+    btn_load_driver    = 'Load disk driver (Phase 2)'
+    st_loading_driver  = 'Loading disk driver...'
+    st_driver_loaded   = 'Disk driver loaded '
+    st_driver_failed   = 'Disk driver load failed: '
     btn_restart        = 'Restart now'
     lbl_restore        = 'Undo every layer: cfgctl restore, MAC revert, SMBIOS app -> probe mode, EDID override revert.'
     btn_restore_go     = 'Restore originals'
@@ -1319,7 +1416,7 @@ $script:Str = @{
     st_uninstall_failed= 'Uninstall failed'
     st_refreshed       = 'Status refreshed '
     st_applying        = 'Applying new identity...'
-    st_new_staged      = 'New identity staged - restart the computer to activate all layers.'
+    st_new_staged      = 'New identity staged - restart the computer, then click Load disk driver (Phase 2).'
     st_apply_failed    = 'Apply failed'
     msg_restore        = 'Undo every layer and restore the original hardware identifiers? The computer name and SMBIOS change back after the restart (a T3/remote link may need to be re-established). Continue?'
     cap_restore        = 'kaspoof - Restore originals'
@@ -1493,6 +1590,20 @@ $btnRestart = New-Button (T 'btn_restart') 244 78 140
 $btnRestart.Enabled = $false
 $btnRestart.Add_Click({ [void](Start-Restart -Gui) })
 $tabNew.Controls.Add($btnRestart)
+$btnLoadDriver = New-Button (T 'btn_load_driver') 394 78 240
+$btnLoadDriver.Add_Click({
+    $btnLoadDriver.Enabled = $false
+    $statusLine.Text = (T 'st_loading_driver')
+    [System.Windows.Forms.Application]::DoEvents()
+    try {
+        $txtNewLog.Text = (Invoke-LoadDiskDriver -seedText '') + [Environment]::NewLine + [Environment]::NewLine + (Get-StatusReport)
+        $statusLine.Text = (T 'st_driver_loaded') + (Get-Date -Format HH:mm:ss)
+    } catch {
+        $txtNewLog.Text = (T 'st_driver_failed') + $_.Exception.Message
+    }
+    $btnLoadDriver.Enabled = $true
+})
+$tabNew.Controls.Add($btnLoadDriver)
 $txtNewLog = New-TextBox 12 122 820 404
 $tabNew.Controls.Add($txtNewLog)
 $tabs.TabPages.Add($tabNew)

@@ -1,9 +1,12 @@
-# build-release.ps1 - build and package a versioned kaspoof release (G6/v2).
+﻿# build-release.ps1 - build and package a versioned kaspoof release (G6/v2).
 # Produces OutDir\kaspoof-<version>\ , kaspoof-<version>.zip, kaspoof-Setup-<version>.exe and sha256 files.
 #
-# V3 Free: user-mode layers + UEFI SMBIOS loader; no kernel driver/testsigning.
+# V3.1 BYOVD (x64) / V3 Free (arm64): user-mode layers + UEFI SMBIOS loader + runtime disk filter
+# loaded through a signed vulnerable driver (DSE stays ON, Secure Boot OFF).
+# ARM64 keeps the user-mode-only V3 Free payload (no x64 vulnerable driver).
 # Built from source under -Repo:
 #   lab\CfgCtl.cpp, lab\ProcCtl.cpp, lab\uefi\OemCfgUefi.c
+#   x64: lab\driver\OemCfgFilter.c, lab\driver\byovd\OemCfgLoader.cpp
 # Use -UsePrebuilt to package existing binaries instead (or pass explicit paths).
 #
 # Layout of kaspoof-<version>\ (deployed by install-release.ps1):
@@ -14,6 +17,9 @@
 #   OemCfgData\cfgctl.exe    user-mode identity layer
 #   OemCfgData\procctl.exe   process memory / thread-control layer
 #   OemCfgData\uefi\oemcfg-<arch>.efi       UEFI SMBIOS loader
+#   OemCfgData\OemCfgLoader.exe             BYOVD runtime loader (x64)
+#   OemCfgData\driver\OemCfgFilter.sys      unsigned runtime disk filter (x64)
+#   OemCfgData\driver\iqvw64e.sys           signed vulnerable driver (x64)
 #   SOURCE-HASHES.txt        sha256 of the source inputs used for this build
 #   RELEASE-NOTES.txt
 #   MANIFEST.txt             sha256 per packaged file
@@ -21,13 +27,16 @@
 # V3 Free requires Secure Boot OFF only for the unsigned UEFI SMBIOS loader;
 # DSE can stay ON and testsigning is not required.
 param(
-    [string]$Version = '3.0.0',
+    [string]$Version = '3.1.0',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
     [string]$Cfgctl = '',
     [string]$Procctl = '',
     [string]$UefiX64 = '',
+    [string]$FilterDriver = '',
+    [string]$Loader = '',
+    [string]$VulnDriver = '',
     [string]$BuildDir = 'C:\ProgramData\OemCfg\release-build',
     [switch]$UsePrebuilt,
     [string]$NotesFile = ''
@@ -35,6 +44,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $suffix = if ($Arch -eq 'x64') { '' } else { '-' + $Arch }
 $name = 'kaspoof-' + $Version + $suffix
+$byovd = ($Arch -eq 'x64')
 
 function Require-File([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) { throw "missing input: $path" }
@@ -44,17 +54,35 @@ if ($UsePrebuilt) {
     if (-not $Cfgctl) { $Cfgctl = 'C:\ProgramData\OemCfg\cfgctl.exe' }
     if (-not $Procctl) { $Procctl = 'C:\ProgramData\OemCfg\procctl.exe' }
     if (-not $UefiX64) { $UefiX64 = 'C:\ProgramData\OemCfg\uefi\oemcfg-' + $Arch + '.efi' }
-    foreach ($p in @($Cfgctl, $Procctl, $UefiX64)) { Require-File $p }
+    if ($byovd) {
+        if (-not $FilterDriver) { $FilterDriver = 'C:\ProgramData\OemCfg\driver\OemCfgFilter.sys' }
+        if (-not $Loader) { $Loader = 'C:\ProgramData\OemCfg\OemCfgLoader.exe' }
+        if (-not $VulnDriver) { $VulnDriver = 'C:\ProgramData\OemCfg\driver\iqvw64e.sys' }
+    }
+    $need = @($Cfgctl, $Procctl, $UefiX64)
+    if ($byovd) { $need += @($FilterDriver, $Loader, $VulnDriver) }
+    foreach ($p in $need) { Require-File $p }
 } else {
     $srcCfgCtl = Join-Path $Repo 'lab\CfgCtl.cpp'
     $srcProcCtl = Join-Path $Repo 'lab\ProcCtl.cpp'
     $srcUefi = Join-Path $Repo 'lab\uefi\OemCfgUefi.c'
     foreach ($p in @($srcCfgCtl, $srcProcCtl, $srcUefi)) { Require-File $p }
-    foreach ($b in @(
+    $buildScripts = @(
         (Join-Path $Repo 'lab\build-cfgctl.ps1'),
         (Join-Path $Repo 'lab\build-procctl.ps1'),
         (Join-Path $Repo 'lab\uefi\build-uefi.ps1')
-    )) { Require-File $b }
+    )
+    if ($byovd) {
+        $srcFilter = Join-Path $Repo 'lab\driver\OemCfgFilter.c'
+        $srcLoader = Join-Path $Repo 'lab\driver\byovd\OemCfgLoader.cpp'
+        $srcVuln = Join-Path $Repo 'lab\driver\byovd\iqvw64e.sys'
+        foreach ($p in @($srcFilter, $srcLoader, $srcVuln)) { Require-File $p }
+        $buildScripts += @(
+            (Join-Path $Repo 'lab\driver\build-filter.ps1'),
+            (Join-Path $Repo 'lab\driver\byovd\build-loader.ps1')
+        )
+    }
+    foreach ($b in $buildScripts) { Require-File $b }
 
     if (Test-Path -LiteralPath $BuildDir) { Remove-Item -LiteralPath $BuildDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $BuildDir, (Join-Path $BuildDir 'uefi') | Out-Null
@@ -73,11 +101,22 @@ if ($UsePrebuilt) {
     Invoke-BuildStep 'cfgctl' (Join-Path $Repo 'lab\build-cfgctl.ps1') @('-Arch', $Arch, '-Root', $BuildDir)
     Invoke-BuildStep 'procctl' (Join-Path $Repo 'lab\build-procctl.ps1') @('-Arch', $Arch, '-Root', $BuildDir)
     Invoke-BuildStep 'uefi' (Join-Path $Repo 'lab\uefi\build-uefi.ps1') @('-Arch', $Arch, '-Src', (Join-Path $BuildDir 'uefi\OemCfgUefi.c'), '-Out', (Join-Path $BuildDir $uefiOutName))
+    if ($byovd) {
+        Invoke-BuildStep 'filter' (Join-Path $Repo 'lab\driver\build-filter.ps1') @('-Src', $srcFilter, '-Out', (Join-Path $BuildDir 'OemCfgFilter.sys'), '-Arch', 'x64')
+        Invoke-BuildStep 'loader' (Join-Path $Repo 'lab\driver\byovd\build-loader.ps1') @('-Src', $srcLoader, '-Out', (Join-Path $BuildDir 'OemCfgLoader.exe'), '-Arch', 'x64')
+    }
 
     $Cfgctl = Join-Path $BuildDir 'cfgctl.exe'
     $Procctl = Join-Path $BuildDir 'procctl.exe'
     $UefiX64 = Join-Path $BuildDir ('oemcfg-' + $Arch + '.efi')
-    foreach ($p in @($Cfgctl, $Procctl, $UefiX64)) { Require-File $p }
+    $need = @($Cfgctl, $Procctl, $UefiX64)
+    if ($byovd) {
+        $FilterDriver = Join-Path $BuildDir 'OemCfgFilter.sys'
+        $Loader = Join-Path $BuildDir 'OemCfgLoader.exe'
+        $VulnDriver = Join-Path $Repo 'lab\driver\byovd\iqvw64e.sys'
+        $need += @($FilterDriver, $Loader, $VulnDriver)
+    }
+    foreach ($p in $need) { Require-File $p }
 }
 
 $stage = Join-Path $OutDir $name
@@ -104,10 +143,15 @@ foreach ($t in 'stage-uefi.ps1', 'collect-uefi.ps1') {
     Copy-Into (Join-Path $Repo ('lab\uefi\' + $t)) ('OemCfgLab\lab\uefi\' + $t)
 }
 
-# binaries (x64)
+# binaries (x64 / arm64)
 Copy-Into $Cfgctl 'OemCfgData\cfgctl.exe'
 Copy-Into $Procctl 'OemCfgData\procctl.exe'
 Copy-Into $UefiX64 ('OemCfgData\uefi\oemcfg-' + $Arch + '.efi')
+if ($byovd) {
+    Copy-Into $Loader 'OemCfgData\OemCfgLoader.exe'
+    Copy-Into $FilterDriver 'OemCfgData\driver\OemCfgFilter.sys'
+    Copy-Into $VulnDriver 'OemCfgData\driver\iqvw64e.sys'
+}
 $iconFile = Join-Path $Repo 'lab\final\kaspoof.ico'
 Require-File $iconFile
 Copy-Into $iconFile 'OemCfgLab\lab\final\kaspoof.ico'
@@ -162,7 +206,9 @@ foreach ($d in @('README.md', 'docs\v2-roadmap.md', 'docs\release-steps.md', 'do
 if ($NotesFile -and (Test-Path -LiteralPath $NotesFile)) { Copy-Into $NotesFile 'RELEASE-NOTES.md' }
 
 $sourceHashLines = @()
-foreach ($s in @('lab\CfgCtl.cpp', 'lab\ProcCtl.cpp', 'lab\uefi\OemCfgUefi.c', 'lab\final\kaspoof.ps1', 'lab\final\kaspoof.ico', 'lab\netcfg.ps1', 'lab\edid-override.ps1', 'lab\consistency-check.ps1')) {
+$sourceList = @('lab\CfgCtl.cpp', 'lab\ProcCtl.cpp', 'lab\uefi\OemCfgUefi.c', 'lab\final\kaspoof.ps1', 'lab\final\kaspoof.ico', 'lab\netcfg.ps1', 'lab\edid-override.ps1', 'lab\consistency-check.ps1')
+if ($byovd) { $sourceList += @('lab\driver\OemCfgFilter.c', 'lab\driver\byovd\OemCfgLoader.cpp', 'lab\driver\byovd\iqvw64e.sys') }
+foreach ($s in $sourceList) {
     $sp = Join-Path $Repo $s
     if (Test-Path -LiteralPath $sp) {
         $h = (Get-FileHash -LiteralPath $sp -Algorithm SHA256).Hash.ToLower()
@@ -172,25 +218,57 @@ foreach ($s in @('lab\CfgCtl.cpp', 'lab\ProcCtl.cpp', 'lab\uefi\OemCfgUefi.c', '
 Set-Content -LiteralPath (Join-Path $stage 'SOURCE-HASHES.txt') -Value $sourceHashLines -Encoding ASCII
 
 $notes = @(
-    ('kaspoof ' + $Version + ' - HWID Lab v2 release'),
+    ('kaspoof ' + $Version + ' - HWID Lab release (' + $(if ($byovd) { 'x64 BYOVD experimental' } else { 'ARM64 V3 Free user-mode only' }) + ')'),
     'built: reproducible (source hashes in SOURCE-HASHES.txt)',
     '',
-    'REQUIREMENTS: Secure Boot OFF (unsigned UEFI SMBIOS loader), BitLocker off/suspended.',
-    'DSE / Driver Signature Enforcement can stay ON; no kernel driver or testsigning is used.',
+    'REQUIREMENTS: UEFI, Secure Boot OFF (unsigned UEFI SMBIOS loader), BitLocker OFF/suspended.',
+    'DSE / Driver Signature Enforcement stays ON (testsigning OFF).'
+)
+if ($byovd) {
+    $notes += @(
+        'x64 BYOVD extras: Memory Integrity/HVCI OFF, VBS OFF recommended, Vulnerable Driver Blocklist OFF.',
+        '  Set HKLM\SYSTEM\CurrentControlSet\Control\CI\Config\VulnerableDriverBlocklistEnable=0 and reboot before Phase 2.',
+        '  Add Defender/AV exclusions for C:\OemCfgLab and C:\ProgramData\OemCfg (third-party signed driver risk).',
+        '',
+        'INSTALL (elevated PowerShell, from the extracted folder):',
+        '  .\install-release.ps1            # copies files to C:\OemCfgLab + C:\ProgramData\OemCfg',
+        '  C:\OemCfgLab\kaspoof.exe                # GUI -> New identity -> Apply -> Restart now',
+        '  or:  powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode new-identity',
+        '',
+        'TWO-PHASE (x64 BYOVD; phase 2 once per boot):',
+        '  After restart: powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode load-driver',
+        '  (or GUI button "Load disk driver (Phase 2)")',
+        '  Then: powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode verify',
+        '  Model/SerialNumber/FirmwareVersion/UniqueId of Get-Disk, Win32_DiskDrive and raw IOCTLs are spoofed;',
+        '  residuals: Get-PhysicalDisk.UniqueId, PNPDeviceID, Enum\SCSI/instance IDs.',
+        '',
+        'RESTORE / UNLOAD: kaspoof -Mode restore (then reboot). unload-driver removes the service but the runtime',
+        '  filter stays attached until restart; there is no safe live detach from the storage stack.',
+        '',
+        'THIRD-PARTY: driver\iqvw64e.sys is an Intel-signed vulnerable driver extracted from TheCruZ/kdmapper',
+        '  (MIT project resource); redistribution/licensing and AV/blocklist behaviour must be reviewed.',
+        '  It is NOT our code and may be blocked by future Windows/AV updates. Use on machines you control.'
+    )
+} else {
+    $notes += @(
+        '',
+        'ARM64 V3 Free: user-mode layers only; no kernel driver / no disk raw identity spoof.',
+        '  Disk raw serial/model/firmware/UniqueId/PNPDeviceID remain original; only NTFS volume serial (VBR) is derived.',
+        '',
+        'INSTALL (elevated PowerShell, from the extracted folder):',
+        '  .\install-release.ps1',
+        '  C:\OemCfgLab\kaspoof.exe  ->  New identity -> Apply -> Restart now',
+        '',
+        'VERIFY AFTER RESTART:',
+        '  powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode verify'
+    )
+}
+$notes += @(
     '',
-    'INSTALL (elevated PowerShell, from the extracted folder):',
-    '  .\install-release.ps1            # copies files to C:\OemCfgLab + C:\ProgramData\OemCfg (no driver install)',
-    '  C:\OemCfgLab\kaspoof.exe                # GUI -> New identity -> Apply -> Restart now',
-    '  or:  powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode new-identity',
-    '',
-    'VERIFY AFTER RESTART:',
-    '  powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode verify',
-    '  powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode verify -Json',
-    '',
-    'CLI: status | verify | new-identity | restore | deep-clean | preflight | repair | backup-seed | restore-seed | profile-*',
+    'CLI: status | verify | new-identity | load-driver | unload-driver | restore | deep-clean | preflight | repair | backup-seed | restore-seed | profile-*',
     'GUI: English.',
     '',
-    'FILES: OemCfgLab\lab (runtime tree), OemCfgData (cfgctl.exe, procctl.exe, UEFI SMBIOS app), SOURCE-HASHES.txt, MANIFEST.txt.'
+    'FILES: OemCfgLab\lab (runtime tree), OemCfgData (cfgctl.exe, procctl.exe, UEFI SMBIOS app' + $(if ($byovd) { ', OemCfgLoader.exe, driver\OemCfgFilter.sys, driver\iqvw64e.sys' } else { '' }) + '), SOURCE-HASHES.txt, MANIFEST.txt.'
 )
 Set-Content -LiteralPath (Join-Path $stage 'RELEASE-NOTES.txt') -Value $notes -Encoding UTF8
 

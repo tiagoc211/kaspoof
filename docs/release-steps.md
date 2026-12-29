@@ -3,10 +3,10 @@
 ## Build
 
 Run `lab/final/build-release.ps1` from a repo checkout on Windows with Visual Studio
-Build Tools (C++ tools for the target arch; Roslyn `csc.exe` comes with VS).
-WDK is no longer required for V3 Free (the kernel disk filter was removed).
-`-Arch x64` is the default; pass `-Arch arm64` for Windows on ARM (ARM64 package
-names get a `-arm64` suffix):
+Build Tools (C++ tools for the target arch; Roslyn `csc.exe` comes with VS) and,
+for x64 BYOVD, WDK 10.0.26100 (kernel headers/libs). `-Arch x64` is the default;
+pass `-Arch arm64` for the user-mode-only ARM64 package (ARM64 package names get
+a `-arm64` suffix):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\build-release.ps1
@@ -22,8 +22,8 @@ Default output is under `C:\ProgramData\OemCfg\release` (or `-OutDir`):
 The script builds the selected arch `cfgctl.exe`, `procctl.exe`, and
 `oemcfg-<arch>.efi` from source, compiles `kaspoof.exe` (UAC-elevated launcher)
 and `kaspoof-Setup-<version>[-arm64].exe` (embedded payload), and writes
-`SOURCE-HASHES.txt` + `MANIFEST.txt`. The V3 payload has no kernel driver and no
-driver-signing scripts.
+`SOURCE-HASHES.txt` + `MANIFEST.txt`. On x64 it also builds `OemCfgFilter.sys`
+and `OemCfgLoader.exe` and packages `iqvw64e.sys`; no driver signing is required.
 
 Builds are deterministic: MSVC `/Brepro`, Roslyn `csc /deterministic+ /debug-`
 (found under VS Build Tools), fixed release-note text, and a deterministic
@@ -31,22 +31,24 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 3.0.0 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 3.1.0 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
 
 ## Test on a fresh Windows 11 x64 machine
 
-V3 Free prerequisites:
+V3 BYOVD prerequisites (x64):
 - UEFI boot, **Secure Boot OFF** (the SMBIOS loader is an unsigned UEFI app)
-- **DSE / Driver Signature Enforcement ON** (normal Windows; `testsigning` OFF —
-  V3 has no kernel driver and does not need test mode or signtool/Windows SDK)
+- **DSE / Driver Signature Enforcement ON** (`testsigning` OFF)
+- **Memory Integrity / HVCI OFF** and **Vulnerable Driver Blocklist OFF**
+  (BYOVD loader); antivirus/EDR may need a local exclusion
 - BitLocker OFF or suspended
 - Administrator rights
 
 1. Run `kaspoof-Setup-<version>.exe` as administrator.
-   - Copies files to `C:\OemCfgLab` + `C:\ProgramData\OemCfg` (no driver install)
+   - Copies files to `C:\OemCfgLab` + `C:\ProgramData\OemCfg` including the
+     BYOVD loader and driver payload on x64 (no boot driver install)
    - Cleans a legacy V2 `OemCfgFilter` filter/certificate if upgrading
    - Disables leftover `testsigning` if enabled (takes effect on next restart)
    - Creates `kaspoof` Desktop + Start Menu shortcuts and launches the app
@@ -55,13 +57,18 @@ V3 Free prerequisites:
      `testsigning` not enabled, UEFI loader entry when SMBIOS patch is staged)
    - New identity → optionally enter a seed → **Apply new identity**
    - **Restart now** (blocked if boot readiness fails)
-3. After restart and sign-in:
+3. After restart and sign-in (Phase 2):
+   - Run `kaspoof -Mode load-driver` (or GUI **Load disk driver (Phase 2)**) to
+     load the BYOVD runtime disk filter and refresh the storage provider cache;
+     `kaspoof -Mode status` must show `diskdrv : loaded=True`. Without it status
+     shows `STATE: PHASE 2 PENDING`.
    - `kaspoof -Mode status` → `unified : YES`
-   - `kaspoof -Mode verify` → `SUMMARY pass=N fail=0` (includes `netprof.*`,
-     `monitor.*`, and DHCP cache checks). Disk raw serial/model/firmware/UniqueId
-     and `PNPDeviceID` remain original by design in V3 Free (no kernel filter);
-     on hardware whose baseline disk surfaces already differ (e.g. the QEMU VM)
-     the baseline `disk*.fw` diffs remain documented VM-only failures.
+   - `kaspoof -Mode verify` → `SUMMARY pass=N fail=0` (includes disk raw
+     serial/model/firmware/UniqueId, `netprof.*`, `monitor.*`, DHCP cache).
+     `PNPDeviceID`/`Enum\SCSI` and `Get-PhysicalDisk.UniqueId` remain residual
+     (cached provider unique ID; `Get-Disk.UniqueId`, WMI and raw IOCTLs are
+     spoofed). On the QEMU VM the VirtIO GPU quirk and baseline disk firmware
+     diff may remain documented failures.
    - Confirm `Get-NetConnectionProfile` shows the derived profile name and
      internet connectivity still works after the network profile layer is applied
    - `kaspoof -Mode audit` → runs registry + filesystem leak audits if
@@ -89,7 +96,7 @@ V3 Free prerequisites:
 Run from the host repo (destroys/recreates the `HWID Lab Work` VM):
 
 ```bash
-.conda/bin/python lab/final/e2e_vm.py --setup runs/realhw/relay-stage/kaspoof-Setup-3.0.0-arm64.exe
+.conda/bin/python lab/final/e2e_vm.py --setup runs/realhw/relay-stage/kaspoof-Setup-3.1.0-arm64.exe
 ```
 
 It asserts: fresh install → apply → reboot → verify → restore → reboot
@@ -97,7 +104,7 @@ ORIGINAL → failed-apply rollback → reapply → reboot verify → upgrade ins
 preserving seed/journals → uninstall → reboot clean (runtime/ProgramData/cert/
 scheduled task removed).
 
-Last verified on ARM64 VM (3.0.0 V3 Free, reset with testsigning OFF / DSE
+Last verified on ARM64 VM (3.1.0 V3 Free, reset with testsigning OFF / DSE
 normal): `[e2e] OK` for all seven phases. The E2E accepts the VM-only baseline
 disk-firmware diffs + VirtIO GPU AdapterString quirk on active verify; real
 hardware must report `fail=0`.
@@ -105,31 +112,32 @@ hardware must report `fail=0`.
 ## Release checklist
 
 - [ ] `build-release.ps1` succeeds with 0 build errors; record `MANIFEST.txt` and `SOURCE-HASHES.txt`.
-- [x] `verify-reproducible-build.ps1` reports `reproducible=True` (3.0.0 arm64 + x64 verified; repeated builds matched zip/setup SHA-256).
+- [x] `verify-reproducible-build.ps1` reports `reproducible=True` (3.1.0 arm64 + x64 verified; repeated builds matched zip/setup SHA-256).
 - [x] `lab/final/e2e_vm.py` passes (`[e2e] OK` on ARM64 VM with testsigning off / V3 Free).
 - [x] VM lifecycle (ARM64, 2.1.0-arm64 with `netprof`): fresh install → apply → reboot → verify → restore → reboot → verify → reapply → upgrade install with seed/journals preserved. Post-reboot verify reports 48 pass / 1 fail (only the VM VirtIO GPU `HardwareInformation.AdapterString` reset); `-Mode repair` refreshes it live to 49/0. Restore returns the original NetworkList profile `Network` and NLA/internet work; failed-apply rollback restores profile keytree records too. Real x64 DESKTOP 2.1.0: apply/repair → reboot verify 70/0 (both profiles/signatures renamed, active connection profile `Network-*`, internet + gateway ping OK); restore → reboot verify 78/0 (`STATE: ORIGINAL`); reapply → reboot verify 70/0 with `preflight boot_ready=True`.
 - [x] Real x64 hardware lifecycle (DESKTOP, 2.0.7 + 2.1.0): in-place upgrade preserved seed/journals; restore → reboot verified `STATE: ORIGINAL` (78 pass / 0 fail on 2.1.0 with netprof, original name/MACs/profiles); reapply same seed → reboot verified 70 pass / 0 fail, `preflight boot_ready=True`; no Automatic Repair.
 - [ ] `consistency-check.ps1` reports 0 failures.
 - [ ] `leak-audit.ps1` / `fs-leak-audit.ps1` run with local needles; review residuals.
-- [x] `ioctl-fuzz.ps1` + Driver Verifier not applicable to V3 Free (no kernel driver).
+- [x] `ioctl-fuzz.ps1` / Driver Verifier: VM ARM64 V3 Free has no kernel driver; x64 BYOVD runtime filter still needs driver-verifier/fuzz pass.
+- [x] x64 BYOVD real hardware E2E (LAPTOP, 3.1.0 final): original 88/0 → apply + reboot → PHASE 2 PENDING with 8 disk verify diffs → load-driver (storage cache refresh) → SPOOF ACTIVE, 82/2 (UniqueId residual) → restore + reboot → ORIGINAL 88/0, service/task/journal gone. ARM64 release build also passes (no BYOVD payload).
 - [ ] Package hashes recorded in release notes.
 - Note: the unsigned test-signed setup can trigger a Windows Defender heuristic
   (`Trojan:Win32/Wacatac.B!ml` false positive) on some builds; add a local
   exclusion for `C:\ProgramData\OemCfg` + `C:\OemCfgLab` on the test machine.
 - [ ] `docs/v2-roadmap.md` residual list updated.
 
-## V3 Free disk residual
+## V3 BYOVD disk residual
 
-V3 Free does not ship a kernel-mode disk filter. These remain original (visible
-to raw/kernel checks):
-- `Win32_DiskDrive.SerialNumber`, `FirmwareRevision`, `PNPDeviceID`, raw storage
-  IOCTLs (StorageDeviceProperty / SCSI INQUIRY / NVMe Identify / ATA IDENTIFY)
-- `Get-Disk` / `Get-PhysicalDisk` serial/model/firmware/UniqueId
-- `Enum\SCSI` instance path / HardwareID
-
-The base V2 filter `OemCfgFilter.sys` is no longer built, installed, signed or
-required. Legacy files/certs/service entries from a V2 install are cleaned up
-during V3 installation/restore/uninstall.
+`OemCfgFilter.sys` is loaded at runtime by `OemCfgLoader.exe` (x64) through
+`iqvw64e.sys`; it patches storage identity IOCTLs while loaded. Because it is
+not a boot-start PnP filter, it must be reloaded after each boot (Phase 2).
+Remaining residuals:
+- `Win32_DiskDrive.PNPDeviceID`, `Enum\SCSI` instance path / HardwareID
+  (bus enumeration strings generated before the filter attaches)
+- ARM64 package has no BYOVD disk filter (user-mode layers only; raw disk
+  identity remains original)
+- `unload-driver`/restore remove the service key but leave the loaded filter
+  attached until reboot (runtime detach of live disk-stack filters is unsafe).
 
 ## Recovery notes
 

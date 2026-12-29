@@ -14,7 +14,10 @@
 //             {4d36e968-...}): DeviceDesc and Mfg -> derived tokens (changes
 //             Win32_VideoController Name / AdapterCompatibility).
 //             DriverVersion/DriverDate/VideoProcessor/PNPDeviceID stay.
-//   diskpnp   (removed in v3: raw disk identity requires a signed kernel filter)
+//   diskpnp   DiskDrive-class PnP device instances (Enum\SCSI\* with ClassGUID
+//             {4d36e967-...}): FriendlyName -> disk "product" field token
+//             (same derivation as OemCfgFilter's StorageDeviceProperty ProductId
+//             patch), so Win32_DiskDrive Model/Caption match Get-Disk Model.
 //   volume    NTFS boot-sector serial (8 bytes at offset 0x48) of every fixed
 //             NTFS volume (all drive letters: C:, D:, E:, ...), patched through
 //             \\.\X: (full 512-byte sector write, flushed); the mounted
@@ -2131,6 +2134,23 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
     }
 
 
+    if (!options.skipDiskPnp) {
+        for (const std::wstring& dev : RegEnumSubkeys(kEnumScsiKey)) {
+            const std::wstring devKey = kEnumScsiKey + L"\\" + dev;
+            for (const std::wstring& inst : RegEnumSubkeys(devKey)) {
+                const std::wstring instKey = devKey + L"\\" + inst;
+                RegValue cls = RegQueryValue(instKey, L"ClassGUID");
+                if (!cls.exists || cls.type != REG_SZ) continue;
+                if (_wcsicmp(RegStringFromBytes(cls.data).c_str(), kDiskClassGuid.c_str()) != 0) continue;
+                RegValue fn = RegQueryValue(instKey, L"FriendlyName");
+                if (!fn.exists || fn.type != REG_SZ) continue;
+                const std::string orig = WideToUtf8(RegStringFromBytes(fn.data));
+                if (orig.empty()) continue;
+                AddRegPlan(plan, instKey, L"FriendlyName", DiskProductToken(seedUtf8, orig));
+            }
+        }
+    }
+
     if (!options.skipVolume) {
         for (const std::wstring& drive : EnumerateFixedNtfsDrives()) {
             VolumeChange vc;
@@ -3021,7 +3041,7 @@ void PrintHelp() {
     Print(L"      Journal original values, then set MachineGuid, hardware profile GUID(s),");
     Print(L"      SQMClient MachineId, NetworkList profile/signature GUIDs/names/dates/");
     Print(L"      gateway MAC/DNS suffix, display consistency (DeviceDesc/Mfg/DriverDesc/ChipType),");
-    Print(L"      every fixed NTFS volume's");
+    Print(L"      disk PnP FriendlyName, every fixed NTFS volume's");
     Print(L"      boot-sector serial and the default");
     Print(L"      gateway's ARP neighbor to values derived from the seed. Without --seed");
     Print(L"      a random 16-byte hex seed is generated. Volume serial shows after reboot.");

@@ -1,24 +1,41 @@
 # kaspoof v2 roadmap
 
-## V3 Free architecture (3.0.0)
+## V3 BYOVD architecture (3.0.0, x64)
 
-- [x] Kernel disk filter `OemCfgFilter.sys` removed from the product:
-  no driver build/package/install, no Driver Verifier/filter preflight,
-  no `UpperFilters` manipulation; legacy V2 service/driver/cert cleanup on
-  install/restore/uninstall.
-- [x] No `testsigning` requirement: V3 runs with **DSE ON**. Secure Boot must
-  stay **OFF** only because the SMBIOS loader `oemcfg.efi` is unsigned.
-- [x] User-mode layers kept: `CfgCtl` (registry, GPU consistency, NetworkList
-  `netprof`, volumes/VBR, ARP, OEM/WU/ad-ID, `scrub-net`), `netcfg` MAC,
-  `edid-override`, `procctl`, `OemCfgNetScrub`.
-- [x] CfgCtl disk PnP `FriendlyName` spoof removed with the kernel layer; raw
-  disk identity is documented as residual (see below).
-- [x] Seed layers are now 4: SMBIOS, cfgctl, MAC, EDID (no OemCfgFilter seed).
-- [x] V3 Free E2E verified on ARM64 VM: `[e2e] OK` (testsigning OFF / DSE normal;
-  no kernel filter service/UpperFilters/driver; restore/rollback/upgrade/uninstall clean).
-- [ ] Full kernel disk identity remains a paid-path option (Microsoft
-  attestation/WHQL EV signing) — not part of V3 Free.
-
+- [x] Runtime disk filter `OemCfgFilter.sys` loaded on demand through a signed
+  vulnerable driver (BYOVD, x64 iqvw64e.sys) with **DSE ON**:
+  `OemCfgLoader.exe` temporarily clears `ci.dll!g_CiOptions`, loads the unsigned
+  filter via `NtLoadDriver`, restores `g_CiOptions`, unloads the vulnerable
+  driver. No `testsigning`, no `UpperFilters`, no boot-start service.
+- [x] Two-phase flow: apply + restart (SMBIOS pre-boot, user-mode layers), then
+  `kaspoof -Mode load-driver` / GUI **Load disk driver (Phase 2)** after each
+  boot to attach the filter to `\Device\HarddiskN\DRN` dynamically.
+- [x] Secure Boot must stay **OFF** (unsigned UEFI SMBIOS loader). x64 BYOVD
+  requires Memory Integrity/HVCI OFF and the Vulnerable Driver Blocklist off.
+- [x] User-mode layers kept: `CfgCtl` (registry, GPU consistency, disk PnP
+  `FriendlyName` restored, NetworkList `netprof`, volumes/VBR, ARP, OEM/WU/ad-ID,
+  `scrub-net`), `netcfg` MAC, `edid-override`, `procctl`, `OemCfgNetScrub`.
+- [x] Disk filter re-enabled for serial/model/firmware/UniqueId/NVMe/SCSI/ATA
+  identity via runtime attach; `PNPDeviceID` / `Enum\SCSI` remain residual.
+- [x] ARM64 keeps the user-mode-only V3 Free payload (no x64 vulnerable driver).
+- [ ] Full boot-start signed disk filter remains a paid-path option (Microsoft
+  attestation/WHQL EV signing) — not part of V3 BYOVD Free.
+- [x] Runtime lifecycle: `unload-driver` does **not** detach live filter devices
+  (deleting disk-stack filters with open cached handles killed csrss/0xEF);
+  the filter stays attached until reboot and the service key is removed.
+- [x] `Update-StorageProviderCache -DiscoveryLevel Full` after load refreshes
+  `Get-PhysicalDisk` Model/SerialNumber/FirmwareVersion from the filter.
+- [ ] Residual: `Get-PhysicalDisk.UniqueId` stays original until reboot/provider
+  rediscovery (cached unique ID; `Get-Disk.UniqueId`, `Win32_DiskDrive` and raw
+  IOCTLs are spoofed).
+- [x] Real x64 hardware E2E (LAPTOP, Windows 10.0.26300, DSE ON, Secure Boot
+  OFF, HVCI OFF, blocklist OFF): original verify 88/0 → apply seed
+  `byovd-e2e-final` → reboot → `STATE: PHASE 2 PENDING`, verify 76/8 (disk
+  original vs staged registry model) → `load-driver` (`ci_options=0x6 →
+  offset=0x4`, storage cache refreshed) → `STATE: SPOOF ACTIVE`, Get-PhysicalDisk
+  Model/Serial/FW match Get-Disk, verify 82/2 (only Get-PhysicalDisk.UniqueId)
+  → `restore -NoReboot` → `STATE: RESTART REQUIRED` → reboot → `STATE: ORIGINAL`,
+  loader not loaded, service/task/journal absent, verify 88/0.
 
 ## Phase 1 — Product hardening
 
@@ -201,5 +218,5 @@
 - [ ] Server-side identities (MSA PUID/GDID, activation, remote service registrations)
 - [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` (hardware-backed; LWF OID interception confirmed ineffective — NDIS/CIM cache)
 - [ ] Adapter interface GUIDs / `NetCfgInstanceId` (renaming breaks NDIS miniport add in VM test; not enabled)
-- [ ] Disk raw identity in V3 Free: serial/model/firmware/UniqueId/`PNPDeviceID`/Enum\SCSI path (needs Microsoft-signed kernel filter)
+- [ ] Disk `PNPDeviceID` / Enum\SCSI path (runtime filter intercepts storage IOCTLs only)
 - [ ] USB serials / Container IDs, Bluetooth radio, display-miniport EDID fields

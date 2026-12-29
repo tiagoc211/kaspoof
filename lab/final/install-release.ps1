@@ -1,16 +1,18 @@
-# install-release.ps1 - V3 Free installer for Windows x64 / ARM64.
+﻿# install-release.ps1 - V3 BYOVD installer for Windows x64 / ARM64.
 #
-# V3 Free uses only user-mode layers plus the UEFI SMBIOS loader:
-#   - no kernel driver, no testsigning, no local driver signing
-#   - Driver Signature Enforcement / DSE stays ON in normal Windows
+# V3 BYOVD uses user-mode layers, the UEFI SMBIOS loader, and (on x64) a runtime
+# disk filter loaded through a signed vulnerable driver:
+#   - no testsigning, no local driver signing; DSE stays ON
 #   - Secure Boot must be OFF so the unsigned UEFI SMBIOS loader can run
+#   - x64 BYOVD requires Memory Integrity/HVCI OFF and the vulnerable driver
+#     blocklist disabled
 #
 # What it does:
 #   1. copies OemCfgLab\ -> C:\OemCfgLab (runtime tree) and OemCfgData\ ->
-#      C:\ProgramData\OemCfg (cfgctl.exe, procctl.exe, UEFI app)
+#      C:\ProgramData\OemCfg (cfgctl.exe, procctl.exe, UEFI app, loader, driver payload)
 #   2. cleans up a legacy V2 OemCfgFilter driver registration/cert if present
 #   3. creates the normal-app shortcut to kaspoof.exe
-# Then run:  C:\OemCfgLab\kaspoof.exe  ->  New identity -> Apply -> Restart
+# Then run:  C:\OemCfgLab\kaspoof.exe  ->  New identity -> Apply -> Restart -> Load disk driver (Phase 2)
 param(
     [string]$Source = $PSScriptRoot,
     [string]$Repo = 'C:\OemCfgLab',
@@ -55,11 +57,15 @@ if (@('Yes', 'Sim') -contains $tsVal) {
 $sb = $false
 try { $sb = [bool](Confirm-SecureBootUEFI -ErrorAction Stop); Say ("secure_boot=" + $sb) } catch { Say 'secure_boot=unknown' }
 if ($sb) {
-    throw 'Secure Boot is enabled. V3 Free uses an unsigned UEFI SMBIOS loader; disable Secure Boot in BIOS/UEFI, then run setup again. (DSE/testsigning is not required.)'
+    throw 'Secure Boot is enabled. V3 uses an unsigned UEFI SMBIOS loader; disable Secure Boot in BIOS/UEFI, then run setup again. (DSE/testsigning is not required.)'
 }
 if ((Test-Path -LiteralPath (Join-Path $Pd 'cfg-journal.dat')) -or (Test-Path -LiteralPath (Join-Path $Repo 'kaspoof.ps1'))) { Say 'existing_install=True (files updated in place; journals/seed are kept)' }
 
-# 1) copy the runtime tree (no driver directory in V3)
+# 0) stop an existing runtime filter (BYOVD loader) before refreshing payload
+$oldLoader = Join-Path $Pd 'OemCfgLoader.exe'
+if (Test-Path -LiteralPath $oldLoader) { try { & $oldLoader remove 2>&1 | Out-Null } catch { } }
+
+# 1) copy the runtime tree (includes loader + driver payload on x64)
 foreach ($d in $Repo, $Pd, (Join-Path $Pd 'uefi'), (Join-Path $Pd 'profiles')) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
 Copy-Item -Path (Join-Path $Source 'OemCfgLab\*') -Destination $Repo -Recurse -Force
 Copy-Item -Path (Join-Path $Source 'OemCfgData\*') -Destination $Pd -Recurse -Force
@@ -86,8 +92,6 @@ try {
 } catch { }
 $legacySys = 'C:\Windows\System32\drivers\OemCfgFilter.sys'
 if (Test-Path -LiteralPath $legacySys) { Remove-Item -LiteralPath $legacySys -Force -ErrorAction SilentlyContinue; $legacy = $true }
-$legacyDir = Join-Path $Pd 'driver'
-if (Test-Path -LiteralPath $legacyDir) { Remove-Item -LiteralPath $legacyDir -Recurse -Force -ErrorAction SilentlyContinue; $legacy = $true }
 $legacyCerts = 0
 foreach ($store in @('Cert:\LocalMachine\My', 'Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher')) {
     try {
@@ -126,5 +130,6 @@ if (Test-Path -LiteralPath $appExe) {
     Say 'app_exe_missing=True'
 }
 Say 'next: open kaspoof.exe -> New identity -> Apply -> Restart now'
-Say '      or CLI: powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode new-identity'
+Say '      after restart: click Load disk driver (Phase 2), or run:'
+Say '      powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode load-driver'
 Say 'install_done=True'

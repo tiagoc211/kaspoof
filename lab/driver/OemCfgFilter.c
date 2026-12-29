@@ -87,6 +87,32 @@ typedef struct _DEVICE_EXTENSION {
     PDEVICE_OBJECT LowerDeviceObject;
 } DEVICE_EXTENSION, *PDEVICE_EXTENSION;
 
+static LONG g_AttachedCount = 0;
+
+/* Control device used by the user-mode BYOVD loader to query/stop the filter
+ * without a boot-start service or UpperFilters registration. */
+static PDEVICE_OBJECT g_ControlDevice = NULL;
+static UNICODE_STRING g_ControlSymLink;
+
+/* Lightweight diagnostics counters exposed on the control device. */
+#define OEMCFG_IOCTL_STATS 0x00222000u
+typedef struct _OEMCFG_STATS {
+    ULONG magic;
+    ULONG total_dev_control;
+    ULONG storage_query;
+    ULONG prop_device;
+    ULONG prop_unique_id;
+    ULONG prop_device_id;
+    ULONG prop_protocol;
+    ULONG patch_requests;
+    ULONG patch_completed;
+    ULONG code_count;
+    ULONG last_codes[8];
+    ULONG attached_count;
+    ULONG detached;
+} OEMCFG_STATS, *POEMCFG_STATS;
+static OEMCFG_STATS g_Stats = { 0x4F454D53u, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0 };
+
 /* Query-property patch kinds (small integers passed directly as completion context). */
 #define OEMCFG_PATCH_DEVICE_PROP   1u
 #define OEMCFG_PATCH_UNIQUE_ID     2u
@@ -1016,6 +1042,7 @@ static POEMCFG_PATCH_CTX OemCfgFilterPrepareDirect(OEMCFG_PATCH_KIND kind, PVOID
 
 static NTSTATUS OemCfgFilterPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
 {
+    InterlockedIncrement((LONG*)&g_Stats.patch_completed);
     UNREFERENCED_PARAMETER(DeviceObject);
     UNREFERENCED_PARAMETER(Irp);
 
@@ -1070,26 +1097,73 @@ static NTSTATUS OemCfgFilterPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 
 static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
-    PDEVICE_EXTENSION devExt = (PDEVICE_EXTENSION)DeviceObject->DeviceExtension;
-    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
-    ULONG code = irpSp->Parameters.DeviceIoControl.IoControlCode;
-    ULONG inLen = irpSp->Parameters.DeviceIoControl.InputBufferLength;
-    ULONG outLen = irpSp->Parameters.DeviceIoControl.OutputBufferLength;
+    PDEVICE_EXTENSION devExt;
+    PIO_STACK_LOCATION irpSp;
+    ULONG code;
+    ULONG inLen;
+    ULONG outLen;
+
+    if (DeviceObject == g_ControlDevice) {
+        irpSp = IoGetCurrentIrpStackLocation(Irp);
+        code = irpSp->Parameters.DeviceIoControl.IoControlCode;
+        if (code == OEMCFG_IOCTL_STATS) {
+            OEMCFG_STATS snap = g_Stats;
+            ULONG need = (ULONG)sizeof(snap);
+            snap.attached_count = (ULONG)g_AttachedCount;
+            snap.detached = 0;
+            if (Irp->AssociatedIrp.SystemBuffer != NULL &&
+                irpSp->Parameters.DeviceIoControl.OutputBufferLength >= need) {
+                RtlCopyMemory(Irp->AssociatedIrp.SystemBuffer, &snap, need);
+                Irp->IoStatus.Information = need;
+            }
+            Irp->IoStatus.Status = STATUS_SUCCESS;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_SUCCESS;
+        }
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+    devExt = (PDEVICE_EXTENSION)DeviceObject->DeviceExtension;
+    if (devExt == NULL || devExt->LowerDeviceObject == NULL) {
+        Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    irpSp = IoGetCurrentIrpStackLocation(Irp);
+    code = irpSp->Parameters.DeviceIoControl.IoControlCode;
+    inLen = irpSp->Parameters.DeviceIoControl.InputBufferLength;
+    outLen = irpSp->Parameters.DeviceIoControl.OutputBufferLength;
     PVOID sys = Irp->AssociatedIrp.SystemBuffer;
     PVOID completionContext = NULL;
+    InterlockedIncrement((LONG*)&g_Stats.total_dev_control);
+    {
+        ULONG slot = g_Stats.code_count & 7u;
+        g_Stats.last_codes[slot] = code;
+        InterlockedIncrement((LONG*)&g_Stats.code_count);
+    }
+    if (code == IOCTL_STORAGE_QUERY_PROPERTY) {
+        InterlockedIncrement((LONG*)&g_Stats.storage_query);
+    }
 
     if (Irp->MdlAddress == NULL && sys != NULL) {
         if (code == IOCTL_STORAGE_QUERY_PROPERTY && inLen >= sizeof(STORAGE_PROPERTY_QUERY)) {
             PSTORAGE_PROPERTY_QUERY q = (PSTORAGE_PROPERTY_QUERY)sys;
             if (q->QueryType == PropertyStandardQuery) {
                 if (q->PropertyId == StorageDeviceProperty) {
+                    InterlockedIncrement((LONG*)&g_Stats.prop_device);
                     completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_DEVICE_PROP;
                 } else if (q->PropertyId == StorageDeviceUniqueIdProperty) {
+                    InterlockedIncrement((LONG*)&g_Stats.prop_unique_id);
                     completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_UNIQUE_ID;
                 } else if (q->PropertyId == StorageDeviceIdProperty) {
+                    InterlockedIncrement((LONG*)&g_Stats.prop_device_id);
                     completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_DEVICE_ID;
                 } else if (q->PropertyId == StorageDeviceProtocolSpecificProperty ||
                            q->PropertyId == StorageAdapterProtocolSpecificProperty) {
+                    InterlockedIncrement((LONG*)&g_Stats.prop_protocol);
                     completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_PROTOCOL_SPEC;
                 }
             }
@@ -1133,6 +1207,7 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
     }
 
     if (completionContext != NULL) {
+        InterlockedIncrement((LONG*)&g_Stats.patch_requests);
         IoCopyCurrentIrpStackLocationToNext(Irp);
         IoSetCompletionRoutine(Irp, OemCfgFilterPatchComplete, completionContext, TRUE, TRUE, TRUE);
         return IoCallDriver(devExt->LowerDeviceObject, Irp);
@@ -1144,6 +1219,12 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
 static NTSTATUS OemCfgFilterDispatchPower(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     PDEVICE_EXTENSION devExt = (PDEVICE_EXTENSION)DeviceObject->DeviceExtension;
+    if (devExt == NULL || devExt->LowerDeviceObject == NULL) {
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
     IoSkipCurrentIrpStackLocation(Irp);
     return PoCallDriver(devExt->LowerDeviceObject, Irp);
 }
@@ -1164,6 +1245,12 @@ static NTSTATUS OemCfgFilterDispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     PDEVICE_EXTENSION devExt = (PDEVICE_EXTENSION)DeviceObject->DeviceExtension;
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
 
+    if (devExt == NULL || devExt->LowerDeviceObject == NULL) {
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
     if (irpSp->MinorFunction == IRP_MN_REMOVE_DEVICE) {
         IoCopyCurrentIrpStackLocationToNext(Irp);
         IoSetCompletionRoutine(Irp, OemCfgFilterPnpRemoveComplete, devExt, TRUE, TRUE, TRUE);
@@ -1175,12 +1262,47 @@ static NTSTATUS OemCfgFilterDispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
 static NTSTATUS OemCfgFilterPassThrough(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
-    PDEVICE_EXTENSION devExt = (PDEVICE_EXTENSION)DeviceObject->DeviceExtension;
+    PDEVICE_EXTENSION devExt;
+    if (DeviceObject == g_ControlDevice) {
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+    devExt = (PDEVICE_EXTENSION)DeviceObject->DeviceExtension;
+    if (devExt == NULL || devExt->LowerDeviceObject == NULL) {
+        Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
     IoSkipCurrentIrpStackLocation(Irp);
     return IoCallDriver(devExt->LowerDeviceObject, Irp);
 }
 
-NTSTATUS OemCfgFilterAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalDeviceObject)
+static NTSTATUS OemCfgFilterDispatchCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    PDEVICE_EXTENSION devExt;
+    if (DeviceObject == g_ControlDevice) {
+        PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+        if (irpSp->MajorFunction == IRP_MJ_CREATE) {
+            Irp->IoStatus.Information = FILE_OPENED;
+        }
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+    devExt = (PDEVICE_EXTENSION)DeviceObject->DeviceExtension;
+    if (devExt == NULL || devExt->LowerDeviceObject == NULL) {
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+    return OemCfgFilterPassThrough(DeviceObject, Irp);
+}
+
+static NTSTATUS OemCfgFilterAttachToTarget(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT TargetDevice)
 {
     PDEVICE_OBJECT filterDevice = NULL;
     PDEVICE_EXTENSION devExt;
@@ -1194,10 +1316,14 @@ NTSTATUS OemCfgFilterAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Physi
     devExt = (PDEVICE_EXTENSION)filterDevice->DeviceExtension;
     RtlZeroMemory(devExt, sizeof(*devExt));
 
-    devExt->LowerDeviceObject = IoAttachDeviceToDeviceStack(filterDevice, PhysicalDeviceObject);
-    if (devExt->LowerDeviceObject == NULL) {
-        IoDeleteDevice(filterDevice);
-        return STATUS_NO_SUCH_DEVICE;
+    {
+        PDEVICE_OBJECT attached = NULL;
+        status = IoAttachDeviceToDeviceStackSafe(filterDevice, TargetDevice, &attached);
+        if (!NT_SUCCESS(status) || attached == NULL) {
+            IoDeleteDevice(filterDevice);
+            return NT_SUCCESS(status) ? STATUS_NO_SUCH_DEVICE : status;
+        }
+        devExt->LowerDeviceObject = attached;
     }
 
     if (devExt->LowerDeviceObject->Flags & DO_BUFFERED_IO) filterDevice->Flags |= DO_BUFFERED_IO;
@@ -1206,27 +1332,120 @@ NTSTATUS OemCfgFilterAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Physi
     if (devExt->LowerDeviceObject->Characteristics & FILE_REMOVABLE_MEDIA) filterDevice->Characteristics |= FILE_REMOVABLE_MEDIA;
 
     filterDevice->Flags &= ~DO_DEVICE_INITIALIZING;
+    InterlockedIncrement(&g_AttachedCount);
     DbgPrint("[OemCfgFilter] filter attached\n");
     return STATUS_SUCCESS;
+}
+
+NTSTATUS OemCfgFilterAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalDeviceObject)
+{
+    return OemCfgFilterAttachToTarget(DriverObject, PhysicalDeviceObject);
+}
+
+/* Build \Device\HarddiskN\DRN without CRT swprintf. */
+static VOID OemCfgFilterBuildDiskName(PULONG DiskNumber, PWCHAR Buffer, ULONG BufferChars)
+{
+    static const WCHAR prefix[] = L"\\Device\\Harddisk";
+    ULONG i = 0;
+    ULONG n = *DiskNumber;
+    WCHAR digits[16];
+    ULONG d = 0;
+
+    while (i + 1 < BufferChars && prefix[i] != 0) { Buffer[i] = prefix[i]; ++i; }
+    if (n == 0) {
+        digits[d++] = L'0';
+    } else {
+        while (n > 0 && d < 16) { digits[d++] = (WCHAR)(L'0' + (n % 10)); n /= 10; }
+    }
+    while (d > 0 && i + 1 < BufferChars) { Buffer[i++] = digits[--d]; }
+    if (i + 3 < BufferChars) { Buffer[i++] = L'\\'; Buffer[i++] = L'D'; Buffer[i++] = L'R'; }
+    n = *DiskNumber;
+    d = 0;
+    if (n == 0) {
+        digits[d++] = L'0';
+    } else {
+        while (n > 0 && d < 16) { digits[d++] = (WCHAR)(L'0' + (n % 10)); n /= 10; }
+    }
+    while (d > 0 && i + 1 < BufferChars) { Buffer[i++] = digits[--d]; }
+    Buffer[i] = 0;
+}
+
+static VOID OemCfgFilterAttachOne(PDRIVER_OBJECT DriverObject, const WCHAR* nameText)
+{
+    UNICODE_STRING name;
+    PFILE_OBJECT fileObject = NULL;
+    PDEVICE_OBJECT targetDevice = NULL;
+    NTSTATUS status;
+
+    RtlInitUnicodeString(&name, nameText);
+    status = IoGetDeviceObjectPointer(&name, FILE_READ_ATTRIBUTES, &fileObject, &targetDevice);
+    if (NT_SUCCESS(status) && targetDevice != NULL) {
+        NTSTATUS ast = OemCfgFilterAttachToTarget(DriverObject, targetDevice);
+        if (!NT_SUCCESS(ast)) {
+            DbgPrint("[OemCfgFilter] attach failed status=0x%08X\n", (unsigned)ast);
+        }
+        if (fileObject != NULL) {
+            ObDereferenceObject(fileObject);
+        }
+    }
+}
+
+static VOID OemCfgFilterAttachExistingDisks(PDRIVER_OBJECT DriverObject)
+{
+    ULONG n;
+
+    for (n = 0; n < 64; ++n) {
+        WCHAR nameBuf[64];
+        OemCfgFilterBuildDiskName(&n, nameBuf, (ULONG)(sizeof(nameBuf) / sizeof(nameBuf[0])));
+        OemCfgFilterAttachOne(DriverObject, nameBuf);
+    }
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     ULONG i;
+    UNICODE_STRING devName;
+    NTSTATUS status;
 
     UNREFERENCED_PARAMETER(RegistryPath);
     DbgPrint("[OemCfgFilter] DriverEntry\n");
 
     OemCfgFilterReadSeed();
 
-    DriverObject->DriverExtension->AddDevice = OemCfgFilterAddDevice;
+    /* Runtime BYOVD driver: no runtime unload path. The filter stays attached
+     * until reboot so cached storage/volume handles never point at a deleted
+     * filter; unload-driver just reports restart_required. */
+    DriverObject->DriverUnload = NULL;
     for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i) {
         DriverObject->MajorFunction[i] = OemCfgFilterPassThrough;
     }
+    DriverObject->MajorFunction[IRP_MJ_CREATE] = OemCfgFilterDispatchCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_CLEANUP] = OemCfgFilterDispatchCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_CLOSE] = OemCfgFilterDispatchCreateClose;
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = OemCfgFilterDispatchControl;
     DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = OemCfgFilterDispatchControl;
     DriverObject->MajorFunction[IRP_MJ_PNP] = OemCfgFilterDispatchPnp;
     DriverObject->MajorFunction[IRP_MJ_POWER] = OemCfgFilterDispatchPower;
+
+    RtlInitUnicodeString(&devName, L"\\Device\\OemCfgFilterCtl");
+    status = IoCreateDevice(DriverObject, 0, &devName, FILE_DEVICE_UNKNOWN,
+                            FILE_DEVICE_SECURE_OPEN, FALSE, &g_ControlDevice);
+    if (NT_SUCCESS(status)) {
+        RtlInitUnicodeString(&g_ControlSymLink, L"\\DosDevices\\OemCfgFilterCtl");
+        status = IoCreateSymbolicLink(&g_ControlSymLink, &devName);
+        if (!NT_SUCCESS(status)) {
+            IoDeleteDevice(g_ControlDevice);
+            g_ControlDevice = NULL;
+        }
+    }
+    if (g_ControlDevice == NULL) {
+        DbgPrint("[OemCfgFilter] control device creation failed\n");
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    /* Runtime BYOVD load: attach to disks that already exist. When loaded as
+     * a PnP class filter this loop simply finds nothing and AddDevice is used. */
+    OemCfgFilterAttachExistingDisks(DriverObject);
     return STATUS_SUCCESS;
 }
 #endif /* OEMCFG_HOST_TEST */
