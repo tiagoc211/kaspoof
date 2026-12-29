@@ -32,7 +32,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.0 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.2 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -68,10 +68,14 @@ V3 BYOVD prerequisites (x64):
    - `kaspoof -Mode status` → `unified : YES`
    - `kaspoof -Mode verify` → `SUMMARY pass=N fail=0` (includes disk raw
      serial/model/firmware/UniqueId, `netprof.*`, `monitor.*`, DHCP cache).
-     `PNPDeviceID`/`Enum\SCSI` and `Get-PhysicalDisk.UniqueId` remain residual
-     (cached provider unique ID; `Get-Disk.UniqueId`, WMI and raw IOCTLs are
-     spoofed). On the QEMU VM the VirtIO GPU quirk and baseline disk firmware
-     diff may remain documented failures.
+     `PNPDeviceID` (kernel PnP instance ID / `Enum\SCSI` key path) and
+     `Get-PhysicalDisk.UniqueId` remain residual (cached provider unique ID;
+     `Get-Disk.UniqueId`, WMI and raw IOCTLs are spoofed). Since 4.5.2 the
+     `Enum\SCSI` value surfaces (`FriendlyName`/`DeviceDesc`/`HardwareID`/
+     `CompatibleIDs`/`Mfg`, generic `SCSI\GenDisk` preserved) are derived by
+     CfgCtl `diskpnp` from the same mirror model token (4.5.2 code complete;
+     Windows build/real-hardware validation pending). On the QEMU VM the VirtIO
+     GPU quirk and baseline disk firmware diff may remain documented failures.
    - Confirm `Get-NetConnectionProfile` shows the derived profile name and
      internet connectivity still works after the network profile layer is applied
    - `kaspoof -Mode audit` → runs registry + filesystem leak audits if
@@ -135,8 +139,10 @@ hardware must report `fail=0`.
 `iqvw64e.sys`; it patches storage identity IOCTLs while loaded. Because it is
 not a boot-start PnP filter, it must be reloaded after each boot (Phase 2).
 Remaining residuals:
-- `Win32_DiskDrive.PNPDeviceID`, `Enum\SCSI` instance path / HardwareID
-  (bus enumeration strings generated before the filter attaches)
+- `Win32_DiskDrive.PNPDeviceID` / `Enum\SCSI` instance key path and
+  `Services\disk|partmgr|EhStorClass\Enum` (bus enumeration strings generated
+  before the filter attaches; `Enum\SCSI` value surfaces are derived by CfgCtl
+  `diskpnp` since 4.5.2 while generic `SCSI\GenDisk` is preserved)
 - ARM64 package has no BYOVD disk filter (user-mode layers only; raw disk
   identity remains original)
 - `unload-driver`/restore remove the service key but leave the loaded filter

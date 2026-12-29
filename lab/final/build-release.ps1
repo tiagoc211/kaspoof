@@ -26,7 +26,7 @@
 # V3 Free requires Secure Boot OFF only for the unsigned UEFI SMBIOS loader;
 # DSE can stay ON and testsigning is not required.
 param(
-    [string]$Version = '4.5.0',
+    [string]$Version = '4.5.2',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
@@ -232,6 +232,9 @@ $notes = @(
     '  disk signature are seed-derived consistently across Get-Disk/Get-Partition/MSFT_* WMI.',
     '  V4.5: raw low-offset disk reads containing a primary GPT header are patched in the filter',
     '  (DiskGUID, partition GUIDs when full entry array present, MBR signature, GPT CRCs fixed).',
+    '  V4.5.2: disk PnP Enum\SCSI values (DeviceDesc, HardwareID, CompatibleIDs, Mfg and',
+    '  model-bearing disk class strings) derived from the mirror model token/revision;',
+    '  SCSI\GenDisk preserved; PNPDeviceID/kernel instance ID remains residual.',
     '',
     'REQUIREMENTS: UEFI, Secure Boot OFF (unsigned UEFI SMBIOS loader), BitLocker OFF/suspended.',
     'DSE / Driver Signature Enforcement stays ON (testsigning OFF).'
@@ -252,7 +255,8 @@ if ($byovd) {
         '  (or GUI button "Load disk driver (Phase 2)")',
         '  Then: powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode verify',
         '  Model/SerialNumber/FirmwareVersion/UniqueId of Get-Disk, Win32_DiskDrive and raw IOCTLs are spoofed;',
-        '  residuals: Get-PhysicalDisk.UniqueId, PNPDeviceID, Enum\SCSI/instance IDs.',
+        '  residuals: Get-PhysicalDisk.UniqueId, PNPDeviceID/kernel instance ID (Enum\SCSI key path);',
+        '  Enum\SCSI value surfaces are derived (generic IDs preserved).',
         '',
         'RESTORE / UNLOAD: kaspoof -Mode restore (then reboot). unload-driver removes the service but the runtime',
         '  filter stays attached until restart; there is no safe live detach from the storage stack.',
