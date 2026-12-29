@@ -68,7 +68,10 @@
 //   apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-storagectrl] [--skip-nicpnp] [--skip-arp] [--skip-netprof]
 //   restore
 //   status [--json]
-//   scrub-net [--quiet]   (boot-time cache scrubber: DHCP gateway MAC/suffix + NIC PnP repair)
+//   scrub-net [--quiet]   (boot-time cache/copy scrubber: DHCP gateway MAC/
+//                          suffix, NDI NetworkAddress default, DUID, stale
+//                          NetworkList signature gateway MAC/DNS suffix, NIC
+//                          PnP repair)
 //   selftest
 //   version | help
 //
@@ -536,6 +539,22 @@ Uuid16 DeriveUuidStruct(const std::string& seed, const std::string& domain) {
     out[7] = static_cast<uint8_t>((out[7] & 0x0F) | 0x40);
     out[8] = static_cast<uint8_t>((out[8] & 0x3F) | 0x80);
     return out;
+}
+
+// DUID-LLT with a derived, locally administered link-layer address. Used both
+// when planning DHCPv6 DUID at apply time and when re-scrubbing copies later.
+Bytes DeriveDhcpv6Duid(const std::string& seedUtf8, size_t size) {
+    if (size < 10) size = 10;
+    Bytes nd(size);
+    Hash32 h = Sha256("hwidlab/hwidctl/v1/dhcpv6-duid:" + seedUtf8);
+    Hash32 h2 = Sha256(std::string(reinterpret_cast<const char*>(h.data()), h.size()));
+    nd[0] = 0x00; nd[1] = 0x01; nd[2] = 0x00; nd[3] = 0x01;  // DUID-LLT, Ethernet
+    size_t k = 4;
+    for (uint8_t b : h) { if (k < nd.size()) nd[k++] = b; }
+    for (uint8_t b : h2) { if (k < nd.size()) nd[k++] = b; }
+    size_t la = nd.size() - 6;  // last 6 bytes: locally administered unicast link address
+    nd[la] = static_cast<uint8_t>((nd[la] & 0xFC) | 0x02);
+    return nd;
 }
 
 std::wstring RandomSeed() {
@@ -2525,6 +2544,11 @@ void AddStorageControllerPlan(Plan& plan, const std::string& seedUtf8) {
 }
 
 const wchar_t* const kNetworkListKey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList";
+const wchar_t* const kNetClassRoot =
+    L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4D36E972-E325-11CE-BFC1-08002BE10318}";
+const wchar_t* const kTcpipInterfacesKey = L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces";
+const wchar_t* const kTcpip6ParametersKey = L"SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters";
+const wchar_t* const kTcpip6InterfacesKey = L"SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters\\Interfaces";
 
 std::wstring LowerAscii(std::wstring s) {
     for (wchar_t& c : s) {
@@ -2615,13 +2639,8 @@ Mac6 DeriveGatewayMac(const std::string& seed, const Mac6& orig) {
     return mac;
 }
 
-bool ResolveGatewayMac(const RouteInfo& route, Mac6& out) {
+bool SendArpGatewayMac(const RouteInfo& route, Mac6& out) {
     if (!route.found) return false;
-    NeighborInfo n = QueryNeighbor(route.ifIndex, route.gateway);
-    if (n.found) {
-        out = n.mac;
-        return true;
-    }
     ULONG macBuf[2] = {0, 0};
     ULONG len = 6;
     DWORD rc = SendARP(static_cast<ULONG>(IpToNetwork(route.gateway)), 0, macBuf, &len);
@@ -2631,6 +2650,16 @@ bool ResolveGatewayMac(const RouteInfo& route, Mac6& out) {
         return true;
     }
     return false;
+}
+
+bool ResolveGatewayMac(const RouteInfo& route, Mac6& out) {
+    if (!route.found) return false;
+    NeighborInfo n = QueryNeighbor(route.ifIndex, route.gateway);
+    if (n.found) {
+        out = n.mac;
+        return true;
+    }
+    return SendArpGatewayMac(route, out);
 }
 
 struct ProfileMapEntry {
@@ -3373,21 +3402,39 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
             AddRegPlan(plan, kSqmKey, kSqmMachineIdName, newTelemetry);
         }
         // Windows install-time network/update identifiers (B6/B12): DHCPv6 DUID
-        // and the Windows Update client id.
+        // and the Windows Update client id. Per-interface DUID copies are also
+        // scrubbed if present (Windows normally keeps only the global value).
         {
-            const std::wstring tcp6 = L"SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters";
-            RegValue duid = RegQueryValue(tcp6, L"Dhcpv6DUID");
+            RegValue duid = RegQueryValue(kTcpip6ParametersKey, L"Dhcpv6DUID");
             if (duid.exists && duid.type == REG_BINARY && duid.data.size() >= 10 && duid.data.size() <= 64) {
-                Bytes nd(duid.data.size());
-                Hash32 h = Sha256("hwidlab/hwidctl/v1/dhcpv6-duid:" + seedUtf8);
-                Hash32 h2 = Sha256(std::string(reinterpret_cast<const char *>(h.data()), h.size()));
-                nd[0] = 0x00; nd[1] = 0x01; nd[2] = 0x00; nd[3] = 0x01; // DUID-LLT, Ethernet
-                size_t k = 4;
-                for (uint8_t b : h) { if (k < nd.size()) nd[k++] = b; }
-                for (uint8_t b : h2) { if (k < nd.size()) nd[k++] = b; }
-                size_t la = nd.size() - 6; // last 6 bytes: locally administered unicast link address
-                nd[la] = static_cast<uint8_t>((nd[la] & 0xFC) | 0x02);
-                if (nd != duid.data) AddRegBinaryPlan(plan, tcp6, L"Dhcpv6DUID", nd);
+                Bytes nd = DeriveDhcpv6Duid(seedUtf8, duid.data.size());
+                if (nd != duid.data) AddRegBinaryPlan(plan, kTcpip6ParametersKey, L"Dhcpv6DUID", nd);
+            }
+            for (const std::wstring& iface : RegEnumSubkeys(kTcpip6InterfacesKey)) {
+                const std::wstring path = std::wstring(kTcpip6InterfacesKey) + L"\\" + iface;
+                RegValue idu = RegQueryValue(path, L"Dhcpv6DUID");
+                if (idu.exists && idu.type == REG_BINARY && idu.data.size() >= 10 && idu.data.size() <= 64) {
+                    Bytes nd = DeriveDhcpv6Duid(seedUtf8, idu.data.size());
+                    if (nd != idu.data) AddRegBinaryPlan(plan, path, L"Dhcpv6DUID", nd);
+                }
+            }
+        }
+        // NIC class keys keep the original hardware MAC in
+        // Ndi\Params\NetworkAddress\default unless netcfg re-syncs it (or an
+        // older build left a stale original/previous-seed value there). Keep it
+        // aligned with the active spoofed NetworkAddress value (journaled).
+        for (const std::wstring& sub : RegEnumSubkeys(kNetClassRoot)) {
+            const std::wstring clsKey = std::wstring(kNetClassRoot) + L"\\" + sub;
+            RegValue na = RegQueryValue(clsKey, L"NetworkAddress");
+            if (!na.exists || na.type != REG_SZ) continue;
+            const std::wstring spoof = RegStringFromBytes(na.data);
+            if (spoof.empty()) continue;
+            const std::wstring paramKey = clsKey + L"\\Ndi\\Params\\NetworkAddress";
+            RegValue def = RegQueryValue(paramKey, L"default");
+            if (def.exists && def.type == REG_SZ) {
+                if (_wcsicmp(RegStringFromBytes(def.data).c_str(), spoof.c_str()) != 0) {
+                    AddRegPlan(plan, paramKey, L"default", WideToUtf8(spoof));
+                }
             }
         }
         {
@@ -3994,13 +4041,17 @@ int CmdRestore() {
 }
 
 // ---------------------------------------------------------------------------
-// scrub-net: keep volatile DHCP cache values aligned with the active spoof.
-// Windows DHCP rewrites DhcpGatewayHardware/DhcpDomain/DhcpDomainSearchList on
-// every boot/lease, reintroducing the hardware gateway MAC and original DNS
-// suffix. This command is idempotent and run by a scheduled task at boot/logon
-// (and periodically); it is a no-op unless the spoof service/seed and journal
-// are present. Values are not journaled: DHCP cache is volatile and restored
-// naturally when the task is removed and DHCP renews/reboots.
+// scrub-net: keep volatile DHCP cache and derived network copies aligned with
+// the active spoof. Windows DHCP rewrites DhcpGatewayHardware/DhcpDomain/
+// DhcpDomainSearchList on every boot/lease, reintroducing the hardware gateway
+// MAC and original DNS suffix; adapter class keys can retain the original MAC
+// in Ndi\Params\NetworkAddress\default; NetworkList signatures created after
+// apply get the original gateway MAC/DNS suffix; DHCPv6 DUID can be rewritten.
+// This command is idempotent and run at apply time + by a scheduled task at
+// boot/logon (and periodically); it is a no-op unless the journal/seed is
+// present. Values are not journaled: DHCP cache and derived network copies are
+// regenerated from the journaled originals/seed and restored naturally when
+// the task is removed and the journal is restored.
 // ---------------------------------------------------------------------------
 bool IsDerivedDnsSuffix(const std::wstring& s) {
     if (s.size() != 15) return false;
@@ -4017,6 +4068,16 @@ std::wstring ScrubDnsSuffix(const std::string& seedUtf8, const std::wstring& old
     if (old.empty() || IsDerivedDnsSuffix(old)) return old;
     return DeriveDnsSuffix(seedUtf8, LowerAscii(old));
 }
+
+struct JournalSigMac {
+    std::wstring subkey;
+    Mac6 mac{};
+};
+
+struct JournalSigSuffix {
+    std::wstring subkey;
+    std::wstring suffix;
+};
 
 int CmdScrubNet(bool quiet) {
     if (!FileExists(kJournalPath)) return 0;
@@ -4039,8 +4100,43 @@ int CmdScrubNet(bool quiet) {
     const std::string seedUtf8 = WideToUtf8(seed);
     const Mac6 spoofGw = DeriveMac(seedUtf8);
 
+    // Old signature values recorded by CfgCtl apply let us repair a signature
+    // that still carries the original value (and stay idempotent once derived).
+    std::vector<JournalSigMac> journalSigMacs;
+    std::vector<JournalSigSuffix> journalSigSuffixes;
+    if (haveJournal) {
+        const std::wstring sigPrefix = std::wstring(kNetworkListKey) + L"\\Signatures\\";
+        for (const JournalRec& rec : journal.recs) {
+            if (rec.kind != RecKind::Reg) continue;
+            if (rec.a.size() < sigPrefix.size() ||
+                _wcsnicmp(rec.a.c_str(), sigPrefix.c_str(), sigPrefix.size()) != 0) continue;
+            if (_wcsicmp(rec.b.c_str(), L"DefaultGatewayMac") == 0 && rec.c == L"3" && rec.data.size() == 6) {
+                JournalSigMac m;
+                m.subkey = rec.a;
+                std::copy(rec.data.begin(), rec.data.end(), m.mac.begin());
+                journalSigMacs.push_back(std::move(m));
+            } else if (_wcsicmp(rec.b.c_str(), L"DnsSuffix") == 0 &&
+                       (rec.c == L"1" || rec.c == L"2") && !rec.data.empty()) {
+                const std::wstring oldSuffix = RegStringFromBytes(rec.data);
+                if (!oldSuffix.empty()) {
+                    JournalSigSuffix s;
+                    s.subkey = rec.a;
+                    s.suffix = LowerAscii(oldSuffix);
+                    journalSigSuffixes.push_back(std::move(s));
+                }
+            }
+        }
+    }
+
     int interfaces = 0, gwUpdated = 0, domUpdated = 0;
-    const std::wstring base = L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces";
+    std::vector<std::wstring> seenOrigSuffixes;
+    auto rememberOrigSuffix = [&](const std::wstring& s) {
+        if (s.empty() || IsDerivedDnsSuffix(s)) return;
+        const std::wstring low = LowerAscii(s);
+        for (const auto& e : seenOrigSuffixes) if (e == low) return;
+        seenOrigSuffixes.push_back(low);
+    };
+    const std::wstring base = kTcpipInterfacesKey;
     for (const std::wstring& iface : RegEnumSubkeys(base)) {
         interfaces++;
         const std::wstring path = base + L"\\" + iface;
@@ -4062,6 +4158,7 @@ int CmdScrubNet(bool quiet) {
                 const std::wstring old = RegStringFromBytes(v.data);
                 const std::wstring repl = ScrubDnsSuffix(seedUtf8, old);
                 if (repl != old) {
+                    rememberOrigSuffix(old);
                     RegSetValueData(path, name, REG_SZ, RegStringBytes(repl));
                     domUpdated++;
                 }
@@ -4076,7 +4173,10 @@ int CmdScrubNet(bool quiet) {
                     const std::wstring item = text.substr(pos, end - pos);
                     if (!item.empty()) {
                         const std::wstring repl = ScrubDnsSuffix(seedUtf8, item);
-                        if (repl != item) changed = true;
+                        if (repl != item) {
+                            changed = true;
+                            rememberOrigSuffix(item);
+                        }
                         items.push_back(repl);
                     }
                     pos = end + 1;
@@ -4103,11 +4203,125 @@ int CmdScrubNet(bool quiet) {
             // Keep the DHCP scrubber resilient; a later boot retries the repair.
         }
     }
+
+    // Keep the NDI keyword default aligned with the active spoofed
+    // NetworkAddress so the original MAC cannot linger in the class key.
+    int nicDefaultUpdated = 0;
+    for (const std::wstring& sub : RegEnumSubkeys(kNetClassRoot)) {
+        const std::wstring clsKey = std::wstring(kNetClassRoot) + L"\\" + sub;
+        RegValue na = RegQueryValue(clsKey, L"NetworkAddress");
+        if (!na.exists || na.type != REG_SZ) continue;
+        const std::wstring spoof = RegStringFromBytes(na.data);
+        if (spoof.empty()) continue;
+        const std::wstring paramKey = clsKey + L"\\Ndi\\Params\\NetworkAddress";
+        RegValue def = RegQueryValue(paramKey, L"default");
+        if (def.exists && def.type == REG_SZ) {
+            if (_wcsicmp(RegStringFromBytes(def.data).c_str(), spoof.c_str()) != 0) {
+                RegSetValueData(paramKey, L"default", REG_SZ, RegStringBytes(spoof));
+                nicDefaultUpdated++;
+            }
+        }
+    }
+
+    // Scrub DHCPv6 DUID copies (global + any per-interface copies).
+    int duidUpdated = 0;
+    auto scrubDuid = [&](const std::wstring& key) {
+        RegValue d = RegQueryValue(key, L"Dhcpv6DUID");
+        if (!d.exists || d.type != REG_BINARY || d.data.size() < 10 || d.data.size() > 64) return;
+        Bytes nd = DeriveDhcpv6Duid(seedUtf8, d.data.size());
+        if (nd != d.data) {
+            RegSetValueData(key, L"Dhcpv6DUID", REG_BINARY, nd);
+            duidUpdated++;
+        }
+    };
+    scrubDuid(kTcpip6ParametersKey);
+    for (const std::wstring& iface : RegEnumSubkeys(kTcpip6InterfacesKey)) {
+        scrubDuid(std::wstring(kTcpip6InterfacesKey) + L"\\" + iface);
+    }
+
+    // NetworkList signatures: repair original values not handled at apply time
+    // (new signatures after apply) or restored partially. Derive for active
+    // gateway via wire ARP so a previous spoofed neighbor cache entry does not
+    // mask the real hardware MAC.
+    int sigGwUpdated = 0, sigSuffixUpdated = 0;
+    RouteInfo route;
+    bool gatewayResolved = false;
+    Mac6 gatewayOrig{};
+    try {
+        route = FindDefaultRoute();
+        if (route.found) gatewayResolved = SendArpGatewayMac(route, gatewayOrig);
+    } catch (const std::exception&) {
+        gatewayResolved = false;
+    }
+    for (const wchar_t* kind : {L"Unmanaged", L"Managed"}) {
+        const std::wstring sigRoot = std::wstring(kNetworkListKey) + L"\\Signatures\\" + kind;
+        for (const std::wstring& sigKey : RegEnumSubkeys(sigRoot)) {
+            const std::wstring sigPath = sigRoot + L"\\" + sigKey;
+            RegValue gw = RegQueryValue(sigPath, L"DefaultGatewayMac");
+            if (gw.exists && gw.type == REG_BINARY && gw.data.size() == 6) {
+                Mac6 cur{};
+                std::copy(gw.data.begin(), gw.data.end(), cur.begin());
+                Mac6 repl = cur;
+                if (gatewayResolved && cur == gatewayOrig && cur != spoofGw) {
+                    repl = spoofGw;
+                } else {
+                    for (const auto& old : journalSigMacs) {
+                        if (_wcsicmp(old.subkey.c_str(), sigPath.c_str()) == 0 && old.mac == cur) {
+                            Mac6 derived = (gatewayResolved && cur == gatewayOrig)
+                                               ? spoofGw
+                                               : DeriveGatewayMac(seedUtf8, cur);
+                            if (derived != cur) repl = derived;
+                            break;
+                        }
+                    }
+                }
+                if (repl != cur) {
+                    RegSetValueData(sigPath, L"DefaultGatewayMac", REG_BINARY,
+                                    Bytes(repl.begin(), repl.end()));
+                    sigGwUpdated++;
+                }
+            }
+            RegValue dns = RegQueryValue(sigPath, L"DnsSuffix");
+            if (dns.exists && dns.type == REG_SZ) {
+                const std::wstring cur = RegStringFromBytes(dns.data);
+                if (!cur.empty() && !IsDerivedDnsSuffix(cur)) {
+                    const std::wstring low = LowerAscii(cur);
+                    bool stale = false;
+                    for (const auto& old : journalSigSuffixes) {
+                        if (_wcsicmp(old.subkey.c_str(), sigPath.c_str()) == 0 && old.suffix == low) {
+                            stale = true;
+                            break;
+                        }
+                    }
+                    if (!stale) {
+                        for (const auto& s : seenOrigSuffixes) {
+                            if (s == low) {
+                                stale = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (stale) {
+                        const std::wstring repl = DeriveDnsSuffix(seedUtf8, low);
+                        if (repl != cur) {
+                            RegSetValueData(sigPath, L"DnsSuffix", REG_SZ, RegStringBytes(repl));
+                            sigSuffixUpdated++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if (!quiet) {
         Print(L"scrub-net: interfaces=" + std::to_wstring(interfaces) +
               L" gateway_mac_updated=" + std::to_wstring(gwUpdated) +
               L" domain_updated=" + std::to_wstring(domUpdated) +
-              L" nicpnp_updated=" + std::to_wstring(nicPnpUpdated));
+              L" nicpnp_updated=" + std::to_wstring(nicPnpUpdated) +
+              L" nic_default_updated=" + std::to_wstring(nicDefaultUpdated) +
+              L" duid_updated=" + std::to_wstring(duidUpdated) +
+              L" sig_gw_updated=" + std::to_wstring(sigGwUpdated) +
+              L" sig_suffix_updated=" + std::to_wstring(sigSuffixUpdated));
     }
     return 0;
 }
@@ -4530,6 +4744,12 @@ int CmdSelftest() {
                   ScrubDnsSuffix("seed-a", suffix) == suffix &&
                   ScrubDnsSuffix("seed-a", L"home") == suffix,
               "net dns suffix scrub idempotent");
+        const Bytes duid1 = DeriveDhcpv6Duid("seed-a", 14);
+        const Bytes duid2 = DeriveDhcpv6Duid("seed-b", 14);
+        check(duid1.size() == 14 && duid1[0] == 0x00 && duid1[1] == 0x01 && duid1[2] == 0 &&
+                  duid1[3] == 0x01 && (duid1[8] & 0x03) == 0x02 && duid1 == DeriveDhcpv6Duid("seed-a", 14) &&
+                  duid1 != duid2 && DeriveDhcpv6Duid("seed-a", 4).size() == 10,
+              "dhcpv6 duid derived locally administered");
 
         RegTree tree;
         RegTreeValue v;
@@ -4817,7 +5037,8 @@ void PrintHelp() {
     Print(L"  CfgCtl.exe status [--json]");
     Print(L"      Read-only report of current identifiers, journal and gateway neighbor.");
     Print(L"  CfgCtl.exe scrub-net [--quiet]");
-    Print(L"      Idempotently align DHCP gateway MAC/DNS suffix cache with the active seed.");
+    Print(L"      Idempotently align DHCP gateway MAC/DNS cache, NDI NetworkAddress default,");
+    Print(L"      DHCPv6 DUID and stale NetworkList signature MAC/suffix with the active seed.");
     Print(L"  CfgCtl.exe selftest");
     Print(L"  CfgCtl.exe version | help");
     Print(L"");

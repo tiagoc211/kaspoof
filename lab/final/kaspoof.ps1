@@ -25,7 +25,8 @@
 #        -Adapters <names> override auto-detected physical network adapters
 #        -DryRun (with new-identity: show plan, change nothing)
 #        -Json (with status/verify) / -NoReboot (CLI: do not schedule Restart)
-#        -PurgeVss / -PurgeUsn (with deep-clean: destructive opt-in trace cleanup)
+#        -PurgeVss / -PurgeUsn / -PurgeEventLogs (with deep-clean: destructive opt-in trace cleanup;
+#        full event-log wipe is opt-in only, targeted network/registry scrub runs by default)
 param(
     [ValidateSet('gui', 'status', 'verify', 'audit', 'new-identity', 'restore', 'uninstall', 'deep-clean', 'preflight', 'repair', 'load-driver', 'unload-driver', 'backup-seed', 'restore-seed', 'profile-save', 'profile-list', 'profile-apply', 'profile-delete')]
     [string]$Mode = 'gui',
@@ -37,7 +38,8 @@ param(
     [switch]$Json,
     [switch]$NoReboot,
     [switch]$PurgeVss,
-    [switch]$PurgeUsn
+    [switch]$PurgeUsn,
+    [switch]$PurgeEventLogs
 )
 
 $ErrorActionPreference = 'Stop'
@@ -726,15 +728,20 @@ function Clear-Artifacts {
 }
 
 function Clear-DeepTraces {
-    param([switch]$PurgeVss, [switch]$PurgeUsn)
-    # Deeper OS-artifact cleanup: event logs, SetupAPI logs, crash dumps, prefetch,
-    # PowerShell history, temp files plus our own leftovers. Does not touch
-    # installed programs or game/anti-cheat data. -PurgeVss / -PurgeUsn are
-    # destructive opt-ins for shadow copies and NTFS USN journals.
+    param([switch]$PurgeVss, [switch]$PurgeUsn, [switch]$PurgeEventLogs)
+    # Deeper OS-artifact cleanup: SetupAPI/update logs, crash dumps, prefetch,
+    # PowerShell history, temp files, targeted network/registry identity copies
+    # and our own leftovers. Does not touch installed programs or game/anti-cheat
+    # data. Full event logs are NOT wiped by default (residual documented);
+    # -PurgeEventLogs / -PurgeVss / -PurgeUsn are destructive opt-ins.
     $done = New-Object System.Collections.Generic.List[string]
-    foreach ($l in @('Setup', 'System', 'Application')) {
-        & wevtutil.exe cl $l *> $null
-        $done.Add('eventlog ' + $l + ' cleared=' + ($LASTEXITCODE -eq 0))
+    if ($PurgeEventLogs) {
+        foreach ($l in @('Setup', 'System', 'Application')) {
+            & wevtutil.exe cl $l *> $null
+            $done.Add('eventlog ' + $l + ' cleared=' + ($LASTEXITCODE -eq 0))
+        }
+    } else {
+        $done.Add('eventlog full_wipe=skipped (opt-in -PurgeEventLogs; targeted cleanup only)')
     }
     if ($PurgeVss) {
         $vout = & vssadmin.exe delete shadows /all /quiet 2>&1 | Out-String
@@ -761,11 +768,15 @@ function Clear-DeepTraces {
             }
         }
     }
-    foreach ($f in @('C:\Windows\INF\setupapi.dev.log', 'C:\Windows\INF\setupapi.setup.log', 'C:\Windows\INF\setupapi.app.log', 'C:\Windows\MEMORY.DMP')) {
-        if (Test-Path -LiteralPath $f) {
-            Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
-            $done.Add('removed ' + (Split-Path $f -Leaf) + '=' + (-not (Test-Path -LiteralPath $f)))
-        }
+    # SetupAPI logs (device install history: serials/model paths/old names).
+    Get-ChildItem -Path 'C:\Windows\INF\setupapi*.log' -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        $full = $_.FullName
+        Remove-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
+        $done.Add('removed ' + $_.Name + '=' + (-not (Test-Path -LiteralPath $full)))
+    }
+    if (Test-Path -LiteralPath 'C:\Windows\MEMORY.DMP') {
+        Remove-Item -LiteralPath 'C:\Windows\MEMORY.DMP' -Force -ErrorAction SilentlyContinue
+        $done.Add('removed MEMORY.DMP=' + (-not (Test-Path -LiteralPath 'C:\Windows\MEMORY.DMP')))
     }
     foreach ($pat in @('C:\Windows\Minidump\*', 'C:\Windows\LiveKernelReports\*', 'C:\Windows\Prefetch\*.pf')) {
         $n = 0
@@ -788,6 +799,7 @@ function Clear-DeepTraces {
     # protected keys are reported as not removed, never forced.
     $regVals = @(
         @{ Path = 'HKLM:\SOFTWARE\TeamViewer'; Name = 'LastMACUsed' },
+        @{ Path = 'HKLM:\SOFTWARE\WOW6432Node\TeamViewer'; Name = 'LastMACUsed' },
         @{ Path = 'HKCU:\Software\Microsoft\OneDrive'; Name = 'MachineGuidCollection' },
         @{ Path = 'HKCU:\Software\Microsoft\OneDrive'; Name = 'HostNameCollection' },
         @{ Path = 'HKCU:\Software\Microsoft\OneDrive'; Name = 'UserDomainCollection' },
@@ -834,6 +846,65 @@ function Clear-DeepTraces {
     $srcN = 0
     foreach ($s in $srcOs) { try { Remove-Item -LiteralPath $s.PSPath -Recurse -Force -ErrorAction Stop; $srcN++ } catch { } }
     $done.Add('setup_leftover SourceOS removed=' + $srcN + '/' + $srcOs.Count)
+    # Setup\Upgrade\PnP is ACL-protected on some systems: if the tree delete was
+    # denied, best-effort remove values/children individually so old device
+    # instance paths (disk/network serial/model copies) do not remain.
+    $pnpKey = 'HKLM:\SYSTEM\Setup\Upgrade\PnP'
+    if (Test-Path -LiteralPath $pnpKey) {
+        $pnpRemoved = 0; $pnpKept = 0
+        try {
+            foreach ($vn in @((Get-Item -LiteralPath $pnpKey -ErrorAction Stop).Property | Where-Object { $_ })) {
+                try { Remove-ItemProperty -LiteralPath $pnpKey -Name $vn -Force -ErrorAction Stop; $pnpRemoved++ } catch { $pnpKept++ }
+            }
+        } catch { }
+        try {
+            foreach ($sk in @(Get-ChildItem -LiteralPath $pnpKey -ErrorAction SilentlyContinue)) {
+                try { Remove-Item -LiteralPath $sk.PSPath -Recurse -Force -ErrorAction Stop; $pnpRemoved++ } catch { $pnpKept++ }
+            }
+        } catch { }
+        $done.Add('setup_pnp_values_removed=' + $pnpRemoved + ' remaining=' + $pnpKept)
+    }
+    # Targeted network identity copies: DHCP cache, NDI keyword default,
+    # DHCPv6 DUID, NetworkList signature gateway MAC/DNS suffix. Idempotent and
+    # seed-derived via CfgCtl scrub-net (no-op without an active journal/seed).
+    try {
+        if ((Test-Path -LiteralPath $Hwidctl) -and (Test-Path -LiteralPath $HwidJournal)) {
+            $null = & $Hwidctl scrub-net --quiet 2>&1 | Out-String
+            $done.Add('network_copies_scrubbed=' + ($LASTEXITCODE -eq 0))
+        } else {
+            $done.Add('network_copies_scrubbed=skipped_no_active_journal')
+        }
+    } catch { $done.Add('network_copies_error=' + $_.Exception.Message) }
+    # Sync every adapter class key's Ndi\Params\NetworkAddress\default to the
+    # active spoofed NetworkAddress, even for adapters not present in netcfg's
+    # adapter list (fallback when scrub-net was skipped/unavailable).
+    try {
+        $netClass = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-BFC1-08002BE10318}'
+        $ndiFixed = 0
+        foreach ($ck in @(Get-ChildItem -LiteralPath $netClass -ErrorAction SilentlyContinue)) {
+            if ($ck.PSChildName -notmatch '^\d{4}$') { continue }
+            $na = $null
+            try { $na = [string](Get-ItemProperty -LiteralPath $ck.PSPath -Name 'NetworkAddress' -ErrorAction Stop).NetworkAddress } catch { }
+            if (-not $na) { continue }
+            $paramPath = Join-Path $ck.PSPath 'Ndi\Params\NetworkAddress'
+            if (-not (Test-Path -LiteralPath $paramPath)) { continue }
+            $cur = ''
+            $hadDefault = $false
+            try {
+                $dp = Get-ItemProperty -LiteralPath $paramPath -Name 'default' -ErrorAction Stop
+                $hadDefault = $null -ne $dp.default
+                $cur = [string]$dp.default
+            } catch { }
+            if (-not $hadDefault -or $cur.ToUpper() -ne $na.ToUpper()) {
+                try {
+                    if ($hadDefault) { Set-ItemProperty -LiteralPath $paramPath -Name 'default' -Value $na -ErrorAction Stop }
+                    else { New-ItemProperty -LiteralPath $paramPath -Name 'default' -Value $na -PropertyType String -Force -ErrorAction Stop | Out-Null }
+                    $ndiFixed++
+                } catch { }
+            }
+        }
+        $done.Add('nic_param_default_synced=' + $ndiFixed)
+    } catch { $done.Add('nic_param_default_error=' + $_.Exception.Message) }
     # WER reports, feature-update logs, old probe output copies and our test temp files.
     foreach ($d in @('C:\ProgramData\Microsoft\Windows\WER', 'C:\ProgramData\Microsoft\Windows\WER\ReportArchive', 'C:\ProgramData\Microsoft\Windows\WER\ReportQueue', 'C:\ProgramData\Microsoft\Windows\WER\Temp')) {
         if (Test-Path -LiteralPath $d) { Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }
@@ -1437,7 +1508,7 @@ if ($Mode -eq 'profile-delete') {
     exit 0
 }
 if ($Mode -eq 'deep-clean') {
-    try { Write-Output (Clear-DeepTraces -PurgeVss:$PurgeVss -PurgeUsn:$PurgeUsn) } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+    try { Write-Output (Clear-DeepTraces -PurgeVss:$PurgeVss -PurgeUsn:$PurgeUsn -PurgeEventLogs:$PurgeEventLogs) } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
     exit 0
 }
 if ($Mode -eq 'restore') {
