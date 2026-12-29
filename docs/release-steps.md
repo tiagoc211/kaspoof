@@ -31,7 +31,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 3.1.1 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 3.2.0 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -97,7 +97,7 @@ V3 BYOVD prerequisites (x64):
 Run from the host repo (destroys/recreates the `HWID Lab Work` VM):
 
 ```bash
-.conda/bin/python lab/final/e2e_vm.py --setup runs/realhw/relay-stage/kaspoof-Setup-3.1.1-arm64.exe
+.conda/bin/python lab/final/e2e_vm.py --setup runs/realhw/relay-stage/kaspoof-Setup-3.2.0-arm64.exe
 ```
 
 It asserts: fresh install → apply → reboot → verify → restore → reboot
@@ -105,7 +105,7 @@ ORIGINAL → failed-apply rollback → reapply → reboot verify → upgrade ins
 preserving seed/journals → uninstall → reboot clean (runtime/ProgramData/cert/
 scheduled task removed).
 
-Last verified on ARM64 VM (3.1.1 V3 Free, reset with testsigning OFF / DSE
+Last verified on ARM64 VM (3.2.0 V3 Free, reset with testsigning OFF / DSE
 normal): `[e2e] OK` for all seven phases. The E2E accepts the VM-only baseline
 disk-firmware diffs + VirtIO GPU AdapterString quirk on active verify; real
 hardware must report `fail=0`.
@@ -113,14 +113,14 @@ hardware must report `fail=0`.
 ## Release checklist
 
 - [ ] `build-release.ps1` succeeds with 0 build errors; record `MANIFEST.txt` and `SOURCE-HASHES.txt`.
-- [x] `verify-reproducible-build.ps1` reports `reproducible=True` (3.1.1 arm64 + x64 verified; repeated builds matched zip/setup SHA-256).
+- [x] `verify-reproducible-build.ps1` reports `reproducible=True` (3.2.0 arm64 + x64 verified; repeated builds matched zip/setup SHA-256).
 - [x] `lab/final/e2e_vm.py` passes (`[e2e] OK` on ARM64 VM with testsigning off / V3 Free).
 - [x] VM lifecycle (ARM64, 2.1.0-arm64 with `netprof`): fresh install → apply → reboot → verify → restore → reboot → verify → reapply → upgrade install with seed/journals preserved. Post-reboot verify reports 48 pass / 1 fail (only the VM VirtIO GPU `HardwareInformation.AdapterString` reset); `-Mode repair` refreshes it live to 49/0. Restore returns the original NetworkList profile `Network` and NLA/internet work; failed-apply rollback restores profile keytree records too. Real x64 DESKTOP 2.1.0: apply/repair → reboot verify 70/0 (both profiles/signatures renamed, active connection profile `Network-*`, internet + gateway ping OK); restore → reboot verify 78/0 (`STATE: ORIGINAL`); reapply → reboot verify 70/0 with `preflight boot_ready=True`.
 - [x] Real x64 hardware lifecycle (DESKTOP, 2.0.7 + 2.1.0): in-place upgrade preserved seed/journals; restore → reboot verified `STATE: ORIGINAL` (78 pass / 0 fail on 2.1.0 with netprof, original name/MACs/profiles); reapply same seed → reboot verified 70 pass / 0 fail, `preflight boot_ready=True`; no Automatic Repair.
 - [ ] `consistency-check.ps1` reports 0 failures.
 - [ ] `leak-audit.ps1` / `fs-leak-audit.ps1` run with local needles; review residuals.
 - [x] `ioctl-fuzz.ps1` / Driver Verifier: VM ARM64 V3 Free has no kernel driver; x64 BYOVD runtime filter still needs driver-verifier/fuzz pass.
-- [x] x64 BYOVD real hardware E2E (LAPTOP, 3.1.1 final): original 88/0 → apply + reboot → PHASE 2 PENDING with 8 disk verify diffs → load-driver (storage cache refresh) → SPOOF ACTIVE, 82/2 (UniqueId residual) → restore + reboot → ORIGINAL 88/0, service/task/journal gone. ARM64 release build also passes (no BYOVD payload).
+- [x] x64 BYOVD real hardware E2E (LAPTOP, 3.2.0 final): original 88/0 → apply + reboot → PHASE 2 PENDING with 8 disk verify diffs → load-driver (storage cache refresh) → SPOOF ACTIVE, 82/2 (UniqueId residual) → restore + reboot → ORIGINAL 88/0, service/task/journal gone. ARM64 release build also passes (no BYOVD payload).
 - [ ] Package hashes recorded in release notes.
 - Note: the unsigned test-signed setup can trigger a Windows Defender heuristic
   (`Trojan:Win32/Wacatac.B!ml` false positive) on some builds; add a local

@@ -27,7 +27,7 @@
 # V3 Free requires Secure Boot OFF only for the unsigned UEFI SMBIOS loader;
 # DSE can stay ON and testsigning is not required.
 param(
-    [string]$Version = '3.1.1',
+    [string]$Version = '3.2.0',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
@@ -220,6 +220,7 @@ Set-Content -LiteralPath (Join-Path $stage 'SOURCE-HASHES.txt') -Value $sourceHa
 $notes = @(
     ('kaspoof ' + $Version + ' - HWID Lab release (' + $(if ($byovd) { 'x64 BYOVD experimental' } else { 'ARM64 V3 Free user-mode only' }) + ')'),
     'built: reproducible (source hashes in SOURCE-HASHES.txt)',
+    'x64 loader: manual mapping (no service/NtLoadDriver for OemCfgFilter; DSE never toggled).',
     '',
     'REQUIREMENTS: UEFI, Secure Boot OFF (unsigned UEFI SMBIOS loader), BitLocker OFF/suspended.',
     'DSE / Driver Signature Enforcement stays ON (testsigning OFF).'

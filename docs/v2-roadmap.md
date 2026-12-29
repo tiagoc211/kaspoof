@@ -1,12 +1,14 @@
 # kaspoof v2 roadmap
 
-## V3 BYOVD architecture (3.1.x, x64)
+## V3 BYOVD architecture (3.2.x, x64)
 
 - [x] Runtime disk filter `OemCfgFilter.sys` loaded on demand through a signed
   vulnerable driver (BYOVD, x64 iqvw64e.sys) with **DSE ON**:
-  `OemCfgLoader.exe` temporarily clears `ci.dll!g_CiOptions`, loads the unsigned
-  filter via `NtLoadDriver`, restores `g_CiOptions`, unloads the vulnerable
-  driver. No `testsigning`, no `UpperFilters`, no boot-start service.
+  `OemCfgLoader.exe` manually maps the unsigned filter into executable kernel
+  pool (PE sections/relocations/imports + `IoCreateDriver`), without
+  `NtLoadDriver`, service key or `PsLoadedModuleList` entry, and without
+  toggling `ci.dll!g_CiOptions`. No `testsigning`, no `UpperFilters`, no
+  boot-start service.
 - [x] Two-phase flow: apply + restart (SMBIOS pre-boot, user-mode layers), then
   `kaspoof -Mode load-driver` / GUI **Load disk driver (Phase 2)** after each
   boot to attach the filter to `\Device\HarddiskN\DRN` dynamically.

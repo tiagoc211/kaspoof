@@ -1,9 +1,12 @@
 # BYOVD disk filter loader
 
 `OemCfgLoader.exe` loads the signed Intel Ethernet diagnostics driver
-`iqvw64e.sys` temporarily, uses its kernel read/write primitives to clear
-`ci.dll!g_CiOptions`, starts the unsigned `OemCfgFilter.sys` runtime filter,
-restores `g_CiOptions`, and unloads the vulnerable driver.
+`iqvw64e.sys` temporarily, uses its kernel read/write primitives to manually
+map `OemCfgFilter.sys` into executable kernel pool (PE relocations/imports,
+`IoCreateDriver`, seeded from `Parameters\Seed`), then unloads the vulnerable
+driver. No `NtLoadDriver` for the filter, no service registration, no
+`PsLoadedModuleList` module entry and no `ci.dll!g_CiOptions` patch (DSE stays
+enabled the whole time). The mapped image remains until reboot.
 
 Requirements:
 - x64 Windows, administrator, Secure Boot OFF (unsigned UEFI SMBIOS loader),

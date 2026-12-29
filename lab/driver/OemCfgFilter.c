@@ -1431,6 +1431,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     status = IoCreateDevice(DriverObject, 0, &devName, FILE_DEVICE_UNKNOWN,
                             FILE_DEVICE_SECURE_OPEN, FALSE, &g_ControlDevice);
     if (NT_SUCCESS(status)) {
+        g_ControlDevice->Flags &= ~DO_DEVICE_INITIALIZING;
         RtlInitUnicodeString(&g_ControlSymLink, L"\\DosDevices\\OemCfgFilterCtl");
         status = IoCreateSymbolicLink(&g_ControlSymLink, &devName);
         if (!NT_SUCCESS(status)) {
