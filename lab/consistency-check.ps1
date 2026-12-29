@@ -427,6 +427,22 @@ try {
     Write-Output ("netprof.check.error=" + $_.Exception.Message)
 }
 
+# ---------- TPM EK registry cache info (not pass/fail; hardware EK is residual) ----------
+try {
+    $tpmEnd = 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Endorsement'
+    $tpmEkEntries = 0
+    foreach ($ts in @('EKCertStore', 'EKCertStoreECC')) {
+        $tp = Join-Path $tpmEnd ($ts + '\Certificates')
+        if (Test-Path -LiteralPath $tp) {
+            $tpmEkEntries += @(Get-ChildItem -LiteralPath $tp -ErrorAction SilentlyContinue).Count
+        }
+    }
+    $tpmEkPub = $null -ne (Get-ItemProperty -LiteralPath $tpmEnd -Name EKPub -ErrorAction SilentlyContinue)
+    Write-Output ('INFO tpm.ek_cert_cache_entries=' + $tpmEkEntries + ' ekpub_present=' + $tpmEkPub + ' hardware_ek=residual')
+} catch {
+    Write-Output ('INFO tpm.inspect_error=' + $_.Exception.Message)
+}
+
 # ---------- NIC permanent address leak info (not pass/fail) ----------
 # Registry/NDI copies are scrubbed by netcfg, but NDIS miniport hardware info
 # (Get-NetAdapter.PermanentAddress / MSFT_NetAdapter*) remains the factory MAC.

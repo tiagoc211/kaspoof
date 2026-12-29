@@ -59,6 +59,12 @@
 //             created/last-connected dates, signature gateway MAC (matching the
 //             ARP spoof for the active gateway) and DNS suffix. Journaled via
 //             full registry-tree snapshots (keytree records).
+//   tpm       user-mode TPM EK cache mitigation only: remove cached leaf EK
+//             certificates (EKCertStore/EKCertStoreECC Certificates) and the
+//             cached EKPub value under TPM\WMI\Endorsement, journaled via
+//             keytree/value records so restore brings them back. The hardware
+//             EK/TPM2 identity, TPM NV certificates, AIK/SRK and owner/auth
+//             values are never modified; no TPM commands are issued.
 //   arp       flush the IPv4 neighbor cache and add a static spoofed neighbor
 //             entry for the default gateway on the active virtual NIC.
 //             Neighbor cache state is volatile: a reboot clears it.
@@ -2907,6 +2913,7 @@ struct KeyOp {
     std::wstring oldPath;
     std::wstring newPath;
     bool oldExists = false;
+    bool remove = false;
     RegTree oldTree;
     RegTree newTree;
 };
@@ -2916,6 +2923,9 @@ struct Plan {
     std::vector<RegChange> regs;
     std::vector<VolumeChange> volumes;
     ArpChange arp;
+    int tpmEkCertEntries = 0;
+    bool tpmEkPubPlanned = false;
+    int tpmSkipped = 0;
 };
 
 struct ApplyOptions {
@@ -2927,6 +2937,7 @@ struct ApplyOptions {
     bool skipNicPnp = false;
     bool skipArp = false;
     bool skipNetProf = false;
+    bool skipTpm = false;
     std::wstring seed;
     bool seedGiven = false;
 };
@@ -4027,6 +4038,82 @@ void ScrubNicPnpFromJournal(const std::string& seedUtf8, const JournalFile& jour
     }
 }
 
+const wchar_t* const kTpmEndorsementKey =
+    L"SYSTEM\\CurrentControlSet\\Services\\TPM\\WMI\\Endorsement";
+
+bool IsTpmSensitivePath(const std::wstring& path) {
+    const wchar_t prefix[] = L"SYSTEM\\CurrentControlSet\\Services\\TPM\\WMI\\Endorsement";
+    const size_t prefixLen = sizeof(prefix) / sizeof(prefix[0]) - 1;
+    return path.size() >= prefixLen &&
+           _wcsnicmp(path.c_str(), prefix, prefixLen) == 0;
+}
+
+bool RegTreeDeletable(const std::wstring& subkey) {
+    HKEY key = nullptr;
+    LONG rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.c_str(), 0,
+                            KEY_READ | DELETE | KEY_WOW64_64KEY, &key);
+    if (rc != ERROR_SUCCESS) return false;
+    RegCloseKey(key);
+    return true;
+}
+
+// TPM EK/TPM2 identity is hardware-backed: user-mode cannot derive or alter the
+// EK key pair, TPM NV EK certificates, AIK/SRK or owner/endorsement auth without
+// dangerous TPM command tampering (which this tool never does). The only safe
+// mitigation in this architecture is to scrub the Windows registry cache of EK
+// leaf certificates and the cached EKPub value, journaled for restore. Auth
+// values, AIK/SRK keys, task state and intermediate/root CA stores are left
+// untouched. The OS TPM service may repopulate the cache from hardware later.
+void AddTpmPlan(Plan& plan) {
+    if (!RegKeyExists(kTpmEndorsementKey)) return;
+    // Remove the cached EK public key value when the key is writable.
+    try {
+        RegValue ekpub = RegQueryValue(kTpmEndorsementKey, L"EKPub");
+        if (ekpub.exists) {
+            if (RegKeyWritable(kTpmEndorsementKey)) {
+                AddRegDeletePlan(plan, kTpmEndorsementKey, L"EKPub");
+                plan.tpmEkPubPlanned = true;
+            } else {
+                plan.tpmSkipped++;
+            }
+        }
+    } catch (const std::exception&) {
+        plan.tpmSkipped++;
+    }
+    // Remove cached leaf EK certificate entries (subkey names are hardware-bound
+    // thumbprints; whole subkeys are journaled and restored by keytree records).
+    for (const wchar_t* store : {L"EKCertStore", L"EKCertStoreECC"}) {
+        const std::wstring certs = std::wstring(kTpmEndorsementKey) + L"\\" + store + L"\\Certificates";
+        std::vector<std::wstring> entries;
+        try {
+            entries = RegEnumSubkeys(certs);
+        } catch (const std::exception&) {
+            plan.tpmSkipped++;
+            continue;
+        }
+        for (const std::wstring& thumb : entries) {
+            const std::wstring path = certs + L"\\" + thumb;
+            if (!RegTreeDeletable(path)) {
+                plan.tpmSkipped++;
+                continue;
+            }
+            try {
+                RegTree tree = ReadRegTree(path);
+                KeyOp op;
+                op.oldPath = path;
+                op.newPath = path;
+                op.oldExists = true;
+                op.remove = true;
+                op.oldTree = std::move(tree);
+                plan.keyOps.push_back(std::move(op));
+                plan.tpmEkCertEntries++;
+            } catch (const std::exception&) {
+                plan.tpmSkipped++;
+            }
+        }
+    }
+}
+
 Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
     Plan plan;
     const std::string seedUtf8 = WideToUtf8(seed);
@@ -4034,6 +4121,9 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
 
     if (!options.skipRegistry && !options.skipNetProf) {
         AddNetProfilePlan(plan, seedUtf8, arpSpoofMac);
+    }
+    if (!options.skipRegistry && !options.skipTpm) {
+        AddTpmPlan(plan);
     }
 
     if (!options.skipRegistry) {
@@ -4459,6 +4549,17 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
 std::vector<JournalRec> PlanToRecords(const Plan& plan) {
     std::vector<JournalRec> recs;
     for (const KeyOp& op : plan.keyOps) {
+        if (op.remove) {
+            if (!op.oldExists) continue;
+            JournalRec oldRec;
+            oldRec.kind = RecKind::KeyTree;
+            oldRec.a = op.oldPath;
+            oldRec.b = L"old";
+            oldRec.c = L"PRESENT";
+            oldRec.data = SerializeRegTree(op.oldTree);
+            recs.push_back(std::move(oldRec));
+            continue;
+        }
         if (op.oldPath == op.newPath) continue;
         JournalRec oldRec;
         oldRec.kind = RecKind::KeyTree;
@@ -4533,14 +4634,17 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                     Print(L"restore registry: HKLM\\" + rec.a + L"\\" + shownName + L" = ok (original restored)");
                 }
             } else if (rec.kind == RecKind::KeyTree) {
+                const bool opaque = IsTpmSensitivePath(rec.a);
                 if (rec.c == L"ABSENT") {
                     DeleteRegKeyTree(rec.a);
-                    Print(L"restore keytree: HKLM\\" + rec.a + L" deleted (key was absent before apply)");
+                    if (opaque) Print(L"restore keytree: TPM EK cache entry deleted (opaque path)");
+                    else Print(L"restore keytree: HKLM\\" + rec.a + L" deleted (key was absent before apply)");
                 } else {
                     DeleteRegKeyTree(rec.a);
                     RegTree tree = DeserializeRegTree(rec.data);
                     WriteRegTreeRecursive(rec.a, tree);
-                    Print(L"restore keytree: HKLM\\" + rec.a + L" = ok (original tree restored)");
+                    if (opaque) Print(L"restore keytree: TPM EK cache entry restored (opaque path)");
+                    else Print(L"restore keytree: HKLM\\" + rec.a + L" = ok (original tree restored)");
                 }
             } else if (rec.kind == RecKind::Volume) {
                 uint64_t offset = ParseUint64(rec.b);
@@ -4602,7 +4706,7 @@ int CmdApply(const ApplyOptions& options) {
                        3);
     }
     if (options.skipRegistry && options.skipVolume && options.skipGpu && options.skipDiskPnp &&
-        options.skipStorageCtrl && options.skipNicPnp && options.skipArp && options.skipNetProf) {
+        options.skipStorageCtrl && options.skipNicPnp && options.skipArp && options.skipNetProf && options.skipTpm) {
         throw AppError("all layers skipped; nothing to do", 2);
     }
     const std::wstring seed = options.seedGiven ? options.seed : RandomSeed();
@@ -4641,6 +4745,12 @@ int CmdApply(const ApplyOptions& options) {
     std::wstring failure;
     try {
         for (const KeyOp& op : plan.keyOps) {
+            if (op.remove) {
+                DeleteRegKeyTree(op.oldPath);
+                Print(L"registry keytree: TPM EK certificate cache entry removed (opaque path)");
+                tick();
+                continue;
+            }
             if (RegKeyExists(op.newPath) && op.oldPath != op.newPath) {
                 throw AppError("key target already exists", 3);
             }
@@ -4725,6 +4835,14 @@ int CmdApply(const ApplyOptions& options) {
     if (options.skipNicPnp) Print(L"skipped: nicpnp");
     if (options.skipArp) Print(L"skipped: arp");
     if (options.skipNetProf) Print(L"skipped: netprof");
+    if (options.skipTpm) {
+        Print(L"skipped: tpm");
+    } else if (!options.skipRegistry) {
+        Print(L"tpm: ek_cert_cache_scrubbed=" + std::to_wstring(plan.tpmEkCertEntries) +
+              L" ekpub_scrubbed=" + std::wstring(plan.tpmEkPubPlanned ? L"true" : L"false") +
+              L" skipped=" + std::to_wstring(plan.tpmSkipped) +
+              L" (registry cache only; hardware EK/TPM2 not modified)");
+    }
     Print(L"apply ok");
     return 0;
 }
@@ -5724,6 +5842,32 @@ int CmdSelftest() {
         check(RegMultiStringFromBytes(RegMultiStringBytes(std::vector<std::wstring>{})) ==
                   std::vector<std::wstring>{},
               "reg multi-sz empty");
+
+    // TPM EK cache plan/journal helpers (opaque keytree removal).
+    {
+        check(IsTpmSensitivePath(kTpmEndorsementKey), "tpm path sensitive");
+        check(IsTpmSensitivePath(std::wstring(kTpmEndorsementKey) + L"\\EKCertStore\\Certificates\\X"),
+              "tpm cache path sensitive");
+        check(!IsTpmSensitivePath(L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList"),
+              "non-tpm path not sensitive");
+        Plan tpmPlan;
+        KeyOp rm;
+        rm.oldPath = std::wstring(kTpmEndorsementKey) + L"\\EKCertStore\\Certificates\\TEST";
+        rm.newPath = rm.oldPath;
+        rm.oldExists = true;
+        rm.remove = true;
+        RegTreeValue tv;
+        tv.name = L"Blob";
+        tv.type = REG_BINARY;
+        tv.data = Bytes{0x30, 0x82, 0x00, 0x01};
+        rm.oldTree.values.push_back(tv);
+        tpmPlan.keyOps.push_back(rm);
+        const std::vector<JournalRec> tpmRecs = PlanToRecords(tpmPlan);
+        check(tpmRecs.size() == 1 && tpmRecs[0].kind == RecKind::KeyTree &&
+                  tpmRecs[0].c == L"PRESENT" && !tpmRecs[0].data.empty(),
+              "tpm keytree removal journaled");
+        tpmPlan.keyOps[0].oldExists = false;
+        check(PlanToRecords(tpmPlan).empty(), "tpm remove absent skipped");
     }
 
     // Journal encode/decode round trip, including binary data with NULs.
@@ -5905,7 +6049,7 @@ void PrintHelp() {
     Print(L"CfgCtl " + std::wstring(kVersion) + L" - OemCfg Phase 2 user-mode identifier layer");
     Print(L"");
     Print(L"usage:");
-    Print(L"  CfgCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-storagectrl] [--skip-nicpnp] [--skip-arp] [--skip-netprof]");
+    Print(L"  CfgCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-storagectrl] [--skip-nicpnp] [--skip-arp] [--skip-netprof] [--skip-tpm]");
     Print(L"      Journal original values, then set MachineGuid, hardware profile GUID(s),");
     Print(L"      SQMClient MachineId, NetworkList profile/signature GUIDs/names/dates/");
     Print(L"      gateway MAC/DNS suffix, display consistency (DeviceDesc/Mfg/DriverDesc/ChipType),");
@@ -5922,6 +6066,8 @@ void PrintHelp() {
     Print(L"      NTFS volume's primary + backup boot-sector serial and the default");
     Print(L"      gateway's ARP neighbor to values derived from the seed. Without --seed");
     Print(L"      a random 16-byte hex seed is generated. Volume serial and GUID aliases show after reboot.");
+    Print(L"      Also scrubs cached TPM EK leaf certificates (EKCertStore/EKCertStoreECC) and");
+    Print(L"      EKPub in the Endorsement registry key (journaled; hardware EK/TPM2 untouched).");
     Print(L"  CfgCtl.exe restore");
     Print(L"      Undo values recorded in the journal (no-op when no journal exists).");
     Print(L"  CfgCtl.exe status [--json]");
@@ -5984,6 +6130,8 @@ int wmain(int argc, wchar_t** argv) {
                     options.skipArp = true;
                 } else if (arg == L"--skip-netprof") {
                     options.skipNetProf = true;
+                } else if (arg == L"--skip-tpm") {
+                    options.skipTpm = true;
                 } else {
                     throw AppError("unknown apply argument: " + WideToUtf8(arg), 2);
                 }
