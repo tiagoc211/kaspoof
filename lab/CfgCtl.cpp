@@ -2832,7 +2832,11 @@ std::string DeriveGpuVbiosTextValue(const std::string& seed, const std::wstring&
 // a master seed, but rendered organically like a real OEM's catalog entry.
 struct SmbiosIdentity {
     bool ok = false;
-    std::string serial, uuid, sku, family, product;
+    bool hasType0 = false, hasType1 = false, hasType2 = false, hasType3 = false;
+    std::string serial, uuid, sku, family, product, manufacturer, version;
+    std::string biosVendor, biosVersion, biosDate;
+    std::string boardManufacturer, boardProduct, boardVersion, boardSerial, boardAsset;
+    std::string chassisManufacturer, chassisVersion, chassisSerial, chassisAsset;
 };
 
 std::string SmbiosString(const uint8_t* p, const uint8_t* end, uint8_t idx) {
@@ -2847,6 +2851,97 @@ std::string SmbiosString(const uint8_t* p, const uint8_t* end, uint8_t idx) {
         if (p < end) ++p;
     }
     return std::string();
+}
+
+bool SmbiosEqualsFold(const std::string& a, const char* b) {
+    size_t i = 0;
+    for (; i < a.size() && b[i]; ++i) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = static_cast<char>(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = static_cast<char>(y - 'A' + 'a');
+        if (x != y) return false;
+    }
+    return i == a.size() && b[i] == 0;
+}
+
+// Mirrors lab/uefi/OemCfgUefi.c is_placeholder().
+bool IsSmbiosPlaceholder(const std::string& s) {
+    static const char* const kPh[] = {
+        "", "None", "N/A", "Not Specified", "Not Available", "Unknown", "Default",
+        "Default string", "To Be Filled By O.E.M.", "To be filled by O.E.M.",
+        "System Serial Number", "System SKU Number", "System Family",
+        "System Product Name", "Base Board Serial Number", "Baseboard Serial Number",
+        "Baseboard Asset Tag", "Base Board Asset Tag",
+        "Chassis Serial Number", "Chassis Serial", "Chassis Asset Tag",
+        "Asset Tag", "Asset Tag Number", "No Asset Tag",
+        "Serial Number", "Part Number",
+        "0123456789", "123456789", "00000000", "XXXXXXXX", "OEM", "O.E.M.",
+        "Notebook", "x.x", "0"
+    };
+    for (const char* p : kPh) {
+        if (SmbiosEqualsFold(s, p)) return true;
+    }
+    return false;
+}
+
+// Mirrors lab/uefi/OemCfgUefi.c derive_pattern()/derive_family()/derive_uuid_le()
+// so registry caches derived before reboot match the SMBIOS values Windows sees
+// after the UEFI loader patches the table.
+std::string DeriveSmbiosPattern(const std::string& seed, const std::string& domain,
+                                const std::string& orig) {
+    Hash32 cur = Sha256("hwidlab/smbios/v1/" + domain + ":" + seed);
+    std::string out = orig;
+    size_t idx = 0;
+    for (size_t i = 0; i < orig.size(); ++i) {
+        const char c = orig[i];
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+            if (idx >= cur.size()) {
+                cur = Sha256(std::string(reinterpret_cast<const char*>(cur.data()), cur.size()));
+                idx = 0;
+            }
+            const uint8_t b = cur[idx++];
+            if (c >= '0' && c <= '9') out[i] = static_cast<char>('0' + (b % 10));
+            else if (c >= 'A' && c <= 'Z') out[i] = static_cast<char>('A' + (b % 26));
+            else out[i] = static_cast<char>('a' + (b % 26));
+        }
+    }
+    return out;
+}
+
+std::string DeriveSmbiosFamily(const std::string& seed, const std::string& domain,
+                               const std::string& orig) {
+    std::string out;
+    bool changed = false;
+    size_t i = 0;
+    while (i < orig.size()) {
+        const size_t st = i;
+        while (i < orig.size() && orig[i] != ' ') ++i;
+        const size_t wl = i - st;
+        bool code = false;
+        for (size_t k = 0; k < wl; ++k) {
+            const char c = orig[st + k];
+            if ((c >= '0' && c <= '9') || c == '_' || c == '-') { code = true; break; }
+        }
+        if (code && wl > 0) {
+            out += DeriveSmbiosPattern(seed, domain, orig.substr(st, wl));
+            changed = true;
+        } else {
+            out.append(orig, st, wl);
+        }
+        if (i < orig.size() && orig[i] == ' ') out.push_back(' ');
+        if (i < orig.size()) ++i;
+    }
+    if (!changed) return DeriveSmbiosPattern(seed, domain, orig);
+    return out;
+}
+
+Uuid16 DeriveSmbiosUuid(const std::string& seed, const std::string& domain) {
+    Hash32 h = Sha256("hwidlab/smbios/v1/" + domain + ":" + seed);
+    h[6] = static_cast<uint8_t>((h[6] & 0x0F) | 0x40);
+    h[8] = static_cast<uint8_t>((h[8] & 0x3F) | 0x80);
+    Uuid16 out{};
+    std::copy(h.begin(), h.begin() + 16, out.begin());
+    return out;
 }
 
 SmbiosIdentity ReadSmbiosIdentity() {
@@ -2871,21 +2966,43 @@ SmbiosIdentity ReadSmbiosIdentity() {
         while (e + 1 < end && !(e[0] == 0 && e[1] == 0)) ++e;
         if (e + 1 >= end) break;
         const uint8_t* strEnd = e + 1;
-        if (type == 1 && slen >= 0x19) {
+        if (type == 0 && slen >= 0x12) {
+            id.hasType0 = true;
+            id.biosVendor = SmbiosString(s, strEnd, f[4]);
+            id.biosVersion = SmbiosString(s, strEnd, f[5]);
+            id.biosDate = SmbiosString(s, strEnd, f[8]);
+        } else if (type == 1 && slen >= 0x19) {
+            id.hasType1 = true;
+            id.manufacturer = SmbiosString(s, strEnd, f[4]);
+            id.product = SmbiosString(s, strEnd, f[5]);
+            id.version = SmbiosString(s, strEnd, f[6]);
             id.serial = SmbiosString(s, strEnd, f[7]);
             // Type 1 layout: UUID 0x08..0x17, wake-up 0x18, SKU 0x19, family 0x1A.
             id.sku = slen > 0x19 ? SmbiosString(s, strEnd, f[0x19]) : std::string();
             id.family = slen > 0x1A ? SmbiosString(s, strEnd, f[0x1A]) : std::string();
-            id.product = SmbiosString(s, strEnd, f[5]);
-            const uint8_t* u = f + 8;
-            char t[48];
-            _snprintf_s(t, sizeof(t), _TRUNCATE,
-                        "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
-                        u[3], u[2], u[1], u[0], u[5], u[4], u[7], u[6], u[8], u[9],
-                        u[10], u[11], u[12], u[13], u[14], u[15]);
-            id.uuid = t;
+            if (slen >= 0x18) {
+                const uint8_t* u = f + 8;
+                char t[48];
+                _snprintf_s(t, sizeof(t), _TRUNCATE,
+                            "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                            u[3], u[2], u[1], u[0], u[5], u[4], u[7], u[6], u[8], u[9],
+                            u[10], u[11], u[12], u[13], u[14], u[15]);
+                id.uuid = t;
+            }
             id.ok = true;
-            break;
+        } else if (type == 2 && slen >= 0x08) {
+            id.hasType2 = true;
+            id.boardManufacturer = SmbiosString(s, strEnd, f[4]);
+            id.boardProduct = SmbiosString(s, strEnd, f[5]);
+            id.boardVersion = SmbiosString(s, strEnd, f[6]);
+            id.boardSerial = SmbiosString(s, strEnd, f[7]);
+            id.boardAsset = slen > 0x08 ? SmbiosString(s, strEnd, f[8]) : std::string();
+        } else if (type == 3 && slen >= 0x07) {
+            id.hasType3 = true;
+            id.chassisManufacturer = SmbiosString(s, strEnd, f[4]);
+            id.chassisVersion = SmbiosString(s, strEnd, f[5]);
+            id.chassisSerial = SmbiosString(s, strEnd, f[6]);
+            id.chassisAsset = slen > 0x07 ? SmbiosString(s, strEnd, f[7]) : std::string();
         }
         p = e + 2;
     }
@@ -4114,6 +4231,107 @@ void AddTpmPlan(Plan& plan) {
     }
 }
 
+// Journaled derivation/scrub of cached OEM IDs and firmware UUID copies that
+// Windows keeps outside the live SMBIOS/WMI views. Only existing REG_SZ values
+// that exactly match the current firmware string are rewritten, with the same
+// pattern/UUID derivation the UEFI loader will apply to the SMBIOS table.
+// Volatile kernel cache keys we do not understand (HKLM\HARDWARE\ACPI, Enum\ACPI)
+// are deliberately left alone; see docs/v2-roadmap.md residual.
+void AddSmbiosOemCachePlan(Plan& plan, const std::string& seedUtf8) {
+    SmbiosIdentity id = ReadSmbiosIdentity();
+    if (!id.hasType0 && !id.hasType1 && !id.hasType2 && !id.hasType3) return;
+
+    auto deriveField = [&](const std::string& orig, const std::string& domain, bool family) {
+        if (orig.empty() || IsSmbiosPlaceholder(orig)) return std::string();
+        return family ? DeriveSmbiosFamily(seedUtf8, domain, orig)
+                      : DeriveSmbiosPattern(seedUtf8, domain, orig);
+    };
+    const std::string sysSerial = deriveField(id.serial, "system-serial", false);
+    const std::string sysSku = deriveField(id.sku, "system-sku", false);
+    const std::string sysFamily = deriveField(id.family, "system-family", true);
+    const std::string boardSerial = deriveField(id.boardSerial, "baseboard-serial", false);
+    const std::string boardAsset = deriveField(id.boardAsset, "baseboard-asset", false);
+    const std::string chassisSerial = deriveField(id.chassisSerial, "chassis-serial", false);
+    const std::string chassisAsset = deriveField(id.chassisAsset, "chassis-asset", false);
+    const Uuid16 sysUuid = DeriveSmbiosUuid(seedUtf8, "system-uuid");
+
+    auto planCopy = [&](const std::wstring& key, const std::wstring& name,
+                        const std::string& orig, const std::string& derived) {
+        if (orig.empty() || derived.empty() || orig == derived || IsSmbiosPlaceholder(orig)) return;
+        RegValue v;
+        try { v = RegQueryValue(key, name); } catch (const std::exception&) { return; }
+        if (!v.exists || v.type != REG_SZ) return;
+        if (WideToUtf8(RegStringFromBytes(v.data)) != orig) return;
+        if (!RegKeyWritable(key)) return;
+        AddRegPlan(plan, key, name, derived);
+    };
+    auto planUuid = [&](const std::wstring& key, const std::wstring& name,
+                        const std::string& origUuid) {
+        if (origUuid.empty()) return;
+        RegValue v;
+        try { v = RegQueryValue(key, name); } catch (const std::exception&) { return; }
+        if (!v.exists || v.type != REG_SZ) return;
+        const std::wstring cur = RegStringFromBytes(v.data);
+        std::wstring trimmed = cur;
+        if (!trimmed.empty() && trimmed.front() == L'{' && trimmed.back() == L'}')
+            trimmed = trimmed.substr(1, trimmed.size() - 2);
+        const std::wstring origW = AsciiToWide(origUuid);
+        if (_wcsicmp(trimmed.c_str(), origW.c_str()) != 0) return;
+        if (!RegKeyWritable(key)) return;
+        const bool braces = !cur.empty() && cur.front() == L'{' && cur.back() == L'}';
+        bool hasLower = false;
+        for (wchar_t c : cur) {
+            if (c >= L'a' && c <= L'f') { hasLower = true; break; }
+        }
+        const std::string derived = FormatUuid(sysUuid, braces, !hasLower, false);
+        if (WideToUtf8(cur) != derived) AddRegPlan(plan, key, name, derived);
+    };
+
+    const std::wstring si = L"SYSTEM\\CurrentControlSet\\Control\\SystemInformation";
+    planCopy(si, L"SystemSerialNumber", id.serial, sysSerial);
+    planCopy(si, L"SerialNumber", id.serial, sysSerial);
+    planCopy(si, L"SystemSKU", id.sku, sysSku);
+    planCopy(si, L"SystemFamily", id.family, sysFamily);
+    planCopy(si, L"BaseBoardSerialNumber", id.boardSerial, boardSerial);
+    planCopy(si, L"BaseBoardAssetTag", id.boardAsset, boardAsset);
+    planCopy(si, L"ChassisSerialNumber", id.chassisSerial, chassisSerial);
+    planCopy(si, L"ChassisAssetTag", id.chassisAsset, chassisAsset);
+    planUuid(si, L"SystemUUID", id.uuid);
+    planUuid(si, L"UUID", id.uuid);
+
+    const std::wstring hc = L"SYSTEM\\HardwareConfig\\Current";
+    planCopy(hc, L"SystemSerialNumber", id.serial, sysSerial);
+    planCopy(hc, L"SystemSKU", id.sku, sysSku);
+    planCopy(hc, L"SystemFamily", id.family, sysFamily);
+    planCopy(hc, L"BaseBoardSerialNumber", id.boardSerial, boardSerial);
+    planCopy(hc, L"ChassisSerialNumber", id.chassisSerial, chassisSerial);
+    planCopy(hc, L"ChassisAssetTag", id.chassisAsset, chassisAsset);
+    planUuid(hc, L"SystemUUID", id.uuid);
+
+    const std::wstring hb = L"HARDWARE\\DESCRIPTION\\System\\BIOS";
+    planCopy(hb, L"SystemSerialNumber", id.serial, sysSerial);
+    planCopy(hb, L"SystemSKU", id.sku, sysSku);
+    planCopy(hb, L"SystemFamily", id.family, sysFamily);
+    planCopy(hb, L"BaseBoardSerialNumber", id.boardSerial, boardSerial);
+    planCopy(hb, L"ChassisSerialNumber", id.chassisSerial, chassisSerial);
+    planCopy(hb, L"ChassisAssetTag", id.chassisAsset, chassisAsset);
+    planUuid(hb, L"SystemUUID", id.uuid);
+
+    // CHID cache values are computed from SMBIOS; drop them journaled so they
+    // are regenerated from the patched table after reboot.
+    if (RegKeyWritable(si)) {
+        AddRegDeletePlan(plan, si, L"ComputerHardwareIds");
+        AddRegDeletePlan(plan, si, L"ComputerHardwareId");
+    }
+    // Secure Boot servicing cache retains the old SKU/family in DeviceAttributes.
+    const std::wstring sbKey =
+        L"SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\Servicing\\DeviceAttributes";
+    if (RegKeyWritable(sbKey)) {
+        AddRegDeletePlan(plan, sbKey, L"OEMModelSKU");
+        AddRegDeletePlan(plan, sbKey, L"OEMModelSystemFamily");
+    }
+}
+
 Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
     Plan plan;
     const std::string seedUtf8 = WideToUtf8(seed);
@@ -4262,6 +4480,7 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 }
             }
         }
+        AddSmbiosOemCachePlan(plan, seedUtf8);
         // Computer name (takes effect after reboot).
         const std::string newName = DerivedComputerName(seedUtf8);
         AddRegPlan(plan, L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName", L"ComputerName", newName);
@@ -5004,8 +5223,136 @@ int ScrubGpuVbiosRegistry(const std::string& seedUtf8, const std::vector<Journal
     return updated;
 }
 
+
+bool IsHexWchar(wchar_t c) {
+    return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
+}
+
+bool LooksLikeGuidKey(const std::wstring& s) {
+    if (s.size() != 38 || s.front() != L'{' || s.back() != L'}') return false;
+    static const int kParts[5] = {8, 4, 4, 4, 12};
+    size_t pos = 1;
+    for (int part = 0; part < 5; ++part) {
+        for (int k = 0; k < kParts[part]; ++k) {
+            if (pos >= s.size() || !IsHexWchar(s[pos++])) return false;
+        }
+        if (part < 4) {
+            if (pos >= s.size() || s[pos++] != L'-') return false;
+        }
+    }
+    return pos == s.size() - 1;
+}
+
+// Boot-time scrub for cached OEM IDs / firmware UUID copies that Windows keeps
+// outside the live SMBIOS views. Idempotent and only runs while a spoof journal
+// is present. Never touches kernel-managed HKLM\HARDWARE\ACPI or Enum\ACPI.
+int ScrubOemCaches(bool quiet) {
+    if (!FileExists(kJournalPath)) return 0;
+    SmbiosIdentity id = ReadSmbiosIdentity();
+    int updated = 0, skipped = 0, hcRemoved = 0, hcFailed = 0, cacheUpdated = 0;
+
+    auto syncVal = [&](const std::wstring& key, const std::wstring& name,
+                       const std::string& live) {
+        if (live.empty()) return;
+        RegValue v;
+        try { v = RegQueryValue(key, name); } catch (const std::exception&) { skipped++; return; }
+        if (!v.exists || v.type != REG_SZ) return;
+        const std::wstring expected = Utf8ToWide(live);
+        if (RegStringFromBytes(v.data) == expected) return;
+        if (!RegKeyWritable(key)) { skipped++; return; }
+        try {
+            RegSetValueData(key, name, REG_SZ, RegStringBytes(expected));
+            updated++;
+        } catch (const std::exception&) {
+            skipped++;
+        }
+    };
+
+    if (id.hasType0 || id.hasType1 || id.hasType2 || id.hasType3) {
+        const std::wstring si = L"SYSTEM\\CurrentControlSet\\Control\\SystemInformation";
+        const std::wstring hc = L"SYSTEM\\HardwareConfig\\Current";
+        const std::wstring hb = L"HARDWARE\\DESCRIPTION\\System\\BIOS";
+        for (const std::wstring& key : {si, hc, hb}) {
+            syncVal(key, L"SystemManufacturer", id.manufacturer);
+            syncVal(key, L"SystemProductName", id.product);
+            syncVal(key, L"SystemVersion", id.version);
+            syncVal(key, L"SystemSKU", id.sku);
+            syncVal(key, L"SystemFamily", id.family);
+            syncVal(key, L"SystemSerialNumber", id.serial);
+            syncVal(key, L"SystemUUID", id.uuid);
+            syncVal(key, L"BIOSVendor", id.biosVendor);
+            syncVal(key, L"BIOSVersion", id.biosVersion);
+            syncVal(key, L"BaseBoardManufacturer", id.boardManufacturer);
+            syncVal(key, L"BaseBoardProduct", id.boardProduct);
+            syncVal(key, L"BaseBoardVersion", id.boardVersion);
+            syncVal(key, L"BaseBoardSerialNumber", id.boardSerial);
+            syncVal(key, L"BaseBoardAssetTag", id.boardAsset);
+            syncVal(key, L"ChassisSerialNumber", id.chassisSerial);
+            syncVal(key, L"ChassisAssetTag", id.chassisAsset);
+        }
+    }
+
+    // HardwareConfig keeps one key per firmware UUID; remove leftover original
+    // UUID keys once the spoofed UUID is active so old UUID strings do not stay.
+    if (!id.uuid.empty()) {
+        const std::wstring root = L"SYSTEM\\HardwareConfig";
+        try {
+            const std::wstring live = AsciiToWide(id.uuid);
+            for (const std::wstring& sub : RegEnumSubkeys(root)) {
+                if (!LooksLikeGuidKey(sub)) continue;
+                std::wstring inner = sub.substr(1, sub.size() - 2);
+                if (_wcsicmp(inner.c_str(), live.c_str()) == 0) continue;
+                try {
+                    DeleteRegKeyTree(root + L"\\" + sub);
+                    hcRemoved++;
+                } catch (const std::exception&) {
+                    hcFailed++;
+                }
+            }
+        } catch (const std::exception&) {
+            hcFailed++;
+        }
+    }
+
+    // The mssmbios service stores a copy of the raw SMBIOS table in its Data
+    // value. It is not authoritative (WMI uses the live firmware table) but a
+    // stale copy can retain original serials/UUIDs in a registry scan.
+    try {
+        DWORD need = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);
+        if (need >= 8) {
+            std::vector<uint8_t> raw(need);
+            const DWORD got = GetSystemFirmwareTable('RSMB', 0, raw.data(), need);
+            if (got >= 8 && got <= need) {
+                raw.resize(got);
+                const std::wstring key = L"SYSTEM\\CurrentControlSet\\Services\\mssmbios\\Data";
+                RegValue cur = RegQueryValue(key, L"SMBiosData");
+                if (cur.exists && cur.type == REG_BINARY && cur.data != raw && RegKeyWritable(key)) {
+                    RegSetValueData(key, L"SMBiosData", REG_BINARY, raw);
+                    cacheUpdated++;
+                }
+            }
+        }
+    } catch (const std::exception&) {
+        skipped++;
+    }
+
+    if (!quiet) {
+        Print(L"scrub-oem: updated=" + std::to_wstring(updated) +
+              L" skipped=" + std::to_wstring(skipped) +
+              L" hardwareconfig_stale_removed=" + std::to_wstring(hcRemoved) +
+              L" hardwareconfig_failed=" + std::to_wstring(hcFailed) +
+              L" smbios_cache_updated=" + std::to_wstring(cacheUpdated));
+    }
+    return 0;
+}
+
+int CmdScrubOem(bool quiet) { return ScrubOemCaches(quiet); }
+
 int CmdScrubNet(bool quiet) {
     if (!FileExists(kJournalPath)) return 0;
+    // The scheduled boot scrub also aligns cached OEM/SMBIOS copies; keep this
+    // silent here so existing callers/task XML continue to work unchanged.
+    ScrubOemCaches(true);
     std::wstring seed;
     std::vector<JournalRec> journalRecs;
     JournalFile journal;
@@ -5546,6 +5893,24 @@ int CmdSelftest() {
     check(d1 == d2 && d1 != d3 && d1 != d4 && d1.size() == 16, "derive deterministic and separated");
     expectThrow([] { Derive("seed", "x", 33); }, "derive max length");
 
+    // SMBIOS/SYSID derivation must mirror lab/uefi/OemCfgUefi.c exactly so
+    // registry caches updated before reboot match the patched firmware values.
+    check(DeriveSmbiosPattern("seed-a", "system-serial", "S3Z9N0X12345") == "S3M5A8S10270",
+          "smbios pattern serial vector");
+    check(DeriveSmbiosPattern("seed-b", "system-serial", "S3Z9N0X12345") != "S3M5A8S10270",
+          "smbios pattern seed separated");
+    check(DeriveSmbiosFamily("test-seed", "system-family", "103C_5335KV HP OMEN") ==
+              "285T_5068PI HP OMEN",
+          "smbios family vector keeps brand words");
+    check(IsSmbiosPlaceholder("Default string") && IsSmbiosPlaceholder("Asset Tag") &&
+              !IsSmbiosPlaceholder("SYS123456"),
+          "smbios placeholder helper");
+    const std::string smUuid = FormatUuid(DeriveSmbiosUuid("test-seed", "system-uuid"), false, false, false);
+    check(smUuid == "AAAB674C-5F50-4900-92D3-20DEC781653D", "smbios uuid vector");
+    // Type 3 layout sanity: serial is 0x06, asset tag 0x07 (audit/spec offsets).
+    check(DeriveSmbiosPattern("test-seed", "chassis-asset", "CASSET77") == "BFZJYX01",
+          "smbios chassis asset domain");
+
     // Volume serial derivation and formatting.
     const Bytes s1 = DeriveSerial("seed-a", "C:");
     const Bytes s2 = DeriveSerial("seed-a", "D:");
@@ -6041,7 +6406,7 @@ int CmdSelftest() {
     expectThrow([&] { ApplySectorPatch(sector, 510, replacement); }, "sector patch bounds");
 
     Print(L"PASS: " + std::to_wstring(passed) +
-          L" checks (hex, utf8, uuid, derive, serial, mac, gpu pci, journal, registry strings, decimal, ntfs geometry, sector patch)");
+          L" checks (hex, utf8, uuid, derive, smbios, serial, mac, gpu pci, journal, registry strings, decimal, ntfs geometry, sector patch)");
     return 0;
 }
 
@@ -6076,6 +6441,8 @@ void PrintHelp() {
     Print(L"      Idempotently align DHCP gateway MAC/DNS cache, NDI NetworkAddress default,");
     Print(L"      DHCPv6 DUID, stale NetworkList signature MAC/suffix and GPU VBIOS registry");
     Print(L"      values with the active seed.");
+    Print(L"  CfgCtl.exe scrub-oem [--quiet]");
+    Print(L"      Idempotently align cached OEM/SMBIOS registry copies and stale UUID keys.");
     Print(L"  CfgCtl.exe selftest");
     Print(L"  CfgCtl.exe version | help");
     Print(L"");
@@ -6147,6 +6514,13 @@ int wmain(int argc, wchar_t** argv) {
                 else throw AppError("unknown scrub-net argument: " + WideToUtf8(args[i]), 2);
             }
             exitCode = CmdScrubNet(quiet);
+        } else if (args[0] == L"scrub-oem") {
+            bool quiet = false;
+            for (size_t i = 1; i < args.size(); ++i) {
+                if (args[i] == L"--quiet") quiet = true;
+                else throw AppError("unknown scrub-oem argument: " + WideToUtf8(args[i]), 2);
+            }
+            exitCode = CmdScrubOem(quiet);
         } else {
             throw AppError("unknown command: " + WideToUtf8(args[0]) + " (run CfgCtl.exe help)", 2);
         }

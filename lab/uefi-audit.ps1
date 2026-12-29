@@ -175,11 +175,16 @@ public static class UefiAudit
             {
                 sb.Append("T0{bios_vendor=" + Sha8(Str(b, s, e, b[p + 4])) + ",bios_ver=" + Sha8(Str(b, s, e, b[p + 5])) + ",date=" + Sha8(Str(b, s, e, b[p + 8])) + "} ");
             }
-            else if (type == 4 && slen >= 0x18)
+            else if (type == 3 && slen >= 0x07)
             {
-                string ser = slen > 0x18 ? Str(b, s, e, b[p + 0x18]) : "";
-                string asset = slen > 0x19 ? Str(b, s, e, b[p + 0x19]) : "";
-                string part = slen > 0x1A ? Str(b, s, e, b[p + 0x1A]) : "";
+                string asset = slen > 0x07 ? Str(b, s, e, b[p + 0x07]) : "";
+                sb.Append("T3{serial=" + Sha8(Str(b, s, e, b[p + 0x06])) + ",asset=" + Sha8(asset) + "} ");
+            }
+            else if (type == 4 && slen >= 0x1A)
+            {
+                string ser = slen > 0x20 ? Str(b, s, e, b[p + 0x20]) : "";
+                string asset = slen > 0x21 ? Str(b, s, e, b[p + 0x21]) : "";
+                string part = slen > 0x22 ? Str(b, s, e, b[p + 0x22]) : "";
                 sb.Append("T4{socket=" + Sha8(Str(b, s, e, b[p + 4])) + ",mfg=" + Sha8(Str(b, s, e, b[p + 7])) + ",ver=" + Sha8(Str(b, s, e, b[p + 0x10])) + ",serial=" + Sha8(ser) + ",asset=" + Sha8(asset) + ",part=" + Sha8(part) + "} ");
             }
             else if (type == 11)
@@ -188,9 +193,9 @@ public static class UefiAudit
                 for (int k = 1; k <= cnt; ++k) { string v = Str(b, s, e, k); if (v.Length > 0) os.Append(Sha8(v) + ","); }
                 sb.Append("T11{oem_strings=" + cnt + ":" + os.ToString().TrimEnd(',') + "} ");
             }
-            else if (type == 22 && slen >= 0x10)
+            else if (type == 22 && slen >= 0x08)
             {
-                sb.Append("T22{battery=" + Sha8(Str(b, s, e, b[p + 0x0C])) + ",serial=" + Sha8(Str(b, s, e, b[p + 0x0A])) + "} ");
+                sb.Append("T22{mfg=" + Sha8(Str(b, s, e, b[p + 0x05])) + ",serial=" + Sha8(Str(b, s, e, b[p + 0x07])) + ",device=" + Sha8(Str(b, s, e, b[p + 0x08])) + "} ");
             }
             else if (type == 26 && slen >= 0x10)
             {
