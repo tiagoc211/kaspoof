@@ -32,7 +32,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.0 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.15 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -141,6 +141,19 @@ Remaining residuals:
   identity remains original)
 - `unload-driver`/restore remove the service key but leave the loaded filter
   attached until reboot (runtime detach of live disk-stack filters is unsafe).
+
+## CPU identity residual (4.5.15)
+
+`CfgCtl` derives cosmetic registry/WMI CPU caches under
+`HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\<N>` (`ProcessorNameString`,
+`Update Revision`, `Previous Update Revision`) and the boot scrub task
+re-applies the volatile HARDWARE-hive values after reboot. These are cosmetic
+caches only: direct CPUID, `Win32_Processor.ProcessorId`, CPU vendor/family/
+model/stepping, core/thread/clock/cache specs, actual microcode revision,
+`PROCESSOR_*` environment values and SMBIOS Type 4 remain hardware. WMI may
+read CPUID directly and ignore the registry cache; full CPUID/MSR spoofing needs
+hypervisor/firmware support. Implemented compile-oriented in 4.5.15 and not yet
+hardware-validated (no Windows build/VM run in this branch session).
 
 ## Recovery notes
 

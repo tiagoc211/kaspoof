@@ -62,10 +62,23 @@
   raw bytes matched Get-Disk/Get-Partition GUID bytes; verify still 82/2.
   Residual: backup GPT at the end of disk and entry-array-only/partial reads
   are not fully covered.
+- [x] CPU registry/WMI cosmetic caches (4.5.15, implemented; not yet
+  hardware-validated in this local run): CfgCtl derives `ProcessorNameString`
+  under `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\<N>` from a
+  seed-selected real-CPU catalog keeping the original vendor/tier and
+  `@ x.xxGHz` suffix, and derives `Update Revision` / `Previous Update Revision`
+  microcode cache blobs in the same subkeys when present (journaled/restored).
+  `scrub-net` / `OemCfgNetScrub` re-applies the volatile HARDWARE-hive caches
+  after boot (idempotent from journaled originals). `consistency-check.ps1`
+  reports `INFO cpu.name_cache_matches_wmi` for diagnostics. Residual: direct
+  CPUID, `Win32_Processor.ProcessorId`, vendor/family/model/stepping, core/
+  thread/clock/cache specs, actual microcode revision, `PROCESSOR_*` env and
+  SMBIOS Type 4 stay hardware; WMI may read CPUID directly and ignore the
+  registry cache. Full CPUID/MSR spoofing needs hypervisor/firmware support.
 - [ ] Remaining V4 stealth: reduce identity residuals
   (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
-  GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads), two-phase window, and
-  environment footprint.
+  GPU/TPM/ACPI/CPUID hardware specs, backup GPT / partial raw reads), two-phase
+  window, and environment footprint.
   `Get-PhysicalDisk.UniqueId` investigation: provider caches it in
   `smphost`/`WmiPrvSE`, ignores `StorageProvider.Discover`, and the only
   device IOCTL it issues is `0x2D118C` (dependent-disk probe, input `2`,
@@ -284,7 +297,7 @@
 ## Documented residuals — do not chase unless a target requires them
 
 - [ ] TPM EK / EK certificate / AIK / measured boot
-- [ ] CPUID / `Win32_Processor.ProcessorId`
+- [ ] CPUID / `Win32_Processor.ProcessorId` / CPU family-model-stepping, core/clock/cache specs, actual microcode revision (4.5.15 only derives cosmetic `ProcessorNameString` + microcode registry caches; full spoofing needs hypervisor support)
 - [ ] GPU PCI ID / `PNPDeviceID` / VBIOS / driver version/date / GPU UUID / board serial
 - [ ] Bluetooth radio `BD_ADDR` / firmware-only MACs
 - [ ] ACPI tables / `MSDM` / firmware NVRAM copies

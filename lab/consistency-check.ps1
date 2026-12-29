@@ -386,5 +386,16 @@ try {
     }
 } catch { }
 
+# ---------- CPU identity cache diagnostics (cosmetic; direct CPUID stays hardware) ----------
+try {
+    $cpuReg = Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -ErrorAction SilentlyContinue
+    $cpuWmi = Get-CimInstance Win32_Processor | Select-Object -First 1
+    if ($cpuReg -and $cpuWmi) {
+        $cacheMatch = ([string]$cpuReg.ProcessorNameString -eq [string]$cpuWmi.Name)
+        $hasUcode = $null -ne $cpuReg.PSObject.Properties['Update Revision']
+        Write-Output ("INFO cpu.name_cache_matches_wmi=" + $cacheMatch + " ucode_cache_present=" + $hasUcode + " processor_id_present=" + [bool]$cpuWmi.ProcessorId)
+    }
+} catch { }
+
 Write-Output ("SUMMARY pass=" + $script:pass + " fail=" + $script:fail)
 exit $(if ($script:fail -gt 0) { 1 } else { 0 })

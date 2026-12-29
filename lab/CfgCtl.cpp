@@ -30,6 +30,14 @@
 //   arp       flush the IPv4 neighbor cache and add a static spoofed neighbor
 //             entry for the default gateway on the active virtual NIC.
 //             Neighbor cache state is volatile: a reboot clears it.
+//   cpu       cosmetic registry/WMI caches under
+//             HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\<N>:
+//             ProcessorNameString is derived from a real-CPU catalog (same
+//             vendor/tier and clock suffix), and microcode Update Revision /
+//             Previous Update Revision cache blobs are derived when present.
+//             These are volatile HARDWARE-hive caches; scrub-net re-applies
+//             them after boot. Direct CPUID, ProcessorId, vendor/family/model,
+//             core/clock/cache specs and actual microcode remain hardware.
 //
 // Every change is written to a tab-separated journal before anything is
 // modified, so `restore` can put the original values back (and a failed apply
@@ -39,7 +47,7 @@
 //   apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-arp]
 //   restore
 //   status [--json]
-//   scrub-net [--quiet]   (boot-time cache scrubber: DHCP gateway MAC/suffix)
+//   scrub-net [--quiet]   (boot-time cache scrubber: DHCP gateway MAC/suffix + CPU caches)
 //   selftest
 //   version | help
 //
@@ -1643,6 +1651,175 @@ std::string DerivedProductId(const std::string& seed, const std::string& orig) {
     return std::string(buf);
 }
 
+// ---------------------------------------------------------------------------
+// CPU registry/WMI cosmetic caches
+// ---------------------------------------------------------------------------
+const wchar_t* const kCentralProcessorKey = L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor";
+
+const char* const kCpuIntelCore[] = {
+    "11th Gen Intel(R) Core(TM) i5-1140G7",
+    "11th Gen Intel(R) Core(TM) i7-1165G7",
+    "12th Gen Intel(R) Core(TM) i5-12400",
+    "12th Gen Intel(R) Core(TM) i7-12700H",
+    "13th Gen Intel(R) Core(TM) i5-1340P",
+    "13th Gen Intel(R) Core(TM) i9-13900K",
+    "10th Gen Intel(R) Core(TM) i5-10210U",
+    "10th Gen Intel(R) Core(TM) i7-10750H",
+    "9th Gen Intel(R) Core(TM) i5-9400F",
+    "8th Gen Intel(R) Core(TM) i7-8700K",
+    "14th Gen Intel(R) Core(TM) i7-14700K",
+    "Intel(R) Core(TM) Ultra 7 155H"};
+const char* const kCpuIntelXeon[] = {
+    "Intel(R) Xeon(R) Silver 4314 CPU",
+    "Intel(R) Xeon(R) Gold 6338 CPU",
+    "Intel(R) Xeon(R) Platinum 8380 CPU",
+    "Intel(R) Xeon(R) E-2288G CPU",
+    "Intel(R) Xeon(R) W-1290P CPU",
+    "Intel(R) Xeon(R) CPU E5-2680 v4"};
+const char* const kCpuIntelLow[] = {
+    "Intel(R) Pentium(R) Gold G6400 CPU",
+    "Intel(R) Celeron(R) N4020 CPU",
+    "Intel(R) Celeron(R) J4125 CPU",
+    "Intel(R) Atom(TM) x7-E3950 CPU"};
+const char* const kCpuAmdRyzen[] = {
+    "AMD Ryzen 5 5600X 6-Core Processor",
+    "AMD Ryzen 7 5800X 8-Core Processor",
+    "AMD Ryzen 9 5950X 16-Core Processor",
+    "AMD Ryzen 5 4500U with Radeon Graphics",
+    "AMD Ryzen 7 5800H with Radeon Graphics",
+    "AMD Ryzen 9 7945HX with Radeon Graphics",
+    "AMD Ryzen 5 7600 6-Core Processor",
+    "AMD Ryzen 7 7800X3D 8-Core Processor"};
+const char* const kCpuAmdEpyc[] = {
+    "AMD EPYC 7543 32-Core Processor",
+    "AMD EPYC 7763 64-Core Processor",
+    "AMD EPYC 7313 16-Core Processor",
+    "AMD EPYC 9354 32-Core Processor",
+    "AMD EPYC 9654 96-Core Processor"};
+const char* const kCpuAmdOther[] = {
+    "AMD Athlon Gold 3150U with Radeon Graphics",
+    "AMD Athlon Silver 3050U with Radeon Graphics",
+    "AMD FX-8350 Eight-Core Processor",
+    "AMD A10-9700 Radeon R7, 10 Compute Cores 4C+6G",
+    "AMD Sempron 3850 APU with Radeon R3"};
+const char* const kCpuArm[] = {
+    "Snapdragon(R) X Elite - X1E78100 - Qualcomm(R) Oryon(TM) CPU",
+    "Qualcomm(R) Snapdragon(TM) 8cx Gen 3 Compute Platform",
+    "Snapdragon(R) 8cx Gen 2 - Qualcomm(R) Kryo(TM) 495 CPU",
+    "ARMv8 (64-bit) Processor",
+    "Cortex-A76",
+    "Neoverse-N1",
+    "Apple M2"};
+const char* const kCpuVirtual[] = {
+    "Intel(R) Xeon(R) Platinum 8375C CPU",
+    "Intel(R) Xeon(R) Gold 6248R CPU",
+    "AMD EPYC 7543 32-Core Processor",
+    "AMD EPYC 7R13 Processor",
+    "QEMU Virtual CPU version 2.5+"};
+const char* const kCpuGeneric[] = {
+    "Intel(R) Core(TM) i5-10400 CPU",
+    "Intel(R) Xeon(R) Silver 4210 CPU",
+    "AMD Ryzen 5 3600 6-Core Processor",
+    "AMD EPYC 7402 24-Core Processor",
+    "ARMv8 (64-bit) Processor",
+    "Generic x86_64 Processor"};
+
+size_t CpuCatalogFor(const std::string& orig, const char* const** items) {
+    if (ContainsFold(orig, "qemu") || ContainsFold(orig, "virtual") || ContainsFold(orig, "kvm") ||
+        ContainsFold(orig, "hyper-v") || ContainsFold(orig, "vmware")) {
+        *items = kCpuVirtual;
+        return sizeof(kCpuVirtual) / sizeof(kCpuVirtual[0]);
+    }
+    if (ContainsFold(orig, "xeon")) {
+        *items = kCpuIntelXeon;
+        return sizeof(kCpuIntelXeon) / sizeof(kCpuIntelXeon[0]);
+    }
+    if (ContainsFold(orig, "epyc")) {
+        *items = kCpuAmdEpyc;
+        return sizeof(kCpuAmdEpyc) / sizeof(kCpuAmdEpyc[0]);
+    }
+    if (ContainsFold(orig, "ryzen") || ContainsFold(orig, "threadripper")) {
+        *items = kCpuAmdRyzen;
+        return sizeof(kCpuAmdRyzen) / sizeof(kCpuAmdRyzen[0]);
+    }
+    if (ContainsFold(orig, "core")) {
+        *items = kCpuIntelCore;
+        return sizeof(kCpuIntelCore) / sizeof(kCpuIntelCore[0]);
+    }
+    if (ContainsFold(orig, "pentium") || ContainsFold(orig, "celeron") || ContainsFold(orig, "atom")) {
+        *items = kCpuIntelLow;
+        return sizeof(kCpuIntelLow) / sizeof(kCpuIntelLow[0]);
+    }
+    if (ContainsFold(orig, "athlon") || ContainsFold(orig, "sempron") || ContainsFold(orig, "fx-")) {
+        *items = kCpuAmdOther;
+        return sizeof(kCpuAmdOther) / sizeof(kCpuAmdOther[0]);
+    }
+    if (ContainsFold(orig, "snapdragon") || ContainsFold(orig, "qualcomm") ||
+        ContainsFold(orig, "oryon") || ContainsFold(orig, "cortex") ||
+        ContainsFold(orig, "mediatek") || ContainsFold(orig, "armv") ||
+        ContainsFold(orig, "apple") || ContainsFold(orig, "neoverse")) {
+        *items = kCpuArm;
+        return sizeof(kCpuArm) / sizeof(kCpuArm[0]);
+    }
+    if (ContainsFold(orig, "intel")) {
+        *items = kCpuIntelCore;
+        return sizeof(kCpuIntelCore) / sizeof(kCpuIntelCore[0]);
+    }
+    if (ContainsFold(orig, "amd")) {
+        *items = kCpuAmdOther;
+        return sizeof(kCpuAmdOther) / sizeof(kCpuAmdOther[0]);
+    }
+    *items = kCpuGeneric;
+    return sizeof(kCpuGeneric) / sizeof(kCpuGeneric[0]);
+}
+
+std::string CpuClockSuffix(const std::string& orig) {
+    const size_t p = orig.rfind(" @ ");
+    if (p != std::string::npos && p + 3 < orig.size()) return orig.substr(p);
+    return std::string();
+}
+
+std::string DerivedCpuName(const std::string& seed, const std::string& origRaw) {
+    std::string orig = origRaw;
+    while (!orig.empty() && (orig.back() == ' ' || orig.back() == '\0')) orig.pop_back();
+    if (orig.empty()) return origRaw;
+    const std::string suffix = CpuClockSuffix(orig);
+    const std::string stem = suffix.empty() ? orig : orig.substr(0, orig.size() - suffix.size());
+    const char* const* catalog = nullptr;
+    const size_t count = CpuCatalogFor(stem, &catalog);
+    if (count == 0 || catalog == nullptr) return origRaw;
+    Hash32 h = Sha256("hwidlab/cpu-brand/v1/" + seed + ":" + orig);
+    size_t idx = static_cast<size_t>(h[0]) % count;
+    for (size_t attempt = 0; attempt < count; ++attempt) {
+        const std::string candidate = std::string(catalog[idx]) + suffix;
+        if (candidate != orig) return candidate;
+        idx = (idx + 1) % count;
+    }
+    return origRaw;
+}
+
+Bytes DerivedCpuUcode(const std::string& seed, const std::wstring& valueName, const Bytes& orig) {
+    if (orig.empty() || orig.size() > 32) return orig;
+    Hash32 h = Sha256("hwidlab/cpu-ucode/v1/" + seed + ":" + WideToUtf8(valueName) + ":" +
+                      HexEncode(orig));
+    Bytes out(orig.size(), 0);
+    const size_t active = std::min<size_t>(orig.size(), 4);
+    for (size_t i = 0; i < active; ++i) out[i] = h[i];
+    for (size_t i = active; i < orig.size(); ++i) {
+        out[i] = (orig[i] == 0) ? 0 : h[(i + 1) % h.size()];
+    }
+    bool any = false;
+    for (uint8_t b : out) {
+        if (b != 0) any = true;
+    }
+    if (!any) out[0] = 1;
+    if (out == orig) {
+        out[0] = static_cast<uint8_t>(out[0] ^ 0x5A);
+        if (out[0] == 0) out[0] = 1;
+    }
+    return out;
+}
+
 struct KeyOp {
     std::wstring oldPath;
     std::wstring newPath;
@@ -2093,6 +2270,30 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 RegKeyWritable(evKey))
                 AddRegPlan(plan, evKey, L"LastComputerName", newName);
         }
+        // Cosmetic CPU registry/WMI caches. The HARDWARE hive is volatile and
+        // rebuilt from CPUID at every boot; apply writes it now and scrub-net
+        // re-applies the journal-derived values after boot. Direct CPUID and
+        // hardware CPU specs (ProcessorId, family/model/stepping, cores, clock,
+        // cache, microcode revision) are not changed.
+        for (const std::wstring& cpuSub : RegEnumSubkeys(kCentralProcessorKey)) {
+            const std::wstring cpuKey = std::wstring(kCentralProcessorKey) + L"\\" + cpuSub;
+            if (!RegKeyWritable(cpuKey)) continue;
+            RegValue nameValue = RegQueryValue(cpuKey, L"ProcessorNameString");
+            if (nameValue.exists && nameValue.type == REG_SZ) {
+                const std::string origName = WideToUtf8(RegStringFromBytes(nameValue.data));
+                if (!origName.empty()) {
+                    const std::string newName = DerivedCpuName(seedUtf8, origName);
+                    if (newName != origName) AddRegPlan(plan, cpuKey, L"ProcessorNameString", newName);
+                }
+            }
+            for (const wchar_t* valueName : {L"Update Revision", L"Previous Update Revision"}) {
+                RegValue ucode = RegQueryValue(cpuKey, valueName);
+                if (!ucode.exists || ucode.type != REG_BINARY || ucode.data.empty() ||
+                    ucode.data.size() > 32) continue;
+                Bytes newUcode = DerivedCpuUcode(seedUtf8, valueName, ucode.data);
+                if (newUcode != ucode.data) AddRegBinaryPlan(plan, cpuKey, valueName, newUcode);
+            }
+        }
     }
 
     if (!options.skipGpu) {
@@ -2483,10 +2684,13 @@ std::wstring ScrubDnsSuffix(const std::string& seedUtf8, const std::wstring& old
 
 int CmdScrubNet(bool quiet) {
     if (!FileExists(kJournalPath)) return 0;
+    JournalFile journal;
+    bool haveJournal = false;
     std::wstring seed;
     try {
-        JournalFile j = ReadJournal();
-        seed = j.seed;
+        journal = ReadJournal();
+        haveJournal = true;
+        seed = journal.seed;
     } catch (const std::exception&) {
         seed.clear();
     }
@@ -2499,7 +2703,7 @@ int CmdScrubNet(bool quiet) {
     const std::string seedUtf8 = WideToUtf8(seed);
     const Mac6 spoofGw = DeriveMac(seedUtf8);
 
-    int interfaces = 0, gwUpdated = 0, domUpdated = 0;
+    int interfaces = 0, gwUpdated = 0, domUpdated = 0, cpuUpdated = 0, cpuSkipped = 0;
     const std::wstring base = L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces";
     for (const std::wstring& iface : RegEnumSubkeys(base)) {
         interfaces++;
@@ -2555,10 +2759,49 @@ int CmdScrubNet(bool quiet) {
             }
         }
     }
+    // Re-apply the volatile HARDWARE\...\CentralProcessor caches after boot,
+    // deriving from the original values stored in the journal so the result is
+    // identical to the apply-time computation and idempotent across ticks.
+    if (haveJournal) {
+        const std::wstring cpuPrefix = std::wstring(kCentralProcessorKey) + L"\\";
+        for (const JournalRec& rec : journal.recs) {
+            if (rec.kind != RecKind::Reg) continue;
+            if (rec.a.compare(0, cpuPrefix.size(), cpuPrefix) != 0) continue;
+            if (rec.c == L"ABSENT") continue;
+            try {
+                const uint64_t typeValue = ParseUint64(rec.c);
+                if (rec.b == L"ProcessorNameString") {
+                    if (typeValue != REG_SZ) continue;
+                    const std::wstring orig = RegStringFromBytes(rec.data);
+                    if (orig.empty()) continue;
+                    const std::string desired = DerivedCpuName(seedUtf8, WideToUtf8(orig));
+                    RegValue cur = RegQueryValue(rec.a, rec.b);
+                    if (!cur.exists || cur.type != REG_SZ) continue;
+                    if (WideToUtf8(RegStringFromBytes(cur.data)) != desired) {
+                        RegSetValueData(rec.a, rec.b, REG_SZ, RegStringBytes(Utf8ToWide(desired)));
+                        cpuUpdated++;
+                    }
+                } else if (rec.b == L"Update Revision" || rec.b == L"Previous Update Revision") {
+                    if (typeValue != REG_BINARY || rec.data.empty() || rec.data.size() > 32) continue;
+                    const Bytes desired = DerivedCpuUcode(seedUtf8, rec.b, rec.data);
+                    RegValue cur = RegQueryValue(rec.a, rec.b);
+                    if (!cur.exists || cur.type != REG_BINARY) continue;
+                    if (cur.data != desired) {
+                        RegSetValueData(rec.a, rec.b, REG_BINARY, desired);
+                        cpuUpdated++;
+                    }
+                }
+            } catch (const std::exception&) {
+                cpuSkipped++;
+            }
+        }
+    }
     if (!quiet) {
         Print(L"scrub-net: interfaces=" + std::to_wstring(interfaces) +
               L" gateway_mac_updated=" + std::to_wstring(gwUpdated) +
-              L" domain_updated=" + std::to_wstring(domUpdated));
+              L" domain_updated=" + std::to_wstring(domUpdated) +
+              L" cpu_updated=" + std::to_wstring(cpuUpdated) +
+              L" cpu_skipped=" + std::to_wstring(cpuSkipped));
     }
     return 0;
 }
@@ -2888,6 +3131,29 @@ int CmdSelftest() {
                   ScrubDnsSuffix("seed-a", L"home") == suffix,
               "net dns suffix scrub idempotent");
 
+        // CPU registry/WMI cosmetic cache derivation.
+        const std::string cpuOrig = "11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz";
+        const std::string cpuSuffix = " @ 2.80GHz";
+        const std::string cpu1 = DerivedCpuName("seed-a", cpuOrig);
+        const std::string cpu2 = DerivedCpuName("seed-b", cpuOrig);
+        check(cpu1 != cpuOrig && cpu1 == DerivedCpuName("seed-a", cpuOrig), "cpu brand derived stable");
+        check(cpu1 != cpu2, "cpu brand seed separated");
+        check(cpu1.size() > cpuSuffix.size() &&
+                  cpu1.compare(cpu1.size() - cpuSuffix.size(), cpuSuffix.size(), cpuSuffix) == 0,
+              "cpu brand preserves clock suffix");
+        check(ContainsFold(cpu1, "intel"), "cpu brand keeps vendor class");
+        const std::string ryzen = DerivedCpuName("seed-a", "AMD Ryzen 7 5800H with Radeon Graphics");
+        check(ContainsFold(ryzen, "ryzen") || ContainsFold(ryzen, "amd"), "cpu amd class kept");
+        const std::string arm = DerivedCpuName("seed-a", "ARMv8 (64-bit) Processor");
+        check(arm != "ARMv8 (64-bit) Processor", "cpu arm brand derived");
+        const Bytes ucodeOrig{0x4d, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        const Bytes ucode1 = DerivedCpuUcode("seed-a", L"Update Revision", ucodeOrig);
+        const Bytes ucode2 = DerivedCpuUcode("seed-b", L"Update Revision", ucodeOrig);
+        check(ucode1.size() == ucodeOrig.size() && ucode1 != ucodeOrig && ucode1 != ucode2,
+              "cpu ucode cache derived");
+        check(ucode1[4] == 0 && ucode1[5] == 0 && ucode1[6] == 0 && ucode1[7] == 0,
+              "cpu ucode cache keeps zero high bytes");
+
         RegTree tree;
         RegTreeValue v;
         v.name = L"";
@@ -3041,6 +3307,7 @@ void PrintHelp() {
     Print(L"      Journal original values, then set MachineGuid, hardware profile GUID(s),");
     Print(L"      SQMClient MachineId, NetworkList profile/signature GUIDs/names/dates/");
     Print(L"      gateway MAC/DNS suffix, display consistency (DeviceDesc/Mfg/DriverDesc/ChipType),");
+    Print(L"      CPU ProcessorNameString/microcode registry caches (when present),");
     Print(L"      disk PnP FriendlyName, every fixed NTFS volume's");
     Print(L"      boot-sector serial and the default");
     Print(L"      gateway's ARP neighbor to values derived from the seed. Without --seed");
@@ -3050,7 +3317,8 @@ void PrintHelp() {
     Print(L"  CfgCtl.exe status [--json]");
     Print(L"      Read-only report of current identifiers, journal and gateway neighbor.");
     Print(L"  CfgCtl.exe scrub-net [--quiet]");
-    Print(L"      Idempotently align DHCP gateway MAC/DNS suffix cache with the active seed.");
+    Print(L"      Idempotently align DHCP gateway MAC/DNS suffix cache and the volatile");
+    Print(L"      CPU registry caches with the active seed.");
     Print(L"  CfgCtl.exe selftest");
     Print(L"  CfgCtl.exe version | help");
     Print(L"");
