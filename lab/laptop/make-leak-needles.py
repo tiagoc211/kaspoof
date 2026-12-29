@@ -30,6 +30,7 @@ def main(src, out):
     add("chassis_serial", "chassis.value.serialNumber")
     add("mem_serial", "memoryModules.value[0].serialNumber")
     add("mem_part", "memoryModules.value[0].partNumber")
+    add("mem_mfr", "memoryModules.value[0].manufacturer")
     add("machine_guid", "registry.value.machineGuid")
     add("hwprofile_guid", "registry.value.hardwareProfileGuid")
     add("telemetry_machine_id", "registry.value.telemetryMachineId")
