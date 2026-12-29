@@ -10,12 +10,11 @@
   overwrite/delete the temp file and remove the service key after use.
 - [x] Wipe the mapped filter PE header in kernel memory after `IoCreateDriver`.
 - [x] Move disk seed from `Services\OemCfgFilter\Parameters` to
-  `HKLM\SOFTWARE\OemCfg` value `Seed`; no filter service key is created.
+  `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile` value `LastProfileUpdate`; no filter service key is created.
 - [x] Real x64 hardware E2E (LAPTOP, 4.0.0 loader): manual map succeeded
   (`attached=2`), `STATE: SPOOF ACTIVE`, verify 82/2 (only
   `Get-PhysicalDisk.UniqueId`), no `.sys`, no `loader.log`, no
-  `Services\OemCfgFilter`, no `Services\OemCfgByovd`, seed at
-  `HKLM\SOFTWARE\OemCfg`.
+  `Services\OemCfgFilter`, no `Services\OemCfgByovd`.
 - [x] Trace cleanup while the vulnerable driver is loaded: remove its
   `PiDDBCacheTable` entry (with `PiDDBLock`), unlink/free its
   `g_KernelHashBucketList` entry (with `g_HashCacheLock`), zero
@@ -31,7 +30,7 @@
   device/symlink names derived from the seed (16 hex) instead of fixed
   `OemCfgFilterCtl`; loader derives the same path.
 - [x] Loader hardening (4.2.0): all sensitive loader literals XOR-decoded at
-  runtime (`\\.\Nal`, `trace_piddb=...`, `manual_map=...`, `SOFTWARE\OemCfg`,
+  runtime (`\\.\Nal`, `trace_piddb=...`, `manual_map=...`, `SOFTWARE\OemCfg` (legacy key now removed),
   service/registry prefixes, kernel module names, `NtAddAtom`/export names,
   `kwctl:`, default seed); embedded filter/vulnerable blobs use positional
   rolling XOR; executable pool tag randomized per load; temp file/service name
@@ -43,9 +42,18 @@
   returns the boot-time value, while `Get-Disk.UniqueId` comes from patched
   `StorageDeviceIdProperty`/VPD 0x83. Filter diagnostics now record
   `prop_ids`/`prop_qtypes` for further work.
+- [x] Seed registry artifact removed (4.3.0): seed moved from the bespoke
+  `HKLM\SOFTWARE\OemCfg\Seed` key into an existing Windows key
+  (`CurrentVersion\Multimedia\SystemProfile`, value `LastProfileUpdate`);
+  legacy `SOFTWARE\OemCfg` is deleted on load/remove and no longer created.
 - [ ] Remaining V4 stealth: reduce identity residuals
   (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
   GPU/partition IDs), two-phase window, and environment footprint.
+  `Get-PhysicalDisk.UniqueId` investigation: provider caches it in
+  `smphost`/`WmiPrvSE`, ignores `StorageProvider.Discover`, and the only
+  device IOCTL it issues is `0x2D118C` (dependent-disk probe, input `2`,
+  fails on normal disks); direct memory patching of observed copies did not
+  change the returned value.
 
 ## V3 BYOVD architecture (3.2.x, x64)
 

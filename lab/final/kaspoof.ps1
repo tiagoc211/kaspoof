@@ -1,4 +1,4 @@
-# kaspoof.ps1 - kaspoof desktop app (WinForms UI + CLI core).
+﻿# kaspoof.ps1 - kaspoof desktop app (WinForms UI + CLI core).
 #
 # Flow (all layers share one master seed):
 #   New identity : generate random seed -> revert old -> stage SMBIOS ESP seed,
@@ -238,7 +238,7 @@ function Add-ProcCtlRestoreLog([System.Collections.Generic.List[string]]$Log) {
 }
 
 function Get-DiskSeed {
-    try { return [string](Get-ItemProperty -Path 'HKLM:\SOFTWARE\OemCfg' -Name Seed -ErrorAction Stop).Seed } catch { return '' }
+    try { return [string](Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile' -Name LastProfileUpdate -ErrorAction Stop).LastProfileUpdate } catch { return '' }
 }
 function Set-ByovdEnvironment([System.Collections.Generic.List[string]]$Log) {
     if (-not (Test-Path -LiteralPath $DiskLoader)) { return }

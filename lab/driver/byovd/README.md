@@ -6,7 +6,7 @@ Ethernet diagnostics driver `iqvw64e.sys` and the runtime filter
 `iqvw64e.sys` to a temporary file with a random name, registers it under a
 random service name, uses its kernel read/write primitives to manually map the
 filter into executable kernel pool (PE relocations/imports, `IoCreateDriver`,
-seeded from `HKLM\SOFTWARE\OemCfg\Seed`), then overwrites/deletes the
+seeded from `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\LastProfileUpdate`), then overwrites/deletes the
 temporary driver file, removes the random service key and unloads the
 vulnerable driver. While its kernel primitives are available the loader also
 cleans the vulnerable driver's traces: `PiDDBCacheTable` entry, CI
