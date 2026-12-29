@@ -187,6 +187,122 @@ static void test_revision_cross_surface(void)
     }
 }
 
+static void hex_to_bytes(const char *hex, u8 *out, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; ++i) {
+        int hi = OemCfgFilterHexVal(hex[i * 2]);
+        int lo = OemCfgFilterHexVal(hex[i * 2 + 1]);
+        out[i] = (u8)((hi << 4) | lo);
+    }
+}
+
+static void bytes_to_hex(const u8 *in, size_t n, int upper, char *out)
+{
+    size_t i;
+    for (i = 0; i < n; ++i) {
+        out[i * 2] = upper ? OemCfgFilterUpperHex((u8)(in[i] >> 4))
+                           : OemCfgFilterLowerHex((u8)(in[i] >> 4));
+        out[i * 2 + 1] = upper ? OemCfgFilterUpperHex((u8)(in[i] & 0x0F))
+                               : OemCfgFilterLowerHex((u8)(in[i] & 0x0F));
+    }
+    out[n * 2] = 0;
+}
+
+static void test_spaceport_uniqueid(void)
+{
+    static const char kOrigLower[] = "6479a78040004f2e";
+    static const char kOrigUpper[] = "5000CCA8E6F401C1";
+    static const char kOther[] = "SCSI\\Disk&Ven_NVMe&Prod_Test";
+    u8 orig[8], derived[8];
+    char expLower[17];
+
+    strcpy(g_Seed, "test-seed");
+
+    /* Reference bytes exactly as StorageDeviceIdProperty / Get-Disk derives. */
+    {
+        u8 idbuf[64];
+        memset(idbuf, 0, sizeof(idbuf));
+        *(ULONG *)(idbuf + 0) = 1;
+        *(ULONG *)(idbuf + 4) = sizeof(idbuf);
+        *(ULONG *)(idbuf + 8) = 1;
+        *(ULONG *)(idbuf + 12) = 1;   /* binary code set */
+        *(ULONG *)(idbuf + 16) = 3;   /* NAA */
+        *(USHORT *)(idbuf + 20) = 8;
+        *(USHORT *)(idbuf + 22) = 24;
+        hex_to_bytes(kOrigLower, orig, 8);
+        memcpy(idbuf + 28, orig, 8);
+        OemCfgFilterPatchIdentifierList(idbuf, sizeof(idbuf), 0);
+        memcpy(derived, idbuf + 28, 8);
+        CHECK(derived[0] == (u8)((orig[0] & 0xF0) | (derived[0] & 0x0F)),
+              "identifier list preserves top nibble");
+    }
+    bytes_to_hex(derived, 8, 0, expLower);
+
+    /* Spaceport GET_DRIVE_INFO: ASCII eui.<hex>, raw binary copy, UTF-16 copy. */
+    {
+        u8 buf[0x1000];
+        ULONG changed, k;
+        memset(buf, 0, sizeof(buf));
+        memcpy(buf + 0x100, orig, 8);
+        memcpy(buf + 0xCC0, "eui.", 4);
+        memcpy(buf + 0xCC4, kOrigLower, 16);
+        buf[0xCD4] = 0;
+        for (k = 0; k < 4; ++k) {
+            buf[0x400 + k * 2] = (u8)"eui."[k];
+            buf[0x400 + k * 2 + 1] = 0;
+        }
+        for (k = 0; k < 16; ++k) {
+            buf[0x400 + (4 + k) * 2] = (u8)kOrigLower[k];
+            buf[0x400 + (4 + k) * 2 + 1] = 0;
+        }
+        strcpy((char *)buf + 0xD00, kOther);
+        changed = OemCfgFilterPatchSpaceport(buf, sizeof(buf));
+        CHECK(changed >= 3, "spaceport patch replaces string+utf16+raw");
+        CHECK(memcmp(buf + 0xCC0, "eui.", 4) == 0, "spaceport preserves eui prefix");
+        CHECK(strcmp((char *)buf + 0xCC4, expLower) == 0,
+              "spaceport eui matches StorageDeviceIdProperty derivation");
+        CHECK(memcmp(buf + 0x100, derived, 8) == 0,
+              "spaceport raw binary copy derived");
+        for (k = 0; k < 16; ++k) {
+            CHECK(buf[0x400 + (4 + k) * 2] == (u8)expLower[k] &&
+                  buf[0x400 + (4 + k) * 2 + 1] == 0,
+                  "spaceport utf16 eui derived");
+        }
+        CHECK(strcmp((char *)buf + 0xD00, kOther) == 0,
+              "spaceport leaves unrelated string unchanged");
+    }
+
+    /* Bare uppercase NAA identifier (SATA HDD UniqueId form). */
+    {
+        u8 buf[0x200];
+        u8 naaDerived[8];
+        char expNaaUpper[17];
+        hex_to_bytes(kOrigUpper, orig, 8);
+        OemCfgFilterFillBytes("uid-id", (const char *)orig, 8, naaDerived, 8);
+        naaDerived[0] = (u8)((orig[0] & 0xF0) | (naaDerived[0] & 0x0F));
+        bytes_to_hex(naaDerived, 8, 1, expNaaUpper);
+        memset(buf, 0, sizeof(buf));
+        strcpy((char *)buf + 0x80, kOrigUpper);
+        CHECK(OemCfgFilterPatchSpaceport(buf, sizeof(buf)) >= 1,
+              "spaceport patch bare hex");
+        CHECK(strcmp((char *)buf + 0x80, expNaaUpper) == 0,
+              "spaceport bare hex matches uppercase derivation");
+        CHECK(expNaaUpper[0] == kOrigUpper[0], "naa top nibble preserved");
+    }
+
+    /* Malformed/short buffers are left alone and null/empty is safe. */
+    {
+        u8 buf[32];
+        memset(buf, 0, sizeof(buf));
+        strcpy((char *)buf, "eui.1234");
+        CHECK(OemCfgFilterPatchSpaceport(NULL, 0) == 0, "spaceport null safe");
+        CHECK(OemCfgFilterPatchSpaceport(buf, sizeof(buf)) == 0,
+              "spaceport short token unchanged");
+        CHECK(strcmp((char *)buf, "eui.1234") == 0, "spaceport short token bytes");
+    }
+}
+
 static void test_digest_policies_unchanged(void)
 {
     char out[16];
@@ -209,6 +325,7 @@ int main(void)
 {
     test_serial_cross_surface();
     test_revision_cross_surface();
+    test_spaceport_uniqueid();
     test_digest_policies_unchanged();
     if (failures != 0) {
         fprintf(stderr, "%d vector check(s) failed\n", failures);

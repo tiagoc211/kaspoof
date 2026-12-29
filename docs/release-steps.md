@@ -32,7 +32,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.0 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.1 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -68,10 +68,13 @@ V3 BYOVD prerequisites (x64):
    - `kaspoof -Mode status` → `unified : YES`
    - `kaspoof -Mode verify` → `SUMMARY pass=N fail=0` (includes disk raw
      serial/model/firmware/UniqueId, `netprof.*`, `monitor.*`, DHCP cache).
-     `PNPDeviceID`/`Enum\SCSI` and `Get-PhysicalDisk.UniqueId` remain residual
-     (cached provider unique ID; `Get-Disk.UniqueId`, WMI and raw IOCTLs are
-     spoofed). On the QEMU VM the VirtIO GPU quirk and baseline disk firmware
-     diff may remain documented failures.
+     `PNPDeviceID`/`Enum\SCSI` remain residual. `Get-PhysicalDisk.UniqueId` is
+     synced in 4.5.1 by patching `\Device\spaceport` drive-info replies plus a
+     storage-provider cache refresh (`smphost` restart only on mismatch); check
+     `OemCfgLoader stats` shows `spaceport_attached=1` and `spaceport_patched>0`.
+     Non-EUI/NAA identifier formats, or a missing/inaccessible spaceport device,
+     remain residual. On the QEMU VM the VirtIO GPU quirk and baseline disk
+     firmware diff may remain documented failures.
    - Confirm `Get-NetConnectionProfile` shows the derived profile name and
      internet connectivity still works after the network profile layer is applied
    - `kaspoof -Mode audit` → runs registry + filesystem leak audits if
@@ -123,6 +126,7 @@ hardware must report `fail=0`.
 - [ ] `leak-audit.ps1` / `fs-leak-audit.ps1` run with local needles; review residuals.
 - [x] `ioctl-fuzz.ps1` / Driver Verifier: VM ARM64 V3 Free has no kernel driver; x64 BYOVD runtime filter still needs driver-verifier/fuzz pass.
 - [x] x64 BYOVD real hardware E2E (LAPTOP, 3.2.0 final; V4.0.0 stealth + V4.1.0 trace cleanup/randomized device + V4.2.0 loader obfuscation/random pool tag/rolling XOR + V4.4.0 disk/partition GUIDs + V4.5.0 raw GPT/MBR read patching re-verified: all 4 kernel trace cleanups=cleaned, no .sys/loader.log/service, seed in existing SystemProfile registry value, SPOOF ACTIVE 82/2): original 88/0 → apply + reboot → PHASE 2 PENDING with 8 disk verify diffs → load-driver (storage cache refresh) → SPOOF ACTIVE, 82/2 (UniqueId residual) → restore + reboot → ORIGINAL 88/0, service/task/journal gone. ARM64 release build also passes (no BYOVD payload).
+- [ ] x64 V4.5.1 re-verification: `Get-PhysicalDisk.UniqueId` == `Get-Disk.UniqueId` after `load-driver` (spaceport drive-info interception + provider cache refresh); verify `OemCfgLoader stats` reports `spaceport_attached=1`, `spaceport_info>0`, `spaceport_patched>0`, and verify drops from 82/2 to 84/0.
 - [ ] Package hashes recorded in release notes.
 - Note: the unsigned test-signed setup can trigger a Windows Defender heuristic
   (`Trojan:Win32/Wacatac.B!ml` false positive) on some builds; add a local
@@ -141,6 +145,10 @@ Remaining residuals:
   identity remains original)
 - `unload-driver`/restore remove the service key but leave the loaded filter
   attached until reboot (runtime detach of live disk-stack filters is unsafe).
+- `Get-PhysicalDisk.UniqueId` sync (v4.5.1) depends on attaching above
+  `\Device\spaceport` and provider cache invalidation in `kaspoof load-driver`;
+  identifier formats other than EUI/NAA hex tokens are not rewritten, and a
+  missing/denied spaceport device leaves the cached provider UniqueId original.
 
 ## Recovery notes
 

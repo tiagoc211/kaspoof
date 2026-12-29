@@ -36,12 +36,19 @@
   rolling XOR; executable pool tag randomized per load; temp file/service name
   no longer use a fixed `oc` prefix. Real x64 validation: `test-traces` all
   `cleaned`, full `load-driver` with instrumented filter still 82/2.
-- [ ] `Get-PhysicalDisk.UniqueId` residual: root-caused to StorageWMI/SMP
-  cache (`UniqueIdFormat` = FCPH Name / SCSI Name String) held in `smphost`
-  and `WmiPrvSE`; restarting `smphost`/`StorSvc` and provider hosts still
-  returns the boot-time value, while `Get-Disk.UniqueId` comes from patched
-  `StorageDeviceIdProperty`/VPD 0x83. Filter diagnostics now record
-  `prop_ids`/`prop_qtypes` for further work.
+- [ ] `Get-PhysicalDisk.UniqueId` sync (4.5.1 implemented, real x64
+  verification pending): root cause is the cached identifier returned by the
+  Storage Spaces `spaceport.sys` control device (`IOCTL_SPACEPORT_GET_DRIVE_INFO`
+  0xE70408 / `GET_DRIVES` 0xE70404), not a live VPD/StorageDeviceIdProperty
+  query. The filter now attaches above `\Device\spaceport` and derives cached
+  ASCII/UTF-16/raw identifier copies in those METHOD_BUFFERED replies with the
+  same `uid-id` byte derivation (top-nibble preserved) used for
+  `StorageDeviceIdProperty`, so `Get-PhysicalDisk.UniqueId` should match
+  `Get-Disk.UniqueId`; `load-driver` refreshes the provider cache twice and
+  restarts `smphost` on mismatch. Residuals: identifier formats other than
+  EUI/NAA hex tokens, or hosts where `\Device\spaceport` is unavailable/denied;
+  verify `OemCfgLoader stats` reports `spaceport_attached=1` and
+  `spaceport_patched>0` on real hardware.
 - [x] Seed registry artifact removed (4.3.0): seed moved from the bespoke
   `HKLM\SOFTWARE\OemCfg\Seed` key into an existing Windows key
   (`CurrentVersion\Multimedia\SystemProfile`, value `LastProfileUpdate`);
@@ -66,11 +73,11 @@
   (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
   GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads), two-phase window, and
   environment footprint.
-  `Get-PhysicalDisk.UniqueId` investigation: provider caches it in
-  `smphost`/`WmiPrvSE`, ignores `StorageProvider.Discover`, and the only
-  device IOCTL it issues is `0x2D118C` (dependent-disk probe, input `2`,
-  fails on normal disks); direct memory patching of observed copies did not
-  change the returned value.
+  `Get-PhysicalDisk.UniqueId` update (v4.5.1): provider caches it in
+  `smphost`/`WmiPrvSE` from the spaceport cached drive record rather than a
+  live disk IOCTL; the filter now patches `IOCTL_SPACEPORT_GET_DRIVE_INFO` /
+  `GET_DRIVES` replies and `load-driver` refreshes the provider cache. Real
+  hardware validation and non-EUI/NAA provider formats remain residual.
 
 ## V3 BYOVD architecture (3.2.x, x64)
 
@@ -99,9 +106,12 @@
   the filter stays attached until reboot and the service key is removed.
 - [x] `Update-StorageProviderCache -DiscoveryLevel Full` after load refreshes
   `Get-PhysicalDisk` Model/SerialNumber/FirmwareVersion from the filter.
-- [ ] Residual: `Get-PhysicalDisk.UniqueId` stays original until reboot/provider
-  rediscovery (cached unique ID; `Get-Disk.UniqueId`, `Win32_DiskDrive` and raw
-  IOCTLs are spoofed).
+- [ ] `Get-PhysicalDisk.UniqueId` (4.5.1): filter intercepts `\Device\spaceport`
+  drive-info replies and `load-driver` refreshes/restarts the provider cache so
+  the cached UniqueId matches the derived `StorageDeviceIdProperty` value.
+  Pending real x64 validation; residual for non-EUI/NAA identifier formats or
+  if the spaceport device is absent/inaccessible (`Get-Disk.UniqueId`,
+  `Win32_DiskDrive` and raw IOCTLs remain spoofed independently).
 - [x] Real x64 hardware E2E (LAPTOP, Windows 10.0.26300, DSE ON, Secure Boot
   OFF, HVCI OFF, blocklist OFF): original verify 88/0 → apply seed
   `byovd-e2e-final` → reboot → `STATE: PHASE 2 PENDING`, verify 76/8 (disk
