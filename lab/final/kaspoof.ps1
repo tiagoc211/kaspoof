@@ -726,15 +726,59 @@ function Clear-DeepTraces {
 
 function Ensure-NetScrubTask {
     $name = 'OemCfgNetScrub'
+    $tmp = Join-Path $env:TEMP 'oemcfg-netscrub-task.xml'
     try {
-        $action = New-ScheduledTaskAction -Execute $Hwidctl -Argument 'scrub-net --quiet'
-        $tStart = New-ScheduledTaskTrigger -AtStartup
-        $tLogon = New-ScheduledTaskTrigger -AtLogOn
-        $tRep = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) -RepetitionInterval (New-TimeSpan -Minutes 2)
-        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
-        Register-ScheduledTask -TaskName $name -Action $action -Trigger @($tStart, $tLogon, $tRep) -User 'SYSTEM' -RunLevel Highest -Force -ErrorAction Stop | Out-Null
-        return $true
-    } catch { return $false }
+        # Boot/logon + every minute fallback + event triggers (DHCP domain change
+        # notification 50041 and NetworkProfile state transitions) so a DHCP lease
+        # renewal is scrubbed immediately instead of waiting for the next tick.
+        $sub = '&lt;QueryList&gt;' +
+            '&lt;Query Id="0" Path="Microsoft-Windows-Dhcp-Client/Admin"&gt;' +
+            '&lt;Select Path="Microsoft-Windows-Dhcp-Client/Admin"&gt;*[System[(EventID=50041)]]&lt;/Select&gt;' +
+            '&lt;/Query&gt;' +
+            '&lt;Query Id="1" Path="Microsoft-Windows-NetworkProfile/Operational"&gt;' +
+            '&lt;Select Path="Microsoft-Windows-NetworkProfile/Operational"&gt;*[System[(EventID=10000 or EventID=4004 or EventID=4002)]]&lt;/Select&gt;' +
+            '&lt;/Query&gt;&lt;/QueryList&gt;'
+        $xml = @'
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>OEM Configuration network cache scrub</Description></RegistrationInfo>
+  <Triggers>
+    <BootTrigger><Enabled>true</Enabled></BootTrigger>
+    <LogonTrigger><Enabled>true</Enabled></LogonTrigger>
+    <TimeTrigger><StartBoundary>2025-01-01T00:00:00</StartBoundary><Enabled>true</Enabled><Repetition><Interval>PT1M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition></TimeTrigger>
+    <EventTrigger><Enabled>true</Enabled><Subscription>__SUBSCRIPTION__</Subscription></EventTrigger>
+  </Triggers>
+  <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd></IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>__CFGCTL__</Command><Arguments>scrub-net --quiet</Arguments></Exec></Actions>
+</Task>
+'@
+        $xml = $xml.Replace('__SUBSCRIPTION__', $sub).Replace('__CFGCTL__', $Hwidctl)
+        Set-Content -LiteralPath $tmp -Value $xml -Encoding Unicode
+        $out = & schtasks.exe /Create /TN $name /XML $tmp /F 2>&1 | Out-String
+        $rc = $LASTEXITCODE
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        if ($rc -ne 0) { return $false }
+        return [bool](Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)
+    } catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        return $false
+    }
 }
 function Remove-NetScrubTask {
     $name = 'OemCfgNetScrub'
@@ -742,7 +786,10 @@ function Remove-NetScrubTask {
         $t = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
         if ($t) { Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction Stop }
         return (-not [bool](Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue))
-    } catch { return $false }
+    } catch {
+        try { & schtasks.exe /Delete /TN $name /F *> $null } catch { }
+        return (-not [bool](Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue))
+    }
 }
 
 function Get-FwBootState {

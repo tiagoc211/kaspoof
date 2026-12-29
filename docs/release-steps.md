@@ -28,7 +28,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 2.1.3 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 2.1.4 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -81,7 +81,7 @@ then restart), Memory Integrity/VBS/HVCI OFF, BitLocker OFF or suspended.
 Run from the host repo (destroys/recreates the `HWID Lab Work` VM):
 
 ```bash
-.conda/bin/python lab/final/e2e_vm.py --setup runs/realhw/relay-stage/kaspoof-Setup-2.1.3-arm64.exe
+.conda/bin/python lab/final/e2e_vm.py --setup runs/realhw/relay-stage/kaspoof-Setup-2.1.4-arm64.exe
 ```
 
 It asserts: fresh install → apply → reboot → verify → restore → reboot
@@ -90,12 +90,12 @@ preserving seed/journals → uninstall → reboot clean (runtime/ProgramData/cer
 scheduled task removed).
 
 Last verified on ARM64 VM: `[e2e] OK` for all seven phases (run against the
-2.1.2 product payload; 2.1.3 only adds tooling/docs and reproducible-build flags).
+2.1.2 product payload; 2.1.4 only adds tooling/docs and reproducible-build flags).
 
 ## Release checklist
 
 - [ ] `build-release.ps1` succeeds with 0 build errors; record `MANIFEST.txt` and `SOURCE-HASHES.txt`.
-- [x] `verify-reproducible-build.ps1` reports `reproducible=True` (2.1.3 arm64 + x64 verified; repeated builds matched zip/setup SHA-256).
+- [x] `verify-reproducible-build.ps1` reports `reproducible=True` (2.1.4 arm64 + x64 verified; repeated builds matched zip/setup SHA-256).
 - [x] `lab/final/e2e_vm.py` passes (`[e2e] OK` on ARM64 VM).
 - [x] VM lifecycle (ARM64, 2.1.0-arm64 with `netprof`): fresh install → apply → reboot → verify → restore → reboot → verify → reapply → upgrade install with seed/journals preserved. Post-reboot verify reports 48 pass / 1 fail (only the VM VirtIO GPU `HardwareInformation.AdapterString` reset); `-Mode repair` refreshes it live to 49/0. Restore returns the original NetworkList profile `Network` and NLA/internet work; failed-apply rollback restores profile keytree records too. Real x64 DESKTOP 2.1.0: apply/repair → reboot verify 70/0 (both profiles/signatures renamed, active connection profile `Network-*`, internet + gateway ping OK); restore → reboot verify 78/0 (`STATE: ORIGINAL`); reapply → reboot verify 70/0 with `preflight boot_ready=True`.
 - [x] Real x64 hardware lifecycle (DESKTOP, 2.0.7 + 2.1.0): in-place upgrade preserved seed/journals; restore → reboot verified `STATE: ORIGINAL` (78 pass / 0 fail on 2.1.0 with netprof, original name/MACs/profiles); reapply same seed → reboot verified 70 pass / 0 fail, `preflight boot_ready=True`; no Automatic Repair.

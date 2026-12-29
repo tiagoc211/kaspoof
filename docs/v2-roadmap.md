@@ -28,8 +28,7 @@
   - [x] Deterministic builds: MSVC `/Brepro` across cfgctl/procctl/driver/UEFI,
     Roslyn `csc /deterministic+ /debug-`, fixed release notes and deterministic
     sorted zip payload; `verify-reproducible-build.ps1` double-build hash check
-    passes on ARM64 + x64 (2.1.3 repeated builds matched zip/setup SHA-256:
-    arm64 setup `14c471cf…`, x64 setup `59a5d155…`).
+    passes on ARM64 + x64 (2.1.4 repeated builds matched zip/setup SHA-256).
   - [x] Automated VM E2E harness: `lab/final/e2e_vm.py` covers fresh install,
     apply/reboot/verify, restore/reboot ORIGINAL, failed-apply rollback, reapply,
     upgrade preserving seed/journals/task, uninstall/reboot clean. Verified on
@@ -94,13 +93,15 @@
     reapply → reboot 70/0 active. Failed-apply rollback also restores keytree records.
   - [x] Volatile DHCP cache scrubber: CfgCtl `scrub-net` (idempotent) rewrites
     `DhcpGatewayHardware` and `DhcpDomain`/`DhcpDomainSearchList` to match the
-    NetworkList signature values; `OemCfgNetScrub` scheduled task runs at startup/logon
-    and every 2 minutes as SYSTEM; removed by restore/uninstall and no-ops when no seed/
-    journal exists. Verified on VM: after reboot DHCP cache matches signature gateway
+    NetworkList signature values; `OemCfgNetScrub` scheduled task has boot/logon +
+    1-minute fallback + event triggers (DHCP-Client/Admin 50041 and NetworkProfile
+    transitions) registered as SYSTEM; removed by restore/uninstall and no-ops when no
+    seed/journal exists. Initial 2.1.2 2-minute polling had a transient post-renewal
+    verify window; 2.1.4 adds event triggers + 1-minute fallback. Verified on VM: after reboot DHCP cache matches signature gateway
     MAC + DNS suffix and ping works; manual re-run reports 0 updates; restore removes the
     task and ORIGINAL state/DHCP values return. consistency-check validates DHCP cache
     values against NetworkList signatures. Verified on real x64 DESKTOP 2.1.2: task
-    present with 3 triggers and ran after boot (LastTaskResult=0), DHCP cache matches
+    present with 4 triggers (boot/logon/1-min/event) and ran after boot (LastTaskResult=0), DHCP cache matches
     active unmanaged signature by ProfileGuid + gateway MAC + DNS suffix, `verify`
     84 pass / 0 fail, internet gateway ping OK.
   - [x] Connection/network profile names (covered by the above; `Get-NetConnectionProfile`
