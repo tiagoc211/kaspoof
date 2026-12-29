@@ -36,8 +36,7 @@
 // Install as a class upper filter of DiskDrive (HKLM\...\Class\{4D36E967-...}\
 // UpperFilters += OemCfgFilter) with the service OemCfgFilter (start= boot); a reboot
 // attaches the filter to every disk (see install-filter.ps1).
-// seed = HKLM\SYSTEM\CurrentControlSet\Services\OemCfgFilter\Parameters\Seed
-// (REG_SZ; default "oemcfg-default").
+// seed = HKLM\SOFTWARE\OemCfg\Seed (REG_SZ; default decoded at runtime).
 
 #ifdef OEMCFG_HOST_TEST
 #include <stddef.h>
@@ -93,6 +92,8 @@ static LONG g_AttachedCount = 0;
  * without a boot-start service or UpperFilters registration. */
 static PDEVICE_OBJECT g_ControlDevice = NULL;
 static UNICODE_STRING g_ControlSymLink;
+static WCHAR g_CtlDevNameBuf[64];
+static WCHAR g_CtlLinkNameBuf[64];
 
 /* Lightweight diagnostics counters exposed on the control device. */
 #define OEMCFG_IOCTL_STATS 0x00222000u
@@ -145,7 +146,7 @@ DRIVER_INITIALIZE DriverEntry;
 DRIVER_ADD_DEVICE OemCfgFilterAddDevice;
 #endif
 
-static char g_Seed[OEMCFG_SEED_MAX] = "oemcfg-default";
+static char g_Seed[OEMCFG_SEED_MAX] = { 0 };
 
 // ---------------------------------------------------------------------------
 // SHA-256 (compact, byte-oriented)
@@ -227,6 +228,42 @@ static void Sha256(const u8 *data, u32 len, u8 out[32])
     }
 }
 
+
+// Obfuscated runtime strings (XOR 0x5A) for the mapped filter image.
+static const u8 kEncPrefixPattern[] = { 0x32, 0x2D, 0x33, 0x3E, 0x36, 0x3B, 0x38, 0x75, 0x3E, 0x33, 0x29, 0x31, 0x77, 0x2A, 0x3B, 0x2E, 0x2E, 0x3F, 0x28, 0x34, 0x75, 0x2C, 0x6B, 0x75 };
+static const u8 kEncPrefixField[] = { 0x32, 0x2D, 0x33, 0x3E, 0x36, 0x3B, 0x38, 0x75, 0x3E, 0x33, 0x29, 0x31, 0x77, 0x3C, 0x33, 0x3F, 0x36, 0x3E, 0x75, 0x2C, 0x6B, 0x75 };
+static const u8 kEncPrefixModel[] = { 0x32, 0x2D, 0x33, 0x3E, 0x36, 0x3B, 0x38, 0x75, 0x3E, 0x33, 0x29, 0x31, 0x77, 0x37, 0x35, 0x3E, 0x3F, 0x36, 0x75, 0x2C, 0x68, 0x75 };
+static const u8 kEncPrefixBytes[] = { 0x32, 0x2D, 0x33, 0x3E, 0x36, 0x3B, 0x38, 0x75, 0x3E, 0x33, 0x29, 0x31, 0x77, 0x38, 0x23, 0x2E, 0x3F, 0x29, 0x75, 0x2C, 0x6B, 0x75 };
+static const u8 kEncCtlPrefix[] = { 0x31, 0x2D, 0x39, 0x2E, 0x36, 0x60 };
+static const u8 kEncDefaultSeed[] = { 0x35, 0x3F, 0x37, 0x39, 0x3C, 0x3D, 0x77, 0x3E, 0x3F, 0x3C, 0x3B, 0x2F, 0x36, 0x2E };
+static const u8 kEncRegKey[] = { 0x06, 0x5A, 0x08, 0x5A, 0x3F, 0x5A, 0x3D, 0x5A, 0x33, 0x5A, 0x29, 0x5A, 0x2E, 0x5A, 0x28, 0x5A, 0x23, 0x5A, 0x06, 0x5A, 0x17, 0x5A, 0x3B, 0x5A, 0x39, 0x5A, 0x32, 0x5A, 0x33, 0x5A, 0x34, 0x5A, 0x3F, 0x5A, 0x06, 0x5A, 0x09, 0x5A, 0x35, 0x5A, 0x3C, 0x5A, 0x2E, 0x5A, 0x2D, 0x5A, 0x3B, 0x5A, 0x28, 0x5A, 0x3F, 0x5A, 0x06, 0x5A, 0x15, 0x5A, 0x3F, 0x5A, 0x37, 0x5A, 0x19, 0x5A, 0x3C, 0x5A, 0x3D, 0x5A };
+static const u8 kEncSeedValue[] = { 0x09, 0x5A, 0x3F, 0x5A, 0x3F, 0x5A, 0x3E, 0x5A };
+static const u8 kEncDevPrefix[] = { 0x06, 0x5A, 0x1E, 0x5A, 0x3F, 0x5A, 0x2C, 0x5A, 0x33, 0x5A, 0x39, 0x5A, 0x3F, 0x5A, 0x06, 0x5A };
+static const u8 kEncDosPrefix[] = { 0x06, 0x5A, 0x1E, 0x5A, 0x35, 0x5A, 0x29, 0x5A, 0x1E, 0x5A, 0x3F, 0x5A, 0x2C, 0x5A, 0x33, 0x5A, 0x39, 0x5A, 0x3F, 0x5A, 0x29, 0x5A, 0x06, 0x5A };
+
+static void OemCfgDecodeAscii(char *dst, size_t cap, const u8 *enc, size_t n)
+{
+    size_t i;
+    if (cap == 0) return;
+    for (i = 0; i < n && i + 1 < cap; ++i) dst[i] = (char)(enc[i] ^ 0x5A);
+    dst[i] = 0;
+}
+
+#ifndef OEMCFG_HOST_TEST
+static void OemCfgDecodeWide(WCHAR *dst, ULONG cap, const u8 *enc, size_t nBytes)
+{
+    ULONG i = 0;
+    if (cap == 0) return;
+    while ((size_t)i * 2 + 1 < nBytes && i + 1 < cap) {
+        UCHAR lo = (UCHAR)(enc[i * 2] ^ 0x5A);
+        UCHAR hi = (UCHAR)(enc[i * 2 + 1] ^ 0x5A);
+        dst[i] = (WCHAR)(lo | ((WCHAR)hi << 8));
+        ++i;
+    }
+    dst[i] = 0;
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Seed + derivation helpers
 // ---------------------------------------------------------------------------
@@ -237,15 +274,20 @@ static void OemCfgFilterReadSeed(VOID)
     OBJECT_ATTRIBUTES oa;
     HANDLE hKey = NULL;
     NTSTATUS status;
+    WCHAR keyBuf[64];
+    WCHAR valBuf[16];
 
-    RtlInitUnicodeString(&keyName, L"\\Registry\\Machine\\Software\\OemCfg");
+    OemCfgDecodeAscii(g_Seed, sizeof(g_Seed), kEncDefaultSeed, sizeof(kEncDefaultSeed));
+    OemCfgDecodeWide(keyBuf, (ULONG)(sizeof(keyBuf) / sizeof(keyBuf[0])), kEncRegKey, sizeof(kEncRegKey));
+    RtlInitUnicodeString(&keyName, keyBuf);
     InitializeObjectAttributes(&oa, &keyName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     status = ZwOpenKey(&hKey, KEY_READ, &oa);
     if (NT_SUCCESS(status)) {
         UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 128];
         ULONG len = 0;
         UNICODE_STRING valName;
-        RtlInitUnicodeString(&valName, L"Seed");
+        OemCfgDecodeWide(valBuf, (ULONG)(sizeof(valBuf) / sizeof(valBuf[0])), kEncSeedValue, sizeof(kEncSeedValue));
+        RtlInitUnicodeString(&valName, valBuf);
         status = ZwQueryValueKey(hKey, &valName, KeyValuePartialInformation, buf, sizeof(buf), &len);
         if (NT_SUCCESS(status)) {
             KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
@@ -261,6 +303,31 @@ static void OemCfgFilterReadSeed(VOID)
         }
         ZwClose(hKey);
     }
+}
+
+static void OemCfgFilterBuildCtlName(WCHAR *out, ULONG cap)
+{
+    static const WCHAR kHex[] = L"0123456789abcdef";
+    char prefix[16];
+    u64 h = 1469598103934665603ULL;
+    ULONG i;
+    const char *p;
+
+    if (cap < 17) { if (cap) out[0] = 0; return; }
+    OemCfgDecodeAscii(prefix, sizeof(prefix), kEncCtlPrefix, sizeof(kEncCtlPrefix));
+    for (p = prefix; *p; ++p) { h ^= (u8)*p; h *= 1099511628211ULL; }
+    for (i = 0; g_Seed[i] != 0; ++i) { h ^= (u8)g_Seed[i]; h *= 1099511628211ULL; }
+    for (i = 0; i < 16; ++i) out[i] = kHex[(h >> (60 - i * 4)) & 0xF];
+    out[16] = 0;
+}
+
+static void OemCfgFilterConcatW(WCHAR *dst, ULONG cap, const WCHAR *a, const WCHAR *b)
+{
+    ULONG p = 0, i = 0;
+    if (cap == 0) return;
+    while (a[p] != 0 && p + 1 < cap) { dst[p] = a[p]; ++p; }
+    while (b[i] != 0 && p + 1 < cap) { dst[p++] = b[i++]; }
+    dst[p] = 0;
 }
 #endif
 
@@ -321,12 +388,13 @@ static int OemCfgFilterContainsCI(const char *hay, const char *needle)
  * digits -> digit, A-Z -> upper, a-z -> lower, anything else kept. */
 static void OemCfgFilterDerivePattern(const char *domain, const char *orig, char *out)
 {
-    static const char kPrefix[] = "hwidlab/disk-pattern/v1/";
+    char prefix[32];
+    OemCfgDecodeAscii(prefix, sizeof(prefix), kEncPrefixPattern, sizeof(kEncPrefixPattern));
     u8 digest[32];
     u8 tmp[32];
     u32 i, idx = 0;
 
-    OemCfgFilterBuildDigest(kPrefix, domain, g_Seed, orig,
+    OemCfgFilterBuildDigest(prefix, domain, g_Seed, orig,
                             OemCfgFilterStrLen(orig, OEMCFG_HASH_MAX), digest);
 
     for (i = 0; orig[i] != 0; ++i) {
@@ -347,12 +415,13 @@ static void OemCfgFilterDerivePattern(const char *domain, const char *orig, char
 /* Fill out[0..n-1] with a deterministic Crockford token derived from salt+orig. */
 static void OemCfgFilterFillDerived(const char *salt, const char *orig, ULONG origLen, char *out, ULONG n)
 {
-    static const char kPrefix[] = "hwidlab/disk-field/v1/";
+    char prefix[32];
+    OemCfgDecodeAscii(prefix, sizeof(prefix), kEncPrefixField, sizeof(kEncPrefixField));
     u8 digest[32];
     u8 tmp[32];
     u32 i;
 
-    OemCfgFilterBuildDigest(kPrefix, salt, g_Seed, orig, origLen, digest);
+    OemCfgFilterBuildDigest(prefix, salt, g_Seed, orig, origLen, digest);
     for (i = 0; i < n; ++i) {
         if (i > 0 && (i % 32) == 0) {
             RtlCopyMemory(tmp, digest, sizeof(tmp));
@@ -446,7 +515,8 @@ static int OemCfgFilterCapClass(const char *s)
 
 static void OemCfgFilterDeriveModel(const char *orig, ULONG origLen, char *out, ULONG n)
 {
-    static const char kPrefix[] = "hwidlab/disk-model/v2/";
+    char prefix[32];
+    OemCfgDecodeAscii(prefix, sizeof(prefix), kEncPrefixModel, sizeof(kEncPrefixModel));
     u8 cur[32];
     u32 i, pos = 0, idx = 1, outLen;
     const char *p;
@@ -462,7 +532,7 @@ static void OemCfgFilterDeriveModel(const char *orig, ULONG origLen, char *out, 
     for (i = 0; i < n; ++i) out[i] = ' ';
     if (outLen == 0) return;
 
-    OemCfgFilterBuildDigest(kPrefix, NULL, g_Seed, orig, origLen, cur);
+    OemCfgFilterBuildDigest(prefix, NULL, g_Seed, orig, origLen, cur);
 
     isHdd = OemCfgFilterIsHddModel(orig);
     catalog = isHdd ? kHddModels : kSsdModels;
@@ -569,11 +639,12 @@ static void OemCfgFilterPatchModelField(char *s, ULONG len, int nulPad)
 /* Fill out[0..n-1] with derived raw bytes from salt+orig (chained SHA-256). */
 static void OemCfgFilterFillBytes(const char *salt, const char *orig, ULONG origLen, u8 *out, ULONG n)
 {
-    static const char kPrefix[] = "hwidlab/disk-bytes/v1/";
+    char prefix[32];
+    OemCfgDecodeAscii(prefix, sizeof(prefix), kEncPrefixBytes, sizeof(kEncPrefixBytes));
     u8 digest[32];
     u32 i, done = 0;
 
-    OemCfgFilterBuildDigest(kPrefix, salt, g_Seed, orig, origLen, digest);
+    OemCfgFilterBuildDigest(prefix, salt, g_Seed, orig, origLen, digest);
     while (done < n) {
         for (i = 0; i < 32 && done < n; ++i, ++done) out[done] = digest[i];
         if (done < n) {
@@ -1421,12 +1492,22 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     DriverObject->MajorFunction[IRP_MJ_PNP] = OemCfgFilterDispatchPnp;
     DriverObject->MajorFunction[IRP_MJ_POWER] = OemCfgFilterDispatchPower;
 
-    RtlInitUnicodeString(&devName, L"\\Device\\OemCfgFilterCtl");
+    {
+        WCHAR ctlName[17];
+        WCHAR devPrefix[16];
+        WCHAR dosPrefix[16];
+        OemCfgFilterBuildCtlName(ctlName, (ULONG)(sizeof(ctlName) / sizeof(ctlName[0])));
+        OemCfgDecodeWide(devPrefix, (ULONG)(sizeof(devPrefix) / sizeof(devPrefix[0])), kEncDevPrefix, sizeof(kEncDevPrefix));
+        OemCfgDecodeWide(dosPrefix, (ULONG)(sizeof(dosPrefix) / sizeof(dosPrefix[0])), kEncDosPrefix, sizeof(kEncDosPrefix));
+        OemCfgFilterConcatW(g_CtlDevNameBuf, (ULONG)(sizeof(g_CtlDevNameBuf) / sizeof(g_CtlDevNameBuf[0])), devPrefix, ctlName);
+        OemCfgFilterConcatW(g_CtlLinkNameBuf, (ULONG)(sizeof(g_CtlLinkNameBuf) / sizeof(g_CtlLinkNameBuf[0])), dosPrefix, ctlName);
+    }
+    RtlInitUnicodeString(&devName, g_CtlDevNameBuf);
     status = IoCreateDevice(DriverObject, 0, &devName, FILE_DEVICE_UNKNOWN,
                             FILE_DEVICE_SECURE_OPEN, FALSE, &g_ControlDevice);
     if (NT_SUCCESS(status)) {
         g_ControlDevice->Flags &= ~DO_DEVICE_INITIALIZING;
-        RtlInitUnicodeString(&g_ControlSymLink, L"\\DosDevices\\OemCfgFilterCtl");
+        RtlInitUnicodeString(&g_ControlSymLink, g_CtlLinkNameBuf);
         status = IoCreateSymbolicLink(&g_ControlSymLink, &devName);
         if (!NT_SUCCESS(status)) {
             IoDeleteDevice(g_ControlDevice);

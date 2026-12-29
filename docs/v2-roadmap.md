@@ -16,11 +16,23 @@
   `Get-PhysicalDisk.UniqueId`), no `.sys`, no `loader.log`, no
   `Services\OemCfgFilter`, no `Services\OemCfgByovd`, seed at
   `HKLM\SOFTWARE\OemCfg`.
-- [ ] Remaining V4 stealth: clean `MmUnloadedDrivers`/`PiDDBCacheTable`/
-  `g_KernelHashBucketList`/`WdFilter` traces, obfuscate/randomize mapped filter
-  strings and device/symlink names, reduce identity residuals
+- [x] Trace cleanup while the vulnerable driver is loaded: remove its
+  `PiDDBCacheTable` entry (with `PiDDBLock`), unlink/free its
+  `g_KernelHashBucketList` entry (with `g_HashCacheLock`), zero
+  `KLDR_DATA_TABLE_ENTRY.BaseDllName.Length` before unload
+  (`MmUnloadedDrivers`), and unlink it from WdFilter `RuntimeDriversList` /
+  array / count. Temp file name now matches the random service name, and the
+  file is overwritten over its full size before delete.
+- [x] Real x64 hardware validation (LAPTOP, Windows 10.0.26300):
+  `trace_piddb=cleaned trace_hash=cleaned trace_unloaded=cleaned
+  trace_wdfilter=cleaned`; second `load` after install still `STATE: SPOOF
+  ACTIVE`, verify 82/2, no leftover service/temp/log/sys artifacts.
+- [x] Mapped filter strings obfuscated (XOR decoded at runtime) and control
+  device/symlink names derived from the seed (16 hex) instead of fixed
+  `OemCfgFilterCtl`; loader derives the same path.
+- [ ] Remaining V4 stealth: reduce identity residuals
   (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
-  GPU/partition IDs) and two-phase window.
+  GPU/partition IDs), two-phase window, and loader on-disk strings/obfuscation.
 
 ## V3 BYOVD architecture (3.2.x, x64)
 

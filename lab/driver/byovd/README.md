@@ -8,11 +8,18 @@ random service name, uses its kernel read/write primitives to manually map the
 filter into executable kernel pool (PE relocations/imports, `IoCreateDriver`,
 seeded from `HKLM\SOFTWARE\OemCfg\Seed`), then overwrites/deletes the
 temporary driver file, removes the random service key and unloads the
-vulnerable driver. After `IoCreateDriver` succeeds the mapped image's PE header
-is zeroed in kernel memory. No `NtLoadDriver` for the filter, no service
-registration for the filter, no `loader.log`, no `PsLoadedModuleList` module
-entry and no `ci.dll!g_CiOptions` patch (DSE stays enabled the whole time). The
-mapped image remains until reboot.
+vulnerable driver. While its kernel primitives are available the loader also
+cleans the vulnerable driver's traces: `PiDDBCacheTable` entry, CI
+`g_KernelHashBucketList` entry, `KLDR_DATA_TABLE_ENTRY.BaseDllName` length
+(MmUnloadedDrivers) and WdFilter `RuntimeDriversList`/array/count. The temp
+file name matches the random service name, and the file is overwritten over
+its full size before deletion. After `IoCreateDriver` succeeds the mapped
+image's PE header is zeroed in kernel memory; sensitive filter strings are
+XOR-decoded at runtime and the control device/symlink names are derived from
+the seed. No `NtLoadDriver` for the filter, no service registration for the
+filter, no `loader.log`, no `PsLoadedModuleList` module entry and no
+`ci.dll!g_CiOptions` patch (DSE stays enabled the whole time). The mapped
+image remains until reboot.
 
 Requirements:
 - x64 Windows, administrator, Secure Boot OFF (unsigned UEFI SMBIOS loader),

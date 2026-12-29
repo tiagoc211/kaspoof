@@ -2,7 +2,7 @@
 # Requires the same prerequisites as build-release.ps1 (VS Build Tools + WDK).
 param(
     [string]$Repo = 'C:\OemCfgLab',
-    [string]$Version = '4.0.0',
+    [string]$Version = '4.1.0',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'arm64',
     [string]$WorkRoot = 'C:\ProgramData\OemCfg\repro-check'
 )

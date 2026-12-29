@@ -26,7 +26,7 @@
 # V3 Free requires Secure Boot OFF only for the unsigned UEFI SMBIOS loader;
 # DSE can stay ON and testsigning is not required.
 param(
-    [string]$Version = '4.0.0',
+    [string]$Version = '4.1.0',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
@@ -221,6 +221,9 @@ $notes = @(
     'x64 stealth: filter/vulnerable driver embedded XOR in loader (no plain .sys installed),',
     '  no loader.log, random temp file + service name for the vulnerable driver, wipe/delete,',
     '  mapped filter PE header wiped in kernel memory, seed at HKLM\SOFTWARE\OemCfg\Seed.',
+    '  V4.1 trace cleanup: PiDDBCacheTable, CI hash bucket list, MmUnloadedDrivers and WdFilter',
+    '  RuntimeDriversList cleaned while volatile driver is loaded; same-name temp file overwritten;',
+    '  filter strings XOR-decoded and control device/symlink names derived from the seed.',
     '',
     'REQUIREMENTS: UEFI, Secure Boot OFF (unsigned UEFI SMBIOS loader), BitLocker OFF/suspended.',
     'DSE / Driver Signature Enforcement stays ON (testsigning OFF).'
