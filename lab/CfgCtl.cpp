@@ -11,9 +11,12 @@
 //             name (ComputerName / ActiveComputerName / Tcpip Hostname + NV
 //             Hostname -> DESKTOP-XXXXXXX; full effect after reboot)
 //   gpu       display-class PnP device instances (Enum\PCI\* with ClassGUID
-//             {4d36e968-...}): DeviceDesc and Mfg -> derived tokens (changes
-//             Win32_VideoController Name / AdapterCompatibility).
-//             DriverVersion/DriverDate/VideoProcessor/PNPDeviceID stay.
+//             {4d36e968-...}): DeviceDesc and Mfg align with the resolved INF
+//             name/vendor; registry PCI identity copies (Enum HardwareID/
+//             CompatibleIDs and display-class MatchingDeviceId) get seed-derived
+//             VEN/DEV/SUBSYS/REV. The instance key path (kernel PNPDeviceID),
+//             Driver/Service/ClassGUID binding, DriverVersion/DriverDate and
+//             VideoProcessor stay unchanged so driver enumeration keeps working.
 //   diskpnp   DiskDrive-class PnP device instances (Enum\SCSI\* with ClassGUID
 //             {4d36e967-...}): FriendlyName -> disk "product" field token
 //             (same derivation as OemCfgFilter's StorageDeviceProperty ProductId
@@ -275,6 +278,42 @@ std::wstring RegStringFromBytes(const Bytes& data) {
     if (chars > 0) std::memcpy(&out[0], data.data(), chars * sizeof(wchar_t));
     size_t nul = out.find(L'\0');
     if (nul != std::wstring::npos) out.resize(nul);
+    return out;
+}
+
+std::vector<std::wstring> RegMultiStringFromBytes(const Bytes& data) {
+    if (data.size() % sizeof(wchar_t) != 0) throw AppError("invalid UTF-16 multi-string buffer", 1);
+    std::wstring text(data.size() / sizeof(wchar_t), L'\0');
+    if (!text.empty()) std::memcpy(&text[0], data.data(), data.size());
+    std::vector<std::wstring> out;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t end = text.find(L'\0', pos);
+        if (end == std::wstring::npos) {
+            out.push_back(text.substr(pos));
+            break;
+        }
+        if (end == pos) break;  // empty string terminates a REG_MULTI_SZ list
+        out.push_back(text.substr(pos, end - pos));
+        pos = end + 1;
+    }
+    return out;
+}
+
+Bytes RegMultiStringBytes(const std::vector<std::wstring>& items) {
+    Bytes out;
+    for (const std::wstring& item : items) {
+        Bytes b = WStringToBytes(item);
+        out.insert(out.end(), b.begin(), b.end());
+        out.push_back(0);
+        out.push_back(0);
+    }
+    if (items.empty()) {
+        out.push_back(0);
+        out.push_back(0);
+    }
+    out.push_back(0);
+    out.push_back(0);
     return out;
 }
 
@@ -2312,6 +2351,208 @@ std::string DerivedGpuMfg(const std::string& seed, const std::string& origMfg, c
     return m.substr(a, b - a + 1);
 }
 
+// Registry PCI identity copies (Enum\PCI HardwareID/CompatibleIDs and the
+// display-class MatchingDeviceId) are user-mode decoys: the real GPU identity
+// is kernel/PnP-enumerated from PCI config space (the Enum\PCI key path that
+// forms PNPDeviceID), so only these informational copies can be rewritten.
+// Values are format-valid VEN/DEV/SUBSYS/REV tokens derived deterministically
+// from the seed + original ID. The instance key path, Driver/Service binding,
+// ClassGUID, Parent and bus-reported device properties are intentionally
+// untouched so GPU driver enumeration/boot binding keeps working.
+struct GpuPciId {
+    bool valid = false;
+    bool hasSubsys = false;
+    bool hasRev = false;
+    std::string ven;     // 4 uppercase hex digits
+    std::string dev;     // 4 uppercase hex digits
+    std::string subsys;  // 8 uppercase hex digits
+    std::string rev;     // 2 uppercase hex digits
+};
+
+int WideHexNibble(wchar_t c) {
+    if (c >= L'0' && c <= L'9') return static_cast<int>(c - L'0');
+    if (c >= L'a' && c <= L'f') return static_cast<int>(c - L'a' + 10);
+    if (c >= L'A' && c <= L'F') return static_cast<int>(c - L'A' + 10);
+    return -1;
+}
+
+wchar_t UpperWideAscii(wchar_t c) {
+    if (c >= L'a' && c <= L'z') return static_cast<wchar_t>(c - L'a' + L'A');
+    return c;
+}
+
+std::wstring UpperWideAsciiString(const std::wstring& text) {
+    std::wstring out(text.size(), L'\0');
+    for (size_t i = 0; i < text.size(); ++i) out[i] = UpperWideAscii(text[i]);
+    return out;
+}
+
+bool ReadWideHex(const std::wstring& upperText, size_t pos, size_t len, std::string& out) {
+    if (pos > upperText.size() || len > upperText.size() - pos) return false;
+    static const char kDigits[] = "0123456789ABCDEF";
+    out.clear();
+    out.reserve(len);
+    for (size_t i = 0; i < len; ++i) {
+        int nib = WideHexNibble(upperText[pos + i]);
+        if (nib < 0) return false;
+        out.push_back(kDigits[nib]);
+    }
+    return true;
+}
+
+GpuPciId ParseGpuPciIdentity(const std::wstring& text) {
+    GpuPciId id;
+    const std::wstring up = UpperWideAsciiString(text);
+    const size_t venPos = up.find(L"VEN_");
+    if (venPos == std::wstring::npos) return id;
+    if (!ReadWideHex(up, venPos + 4, 4, id.ven)) return id;
+    const size_t devPos = up.find(L"DEV_", venPos + 8);
+    if (devPos == std::wstring::npos) return id;
+    if (!ReadWideHex(up, devPos + 4, 4, id.dev)) return id;
+    const size_t subPos = up.find(L"SUBSYS_", devPos + 8);
+    if (subPos != std::wstring::npos) {
+        std::string sub;
+        if (ReadWideHex(up, subPos + 7, 8, sub)) {
+            id.subsys = sub;
+            id.hasSubsys = true;
+        }
+    }
+    const size_t revPos = up.find(L"REV_", devPos + 8);
+    if (revPos != std::wstring::npos) {
+        std::string rev;
+        if (ReadWideHex(up, revPos + 4, 2, rev)) {
+            id.rev = rev;
+            id.hasRev = true;
+        }
+    }
+    id.valid = true;
+    return id;
+}
+
+bool PciHalfValid(const std::string& text) {
+    return text.size() == 4 && text != "0000" && text != "FFFF";
+}
+
+bool PciIdFieldValid(const std::string& text, size_t bytes) {
+    if (bytes == 2) return PciHalfValid(text);
+    if (bytes == 4) return text.size() == 8 && PciHalfValid(text.substr(0, 4)) && PciHalfValid(text.substr(4, 4));
+    return true;
+}
+
+std::string DerivePciHexField(const std::string& seed, const std::string& origKey,
+                              const char* field, size_t bytes, bool checkId,
+                              const std::string& avoid) {
+    static const char kDigits[] = "0123456789ABCDEF";
+    for (int attempt = 0; attempt < 4096; ++attempt) {
+        const std::string material = "hwidlab/gpu-pci/v1/" + seed + ":" + origKey + ":" + field +
+                                     ":" + std::to_string(attempt);
+        const Hash32 h = Sha256(material);
+        std::string cand;
+        cand.reserve(bytes * 2);
+        for (size_t i = 0; i < bytes; ++i) {
+            const uint8_t b = h[i];
+            cand.push_back(kDigits[b >> 4]);
+            cand.push_back(kDigits[b & 0x0F]);
+        }
+        if (checkId && !PciIdFieldValid(cand, bytes)) continue;
+        if (!avoid.empty() && cand == avoid) continue;
+        return cand;
+    }
+    throw AppError("could not derive a valid GPU PCI identifier", 1);
+}
+
+GpuPciId DeriveGpuPciIdentity(const std::string& seed, const GpuPciId& orig) {
+    GpuPciId out;
+    if (!orig.valid) return out;
+    const std::string origKey = orig.ven + ":" + orig.dev + ":" + orig.subsys + ":" + orig.rev;
+    out.valid = true;
+    out.hasSubsys = orig.hasSubsys;
+    out.hasRev = orig.hasRev;
+    out.ven = DerivePciHexField(seed, origKey, "ven", 2, true, orig.ven);
+    out.dev = DerivePciHexField(seed, origKey, "dev", 2, true, orig.dev);
+    out.subsys = DerivePciHexField(seed, origKey, "subsys", 4, true, orig.subsys);
+    out.rev = DerivePciHexField(seed, origKey, "rev", 1, false, orig.rev);
+    return out;
+}
+
+std::wstring StyleHexWide(const std::string& upperHex, bool lower) {
+    std::wstring out;
+    out.reserve(upperHex.size());
+    for (char c : upperHex) {
+        wchar_t w = static_cast<wchar_t>(c);
+        if (lower && w >= L'A' && w <= L'Z') w = static_cast<wchar_t>(w - L'A' + L'a');
+        out.push_back(w);
+    }
+    return out;
+}
+
+std::wstring RewritePciIdentityText(const std::wstring& text, const GpuPciId& orig,
+                                    const GpuPciId& derived) {
+    struct Spec {
+        const wchar_t* prefix;
+        size_t prefixLen;
+        size_t hexLen;
+        const std::string* oldVal;
+        const std::string* newVal;
+    };
+    const Spec specs[] = {
+        {L"SUBSYS_", 7, 8, orig.hasSubsys ? &orig.subsys : nullptr, &derived.subsys},
+        {L"VEN_", 4, 4, &orig.ven, &derived.ven},
+        {L"DEV_", 4, 4, &orig.dev, &derived.dev},
+        {L"REV_", 4, 2, orig.hasRev ? &orig.rev : nullptr, &derived.rev},
+    };
+    std::wstring out;
+    out.reserve(text.size());
+    size_t i = 0;
+    while (i < text.size()) {
+        bool replaced = false;
+        for (const Spec& sp : specs) {
+            if (sp.oldVal == nullptr || sp.oldVal->empty()) continue;
+            if (i + sp.prefixLen + sp.hexLen > text.size()) continue;
+            bool prefixOk = true;
+            for (size_t k = 0; k < sp.prefixLen; ++k) {
+                if (UpperWideAscii(text[i + k]) != sp.prefix[k]) {
+                    prefixOk = false;
+                    break;
+                }
+            }
+            if (!prefixOk) continue;
+            std::string found;
+            found.reserve(sp.hexLen);
+            bool hexOk = true;
+            for (size_t k = 0; k < sp.hexLen; ++k) {
+                const int nib = WideHexNibble(text[i + sp.prefixLen + k]);
+                if (nib < 0) {
+                    hexOk = false;
+                    break;
+                }
+                static const char kDigits[] = "0123456789ABCDEF";
+                found.push_back(kDigits[nib]);
+            }
+            if (!hexOk || found != *sp.oldVal) continue;
+            const size_t total = sp.prefixLen + sp.hexLen;
+            bool lower = false;
+            for (size_t k = 0; k < total; ++k) {
+                const wchar_t c = text[i + k];
+                if (c >= L'a' && c <= L'z') {
+                    lower = true;
+                    break;
+                }
+            }
+            out.append(text, i, sp.prefixLen);
+            out += StyleHexWide(*sp.newVal, lower);
+            i += total;
+            replaced = true;
+            break;
+        }
+        if (!replaced) {
+            out.push_back(text[i]);
+            ++i;
+        }
+    }
+    return out;
+}
+
 // Synthetic SMBIOS identity layer: Windows reads the BIOS-derived catalog via
 // GetSystemFirmwareTable('RSMB', 0, ...) and presents it as a Type 1 SMBIOS
 // record. The fields (serial, uuid, sku, family, product) are all derived from
@@ -2541,6 +2782,80 @@ void AddStorageControllerPlan(Plan& plan, const std::string& seedUtf8) {
             AddStorageControllerIdentifierPlan(plan, clsKey + L"\\Device Parameters", seedUtf8);
         }
     }
+}
+
+// Best-effort typed value rewrite: only existing values of the expected type
+// are planned (missing/oddly typed driver cache values are skipped, never
+// forced), and old bytes are journaled for exact restore.
+bool AddRegTypedPlan(Plan& plan, const std::wstring& subkey, const std::wstring& name,
+                     DWORD expectedType, const Bytes& newData) {
+    RegValue old = RegQueryValue(subkey, name);
+    if (!old.exists || old.type != expectedType) return false;
+    if (old.data == newData) return false;
+    RegChange change;
+    change.subkey = subkey;
+    change.name = name;
+    change.old = std::move(old);
+    change.type = expectedType;
+    change.newData = newData;
+    plan.regs.push_back(std::move(change));
+    return true;
+}
+
+// Rewrite only the informational PCI identity copies of a display device
+// (Enum HardwareID/CompatibleIDs and class MatchingDeviceId). Keeps the
+// instance key path (PNPDeviceID), Driver/Service/ClassGUID/Parent values and
+// REG_MULTI_SZ entry order/type untouched so PnP/driver binding still works.
+void AddGpuInstancePciPlan(Plan& plan, const std::wstring& instKey, const std::wstring& devIdKey,
+                           const std::string& seedUtf8) {
+    GpuPciId orig = ParseGpuPciIdentity(devIdKey);
+    if (!orig.valid) {
+        RegValue hw = RegQueryValue(instKey, L"HardwareID");
+        if (hw.exists && hw.type == REG_MULTI_SZ) {
+            try {
+                for (const std::wstring& item : RegMultiStringFromBytes(hw.data)) {
+                    orig = ParseGpuPciIdentity(item);
+                    if (orig.valid) break;
+                }
+            } catch (const std::exception&) {
+                orig = GpuPciId();
+            }
+        }
+    }
+    if (!orig.valid) return;
+    const GpuPciId derived = DeriveGpuPciIdentity(seedUtf8, orig);
+    if (!derived.valid) return;
+    for (const wchar_t* valueName : {L"HardwareID", L"CompatibleIDs"}) {
+        RegValue v = RegQueryValue(instKey, valueName);
+        if (!v.exists || v.type != REG_MULTI_SZ) continue;
+        std::vector<std::wstring> items;
+        try {
+            items = RegMultiStringFromBytes(v.data);
+        } catch (const std::exception&) {
+            continue;
+        }
+        bool changed = false;
+        for (std::wstring& item : items) {
+            std::wstring repl = RewritePciIdentityText(item, orig, derived);
+            if (repl != item) {
+                item = std::move(repl);
+                changed = true;
+            }
+        }
+        if (changed) AddRegTypedPlan(plan, instKey, valueName, REG_MULTI_SZ, RegMultiStringBytes(items));
+    }
+}
+
+void AddGpuClassPciPlan(Plan& plan, const std::wstring& clsKey, const std::string& seedUtf8) {
+    RegValue md = RegQueryValue(clsKey, L"MatchingDeviceId");
+    if (!md.exists || md.type != REG_SZ) return;
+    const std::wstring text = RegStringFromBytes(md.data);
+    const GpuPciId orig = ParseGpuPciIdentity(text);
+    if (!orig.valid) return;
+    const GpuPciId derived = DeriveGpuPciIdentity(seedUtf8, orig);
+    if (!derived.valid) return;
+    const std::wstring repl = RewritePciIdentityText(text, orig, derived);
+    if (repl != text) AddRegTypedPlan(plan, clsKey, L"MatchingDeviceId", REG_SZ, RegStringBytes(repl));
 }
 
 const wchar_t* const kNetworkListKey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList";
@@ -3553,20 +3868,25 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                     canonicalGpu = name;
                 if (desc.exists && desc.type == REG_SZ && name != origDesc) AddRegPlan(plan, instKey, L"DeviceDesc", name);
                 if (mfg.exists && mfg.type == REG_SZ && vendor != origMfg) AddRegPlan(plan, instKey, L"Mfg", vendor);
+                AddGpuInstancePciPlan(plan, instKey, dev, seedUtf8);
             }
         }
         // Align the display class key's driver strings with the canonical
-        // model name (Win32_VideoController VideoProcessor = ChipType/AdapterString).
-        if (!canonicalGpu.empty()) {
+        // model name (Win32_VideoController VideoProcessor = ChipType/AdapterString)
+        // and derive the MatchingDeviceId PCI identity copy.
+        {
             const std::wstring classRoot = std::wstring(L"SYSTEM\\CurrentControlSet\\Control\\Class\\") + kDisplayClassGuid;
             for (const std::wstring& sub : RegEnumSubkeys(classRoot)) {
                 if (sub.empty() || sub[0] < L'0' || sub[0] > L'9') continue; // skip Configuration/Properties
                 const std::wstring clsKey = classRoot + L"\\" + sub;
-                for (const wchar_t* vn : {L"DriverDesc", L"HardwareInformation.AdapterString", L"HardwareInformation.ChipType", L"VideoProcessor"}) {
-                    RegValue v = RegQueryValue(clsKey, vn);
-                    if (!v.exists || v.type != REG_SZ) continue;
-                    const std::string cur = WideToUtf8(RegStringFromBytes(v.data));
-                    if (!cur.empty() && cur != canonicalGpu) AddRegPlan(plan, clsKey, vn, canonicalGpu);
+                AddGpuClassPciPlan(plan, clsKey, seedUtf8);
+                if (!canonicalGpu.empty()) {
+                    for (const wchar_t* vn : {L"DriverDesc", L"HardwareInformation.AdapterString", L"HardwareInformation.ChipType", L"VideoProcessor"}) {
+                        RegValue v = RegQueryValue(clsKey, vn);
+                        if (!v.exists || v.type != REG_SZ) continue;
+                        const std::string cur = WideToUtf8(RegStringFromBytes(v.data));
+                        if (!cur.empty() && cur != canonicalGpu) AddRegPlan(plan, clsKey, vn, canonicalGpu);
+                    }
                 }
             }
         }
@@ -4839,6 +5159,48 @@ int CmdSelftest() {
               "storage controller identifier value names");
     }
 
+    // GPU PCI identity registry-copy derivation and token rewriting.
+    {
+        const std::wstring pciText = L"PCI\\VEN_10DE&DEV_1C20&SUBSYS_84DB103C&REV_A1";
+        const GpuPciId orig = ParseGpuPciIdentity(pciText);
+        check(orig.valid && orig.hasSubsys && orig.hasRev && orig.ven == "10DE" &&
+                  orig.dev == "1C20" && orig.subsys == "84DB103C" && orig.rev == "A1",
+              "gpu pci parse");
+        const GpuPciId d1 = DeriveGpuPciIdentity("seed-a", orig);
+        const GpuPciId d2 = DeriveGpuPciIdentity("seed-a", orig);
+        const GpuPciId d3 = DeriveGpuPciIdentity("seed-b", orig);
+        check(d1.valid && d1.ven.size() == 4 && d1.dev.size() == 4 && d1.subsys.size() == 8 &&
+                  d1.rev.size() == 2,
+              "gpu pci derive format");
+        check(d1.ven != orig.ven && d1.dev != orig.dev && d1.subsys != orig.subsys &&
+                  d1.rev != orig.rev,
+              "gpu pci derive differs");
+        check(PciIdFieldValid(d1.ven, 2) && PciIdFieldValid(d1.dev, 2) &&
+                  PciIdFieldValid(d1.subsys, 4),
+              "gpu pci derive valid ids");
+        check(d1.ven == d2.ven && d1.dev == d2.dev && d1.subsys == d2.subsys && d1.rev == d2.rev,
+              "gpu pci deterministic");
+        check(d1.ven != d3.ven && d1.dev != d3.dev && d1.subsys != d3.subsys && d1.rev != d3.rev,
+              "gpu pci seed separated");
+        const std::wstring expected = L"PCI\\VEN_" + AsciiToWide(d1.ven) + L"&DEV_" +
+                                      AsciiToWide(d1.dev) + L"&SUBSYS_" + AsciiToWide(d1.subsys) +
+                                      L"&REV_" + AsciiToWide(d1.rev);
+        check(RewritePciIdentityText(pciText, orig, d1) == expected, "gpu pci token rewrite");
+        check(RewritePciIdentityText(L"PCI\\CC_030000", orig, d1) == L"PCI\\CC_030000",
+              "gpu pci class-only id unchanged");
+        check(RewritePciIdentityText(L"pci\\ven_10de&dev_1c20", orig, d1) ==
+                  L"pci\\ven_" + StyleHexWide(d1.ven, true) + L"&dev_" +
+                      StyleHexWide(d1.dev, true),
+              "gpu pci lower-case preserve");
+        check(!ParseGpuPciIdentity(L"PCI\\CC_030000").valid, "gpu pci parse rejects no-ven");
+        const std::vector<std::wstring> msItems = {L"PCI\\VEN_10DE&DEV_1C20", L"PCI\\CC_030000"};
+        check(RegMultiStringFromBytes(RegMultiStringBytes(msItems)) == msItems,
+              "reg multi-sz roundtrip");
+        check(RegMultiStringFromBytes(RegMultiStringBytes(std::vector<std::wstring>{})) ==
+                  std::vector<std::wstring>{},
+              "reg multi-sz empty");
+    }
+
     // Journal encode/decode round trip, including binary data with NULs.
     std::vector<JournalRec> recs;
     JournalRec reg;
@@ -5010,7 +5372,7 @@ int CmdSelftest() {
     expectThrow([&] { ApplySectorPatch(sector, 510, replacement); }, "sector patch bounds");
 
     Print(L"PASS: " + std::to_wstring(passed) +
-          L" checks (hex, utf8, uuid, derive, serial, mac, journal, registry strings, decimal, ntfs geometry, sector patch)");
+          L" checks (hex, utf8, uuid, derive, serial, mac, gpu pci, journal, registry strings, decimal, ntfs geometry, sector patch)");
     return 0;
 }
 
@@ -5022,6 +5384,8 @@ void PrintHelp() {
     Print(L"      Journal original values, then set MachineGuid, hardware profile GUID(s),");
     Print(L"      SQMClient MachineId, NetworkList profile/signature GUIDs/names/dates/");
     Print(L"      gateway MAC/DNS suffix, display consistency (DeviceDesc/Mfg/DriverDesc/ChipType),");
+    Print(L"      display registry PCI identity copies (Enum HardwareID/CompatibleIDs and");
+    Print(L"      class MatchingDeviceId VEN/DEV/SUBSYS/REV; kernel PNPDeviceID stays),");
     Print(L"      network adapter class/Enum PnP display/vendor/ID strings (DriverDesc/ProviderName/");
     Print(L"      ComponentId/MatchingDeviceId/DeviceDesc/FriendlyName/Mfg/HardwareID/CompatibleIDs),");
     Print(L"      disk PnP FriendlyName/DeviceDesc/HardwareID/CompatibleIDs and model-bearing");
