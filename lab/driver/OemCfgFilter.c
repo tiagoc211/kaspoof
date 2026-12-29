@@ -111,6 +111,9 @@ typedef struct _OEMCFG_STATS {
     ULONG last_codes[8];
     ULONG attached_count;
     ULONG detached;
+    ULONG prop_count;
+    ULONG prop_ids[8];
+    ULONG prop_qtypes[8];
 } OEMCFG_STATS, *POEMCFG_STATS;
 static OEMCFG_STATS g_Stats = { 0x4F454D53u, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0 };
 
@@ -1214,6 +1217,13 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
     }
     if (code == IOCTL_STORAGE_QUERY_PROPERTY) {
         InterlockedIncrement((LONG*)&g_Stats.storage_query);
+        if (sys != NULL && inLen >= sizeof(STORAGE_PROPERTY_QUERY)) {
+            PSTORAGE_PROPERTY_QUERY qp = (PSTORAGE_PROPERTY_QUERY)sys;
+            ULONG slot = g_Stats.prop_count & 7u;
+            g_Stats.prop_ids[slot] = qp->PropertyId;
+            g_Stats.prop_qtypes[slot] = qp->QueryType;
+            InterlockedIncrement((LONG*)&g_Stats.prop_count);
+        }
     }
 
     if (Irp->MdlAddress == NULL && sys != NULL) {

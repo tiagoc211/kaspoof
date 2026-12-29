@@ -16,10 +16,13 @@ file name matches the random service name, and the file is overwritten over
 its full size before deletion. After `IoCreateDriver` succeeds the mapped
 image's PE header is zeroed in kernel memory; sensitive filter strings are
 XOR-decoded at runtime and the control device/symlink names are derived from
-the seed. No `NtLoadDriver` for the filter, no service registration for the
-filter, no `loader.log`, no `PsLoadedModuleList` module entry and no
-`ci.dll!g_CiOptions` patch (DSE stays enabled the whole time). The mapped
-image remains until reboot.
+the seed. The loader's own sensitive strings (vulnerable device path, registry
+paths, trace-cleanup/format labels, module/export names) are also XOR-decoded
+at runtime, embedded blobs use a positional rolling XOR, and the executable
+pool tag is randomized per load. No `NtLoadDriver` for the filter, no service
+registration for the filter, no `loader.log`, no `PsLoadedModuleList` module
+entry and no `ci.dll!g_CiOptions` patch (DSE stays enabled the whole time). The
+mapped image remains until reboot.
 
 Requirements:
 - x64 Windows, administrator, Secure Boot OFF (unsigned UEFI SMBIOS loader),

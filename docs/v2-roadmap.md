@@ -30,9 +30,22 @@
 - [x] Mapped filter strings obfuscated (XOR decoded at runtime) and control
   device/symlink names derived from the seed (16 hex) instead of fixed
   `OemCfgFilterCtl`; loader derives the same path.
+- [x] Loader hardening (4.2.0): all sensitive loader literals XOR-decoded at
+  runtime (`\\.\Nal`, `trace_piddb=...`, `manual_map=...`, `SOFTWARE\OemCfg`,
+  service/registry prefixes, kernel module names, `NtAddAtom`/export names,
+  `kwctl:`, default seed); embedded filter/vulnerable blobs use positional
+  rolling XOR; executable pool tag randomized per load; temp file/service name
+  no longer use a fixed `oc` prefix. Real x64 validation: `test-traces` all
+  `cleaned`, full `load-driver` with instrumented filter still 82/2.
+- [ ] `Get-PhysicalDisk.UniqueId` residual: root-caused to StorageWMI/SMP
+  cache (`UniqueIdFormat` = FCPH Name / SCSI Name String) held in `smphost`
+  and `WmiPrvSE`; restarting `smphost`/`StorSvc` and provider hosts still
+  returns the boot-time value, while `Get-Disk.UniqueId` comes from patched
+  `StorageDeviceIdProperty`/VPD 0x83. Filter diagnostics now record
+  `prop_ids`/`prop_qtypes` for further work.
 - [ ] Remaining V4 stealth: reduce identity residuals
   (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
-  GPU/partition IDs), two-phase window, and loader on-disk strings/obfuscation.
+  GPU/partition IDs), two-phase window, and environment footprint.
 
 ## V3 BYOVD architecture (3.2.x, x64)
 

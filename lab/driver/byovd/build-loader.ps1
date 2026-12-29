@@ -1,4 +1,4 @@
-# Build the user-mode BYOVD loader (OemCfgLoader.exe) for Windows.
+﻿# Build the user-mode BYOVD loader (OemCfgLoader.exe) for Windows.
 # Embeds XOR-obfuscated iqvw64e.sys + OemCfgFilter.sys so no .sys files are installed.
 param(
     [string]$Src = 'C:\OemCfgLab\lab\driver\byovd\OemCfgLoader.cpp',
@@ -34,7 +34,8 @@ function Write-Blob([string]$name, [byte[]]$bytes) {
     for ($i = 0; $i -lt $bytes.Length; $i++) {
         if ($i -gt 0) { [void]$sb.Append(',') }
         if ($i % 24 -eq 0) { [void]$sb.Append("`n  ") }
-        [void]$sb.Append(('0x{0:X2}' -f ($bytes[$i] -bxor 0x5A)))
+        $k = (0x5A + $i * 0x9D) -band 0xFF
+        [void]$sb.Append(('0x{0:X2}' -f ($bytes[$i] -bxor $k)))
     }
     [void]$sb.Append("`n};`n")
     [void]$sb.Append('static const unsigned int ' + $name + 'Size = ' + $bytes.Length + ';' + "`n")
