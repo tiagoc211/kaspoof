@@ -10,8 +10,10 @@
 //            Type 1  Serial Number, UUID, SKU Number, Family
 //            Type 2  Serial Number            (only if the firmware has one)
 //            Type 3  Serial Number
-//            Type 17 Serial Number, Part Number (each populated DIMM/device,
-//                    index-based; Size == 0 empty slots are skipped)
+//            Type 17 Manufacturer, Serial Number, Asset Tag, Part Number,
+//                    Firmware Version and module/controller JEDEC IDs (each
+//                    populated DIMM/device, index-based; Size == 0 empty slots
+//                    are skipped; locator labels/geometry are preserved)
 //          re-serialize, build new SMBIOS 3.0 and/or 2.1 entry points, replace
 //          the UEFI configuration tables via InstallConfigurationTable, write
 //          the report + raw before/after tables, then chainload Windows.
@@ -38,7 +40,10 @@
 //            OEM placeholder strings ("Chassis Serial Number", "Default string",
 //            "To Be Filled By O.E.M.", "Not Specified", ...) are left unchanged.
 //   domains: system-uuid, system-serial, system-sku, system-family,
-//            baseboard-serial, chassis-serial, memory-serial:<n>, memory-part:<n>
+//            baseboard-serial, chassis-serial, memory-manufacturer:<n>,
+//            memory-serial:<n>, memory-asset:<n>, memory-part:<n>,
+//            memory-firmware:<n>, memory-mfg-id:<n>, memory-prod-id:<n>,
+//            memory-ctrl-mfg-id:<n>, memory-ctrl-prod-id:<n>
 //
 // Firmware changes are volatile: the original table lives in firmware memory
 // and is restored on every normal boot; `vmctl reset` discards the clone.
@@ -849,11 +854,53 @@ static void load_config(char *mode, u32 modecap, char *seed, u32 seedcap) {
 // ---------------------------------------------------------------------------
 // Patch application
 // ---------------------------------------------------------------------------
+static void patch_mem_string(STRUC *s, const char *seed, const char *dom_base, u32 idx,
+                             u32 off, const char *label, u32 *applied, u32 *skipped) {
+    if (off >= (u32)s->fmt[1]) {
+        r_s("patch type="); r_dec(s->fmt[0]);
+        r_s(" handle=0x"); r_hex(s->handle, 4);
+        r_s(" "); r_s(label); r_s(": field absent at len=");
+        r_dec(s->fmt[1]); r_s(" skipped\r\n");
+        return;
+    }
+    char orig[STR_MAX + 1];
+    char val[STR_MAX + 1];
+    char dom[64];
+    make_domain(dom, dom_base, idx);
+    if (get_string(s, off, orig, sizeof(orig)) && !is_placeholder(orig)) {
+        derive_pattern(seed, dom, orig, val);
+        set_string_logged(s, off, val, label, applied);
+    } else {
+        r_s("patch type="); r_dec(s->fmt[0]);
+        r_s(" handle=0x"); r_hex(s->handle, 4);
+        r_s(" "); r_s(label); r_s(": placeholder/empty original kept\r\n");
+        *skipped += 1;
+    }
+}
+
+static void patch_mem_id16(STRUC *s, const char *seed, const char *dom_base, u32 idx,
+                           u32 off, const char *label, u32 *applied) {
+    if (off + 2 > (u32)s->fmt[1]) return; // older SMBIOS: field absent
+    u16 orig = rd16(s->fmt + off);
+    if (orig == 0) return; // unspecified ID: keep
+    char dom[64];
+    u8 h[32];
+    make_domain(dom, dom_base, idx);
+    derive_hash(seed, dom, h);
+    u16 val = (u16)(((u16)h[0] << 8) | (u16)h[1]);
+    if (val == 0) val = 1;
+    wr16(s->fmt + off, val);
+    r_s("patch type="); r_dec(s->fmt[0]);
+    r_s(" handle=0x"); r_hex(s->handle, 4);
+    r_s(" "); r_s(label); r_s(": 0x"); r_hex(orig, 4);
+    r_s(" -> 0x"); r_hex(val, 4); r_s("\r\n");
+    *applied += 1;
+}
+
 static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
     u32 mem_idx = 0;
     char val[STR_MAX + 1];
     char orig[STR_MAX + 1];
-    char dom[64];
     for (u32 i = 0; i < g_nstruc; ++i) {
         STRUC *s = &g_struc[i];
         u8 type = s->fmt[0];
@@ -933,24 +980,27 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                     r_s(" memory-device: empty slot (size=0) skipped\r\n");
                     *skipped += 1;
                 } else {
-                    make_domain(dom, "memory-serial", mem_idx);
-                    if (get_string(s, 0x18, orig, sizeof(orig)) && !is_placeholder(orig)) {
-                        derive_pattern(seed, dom, orig, val);
-                        set_string_logged(s, 0x18, val, "memory-serial", applied);
-                    } else {
-                        r_s("patch type=17 handle=0x"); r_hex(s->handle, 4);
-                        r_s(" memory-serial: placeholder/empty original kept\r\n");
-                        *skipped += 1;
-                    }
-                    make_domain(dom, "memory-part", mem_idx);
-                    if (get_string(s, 0x1A, orig, sizeof(orig)) && !is_placeholder(orig)) {
-                        derive_pattern(seed, dom, orig, val);
-                        set_string_logged(s, 0x1A, val, "memory-part", applied);
-                    } else {
-                        r_s("patch type=17 handle=0x"); r_hex(s->handle, 4);
-                        r_s(" memory-part: placeholder/empty original kept\r\n");
-                        *skipped += 1;
-                    }
+                    // All Type 17 device-identity strings share this DIMM index.
+                    // Capacity/speed/voltage/technology and slot locator labels
+                    // are preserved (topology/performance, not unique identity).
+                    patch_mem_string(s, seed, "memory-manufacturer", mem_idx, 0x17,
+                                     "memory-manufacturer", applied, skipped);
+                    patch_mem_string(s, seed, "memory-serial", mem_idx, 0x18,
+                                     "memory-serial", applied, skipped);
+                    patch_mem_string(s, seed, "memory-asset", mem_idx, 0x19,
+                                     "memory-asset", applied, skipped);
+                    patch_mem_string(s, seed, "memory-part", mem_idx, 0x1A,
+                                     "memory-part", applied, skipped);
+                    patch_mem_string(s, seed, "memory-firmware", mem_idx, 0x2B,
+                                     "memory-firmware", applied, skipped);
+                    patch_mem_id16(s, seed, "memory-mfg-id", mem_idx, 0x2C,
+                                   "memory-mfg-id", applied);
+                    patch_mem_id16(s, seed, "memory-prod-id", mem_idx, 0x2E,
+                                   "memory-prod-id", applied);
+                    patch_mem_id16(s, seed, "memory-ctrl-mfg-id", mem_idx, 0x30,
+                                   "memory-ctrl-mfg-id", applied);
+                    patch_mem_id16(s, seed, "memory-ctrl-prod-id", mem_idx, 0x32,
+                                   "memory-ctrl-prod-id", applied);
                     mem_idx++;
                 }
             } else if (msize != 0) {

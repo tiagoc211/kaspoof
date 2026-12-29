@@ -62,10 +62,25 @@
   raw bytes matched Get-Disk/Get-Partition GUID bytes; verify still 82/2.
   Residual: backup GPT at the end of disk and entry-array-only/partial reads
   are not fully covered.
+- [x] RAM SPD / SMBIOS Type 17 (4.5.16): UEFI loader derives every populated
+  DIMM identity field from the seed — manufacturer, serial number, asset tag,
+  part number, firmware version, and module/controller JEDEC IDs — using the
+  same per-DIMM index and format-preserving domains (`memory-manufacturer:<n>`,
+  `memory-serial:<n>`, `memory-asset:<n>`, `memory-part:<n>`,
+  `memory-firmware:<n>`, `memory-mfg-id:<n>`, `memory-prod-id:<n>`,
+  `memory-ctrl-*:<n>`); existing `memory-serial:<n>`/`memory-part:<n>` values
+  are unchanged for backward compatibility. Empty slots (`Size==0`), placeholder
+  strings, capacity/speed/voltage/technology and slot locator labels are kept.
+  Host vectors cover full/short/placeholder/empty Type 17 records.
+  Residual: direct SPD EEPROM reads over SMBus/I2C (addresses 0x50–0x57) bypass
+  SMBIOS and still expose the original hardware serial/part/module data. SPD is
+  not writable safely from the UEFI app (write-protected/rare EEPROM, chipset-
+  specific SMBus access, writes would persist in hardware), and the runtime
+  storage filter only sees storage IOCTLs/IRPs, not direct chipset SMBus I/O.
 - [ ] Remaining V4 stealth: reduce identity residuals
   (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
-  GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads), two-phase window, and
-  environment footprint.
+  GPU/TPM/ACPI/CPUID, direct RAM SPD SMBus, backup GPT / partial raw reads),
+  two-phase window, and environment footprint.
   `Get-PhysicalDisk.UniqueId` investigation: provider caches it in
   `smphost`/`WmiPrvSE`, ignores `StorageProvider.Discover`, and the only
   device IOCTL it issues is `0x2D118C` (dependent-disk probe, input `2`,
@@ -293,4 +308,5 @@
 - [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` (hardware-backed; LWF OID interception confirmed ineffective — NDIS/CIM cache)
 - [ ] Adapter interface GUIDs / `NetCfgInstanceId` (renaming breaks NDIS miniport add in VM test; not enabled)
 - [ ] Disk `PNPDeviceID` / Enum\SCSI path (runtime filter intercepts storage IOCTLs only)
+- [ ] Direct RAM SPD EEPROM reads over SMBus/I2C (SMBIOS Type 17 is spoofed; hardware SPD stays original)
 - [ ] USB serials / Container IDs, Bluetooth radio, display-miniport EDID fields

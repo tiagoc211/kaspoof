@@ -32,7 +32,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.0 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.16 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -70,8 +70,11 @@ V3 BYOVD prerequisites (x64):
      serial/model/firmware/UniqueId, `netprof.*`, `monitor.*`, DHCP cache).
      `PNPDeviceID`/`Enum\SCSI` and `Get-PhysicalDisk.UniqueId` remain residual
      (cached provider unique ID; `Get-Disk.UniqueId`, WMI and raw IOCTLs are
-     spoofed). On the QEMU VM the VirtIO GPU quirk and baseline disk firmware
-     diff may remain documented failures.
+     spoofed). RAM SMBIOS Type 17 manufacturer/serial/asset/part/firmware and
+     module JEDEC IDs are seed-derived via the UEFI loader; direct SPD EEPROM
+     reads over SMBus remain hardware-original (not intercepted). On the QEMU VM
+     the VirtIO GPU quirk and baseline disk firmware diff may remain documented
+     failures.
    - Confirm `Get-NetConnectionProfile` shows the derived profile name and
      internet connectivity still works after the network profile layer is applied
    - `kaspoof -Mode audit` → runs registry + filesystem leak audits if
