@@ -32,7 +32,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.0 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.5 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -141,6 +141,11 @@ Remaining residuals:
   identity remains original)
 - `unload-driver`/restore remove the service key but leave the loaded filter
   attached until reboot (runtime detach of live disk-stack filters is unsafe).
+- Raw disk reads: V4.5.5 patches validated primary/backup GPT headers and full
+  entry arrays in the same read (GUIDs + CRCs), plus a validated MBR-only
+  sector-0 signature; partial/entry-array-only reads and buffered or chained-MDL
+  reads are left unchanged (GPT CRCs stay consistent). Host vectors pass;
+  x64 hardware E2E for V4.5.5 is still pending.
 
 ## Recovery notes
 

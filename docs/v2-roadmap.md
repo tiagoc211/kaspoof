@@ -61,10 +61,20 @@
   both partition GUIDs and MBR signature; header/entry-array CRC32 both valid;
   raw bytes matched Get-Disk/Get-Partition GUID bytes; verify still 82/2.
   Residual: backup GPT at the end of disk and entry-array-only/partial reads
-  are not fully covered.
+  are not fully covered (extended in 4.5.5; entry-only/partial arrays remain).
+- [ ] Raw GPT/MBR read patching extension (4.5.5, host-tested, x64 hardware E2E
+  pending): raw reads at any offset now recognize the backup GPT header
+  (`MyLBA != 1`, `AlternateLBA = 1`, valid header CRC and sector-size relation)
+  and patch its DiskGUID + header CRC; full primary/backup entry arrays in the
+  same buffer as their header still patch partition GUIDs and recompute both
+  CRCs; partial or entry-array-only reads are left untouched so no GPT CRC is
+  corrupted; validated MBR-only sector-0 reads patch the NT disk signature.
+  Residual: partial/entry-array-only reads still show original partition GUIDs,
+  buffered (non-MDL) or chained-MDL reads are not patched, and x64 real-hardware
+  E2E for 4.5.5 has not been run yet.
 - [ ] Remaining V4 stealth: reduce identity residuals
   (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
-  GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads), two-phase window, and
+  GPU/TPM/ACPI/CPUID, partial/entry-only raw reads), two-phase window, and
   environment footprint.
   `Get-PhysicalDisk.UniqueId` investigation: provider caches it in
   `smphost`/`WmiPrvSE`, ignores `StorageProvider.Discover`, and the only

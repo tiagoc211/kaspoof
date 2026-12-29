@@ -68,6 +68,12 @@ typedef struct _STORAGE_DEVICE_DESCRIPTOR {
     ULONG RawPropertiesLength;
     UCHAR RawDeviceProperties[1];
 } STORAGE_DEVICE_DESCRIPTOR, *PSTORAGE_DEVICE_DESCRIPTOR;
+typedef struct _GUID {
+    ULONG Data1;
+    USHORT Data2;
+    USHORT Data3;
+    UCHAR Data4[8];
+} GUID;
 #else
 #include <ntddk.h>
 #include <ntddstor.h>
@@ -924,110 +930,17 @@ static void OemCfgFilterPatchFirmwareInfo(PVOID Buffer, ULONG Length)
     }
 }
 
-#ifndef OEMCFG_HOST_TEST
-/* Raw GPT/MBR read patching: patch the primary GPT header DiskGUID and, when
- * the full entry array is present in the same read, partition GUIDs + both
- * GPT CRCs; also patch the NT disk signature in the same buffer when present.
- * Only called for low-offset reads containing a valid primary GPT header. */
-static int OemCfgFilterGuidIsZero(const GUID *g);
-static void OemCfgFilterDeriveGuid(const char *domain, const GUID *orig, GUID *out);
-
-static u32 OemCfgFilterCrc32(const u8 *p, ULONG len)
-{
-    u32 crc = 0xFFFFFFFFu;
-    ULONG i;
-    int b;
-    for (i = 0; i < len; ++i) {
-        crc ^= p[i];
-        for (b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-    }
-    return ~crc;
-}
-
-static u32 OemCfgFilterRd32(const u8 *p)
-{
-    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
-}
-
-static u64 OemCfgFilterRd64(const u8 *p)
-{
-    return (u64)OemCfgFilterRd32(p) | ((u64)OemCfgFilterRd32(p + 4) << 32);
-}
-
-static void OemCfgFilterWr32(u8 *p, u32 v)
-{
-    p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24);
-}
-
-static void OemCfgFilterPatchRawDiskRead(PVOID Buffer, ULONG Length, u64 AbsOffset)
-{
-    u8 *buf = (u8 *)Buffer;
-    ULONG pos;
-
-    if (buf == NULL || Length < 92 || AbsOffset > 0x10000ULL) return;
-
-    for (pos = 0; pos + 92 <= Length; ++pos) {
-        u32 rev, hsz;
-        u64 myLba, hdrAbs, sectorSize;
-        if (buf[pos] != 'E' || buf[pos + 1] != 'F' || buf[pos + 2] != 'I' ||
-            buf[pos + 3] != ' ' || buf[pos + 4] != 'P' || buf[pos + 5] != 'A' ||
-            buf[pos + 6] != 'R' || buf[pos + 7] != 'T') continue;
-        rev = OemCfgFilterRd32(buf + pos + 8);
-        hsz = OemCfgFilterRd32(buf + pos + 12);
-        myLba = OemCfgFilterRd64(buf + pos + 24);
-        if (rev != 0x00010000u || hsz < 92 || hsz > 512 || pos + hsz > Length) continue;
-        if (myLba != 1) continue;
-        hdrAbs = AbsOffset + (u64)pos;
-        if (hdrAbs < 512 || hdrAbs > 4096 || (hdrAbs & (hdrAbs - 1)) != 0) continue;
-        sectorSize = hdrAbs;
-        {
-            GUID orig, out;
-            RtlCopyMemory(&orig, buf + pos + 56, 16);
-            if (!OemCfgFilterGuidIsZero(&orig)) {
-                OemCfgFilterDeriveGuid("disk-id", &orig, &out);
-                RtlCopyMemory(buf + pos + 56, &out, 16);
-            }
-        }
-        {
-            u64 entryLba = OemCfgFilterRd64(buf + pos + 72);
-            u32 numEnt = OemCfgFilterRd32(buf + pos + 80);
-            u32 entSize = OemCfgFilterRd32(buf + pos + 84);
-            if (numEnt > 0 && numEnt <= 1024 && entSize >= 128 && entSize <= 512 &&
-                (u64)numEnt * entSize <= 1024u * 1024u && entryLba > 0 && entryLba <= 2048) {
-                u64 entAbs = entryLba * sectorSize;
-                u64 total = (u64)numEnt * entSize;
-                if (entAbs >= AbsOffset && entAbs + total <= AbsOffset + (u64)Length) {
-                    u32 entOff = (u32)(entAbs - AbsOffset);
-                    u32 i;
-                    for (i = 0; i < numEnt; ++i) {
-                        u8 *e = buf + entOff + (u64)i * entSize;
-                        GUID typeGuid, orig, out;
-                        RtlCopyMemory(&typeGuid, e, 16);
-                        if (OemCfgFilterGuidIsZero(&typeGuid)) continue;
-                        RtlCopyMemory(&orig, e + 16, 16);
-                        if (OemCfgFilterGuidIsZero(&orig)) continue;
-                        OemCfgFilterDeriveGuid("disk-part", &orig, &out);
-                        RtlCopyMemory(e + 16, &out, 16);
-                    }
-                    OemCfgFilterWr32(buf + pos + 88, OemCfgFilterCrc32(buf + entOff, (ULONG)total));
-                }
-            }
-        }
-        OemCfgFilterWr32(buf + pos + 16, 0);
-        OemCfgFilterWr32(buf + pos + 16, OemCfgFilterCrc32(buf + pos, hsz));
-        if (AbsOffset == 0 && Length >= 0x1BC) {
-            u8 sig[4], out[4];
-            RtlCopyMemory(sig, buf + 0x1B8, 4);
-            OemCfgFilterFillBytes("disk-sig", (const char *)sig, 4, out, 4);
-            RtlCopyMemory(buf + 0x1B8, out, 4);
-        }
-        break;
-    }
-}
-
-/* Disk layout / partition GUIDs: deterministic per-slot-derived GUIDs and
- * MBR disk signature, so Get-Disk/Get-Partition/MSFT_Disk show no original
- * GPT/MBR identifiers. PartitionType (e.g. basic data) is preserved. */
+/* Raw GPT/MBR read patching: all disk offsets are eligible so the backup GPT
+ * at the end of the disk is covered too. A GPT header is recognized by
+ * signature, revision, header size, valid header CRC, valid MyLBA/sector-size
+ * relationship (MyLBA == header byte offset / sectorSize) and AlternateLBA
+ * (backup header points back to LBA 1). DiskGUID and header CRC are patched;
+ * partition GUIDs are patched only when the complete entry array is present in
+ * the same buffer, and the array CRC is then recomputed. Partial or
+ * entry-array-only reads are left untouched so GPT CRCs never disagree with
+ * the on-disk array. The MBR/NT disk signature is patched only on a read that
+ * starts at absolute offset 0 and looks like a real MBR (0x55AA + at least one
+ * plausible partition entry, or a valid GPT header in the same buffer). */
 static int OemCfgFilterGuidIsZero(const GUID *g)
 {
     const u8 *p = (const u8 *)g;
@@ -1048,6 +961,206 @@ static void OemCfgFilterDeriveGuid(const char *domain, const GUID *orig, GUID *o
     for (i = 0; i < 16; ++i) ((u8 *)out)[i] = derived[i];
 }
 
+static u32 OemCfgFilterCrc32Update(u32 crc, const u8 *p, ULONG len)
+{
+    ULONG i;
+    int b;
+    for (i = 0; i < len; ++i) {
+        crc ^= p[i];
+        for (b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return crc;
+}
+
+static u32 OemCfgFilterCrc32(const u8 *p, ULONG len)
+{
+    return ~OemCfgFilterCrc32Update(0xFFFFFFFFu, p, len);
+}
+
+static u32 OemCfgFilterGptHeaderCrc(const u8 *hdr, ULONG hsz)
+{
+    static const u8 kZero4[4] = { 0, 0, 0, 0 };
+    u32 crc = 0xFFFFFFFFu;
+    crc = OemCfgFilterCrc32Update(crc, hdr, 16);
+    crc = OemCfgFilterCrc32Update(crc, kZero4, 4);
+    crc = OemCfgFilterCrc32Update(crc, hdr + 20, hsz - 20);
+    return ~crc;
+}
+
+static u32 OemCfgFilterRd32(const u8 *p)
+{
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+static u64 OemCfgFilterRd64(const u8 *p)
+{
+    return (u64)OemCfgFilterRd32(p) | ((u64)OemCfgFilterRd32(p + 4) << 32);
+}
+
+static void OemCfgFilterWr32(u8 *p, u32 v)
+{
+    p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24);
+}
+
+static int OemCfgFilterRawMbrValid(const u8 *buf, ULONG Length)
+{
+    int i;
+    if (buf == NULL || Length < 512) return 0;
+    if (buf[510] != 0x55 || buf[511] != 0xAA) return 0;
+    /* Partition table entries start at 0x1BE; each boot indicator must be
+     * 0x00 (inactive) or 0x80 (active). This rejects most VBR/boot code and
+     * arbitrary file data while accepting empty/standard/protective MBRs. */
+    for (i = 0; i < 4; ++i) {
+        u8 status = buf[0x1BE + i * 16];
+        if (status != 0x00 && status != 0x80) return 0;
+    }
+    return 1;
+}
+
+#define OEMCFG_RAW_MAX_PATCHED_ARRAYS 4
+typedef struct _OEMCFG_RAW_ARRAY_MARK {
+    u64 Abs;
+    ULONG Len;
+} OEMCFG_RAW_ARRAY_MARK;
+
+/* Returns 1 when the bytes at pos are a validated GPT header (patched in
+ * place), 0 otherwise. */
+static int OemCfgFilterPatchGptHeaderAt(u8 *buf, ULONG Length, u64 AbsOffset, ULONG pos,
+                                        OEMCFG_RAW_ARRAY_MARK *marks, ULONG *markCount)
+{
+    u32 rev, hsz, numEnt, entSize;
+    u64 myLba, altLba, hdrAbs, sectorSize, entryLba, total;
+    GUID orig, out;
+
+    if (buf[pos] != 'E' || buf[pos + 1] != 'F' || buf[pos + 2] != 'I' ||
+        buf[pos + 3] != ' ' || buf[pos + 4] != 'P' || buf[pos + 5] != 'A' ||
+        buf[pos + 6] != 'R' || buf[pos + 7] != 'T') return 0;
+    rev = OemCfgFilterRd32(buf + pos + 8);
+    hsz = OemCfgFilterRd32(buf + pos + 12);
+    if (rev != 0x00010000u || hsz < 92u || hsz > 512u) return 0;
+    if ((u64)pos + (u64)hsz > (u64)Length) return 0;
+    myLba = OemCfgFilterRd64(buf + pos + 24);
+    altLba = OemCfgFilterRd64(buf + pos + 32);
+    hdrAbs = AbsOffset + (u64)pos;
+    if (myLba == 0 || hdrAbs == 0 || (hdrAbs % myLba) != 0) return 0;
+    sectorSize = hdrAbs / myLba;
+    if (sectorSize != 512 && sectorSize != 1024 &&
+        sectorSize != 2048 && sectorSize != 4096) return 0;
+    /* Backup headers point back to the primary at LBA 1 (allow 0 for
+     * synthetic/uninitialized headers when their CRC field is also zero). */
+    if (myLba != 1 && altLba != 1 && altLba != 0) return 0;
+    {
+        u32 storedCrc = OemCfgFilterRd32(buf + pos + 16);
+        if (storedCrc != 0 &&
+            storedCrc != OemCfgFilterGptHeaderCrc(buf + pos, hsz)) return 0;
+    }
+
+    RtlCopyMemory(&orig, buf + pos + 56, 16);
+    if (!OemCfgFilterGuidIsZero(&orig)) {
+        OemCfgFilterDeriveGuid("disk-id", &orig, &out);
+        RtlCopyMemory(buf + pos + 56, &out, 16);
+    }
+
+    entryLba = OemCfgFilterRd64(buf + pos + 72);
+    numEnt = OemCfgFilterRd32(buf + pos + 80);
+    entSize = OemCfgFilterRd32(buf + pos + 84);
+    if (numEnt > 0 && numEnt <= 1024 && entSize >= 128 && entSize <= 512 &&
+        (entSize % 8) == 0 && entryLba > 0) {
+        total = (u64)numEnt * (u64)entSize;
+        if (total <= 1024u * 1024u) {
+            int entryLbaOk = 0;
+            if (myLba == 1) {
+                entryLbaOk = (entryLba >= 2 && entryLba <= 2048);
+            } else {
+                u64 sectors = (total + sectorSize - 1) / sectorSize;
+                entryLbaOk = (entryLba >= 2 && entryLba < myLba &&
+                              entryLba + sectors <= myLba);
+            }
+            if (entryLbaOk && entryLba <= (~(u64)0) / sectorSize) {
+                u64 entAbs = entryLba * sectorSize;
+                if (entAbs >= AbsOffset) {
+                    u64 rel = entAbs - AbsOffset;
+                    if (rel <= (u64)Length && total <= (u64)Length - rel) {
+                        ULONG entOff = (ULONG)rel;
+                        ULONG entLen = (ULONG)total;
+                        int already = 0;
+                        ULONG k;
+                        for (k = 0; k < *markCount; ++k) {
+                            if (marks[k].Abs == entAbs && marks[k].Len == entLen) {
+                                already = 1;
+                                break;
+                            }
+                        }
+                        if (!already) {
+                            u32 i;
+                            for (i = 0; i < numEnt; ++i) {
+                                u8 *e = buf + entOff + (ULONG)i * entSize;
+                                GUID typeGuid, pOrig, pOut;
+                                RtlCopyMemory(&typeGuid, e, 16);
+                                if (OemCfgFilterGuidIsZero(&typeGuid)) continue;
+                                RtlCopyMemory(&pOrig, e + 16, 16);
+                                if (OemCfgFilterGuidIsZero(&pOrig)) continue;
+                                OemCfgFilterDeriveGuid("disk-part", &pOrig, &pOut);
+                                RtlCopyMemory(e + 16, &pOut, 16);
+                            }
+                            if (*markCount < OEMCFG_RAW_MAX_PATCHED_ARRAYS) {
+                                marks[*markCount].Abs = entAbs;
+                                marks[*markCount].Len = entLen;
+                                (*markCount)++;
+                            }
+                        }
+                        OemCfgFilterWr32(buf + pos + 88,
+                                         OemCfgFilterCrc32(buf + entOff, entLen));
+                    }
+                }
+            }
+        }
+    }
+
+    OemCfgFilterWr32(buf + pos + 16, OemCfgFilterGptHeaderCrc(buf + pos, hsz));
+    return 1;
+}
+
+static void OemCfgFilterPatchRawDiskRead(PVOID Buffer, ULONG Length, u64 AbsOffset)
+{
+    u8 *buf = (u8 *)Buffer;
+    ULONG start, pos;
+    u64 misalign;
+    int hasGpt = 0;
+    OEMCFG_RAW_ARRAY_MARK marks[OEMCFG_RAW_MAX_PATCHED_ARRAYS];
+    ULONG markCount = 0;
+
+    if (buf == NULL || Length < 92) return;
+    if (AbsOffset > (~(u64)0) - (u64)Length) return;
+    RtlZeroMemory(marks, sizeof(marks));
+
+    /* GPT headers are sector-aligned: step 512-byte absolute boundaries so
+     * stray "EFI PART" bytes in file data are not mistaken for headers. */
+    misalign = AbsOffset & 511ULL;
+    start = (misalign == 0) ? 0u : (ULONG)(512ULL - misalign);
+    if (start <= Length && Length - start >= 92) {
+        for (pos = start; pos <= Length - 92; ) {
+            if (OemCfgFilterPatchGptHeaderAt(buf, Length, AbsOffset, pos, marks, &markCount)) {
+                hasGpt = 1;
+            }
+            if (Length - pos < 512) break;
+            pos += 512;
+        }
+    }
+
+    if (AbsOffset == 0 && Length >= 512 && buf[510] == 0x55 && buf[511] == 0xAA &&
+        (hasGpt || OemCfgFilterRawMbrValid(buf, Length))) {
+        u8 sig[4], out[4];
+        RtlCopyMemory(sig, buf + 0x1B8, 4);
+        OemCfgFilterFillBytes("disk-sig", (const char *)sig, 4, out, 4);
+        RtlCopyMemory(buf + 0x1B8, out, 4);
+    }
+}
+
+#ifndef OEMCFG_HOST_TEST
+/* Disk layout / partition GUIDs: deterministic per-slot-derived GUIDs and
+ * MBR disk signature, so Get-Disk/Get-Partition/MSFT_Disk show no original
+ * GPT/MBR identifiers. PartitionType (e.g. basic data) is preserved. */
 static void OemCfgFilterPatchPartitionEntry(PARTITION_INFORMATION_EX *pe)
 {
     GUID orig;
@@ -1359,14 +1472,24 @@ static NTSTATUS OemCfgFilterReadComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, 
 {
     UNREFERENCED_PARAMETER(DeviceObject);
     if (Irp->PendingReturned) IoMarkIrpPending(Irp);
-    if (!NT_SUCCESS(Irp->IoStatus.Status) || Irp->MdlAddress == NULL || Irp->IoStatus.Information == 0) {
+    if (!NT_SUCCESS(Irp->IoStatus.Status) || Irp->MdlAddress == NULL ||
+        Irp->IoStatus.Information == 0 || Irp->MdlAddress->ByteCount == 0) {
         return STATUS_SUCCESS;
     }
     if (Irp->MdlAddress->Next != NULL) return STATUS_SUCCESS;
     {
-        ULONG len = (ULONG)Irp->IoStatus.Information;
-        u8 *buf = (u8 *)MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
-        if (buf != NULL && len > 0) {
+        ULONG len;
+        u8 *buf;
+        if (Irp->IoStatus.Information > (ULONG_PTR)Irp->MdlAddress->ByteCount) {
+            len = Irp->MdlAddress->ByteCount;
+        } else {
+            len = (ULONG)Irp->IoStatus.Information;
+        }
+        if (len == 0) return STATUS_SUCCESS;
+        /* Single locked MDL from direct I/O; safe to map/scan at completion
+         * IRQL. If the mapping cannot be created, leave the read unchanged. */
+        buf = (u8 *)MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
+        if (buf != NULL) {
             OemCfgFilterPatchRawDiskRead(buf, len, (u64)(ULONG_PTR)Context);
         }
     }
@@ -1396,7 +1519,11 @@ static NTSTATUS OemCfgFilterDispatchRead(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     irpSp = IoGetCurrentIrpStackLocation(Irp);
     off = irpSp->Parameters.Read.ByteOffset;
     len = irpSp->Parameters.Read.Length;
-    if (Irp->MdlAddress != NULL && len > 0 && off.QuadPart >= 0 && off.QuadPart < 0x10000LL) {
+    /* Intercept at all disk offsets (backup GPT lives at disk end). Only
+     * single-MDL direct reads are patched; paging I/O is passed through. */
+    if (Irp->MdlAddress != NULL && Irp->MdlAddress->Next == NULL &&
+        Irp->MdlAddress->ByteCount > 0 && len > 0 && off.QuadPart >= 0 &&
+        (Irp->Flags & (IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO)) == 0) {
         IoCopyCurrentIrpStackLocationToNext(Irp);
         IoSetCompletionRoutine(Irp, OemCfgFilterReadComplete,
                                (PVOID)(ULONG_PTR)off.QuadPart, TRUE, TRUE, TRUE);
