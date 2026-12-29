@@ -153,6 +153,10 @@ typedef struct _OEMCFG_STATS {
     uint32_t prop_count;
     uint32_t prop_ids[8];
     uint32_t prop_qtypes[8];
+    uint32_t spaceport_attached;
+    uint32_t spaceport_drive_info;
+    uint32_t spaceport_drive_list;
+    uint32_t spaceport_patched;
 } OEMCFG_STATS;
 
 typedef struct _COPY_MEMORY_BUFFER_INFO {
@@ -1472,7 +1476,9 @@ int wmain(int argc, wchar_t** argv) {
         for (int i = 0; i < 8; ++i) wprintf(L"%s0x%X", i ? L"," : L"", st.prop_ids[i]);
         wprintf(L" prop_qtypes=");
         for (int i = 0; i < 8; ++i) wprintf(L"%s0x%X", i ? L"," : L"", st.prop_qtypes[i]);
-        wprintf(L"\n");
+        wprintf(L" spaceport_attached=%u spaceport_info=%u spaceport_list=%u spaceport_patched=%u\n",
+                st.spaceport_attached, st.spaceport_drive_info,
+                st.spaceport_drive_list, st.spaceport_patched);
         return st.attached_count > 0 ? 0 : 1;
     }
     if (cmd == L"unload" || cmd == L"remove") {

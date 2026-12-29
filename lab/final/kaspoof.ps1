@@ -281,6 +281,62 @@ function Get-DiskDriverInfo {
     }
     return @{ loaded = $loaded; seed = $seed; loader = $loader; payload = $loader; filter = (Test-Path -LiteralPath $DiskFilter); vuln = (Test-Path -LiteralPath $VulnDriver) }
 }
+function Test-PhysicalDiskUniqueIdsMatch {
+    # Returns $true/$false when both cmdlets are available, $null otherwise.
+    try {
+        $g = @(Get-Disk -ErrorAction Stop | Sort-Object Number)
+        $p = @(Get-PhysicalDisk -ErrorAction Stop | Sort-Object DeviceId)
+        if ($g.Count -eq 0 -or $p.Count -eq 0) { return $null }
+        foreach ($gd in $g) {
+            $pd = $p | Where-Object { [string]$_.DeviceId -eq [string]$gd.Number } | Select-Object -First 1
+            if ($pd -and ([string]$gd.UniqueId) -ne ([string]$pd.UniqueId)) { return $false }
+        }
+        return $true
+    } catch { return $null }
+}
+function Invoke-RefreshStorageCache {
+    # Filter now derives spaceport GET_DRIVE_INFO replies; refresh the user-mode
+    # storage provider cache so Get-PhysicalDisk picks up the new UniqueId.
+    # If the provider host still holds boot-time objects, restart smphost (not
+    # spaceport; never Reset-PhysicalDisk, which is destructive).
+    $notes = @()
+    try {
+        if (Get-Command Update-StorageProviderCache -ErrorAction SilentlyContinue) {
+            Update-StorageProviderCache -DiscoveryLevel Full -ErrorAction SilentlyContinue | Out-Null
+            Update-StorageProviderCache -DiscoveryLevel Full -ErrorAction SilentlyContinue | Out-Null
+            $notes += 'storage_cache=refreshed'
+        } else {
+            $notes += 'storage_cache=cmdlet_missing'
+        }
+        if (Get-Command Update-HostStorageCache -ErrorAction SilentlyContinue) {
+            Update-HostStorageCache -ErrorAction SilentlyContinue | Out-Null
+        }
+    } catch {
+        $notes += ('storage_cache=error:' + $_.Exception.Message)
+    }
+    $match = Test-PhysicalDiskUniqueIdsMatch
+    if ($match -eq $false) {
+        try {
+            Get-Service -Name smphost -ErrorAction Stop | Out-Null
+            Restart-Service -Name smphost -Force -ErrorAction Stop
+            $notes += 'smphost=restarted'
+            if (Get-Command Update-StorageProviderCache -ErrorAction SilentlyContinue) {
+                Update-StorageProviderCache -DiscoveryLevel Full -ErrorAction SilentlyContinue | Out-Null
+                Update-StorageProviderCache -DiscoveryLevel Full -ErrorAction SilentlyContinue | Out-Null
+            }
+            if (Get-Command Update-HostStorageCache -ErrorAction SilentlyContinue) {
+                Update-HostStorageCache -ErrorAction SilentlyContinue | Out-Null
+            }
+            $match = Test-PhysicalDiskUniqueIdsMatch
+        } catch {
+            $notes += ('smphost_restart=error:' + $_.Exception.Message)
+        }
+    }
+    if ($match -eq $true) { $notes += 'physicaldisk_uniqueid=synced' }
+    elseif ($match -eq $false) { $notes += 'physicaldisk_uniqueid=mismatch' }
+    else { $notes += 'physicaldisk_uniqueid=unknown' }
+    return ($notes -join ' ')
+}
 function Invoke-LoadDiskDriver([string]$seedText) {
     if (-not (Test-Admin)) { throw 'Administrator rights are required.' }
     if (-not (Test-Path -LiteralPath $DiskLoader)) { throw ('disk loader not found: ' + $DiskLoader) }
@@ -289,15 +345,7 @@ function Invoke-LoadDiskDriver([string]$seedText) {
     if (-not $seedText) { throw 'no active seed found (apply a new identity first)' }
     $r = Invoke-DiskLoader @('load', $seedText)
     if ($r.rc -ne 0) { throw ('disk driver load failed (rc=' + $r.rc + '): ' + $r.out) }
-    $cacheLine = 'storage_cache=not_refreshed'
-    try {
-        if (Get-Command Update-StorageProviderCache -ErrorAction SilentlyContinue) {
-            Update-StorageProviderCache -DiscoveryLevel Full -ErrorAction SilentlyContinue | Out-Null
-            $cacheLine = 'storage_cache=refreshed'
-        } else {
-            $cacheLine = 'storage_cache=cmdlet_missing'
-        }
-    } catch { $cacheLine = 'storage_cache=error:' + $_.Exception.Message }
+    $cacheLine = Invoke-RefreshStorageCache
     return ($r.out + [Environment]::NewLine + $cacheLine)
 }
 function Invoke-UnloadDiskDriver([switch]$RemoveService) {

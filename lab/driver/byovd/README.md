@@ -29,7 +29,12 @@ the seed (while partition type GUIDs are preserved). Raw low-offset disk reads
 (IRP_MJ_READ) containing a valid primary GPT header are also patched in the
 filter: GPT DiskGUID, partition GUIDs when the complete entry array is in the
 same buffer, the MBR signature, and both GPT CRCs. Raw reads of the backup GPT
-or partial entry-array-only reads are not fully covered.
+or partial entry-array-only reads are not fully covered. In v4.5.1 the filter
+also attaches above `\Device\spaceport` and derives cached identifier tokens in
+`IOCTL_SPACEPORT_GET_DRIVE_INFO` (0xE70408) / `GET_DRIVES` (0xE70404) replies
+with the same `uid-id` derivation as `StorageDeviceIdProperty`, so
+`Get-PhysicalDisk.UniqueId` matches `Get-Disk.UniqueId`; `load-driver` refreshes
+the storage provider cache and restarts `smphost` only on mismatch.
 
 Requirements:
 - x64 Windows, administrator, Secure Boot OFF (unsigned UEFI SMBIOS loader),
@@ -45,8 +50,11 @@ Requirements:
   the service key and the filter stays attached until reboot (deleting live
   storage-stack filters breaks cached handles and can kill csrss/0xEF).
 - `Update-StorageProviderCache -DiscoveryLevel Full` after load is required to
-  refresh Get-PhysicalDisk Model/Serial/Firmware; Get-PhysicalDisk.UniqueId
-  remains a residual until reboot/provider rediscovery.
+  refresh Get-PhysicalDisk Model/Serial/Firmware; `load-driver` runs it twice
+  and restarts `smphost` on a UniqueId mismatch so `Get-PhysicalDisk.UniqueId`
+  picks up the spaceport reply patch. Residual: non-EUI/NAA/provider-native
+  identifier formats and hosts where `\Device\spaceport` cannot be attached
+  (`OemCfgLoader stats` reports `spaceport_attached` / `spaceport_patched`).
 
 The filter is two-phase: apply + reboot stages SMBIOS/user-mode layers and the
 disk filter is loaded on demand after each boot (`kaspoof -Mode load-driver`).

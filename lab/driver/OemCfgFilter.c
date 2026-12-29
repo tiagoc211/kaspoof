@@ -9,6 +9,10 @@
 //   * IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceUniqueIdProperty /
 //     StorageDeviceIdProperty): printable ASCII identifier runs -> same-length
 //     derived tokens (changes Get-PhysicalDisk / Get-Disk UniqueId)
+//   * Storage Spaces \Device\spaceport IOCTL_SPACEPORT_GET_DRIVE_INFO /
+//     GET_DRIVES replies: cached EUI/NAA hex identifier strings, UTF-16 copies
+//     and raw identifier bytes -> same uid-id derivation as the properties
+//     above, so Get-PhysicalDisk.UniqueId matches Get-Disk.UniqueId.
 //   * IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceProtocolSpecificProperty /
 //     StorageAdapterProtocolSpecificProperty) NVMe Identify Controller:
 //       SN (bytes 4..23), MN (24..63), FR (64..71) -> derived tokens
@@ -84,6 +88,7 @@ typedef struct _STORAGE_DEVICE_DESCRIPTOR {
 #ifndef OEMCFG_HOST_TEST
 typedef struct _DEVICE_EXTENSION {
     PDEVICE_OBJECT LowerDeviceObject;
+    BOOLEAN IsSpaceport;
 } DEVICE_EXTENSION, *PDEVICE_EXTENSION;
 
 static LONG g_AttachedCount = 0;
@@ -114,6 +119,10 @@ typedef struct _OEMCFG_STATS {
     ULONG prop_count;
     ULONG prop_ids[8];
     ULONG prop_qtypes[8];
+    ULONG spaceport_attached;
+    ULONG spaceport_drive_info;
+    ULONG spaceport_drive_list;
+    ULONG spaceport_patched;
 } OEMCFG_STATS, *POEMCFG_STATS;
 static OEMCFG_STATS g_Stats = { 0x4F454D53u, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0 };
 
@@ -126,8 +135,15 @@ static OEMCFG_STATS g_Stats = { 0x4F454D53u, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 
 #define OEMCFG_PATCH_FW_INFO       6u
 #define OEMCFG_PATCH_DISK_LAYOUT   8u
 #define OEMCFG_PATCH_PART_INFO     9u
+#define OEMCFG_PATCH_SPACEPORT_INFO  10u
+#define OEMCFG_PATCH_SPACEPORT_DRIVES 11u
 /* CTL_CODE(IOCTL_STORAGE_BASE=0x2D, 0x0700, METHOD_BUFFERED, FILE_ANY_ACCESS) */
 #define OEMCFG_IOCTL_FW_GET_INFO   0x002D1C00u
+/* Storage Spaces spaceport control device (\\.\spaceport): CTL_CODE(0xE7,
+ * 0x101/0x102, METHOD_BUFFERED, FILE_ANY_ACCESS). Get-PhysicalDisk's cached
+ * UniqueId is built from IOCTL_SPACEPORT_GET_DRIVE_INFO replies. */
+#define OEMCFG_IOCTL_SPACEPORT_GET_DRIVES     0x00E70404u
+#define OEMCFG_IOCTL_SPACEPORT_GET_DRIVE_INFO 0x00E70408u
 
 typedef enum _OEMCFG_PATCH_KIND {
     PatchScsiBuffered = 1,
@@ -866,6 +882,332 @@ static void OemCfgFilterPatchUniqueId(PVOID Buffer, ULONG Length)
     }
 }
 
+/* ------------------------------------------------------------------------- */
+/* Storage Spaces spaceport cached drive identity. Get-PhysicalDisk.UniqueId
+ * is built from the cached identifier returned by spaceport.sys
+ * (IOCTL_SPACEPORT_GET_DRIVE_INFO = 0xE70408 / GET_DRIVES = 0xE70404), not
+ * from a live StorageDeviceIdProperty query. The cached UniqueId is an ASCII
+ * rendering of the same binary identifier exposed through VPD 0x83 /
+ * StorageDeviceIdProperty (e.g. "eui.<16hex>" or bare "<16hex>"). Decode each
+ * identifier token, apply the same "uid-id" byte derivation (with the NAA/EUI
+ * top-nibble rule) used for those properties, and re-encode in place keeping
+ * prefix, case and width; matching raw binary copies in the reply are patched
+ * too. The reply is a METHOD_BUFFERED SystemBuffer copy, so this only edits
+ * the caller's output data and cannot corrupt kernel structures. */
+
+typedef struct _OEMCFG_SP_ID {
+    ULONG Len;
+    u8 Orig[16];
+    u8 Derived[16];
+} OEMCFG_SP_ID;
+
+#define OEMCFG_SP_ID_MAX 16
+
+static int OemCfgFilterHexVal(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static char OemCfgFilterUpperHex(u8 v)
+{
+    static const char kUpper[] = "0123456789ABCDEF";
+    return kUpper[v & 15];
+}
+
+static char OemCfgFilterLowerHex(u8 v)
+{
+    static const char kLower[] = "0123456789abcdef";
+    return kLower[v & 15];
+}
+
+static int OemCfgFilterIsAlnum(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+static int OemCfgFilterBytesEqual(const u8 *a, const u8 *b, ULONG len)
+{
+    ULONG i;
+    for (i = 0; i < len; ++i) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
+static void OemCfgFilterSpaceportAddId(OEMCFG_SP_ID *map, ULONG *count,
+                                       const u8 *orig, ULONG len)
+{
+    ULONG i;
+    if (len != 8 && len != 16) return;
+    for (i = 0; i < *count; ++i) {
+        if (map[i].Len == len && OemCfgFilterBytesEqual(map[i].Orig, orig, len)) return;
+    }
+    if (*count >= OEMCFG_SP_ID_MAX) return;
+    map[*count].Len = len;
+    RtlCopyMemory(map[*count].Orig, orig, len);
+    OemCfgFilterFillBytes("uid-id", (const char *)orig, len, map[*count].Derived, len);
+    map[*count].Derived[0] = (u8)((orig[0] & 0xF0) | (map[*count].Derived[0] & 0x0F));
+    (*count)++;
+}
+
+static const OEMCFG_SP_ID *OemCfgFilterSpaceportLookup(const OEMCFG_SP_ID *map, ULONG count,
+                                                       const u8 *orig, ULONG len)
+{
+    ULONG i;
+    for (i = 0; i < count; ++i) {
+        if (map[i].Len == len && OemCfgFilterBytesEqual(map[i].Orig, orig, len)) return &map[i];
+    }
+    return NULL;
+}
+
+static void OemCfgFilterSpaceportDecodeHex(const u8 *src, ULONG n, u8 *out)
+{
+    ULONG k;
+    for (k = 0; k < n / 2; ++k) {
+        out[k] = (u8)((OemCfgFilterHexVal((char)src[k * 2]) << 4) |
+                      OemCfgFilterHexVal((char)src[k * 2 + 1]));
+    }
+}
+
+static int OemCfgFilterSpaceportCaseUpper(const u8 *src, ULONG n)
+{
+    ULONG k;
+    int upper = 0, lower = 0;
+
+    for (k = 0; k < n; ++k) {
+        char c = (char)src[k];
+        if (c >= 'A' && c <= 'F') upper = 1;
+        else if (c >= 'a' && c <= 'f') lower = 1;
+    }
+    if (upper) return 1;
+    if (lower) return 0;
+    return -1;
+}
+
+static int OemCfgFilterHasPrefixCI(const u8 *p, const char *prefix)
+{
+    ULONG i;
+    for (i = 0; prefix[i] != 0; ++i) {
+        char c = (char)p[i];
+        char want = prefix[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c != want) return 0;
+    }
+    return 1;
+}
+
+static void OemCfgFilterSpaceportCollectAscii(const u8 *buf, ULONG len,
+                                              OEMCFG_SP_ID *map, ULONG *count)
+{
+    ULONG i = 0;
+
+    while (i < len) {
+        ULONG start, n;
+        if (OemCfgFilterHexVal((char)buf[i]) < 0 ||
+            (i > 0 && OemCfgFilterIsAlnum((char)buf[i - 1]))) {
+            i++;
+            continue;
+        }
+        start = i;
+        while (i < len && OemCfgFilterHexVal((char)buf[i]) >= 0) i++;
+        n = i - start;
+        if ((n == 16 || n == 32) && (i == len || !OemCfgFilterIsAlnum((char)buf[i]))) {
+            u8 orig[16];
+            OemCfgFilterSpaceportDecodeHex(buf + start, n, orig);
+            OemCfgFilterSpaceportAddId(map, count, orig, n / 2);
+        }
+    }
+}
+
+static void OemCfgFilterSpaceportCollectUtf16(const u8 *buf, ULONG len,
+                                              OEMCFG_SP_ID *map, ULONG *count)
+{
+    ULONG i = 0;
+
+    while (i + 1 < len) {
+        if (buf[i] >= 0x20 && buf[i] < 0x7F && buf[i + 1] == 0) {
+            ULONG runStart = i;
+            char tmp[128];
+            ULONG n = 0;
+            while (i + 1 < len && buf[i] >= 0x20 && buf[i] < 0x7F && buf[i + 1] == 0 && n < 127) {
+                tmp[n++] = (char)buf[i];
+                i += 2;
+            }
+            if (n >= 4) {
+                ULONG p;
+                for (p = 0; p + 4 < n; ++p) {
+                    ULONG body, hlen;
+                    if (!OemCfgFilterHasPrefixCI((const u8 *)tmp + p, "eui.") &&
+                        !OemCfgFilterHasPrefixCI((const u8 *)tmp + p, "naa.")) continue;
+                    body = p + 4;
+                    hlen = 0;
+                    while (body + hlen < n && OemCfgFilterHexVal(tmp[body + hlen]) >= 0) hlen++;
+                    if ((hlen == 16 || hlen == 32) &&
+                        (body + hlen == n || !OemCfgFilterIsAlnum(tmp[body + hlen]))) {
+                        u8 orig[16];
+                        OemCfgFilterSpaceportDecodeHex((const u8 *)tmp + body, hlen, orig);
+                        OemCfgFilterSpaceportAddId(map, count, orig, hlen / 2);
+                    }
+                }
+            }
+            if (i == runStart) i += 2;
+        } else {
+            i++;
+        }
+    }
+}
+
+static ULONG OemCfgFilterSpaceportPatchAscii(u8 *buf, ULONG len,
+                                             const OEMCFG_SP_ID *map, ULONG count)
+{
+    ULONG i = 0, changed = 0;
+
+    while (i < len) {
+        ULONG start, n;
+        if (OemCfgFilterHexVal((char)buf[i]) < 0 ||
+            (i > 0 && OemCfgFilterIsAlnum((char)buf[i - 1]))) {
+            i++;
+            continue;
+        }
+        start = i;
+        while (i < len && OemCfgFilterHexVal((char)buf[i]) >= 0) i++;
+        n = i - start;
+        if ((n == 16 || n == 32) && (i == len || !OemCfgFilterIsAlnum((char)buf[i]))) {
+            u8 orig[16];
+            const OEMCFG_SP_ID *m;
+            int upper;
+            ULONG k;
+
+            OemCfgFilterSpaceportDecodeHex(buf + start, n, orig);
+            m = OemCfgFilterSpaceportLookup(map, count, orig, n / 2);
+            if (m == NULL) continue;
+            upper = OemCfgFilterSpaceportCaseUpper(buf + start, n);
+            if (upper < 0) {
+                if (start >= 4 && buf[start - 1] == '.' &&
+                    OemCfgFilterHasPrefixCI(buf + start - 4, "eui.")) {
+                    upper = 0;
+                } else {
+                    upper = 1;
+                }
+            }
+            for (k = 0; k < n; ++k) {
+                u8 byte = m->Derived[k / 2];
+                u8 nib = (k % 2 == 0) ? (u8)(byte >> 4) : (u8)(byte & 0x0F);
+                buf[start + k] = (u8)(upper ? OemCfgFilterUpperHex(nib) : OemCfgFilterLowerHex(nib));
+            }
+            changed++;
+        }
+    }
+    return changed;
+}
+
+static ULONG OemCfgFilterSpaceportPatchUtf16(u8 *buf, ULONG len,
+                                             const OEMCFG_SP_ID *map, ULONG count)
+{
+    ULONG i = 0, changed = 0;
+
+    while (i + 1 < len) {
+        if (buf[i] >= 0x20 && buf[i] < 0x7F && buf[i + 1] == 0) {
+            ULONG runStart = i;
+            char tmp[128];
+            ULONG n = 0;
+            while (i + 1 < len && buf[i] >= 0x20 && buf[i] < 0x7F && buf[i + 1] == 0 && n < 127) {
+                tmp[n++] = (char)buf[i];
+                i += 2;
+            }
+            if (n >= 4) {
+                ULONG p;
+                for (p = 0; p + 4 < n; ++p) {
+                    ULONG body, hlen;
+                    u8 orig[16];
+                    const OEMCFG_SP_ID *m;
+                    int upper;
+                    ULONG k;
+
+                    if (!OemCfgFilterHasPrefixCI((const u8 *)tmp + p, "eui.") &&
+                        !OemCfgFilterHasPrefixCI((const u8 *)tmp + p, "naa.")) continue;
+                    body = p + 4;
+                    hlen = 0;
+                    while (body + hlen < n && OemCfgFilterHexVal(tmp[body + hlen]) >= 0) hlen++;
+                    if ((hlen != 16 && hlen != 32) ||
+                        (body + hlen != n && OemCfgFilterIsAlnum(tmp[body + hlen]))) continue;
+                    OemCfgFilterSpaceportDecodeHex((const u8 *)tmp + body, hlen, orig);
+                    m = OemCfgFilterSpaceportLookup(map, count, orig, hlen / 2);
+                    if (m == NULL) continue;
+                    upper = OemCfgFilterSpaceportCaseUpper((const u8 *)tmp + body, hlen);
+                    if (upper < 0) {
+                        upper = OemCfgFilterHasPrefixCI((const u8 *)tmp + p, "eui.") ? 0 : 1;
+                    }
+                    for (k = 0; k < hlen; ++k) {
+                        u8 byte = m->Derived[k / 2];
+                        u8 nib = (k % 2 == 0) ? (u8)(byte >> 4) : (u8)(byte & 0x0F);
+                        buf[runStart + (body + k) * 2] =
+                            (u8)(upper ? OemCfgFilterUpperHex(nib) : OemCfgFilterLowerHex(nib));
+                    }
+                    changed++;
+                }
+            }
+            if (i == runStart) i += 2;
+        } else {
+            i++;
+        }
+    }
+    return changed;
+}
+
+static int OemCfgFilterInPrintableRun(const u8 *buf, ULONG len, ULONG pos)
+{
+    ULONG start = pos, end = pos;
+    while (start > 0 && buf[start - 1] >= 0x20 && buf[start - 1] <= 0x7E) start--;
+    while (end < len && buf[end] >= 0x20 && buf[end] <= 0x7E) end++;
+    return (end - start) >= 4;
+}
+
+static ULONG OemCfgFilterSpaceportPatchRaw(u8 *buf, ULONG len,
+                                           const OEMCFG_SP_ID *map, ULONG count)
+{
+    ULONG i = 0, changed = 0;
+
+    while (i < len) {
+        ULONG m;
+        int matched = 0;
+        for (m = 0; m < count; ++m) {
+            ULONG l = map[m].Len;
+            if (l <= len - i && OemCfgFilterBytesEqual(buf + i, map[m].Orig, l)) {
+                if (!OemCfgFilterInPrintableRun(buf, len, i)) {
+                    RtlCopyMemory(buf + i, map[m].Derived, l);
+                    changed++;
+                }
+                i += l;
+                matched = 1;
+                break;
+            }
+        }
+        if (!matched) i++;
+    }
+    return changed;
+}
+
+static ULONG OemCfgFilterPatchSpaceport(PVOID Buffer, ULONG Length)
+{
+    u8 *buf = (u8 *)Buffer;
+    OEMCFG_SP_ID map[OEMCFG_SP_ID_MAX];
+    ULONG count = 0, changed = 0;
+
+    if (buf == NULL || Length == 0) return 0;
+    RtlZeroMemory(map, sizeof(map));
+    OemCfgFilterSpaceportCollectAscii(buf, Length, map, &count);
+    OemCfgFilterSpaceportCollectUtf16(buf, Length, map, &count);
+    if (count == 0) return 0;
+    changed += OemCfgFilterSpaceportPatchAscii(buf, Length, map, count);
+    changed += OemCfgFilterSpaceportPatchUtf16(buf, Length, map, count);
+    changed += OemCfgFilterSpaceportPatchRaw(buf, Length, map, count);
+    return changed;
+}
+
 /* Length of an ASCII field without trailing spaces / NULs. */
 static ULONG OemCfgFilterTrimLen(const char *s, ULONG len)
 {
@@ -1304,7 +1646,7 @@ static NTSTATUS OemCfgFilterPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 
     if (Context != NULL) {
         ULONG_PTR c = (ULONG_PTR)Context;
-        if (c <= OEMCFG_PATCH_PART_INFO) {
+        if (c <= OEMCFG_PATCH_SPACEPORT_DRIVES) {
             PVOID sys = Irp->AssociatedIrp.SystemBuffer;
             ULONG len = (ULONG)Irp->IoStatus.Information;
             if (len > 0x100000) len = 0x100000;
@@ -1331,6 +1673,11 @@ static NTSTATUS OemCfgFilterPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp,
                     OemCfgFilterPatchDiskLayout(sys, len);
                 } else if (c == OEMCFG_PATCH_PART_INFO) {
                     OemCfgFilterPatchPartitionInfo(sys, len);
+                } else if (c == OEMCFG_PATCH_SPACEPORT_INFO ||
+                           c == OEMCFG_PATCH_SPACEPORT_DRIVES) {
+                    if (OemCfgFilterPatchSpaceport(sys, len) > 0) {
+                        InterlockedIncrement((LONG*)&g_Stats.spaceport_patched);
+                    }
                 }
             }
         } else {
@@ -1393,6 +1740,10 @@ static NTSTATUS OemCfgFilterDispatchRead(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         return STATUS_INVALID_DEVICE_REQUEST;
     }
+    if (devExt->IsSpaceport) {
+        IoSkipCurrentIrpStackLocation(Irp);
+        return IoCallDriver(devExt->LowerDeviceObject, Irp);
+    }
     irpSp = IoGetCurrentIrpStackLocation(Irp);
     off = irpSp->Parameters.Read.ByteOffset;
     len = irpSp->Parameters.Read.Length;
@@ -1445,6 +1796,26 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
     }
     irpSp = IoGetCurrentIrpStackLocation(Irp);
     code = irpSp->Parameters.DeviceIoControl.IoControlCode;
+    if (devExt->IsSpaceport) {
+        PVOID spContext = NULL;
+        InterlockedIncrement((LONG*)&g_Stats.total_dev_control);
+        if (code == OEMCFG_IOCTL_SPACEPORT_GET_DRIVE_INFO) {
+            InterlockedIncrement((LONG*)&g_Stats.spaceport_drive_info);
+            spContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_SPACEPORT_INFO;
+        } else if (code == OEMCFG_IOCTL_SPACEPORT_GET_DRIVES) {
+            InterlockedIncrement((LONG*)&g_Stats.spaceport_drive_list);
+            spContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_SPACEPORT_DRIVES;
+        }
+        if (spContext != NULL && Irp->MdlAddress == NULL &&
+            Irp->AssociatedIrp.SystemBuffer != NULL) {
+            InterlockedIncrement((LONG*)&g_Stats.patch_requests);
+            IoCopyCurrentIrpStackLocationToNext(Irp);
+            IoSetCompletionRoutine(Irp, OemCfgFilterPatchComplete, spContext, TRUE, TRUE, TRUE);
+            return IoCallDriver(devExt->LowerDeviceObject, Irp);
+        }
+        IoSkipCurrentIrpStackLocation(Irp);
+        return IoCallDriver(devExt->LowerDeviceObject, Irp);
+    }
     inLen = irpSp->Parameters.DeviceIoControl.InputBufferLength;
     outLen = irpSp->Parameters.DeviceIoControl.OutputBufferLength;
     PVOID sys = Irp->AssociatedIrp.SystemBuffer;
@@ -1624,19 +1995,20 @@ static NTSTATUS OemCfgFilterDispatchCreateClose(PDEVICE_OBJECT DeviceObject, PIR
     return OemCfgFilterPassThrough(DeviceObject, Irp);
 }
 
-static NTSTATUS OemCfgFilterAttachToTarget(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT TargetDevice)
+static NTSTATUS OemCfgFilterAttachToTarget(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT TargetDevice, BOOLEAN IsSpaceport)
 {
     PDEVICE_OBJECT filterDevice = NULL;
     PDEVICE_EXTENSION devExt;
     NTSTATUS status;
 
-    status = IoCreateDevice(DriverObject, sizeof(DEVICE_EXTENSION), NULL, FILE_DEVICE_DISK,
+    status = IoCreateDevice(DriverObject, sizeof(DEVICE_EXTENSION), NULL, TargetDevice->DeviceType,
                             FILE_DEVICE_SECURE_OPEN, FALSE, &filterDevice);
     if (!NT_SUCCESS(status)) {
         return status;
     }
     devExt = (PDEVICE_EXTENSION)filterDevice->DeviceExtension;
     RtlZeroMemory(devExt, sizeof(*devExt));
+    devExt->IsSpaceport = IsSpaceport;
 
     {
         PDEVICE_OBJECT attached = NULL;
@@ -1655,12 +2027,13 @@ static NTSTATUS OemCfgFilterAttachToTarget(PDRIVER_OBJECT DriverObject, PDEVICE_
 
     filterDevice->Flags &= ~DO_DEVICE_INITIALIZING;
     InterlockedIncrement(&g_AttachedCount);
+    if (IsSpaceport) InterlockedIncrement((LONG*)&g_Stats.spaceport_attached);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS OemCfgFilterAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalDeviceObject)
 {
-    return OemCfgFilterAttachToTarget(DriverObject, PhysicalDeviceObject);
+    return OemCfgFilterAttachToTarget(DriverObject, PhysicalDeviceObject, FALSE);
 }
 
 /* Build \Device\HarddiskN\DRN without CRT swprintf. */
@@ -1691,23 +2064,24 @@ static VOID OemCfgFilterBuildDiskName(PULONG DiskNumber, PWCHAR Buffer, ULONG Bu
     Buffer[i] = 0;
 }
 
-static VOID OemCfgFilterAttachOne(PDRIVER_OBJECT DriverObject, const WCHAR* nameText)
+static BOOLEAN OemCfgFilterAttachOne(PDRIVER_OBJECT DriverObject, const WCHAR* nameText, BOOLEAN IsSpaceport)
 {
     UNICODE_STRING name;
     PFILE_OBJECT fileObject = NULL;
     PDEVICE_OBJECT targetDevice = NULL;
     NTSTATUS status;
+    BOOLEAN attached = FALSE;
 
     RtlInitUnicodeString(&name, nameText);
     status = IoGetDeviceObjectPointer(&name, FILE_READ_ATTRIBUTES, &fileObject, &targetDevice);
     if (NT_SUCCESS(status) && targetDevice != NULL) {
-        NTSTATUS ast = OemCfgFilterAttachToTarget(DriverObject, targetDevice);
-        if (!NT_SUCCESS(ast)) {
-        }
+        NTSTATUS ast = OemCfgFilterAttachToTarget(DriverObject, targetDevice, IsSpaceport);
+        if (NT_SUCCESS(ast)) attached = TRUE;
         if (fileObject != NULL) {
             ObDereferenceObject(fileObject);
         }
     }
+    return attached;
 }
 
 static VOID OemCfgFilterAttachExistingDisks(PDRIVER_OBJECT DriverObject)
@@ -1717,8 +2091,17 @@ static VOID OemCfgFilterAttachExistingDisks(PDRIVER_OBJECT DriverObject)
     for (n = 0; n < 64; ++n) {
         WCHAR nameBuf[64];
         OemCfgFilterBuildDiskName(&n, nameBuf, (ULONG)(sizeof(nameBuf) / sizeof(nameBuf[0])));
-        OemCfgFilterAttachOne(DriverObject, nameBuf);
+        OemCfgFilterAttachOne(DriverObject, nameBuf, FALSE);
     }
+}
+
+/* Attach above the Spaceport control device so cached PhysicalDisk identity
+ * (Get-PhysicalDisk.UniqueId) returned to the storage provider matches the
+ * live disk filter derivation. Missing device is non-fatal. */
+static VOID OemCfgFilterAttachSpaceport(PDRIVER_OBJECT DriverObject)
+{
+    if (OemCfgFilterAttachOne(DriverObject, L"\\Device\\spaceport", TRUE)) return;
+    OemCfgFilterAttachOne(DriverObject, L"\\??\\spaceport", TRUE);
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
@@ -1776,6 +2159,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     /* Runtime BYOVD load: attach to disks that already exist. When loaded as
      * a PnP class filter this loop simply finds nothing and AddDevice is used. */
     OemCfgFilterAttachExistingDisks(DriverObject);
+    OemCfgFilterAttachSpaceport(DriverObject);
     return STATUS_SUCCESS;
 }
 #endif /* OEMCFG_HOST_TEST */
