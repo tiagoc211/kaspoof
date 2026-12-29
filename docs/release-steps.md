@@ -110,6 +110,12 @@ Last verified on ARM64 VM: `[e2e] OK` for all seven phases (run against the
 
 ## Recovery notes
 
+If an older build (<= 2.1.4) fails with `restore step failed: open
+HKLM\SYSTEM\CurrentControlSet\Services\EventLog\State: Access is denied`,
+install 2.1.5+ (it treats that trace value as optional and tolerates legacy
+journal records), run `kaspoof -Mode restore -NoReboot`, restart, then apply a
+new identity again. Do not reboot while the old journal is still present.
+
 If a boot failure occurs, use WinRE Command Prompt to restore the disk stack:
 
 - Load the offline SYSTEM hive and set `UpperFilters=partmgr` on the DiskDrive class key.
