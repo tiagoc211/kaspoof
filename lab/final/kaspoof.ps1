@@ -3,10 +3,11 @@
 # Flow (all layers share one master seed):
 #   New identity : generate random seed -> revert old -> stage SMBIOS ESP seed,
 #                  cfgctl apply --seed (registry incl. computer name/ProductId/
-#                  InstallDate, GPU, NetworkList profiles, all fixed NTFS volumes)
+#                  InstallDate, GPU, NetworkList profiles, MountedDevices
+#                  volume-GUID aliases, all fixed NTFS volumes)
 #                  -> mac-spoof apply (Wi-Fi 2, Ethernet 2, no restart) -> prompt
 #                  Restart. One reboot activates SMBIOS (UEFI pre-boot), computer
-#                  name, MACs and refreshes mounted volume serials.
+#                  name, MACs, mounted volume serials and volume-GUID aliases.
 #   Status       : compares the four layer seeds and prints derived tokens.
 #   Restore      : cfgctl restore, mac-spoof revert, SMBIOS config -> probe,
 #                  legacy disk-filter cleanup -> prompt Restart (originals return).
@@ -496,9 +497,9 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     if (-not $NoRebootFlag) {
         $log.Add('')
         if (Test-Path -LiteralPath $DiskLoader) {
-            $log.Add('RESTART REQUIRED: SMBIOS (pre-boot), computer name, MACs and mounted volume serials activate after a restart. Then run Load disk driver (Phase 2).')
+            $log.Add('RESTART REQUIRED: SMBIOS (pre-boot), computer name, MACs, mounted volume serials and volume-GUID aliases activate after a restart. Then run Load disk driver (Phase 2).')
         } else {
-            $log.Add('RESTART REQUIRED: SMBIOS (pre-boot), computer name, MACs and mounted volume serials activate after a restart.')
+            $log.Add('RESTART REQUIRED: SMBIOS (pre-boot), computer name, MACs, mounted volume serials and volume-GUID aliases activate after a restart.')
         }
     }
     return ($log -join [Environment]::NewLine)

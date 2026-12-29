@@ -62,10 +62,27 @@
   raw bytes matched Get-Disk/Get-Partition GUID bytes; verify still 82/2.
   Residual: backup GPT at the end of disk and entry-array-only/partial reads
   are not fully covered.
+- [x] MountedDevices volume-GUID aliases (4.5.4): CfgCtl renames
+  `HKLM\SYSTEM\MountedDevices` `\??\Volume{GUID}` value names for fixed GPT/MBR
+  volumes to seed-derived GUIDs (GPT uses the same `disk-part` derivation as the
+  filter's patched partition GUID; MBR uses a `volume-guid` domain). Drive-letter
+  `\DosDevices\*` entries and the binary volume-ID data (`DMIO:ID:` + GPT
+  partition GUID / MBR signature+offset) are untouched, so boot-time mount
+  matching, drive letters and restore journaling stay intact; old/new value
+  records use the existing `reg` journal kind (delete old + add new, reversed on
+  restore). New aliases become visible after reboot. Residual: original
+  partition/signature bytes remain in MountedDevices data (needed before the
+  runtime filter loads), `Enum\STORAGE\Volume\<GUID><offset>` and
+  DeviceClasses/volsnap/service Enum PnP paths still contain the original volume
+  GUID/offset (renaming device-instance keys breaks volume PnP like `Enum\SCSI`),
+  per-user `MountPoints2` keys are not scrubbed, and builds that derive volume
+  GUIDs without stored aliases keep the original until a kernel/mountmgr patch.
+  Needs x64 apply/reboot/restore hardware validation.
 - [ ] Remaining V4 stealth: reduce identity residuals
   (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
-  GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads), two-phase window, and
-  environment footprint.
+  GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads, MountedDevices binary
+  volume IDs / `Enum\STORAGE\Volume`), two-phase window, and environment
+  footprint.
   `Get-PhysicalDisk.UniqueId` investigation: provider caches it in
   `smphost`/`WmiPrvSE`, ignores `StorageProvider.Discover`, and the only
   device IOCTL it issues is `0x2D118C` (dependent-disk probe, input `2`,
@@ -293,4 +310,8 @@
 - [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` (hardware-backed; LWF OID interception confirmed ineffective — NDIS/CIM cache)
 - [ ] Adapter interface GUIDs / `NetCfgInstanceId` (renaming breaks NDIS miniport add in VM test; not enabled)
 - [ ] Disk `PNPDeviceID` / Enum\SCSI path (runtime filter intercepts storage IOCTLs only)
+- [ ] MountedDevices binary volume IDs, `Enum\STORAGE\Volume` / DeviceClasses PnP
+  keys, and per-user `MountPoints2` volume-GUID entries (4.5.4 only renames the
+  journaled `\??\Volume{GUID}` aliases; binary IDs must match boot-time on-disk
+  partitions and renaming Enum keys breaks volume PnP)
 - [ ] USB serials / Container IDs, Bluetooth radio, display-miniport EDID fields

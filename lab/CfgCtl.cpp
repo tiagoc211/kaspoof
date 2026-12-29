@@ -22,6 +22,14 @@
 //             NTFS volume (all drive letters: C:, D:, E:, ...), patched through
 //             \\.\X: (full 512-byte sector write, flushed); the mounted
 //             filesystem shows it after the next reboot.
+//   volguid   MountedDevices (\??\Volume{GUID}) alias value names for fixed
+//             volumes are moved to seed-derived GUIDs (GPT uses the same
+//             disk-part derivation as the runtime filter's PartitionId; MBR
+//             uses a volume-guid domain). Value data, drive-letter entries and
+//             the persistent volume-ID -> mount mapping stay untouched so the
+//             boot-time mount manager still matches on-disk original IDs; the
+//             new alias becomes visible after reboot. Old/new value changes are
+//             journaled with the existing reg record type.
 //   netprof   NetworkList profiles + signatures: rename profile keys to
 //             derived UUIDs, rewrite ProfileGuid references, profile names,
 //             created/last-connected dates, signature gateway MAC (matching the
@@ -104,6 +112,8 @@ const wchar_t* const kHwProfilesKey = L"SYSTEM\\CurrentControlSet\\Control\\IDCo
 const wchar_t* const kHwProfileGuidName = L"HwProfileGuid";
 const wchar_t* const kSqmKey = L"SOFTWARE\\Microsoft\\SQMClient";
 const wchar_t* const kSqmMachineIdName = L"MachineId";
+// Canonical mount-manager persistent name database (sibling of ControlSetNNN).
+const wchar_t* const kMountedDevicesKey = L"SYSTEM\\MountedDevices";
 
 const size_t kSectorSize = 512;
 const size_t kSerialOffset = 0x48;
@@ -310,6 +320,119 @@ std::string FormatUuid(const Uuid16& input, bool braces, bool upper, bool setV4)
     return out;
 }
 
+// Windows GUID binary layout (Data1/Data2/Data3 little-endian, Data4 raw) and
+// its canonical text form. Required for GPT partition GUIDs / MountedDevices.
+bool ParseGuidCanonicalW(const std::wstring& text, Uuid16& out) {
+    if (text.size() != 36) return false;
+    if (text[8] != L'-' || text[13] != L'-' || text[18] != L'-' || text[23] != L'-') return false;
+    uint8_t canonical[16] = {};
+    size_t byteIndex = 0;
+    int hi = 0, nibbles = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) continue;
+        const wchar_t c = text[i];
+        if (c > 0x7F) return false;
+        const int v = HexNibble(static_cast<char>(c));
+        if (v < 0) return false;
+        if ((nibbles & 1) == 0) {
+            hi = v;
+        } else {
+            if (byteIndex >= 16) return false;
+            canonical[byteIndex++] = static_cast<uint8_t>((hi << 4) | v);
+        }
+        ++nibbles;
+    }
+    if (byteIndex != 16) return false;
+    out[0] = canonical[3]; out[1] = canonical[2]; out[2] = canonical[1]; out[3] = canonical[0];
+    out[4] = canonical[5]; out[5] = canonical[4];
+    out[6] = canonical[7]; out[7] = canonical[6];
+    for (size_t i = 8; i < 16; ++i) out[i] = canonical[i];
+    return true;
+}
+
+std::wstring FormatGuidStructW(const Uuid16& guid, bool braces, bool upper) {
+    const uint8_t canonical[16] = {
+        guid[3], guid[2], guid[1], guid[0], guid[5], guid[4], guid[7], guid[6],
+        guid[8], guid[9], guid[10], guid[11], guid[12], guid[13], guid[14], guid[15]};
+    const char* digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    std::wstring out;
+    out.reserve(braces ? 38 : 36);
+    if (braces) out.push_back(L'{');
+    for (size_t i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) out.push_back(L'-');
+        out.push_back(static_cast<wchar_t>(digits[canonical[i] >> 4]));
+        out.push_back(static_cast<wchar_t>(digits[canonical[i] & 0x0F]));
+    }
+    if (braces) out.push_back(L'}');
+    return out;
+}
+
+bool GuidIsZero(const Uuid16& guid) {
+    for (uint8_t b : guid) {
+        if (b != 0) return false;
+    }
+    return true;
+}
+
+struct MountedVolumeAlias {
+    std::wstring prefix;
+    std::wstring guidText;
+    std::wstring suffix;
+    Uuid16 guid{};
+};
+
+// Recognize MountedDevices persistent volume-alias value names:
+// \??\Volume{GUID} (or \DosDevices\Volume{GUID}) with optional trailing backslash.
+bool ParseMountedVolumeAliasName(const std::wstring& name, MountedVolumeAlias& out) {
+    static const wchar_t* const kPrefixes[] = {L"\\??\\Volume{", L"\\DosDevices\\Volume{"};
+    for (const wchar_t* prefix : kPrefixes) {
+        const size_t plen = std::wcslen(prefix);
+        if (name.size() < plen + 37) continue;
+        if (_wcsnicmp(name.c_str(), prefix, plen) != 0) continue;
+        if (name[plen + 36] != L'}') continue;
+        const std::wstring guidText = name.substr(plen, 36);
+        Uuid16 guid{};
+        if (!ParseGuidCanonicalW(guidText, guid)) continue;
+        const std::wstring suffix = name.substr(plen + 37);
+        if (!suffix.empty() && suffix != L"\\") continue;
+        out.prefix = name.substr(0, plen);
+        out.guidText = guidText;
+        out.suffix = suffix;
+        out.guid = guid;
+        return true;
+    }
+    return false;
+}
+
+bool IsMountedVolumeAliasValueName(const std::wstring& name) {
+    MountedVolumeAlias alias;
+    return ParseMountedVolumeAliasName(name, alias);
+}
+
+bool GuidTextHasUpper(const std::wstring& text) {
+    for (wchar_t c : text) {
+        if (c >= L'A' && c <= L'F') return true;
+    }
+    return false;
+}
+
+bool LooksLikeUtf16Ascii(const Bytes& data) {
+    if (data.size() < 4 || (data.size() % 2) != 0) return false;
+    for (size_t i = 0; i < data.size(); i += 2) {
+        if (data[i + 1] != 0) return false;
+        if (data[i] < 0x20 || data[i] > 0x7E) return false;
+    }
+    return true;
+}
+
+bool MountedVolumeBlobIsGpt(const Bytes& data) {
+    return data.size() == 24 && std::memcmp(data.data(), "DMIO:ID:", 8) == 0;
+}
+
+bool MountedVolumeBlobIsMbr(const Bytes& data) {
+    return data.size() == 12 && !LooksLikeUtf16Ascii(data);
+}
+
 void Sha256Into(const std::string& data, Hash32& out);
 
 Hash32 Sha256(const std::string& data) {
@@ -368,6 +491,29 @@ Bytes DeriveSerial(const std::string& seed, const std::string& drive) {
     }
     if (lowZero) serial[0] = 1;
     return serial;
+}
+
+// Same derivation as OemCfgFilter.c OemCfgFilterDeriveGuid("disk-part", ...):
+// SHA-256("hwidlab/disk-bytes/v1/disk-part:" + seed + ":" + 16-byte GUID),
+// first 16 bytes, RFC 4122 version 4 / variant bits.
+Uuid16 DeriveFilterDiskPartGuid(const std::string& seed, const Uuid16& orig) {
+    std::string input = "hwidlab/disk-bytes/v1/disk-part:" + seed + ":";
+    input.append(reinterpret_cast<const char*>(orig.data()), orig.size());
+    const Hash32 h = Sha256(input);
+    Uuid16 out{};
+    std::copy(h.begin(), h.begin() + 16, out.begin());
+    out[7] = static_cast<uint8_t>((out[7] & 0x0F) | 0x40);
+    out[8] = static_cast<uint8_t>((out[8] & 0x3F) | 0x80);
+    return out;
+}
+
+// Seed-derived GUID in Windows GUID struct byte layout (for MBR aliases and
+// collision fallback; GPT aliases use DeriveFilterDiskPartGuid above).
+Uuid16 DeriveUuidStruct(const std::string& seed, const std::string& domain) {
+    Uuid16 out = DeriveUuid(seed, domain);
+    out[7] = static_cast<uint8_t>((out[7] & 0x0F) | 0x40);
+    out[8] = static_cast<uint8_t>((out[8] & 0x3F) | 0x80);
+    return out;
 }
 
 std::wstring RandomSeed() {
@@ -504,6 +650,58 @@ std::vector<std::wstring> RegEnumSubkeys(const std::wstring& subkey) {
     }
     RegCloseKey(key);
     return names;
+}
+
+struct RegEnumEntry {
+    std::wstring name;
+    DWORD type = 0;
+    Bytes data;
+};
+
+std::vector<RegEnumEntry> RegEnumValues(const std::wstring& subkey) {
+    std::vector<RegEnumEntry> out;
+    HKEY key = nullptr;
+    LONG rc = OpenHklm(&key, subkey, KEY_READ);
+    if (rc == ERROR_FILE_NOT_FOUND) return out;
+    if (rc != ERROR_SUCCESS) {
+        throw AppError(WideToUtf8(Win32ErrorText(L"open HKLM\\" + subkey, static_cast<DWORD>(rc))));
+    }
+    DWORD valueCount = 0, maxName = 0, maxData = 0;
+    rc = RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &valueCount,
+                          &maxName, &maxData, nullptr, nullptr);
+    if (rc != ERROR_SUCCESS) {
+        RegCloseKey(key);
+        throw AppError(WideToUtf8(Win32ErrorText(L"query info HKLM\\" + subkey, static_cast<DWORD>(rc))));
+    }
+    for (DWORD i = 0; i < valueCount; ++i) {
+        std::wstring name(maxName + 2, L'\0');
+        DWORD nameLen = static_cast<DWORD>(name.size());
+        DWORD type = 0;
+        DWORD dataSize = maxData + 8;
+        Bytes data(dataSize, 0);
+        rc = RegEnumValueW(key, i, &name[0], &nameLen, nullptr, &type,
+                           data.empty() ? nullptr : data.data(), &dataSize);
+        if (rc == ERROR_NO_MORE_ITEMS) break;
+        if (rc == ERROR_MORE_DATA) {
+            // Rare concurrent size change: retry this index with a larger buffer.
+            --i;
+            if (maxData < dataSize) maxData = dataSize;
+            if (maxName < nameLen) maxName = nameLen;
+            continue;
+        }
+        if (rc != ERROR_SUCCESS) {
+            RegCloseKey(key);
+            throw AppError(WideToUtf8(Win32ErrorText(L"enumerate value HKLM\\" + subkey,
+                                                     static_cast<DWORD>(rc))));
+        }
+        RegEnumEntry entry;
+        entry.name.assign(name.data(), nameLen);
+        entry.type = type;
+        entry.data.assign(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(dataSize));
+        out.push_back(std::move(entry));
+    }
+    RegCloseKey(key);
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -1729,6 +1927,13 @@ void AddRegDwordPlan(Plan& plan, const std::wstring& subkey, const std::wstring&
     plan.regs.push_back(std::move(change));
 }
 
+std::wstring RegValueLogName(const std::wstring& subkey, const std::wstring& name) {
+    if (_wcsicmp(subkey.c_str(), kMountedDevicesKey.c_str()) == 0 && IsMountedVolumeAliasValueName(name)) {
+        return L"<volume-guid-alias>";
+    }
+    return name;
+}
+
 const wchar_t* const kNetworkListKey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList";
 
 std::wstring LowerAscii(std::wstring s) {
@@ -1945,8 +2150,89 @@ void AddNetProfilePlan(Plan& plan, const std::string& seedUtf8, const Mac6& arpS
             }
         }
     }
+}
 
+// MountedDevices is the mount manager's persistent name database. Volume GUID
+// aliases (\??\Volume{...}) are persistent names whose data blob is the volume
+// unique ID (DMIO:ID: + GPT partition GUID, or 4-byte MBR signature + 8-byte
+// partition offset). We only move fixed-volume alias value NAMES to seed-derived
+// GUIDs: the data blob is left byte-identical so the boot-time mount manager
+// still matches the on-disk ID before the runtime filter loads, and \DosDevices
+// drive-letter entries are never touched. Each move is two ordinary reg journal
+// records (delete old, add new) so restore reverses them cleanly.
+void AddMountedVolumeAliasPlan(Plan& plan, const std::string& seedUtf8) {
+    std::vector<RegEnumEntry> values = RegEnumValues(kMountedDevicesKey);
+    if (values.empty()) return;
+    std::sort(values.begin(), values.end(), [](const RegEnumEntry& a, const RegEnumEntry& b) {
+        return LowerAscii(a.name) < LowerAscii(b.name);
+    });
+    std::vector<std::wstring> usedLower;
+    usedLower.reserve(values.size() * 2);
+    for (const RegEnumEntry& v : values) usedLower.push_back(LowerAscii(v.name));
 
+    for (const RegEnumEntry& v : values) {
+        if (v.type != REG_BINARY) continue;
+        MountedVolumeAlias alias;
+        if (!ParseMountedVolumeAliasName(v.name, alias)) continue;
+        const bool gpt = MountedVolumeBlobIsGpt(v.data);
+        const bool mbr = !gpt && MountedVolumeBlobIsMbr(v.data);
+        if (!gpt && !mbr) continue;
+
+        const std::wstring oldLower = LowerAscii(v.name);
+        const std::wstring oldGuidLower = LowerAscii(alias.guidText);
+        const bool upper = GuidTextHasUpper(alias.guidText);
+        std::wstring newName;
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            Uuid16 derived{};
+            if (gpt && attempt == 0) {
+                Uuid16 orig{};
+                std::memcpy(orig.data(), v.data.data() + 8, 16);
+                if (GuidIsZero(orig)) break;
+                derived = DeriveFilterDiskPartGuid(seedUtf8, orig);
+            } else {
+                std::string domain = "volume-guid:" + WideToUtf8(oldGuidLower);
+                if (attempt > 0) domain += ":" + std::to_string(attempt);
+                derived = DeriveUuidStruct(seedUtf8, domain);
+            }
+            const std::wstring candidate = alias.prefix +
+                FormatGuidStructW(derived, true, upper) + alias.suffix;
+            const std::wstring candidateLower = LowerAscii(candidate);
+            if (candidateLower == oldLower) {
+                newName.clear();
+                break;
+            }
+            bool collision = false;
+            for (const std::wstring& used : usedLower) {
+                if (used == candidateLower) {
+                    collision = true;
+                    break;
+                }
+            }
+            if (!collision) {
+                newName = candidate;
+                break;
+            }
+        }
+        if (newName.empty()) continue;
+        RegValue oldVal = RegQueryValue(kMountedDevicesKey, v.name);
+        if (!oldVal.exists || oldVal.type != REG_BINARY) continue;
+        if (RegQueryValue(kMountedDevicesKey, newName).exists) continue;
+        usedLower.push_back(LowerAscii(newName));
+
+        RegChange del;
+        del.subkey = kMountedDevicesKey;
+        del.name = v.name;
+        del.old = oldVal;
+        del.remove = true;
+        plan.regs.push_back(std::move(del));
+
+        RegChange add;
+        add.subkey = kMountedDevicesKey;
+        add.name = newName;
+        add.type = REG_BINARY;
+        add.newData = oldVal.data;
+        plan.regs.push_back(std::move(add));
+    }
 }
 
 Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
@@ -2151,6 +2437,10 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
         }
     }
 
+    if (!options.skipRegistry && !options.skipVolume) {
+        AddMountedVolumeAliasPlan(plan, seedUtf8);
+    }
+
     if (!options.skipVolume) {
         for (const std::wstring& drive : EnumerateFixedNtfsDrives()) {
             VolumeChange vc;
@@ -2246,9 +2536,10 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
         const JournalRec& rec = *it;
         try {
             if (rec.kind == RecKind::Reg) {
+                const std::wstring shownName = RegValueLogName(rec.a, rec.b);
                 if (rec.c == L"ABSENT") {
                     bool deleted = RegDeleteValueIfExists(rec.a, rec.b);
-                    Print(L"restore registry: HKLM\\" + rec.a + L"\\" + rec.b +
+                    Print(L"restore registry: HKLM\\" + rec.a + L"\\" + shownName +
                           (deleted ? L" deleted (value was absent before apply)"
                                    : L" already absent (was absent before apply)"));
                 } else {
@@ -2256,7 +2547,7 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                     if (typeValue > 0xFFFFFFFFULL) throw AppError("registry type out of range", 1);
                     RegSetValueData(rec.a, rec.b, static_cast<DWORD>(typeValue), rec.data);
                     // Original value is restored silently: never echo it to logs.
-                    Print(L"restore registry: HKLM\\" + rec.a + L"\\" + rec.b + L" = ok (original restored)");
+                    Print(L"restore registry: HKLM\\" + rec.a + L"\\" + shownName + L" = ok (original restored)");
                 }
             } else if (rec.kind == RecKind::KeyTree) {
                 if (rec.c == L"ABSENT") {
@@ -2382,13 +2673,16 @@ int CmdApply(const ApplyOptions& options) {
                     shownNew = L"<dword " + std::to_wstring(v) + L">";
                 } else if (change.type == REG_SZ || change.type == REG_EXPAND_SZ) {
                     shownNew = RegStringFromBytes(change.newData);
+                } else if (_wcsicmp(change.subkey.c_str(), kMountedDevicesKey.c_str()) == 0 &&
+                           IsMountedVolumeAliasValueName(change.name)) {
+                    shownNew = L"<seed-derived volume-GUID alias>";
                 } else {
                     shownNew = L"<type " + std::to_wstring(change.type) + L", " + std::to_wstring(change.newData.size()) + L" bytes>";
                 }
             }
             // Never print the original value (logs must not persist original identifiers).
-            Print(L"registry: HKLM\\" + change.subkey + L"\\" + change.name + L": <original hidden> -> " +
-                  shownNew);
+            Print(L"registry: HKLM\\" + change.subkey + L"\\" + RegValueLogName(change.subkey, change.name) +
+                  L": <original hidden> -> " + shownNew);
             tick();
         }
         for (const VolumeChange& volume : plan.volumes) {
@@ -2431,7 +2725,7 @@ int CmdApply(const ApplyOptions& options) {
     Print(L"journal: " + std::wstring(kJournalPath) + L" (" + std::to_wstring(recs.size()) + L" record(s))");
     Print(L"seed: " + seed);
     if (options.skipRegistry) Print(L"skipped: registry");
-    if (options.skipVolume) Print(L"skipped: volume");
+    if (options.skipVolume) Print(L"skipped: volume (VBR serial and mounted volume-GUID aliases)");
     if (options.skipGpu) Print(L"skipped: gpu");
     if (options.skipDiskPnp) Print(L"skipped: diskpnp");
     if (options.skipArp) Print(L"skipped: arp");
@@ -2854,6 +3148,43 @@ int CmdSelftest() {
           "serial 64-bit little endian format");
     expectThrow([] { FormatSerial64(Bytes{1, 2, 3}); }, "serial length");
 
+    // MountedDevices volume-GUID alias helpers and GPT derivation match with
+    // OemCfgFilter.c OemCfgFilterDeriveGuid("disk-part", ...).
+    {
+        const std::wstring guidBrace = L"{00112233-4455-6677-8899-aabbccddeeff}";
+        Uuid16 parsed{};
+        check(ParseGuidCanonicalW(guidBrace.substr(1, 36), parsed), "guid struct parse");
+        check(FormatGuidStructW(parsed, true, false) == guidBrace, "guid struct roundtrip");
+        check(parsed[0] == 0x33 && parsed[1] == 0x22 && parsed[2] == 0x11 && parsed[3] == 0x00 &&
+                  parsed[4] == 0x55 && parsed[5] == 0x44 && parsed[6] == 0x77 && parsed[7] == 0x66,
+              "guid struct little-endian fields");
+        MountedVolumeAlias alias;
+        check(ParseMountedVolumeAliasName(L"\\??\\Volume{" + guidBrace.substr(1), alias) &&
+                  alias.prefix == L"\\??\\Volume{" && alias.suffix.empty() &&
+                  FormatGuidStructW(alias.guid, true, false) == guidBrace,
+              "mounted volume alias parse");
+        check(!ParseMountedVolumeAliasName(L"\\DosDevices\\C:", alias), "mounted volume alias rejects drive");
+        check(!ParseMountedVolumeAliasName(L"\\??\\Volume{not-a-guid}", alias), "mounted volume alias rejects bad guid");
+        const Uuid16 gptDerived = DeriveFilterDiskPartGuid("test-seed", parsed);
+        check(FormatGuidStructW(gptDerived, true, false) == L"{4e90ce4c-89a6-47d4-ae00-d5e5b6d58462}",
+              "mounted gpt alias derivation vector");
+        const Uuid16 mbrDerived = DeriveUuidStruct("test-seed",
+            "volume-guid:{00112233-4455-6677-8899-aabbccddeeff}");
+        check(FormatGuidStructW(mbrDerived, true, false) == L"{4fed7cb5-9923-46b5-99d9-6afcb8a384cd}",
+              "mounted mbr alias derivation vector");
+        Bytes gpt(24, 0);
+        std::memcpy(gpt.data(), "DMIO:ID:", 8);
+        std::memcpy(gpt.data() + 8, parsed.data(), 16);
+        check(MountedVolumeBlobIsGpt(gpt) && !MountedVolumeBlobIsMbr(gpt), "mounted gpt blob detect");
+        const Bytes mbr{0x6e, 0xed, 0x82, 0xd3, 0x00, 0x00, 0x10, 0x00,
+                        0x00, 0x00, 0x00, 0x00};
+        check(MountedVolumeBlobIsMbr(mbr) && !MountedVolumeBlobIsGpt(mbr), "mounted mbr blob detect");
+        const Bytes utf16{0x5c, 0x00, 0x3f, 0x00, 0x3f, 0x00,
+                          0x5c, 0x00, 0x41, 0x00, 0x3a, 0x00};
+        check(LooksLikeUtf16Ascii(utf16) && !MountedVolumeBlobIsMbr(utf16),
+              "mounted device string is not mbr blob");
+    }
+
     // Locally administered unicast MAC and text parsing.
     const Mac6 m1 = DeriveMac("seed-a");
     check((m1[0] & 0x03) == 0x02, "mac locally administered unicast");
@@ -3041,10 +3372,11 @@ void PrintHelp() {
     Print(L"      Journal original values, then set MachineGuid, hardware profile GUID(s),");
     Print(L"      SQMClient MachineId, NetworkList profile/signature GUIDs/names/dates/");
     Print(L"      gateway MAC/DNS suffix, display consistency (DeviceDesc/Mfg/DriverDesc/ChipType),");
-    Print(L"      disk PnP FriendlyName, every fixed NTFS volume's");
-    Print(L"      boot-sector serial and the default");
-    Print(L"      gateway's ARP neighbor to values derived from the seed. Without --seed");
-    Print(L"      a random 16-byte hex seed is generated. Volume serial shows after reboot.");
+    Print(L"      disk PnP FriendlyName, MountedDevices volume-GUID aliases for fixed");
+    Print(L"      volumes (binary volume IDs and drive letters stay intact), every fixed");
+    Print(L"      NTFS volume's boot-sector serial and the default gateway's ARP neighbor");
+    Print(L"      to values derived from the seed. Without --seed a random 16-byte hex");
+    Print(L"      seed is generated. Volume serial and GUID aliases show after reboot.");
     Print(L"  CfgCtl.exe restore");
     Print(L"      Undo values recorded in the journal (no-op when no journal exists).");
     Print(L"  CfgCtl.exe status [--json]");
