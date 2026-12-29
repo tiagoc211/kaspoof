@@ -62,6 +62,29 @@
   raw bytes matched Get-Disk/Get-Partition GUID bytes; verify still 82/2.
   Residual: backup GPT at the end of disk and entry-array-only/partial reads
   are not fully covered.
+- [x] SMBIOS/ACPI UUID coverage + UEFI boot-entry artifact (4.5.17):
+  UEFI loader derives Type 1 Serial/UUID/SKU/Family (existing), Type 2
+  Serial/Asset Tag, Type 3 Serial/Asset Tag/4-byte OEM-defined field, and
+  Type 17 Serial/Part (placeholder/unset values kept); Type 1 UUID offsets and
+  Type 2/3 field offsets are covered by source/test audit (x64 Windows build
+  and hardware re-validation pending). Diagnostic ESP
+  outputs are opt-in (`report=1`/`raw=1`, default off): normal `kaspoof`
+  staging writes `report=0`, the loader deletes stale report/raw/chainload
+  files on every boot, and `stage-uefi.ps1` removes leftover staging files
+  leaving only `oemcfg.efi` + `config.txt`. The firmware boot entry uses the
+  generic description `Windows Boot Manager`; legacy `OEM Configuration Table
+  Loader` entries are still recognized and are renamed in place by
+  `stage-uefi.ps1` / matched by path in `kaspoof`. Residual: the ESP path
+  `\EFI\OemCfg\oemcfg.efi` remains visible in firmware NVRAM / `bcdedit /enum
+  firmware` and is unavoidable for an unsigned UEFI boot application; the ESP
+  `config.txt` also contains mode + seed for the per-boot loader. ACPI tables
+  are intentionally not rewritten: no standard ACPI table carries the SMBIOS
+  Type 1 system UUID (ACPI `_DSM` UUIDs are static interface IDs, not
+  per-machine identity), vendor tables (`MSDM`/`SLIC`/OEM) are functional
+  firmware/licensing data, and AML changes would break table checksums/boot;
+  Type 1 Manufacturer/Product/Version and Type 4 ProcessorId stay unchanged
+  for model/CPUID consistency (T4 serial/asset/part and T11 OEM strings remain
+  audit-only, TPM Type 43 hardware-backed).
 - [ ] Remaining V4 stealth: reduce identity residuals
   (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
   GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads), two-phase window, and
@@ -287,7 +310,9 @@
 - [ ] CPUID / `Win32_Processor.ProcessorId`
 - [ ] GPU PCI ID / `PNPDeviceID` / VBIOS / driver version/date / GPU UUID / board serial
 - [ ] Bluetooth radio `BD_ADDR` / firmware-only MACs
-- [ ] ACPI tables / `MSDM` / firmware NVRAM copies
+- [ ] ACPI tables / `MSDM` / firmware NVRAM copies (no standard ACPI table
+      carries the SMBIOS system UUID; ACPI/AML/vendor tables remain original,
+      and the UEFI boot entry ESP path is visible in firmware NVRAM)
 - [ ] `DigitalProductId` / Windows activation blobs
 - [ ] Server-side identities (MSA PUID/GDID, activation, remote service registrations)
 - [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` (hardware-backed; LWF OID interception confirmed ineffective — NDIS/CIM cache)

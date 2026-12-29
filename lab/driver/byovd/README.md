@@ -50,3 +50,15 @@ Requirements:
 
 The filter is two-phase: apply + reboot stages SMBIOS/user-mode layers and the
 disk filter is loaded on demand after each boot (`kaspoof -Mode load-driver`).
+
+UEFI SMBIOS loader footprint (v4.5.17): the firmware entry uses the generic
+description `Windows Boot Manager`; `stage-uefi.ps1` migrates legacy
+`OEM Configuration Table Loader` entries and removes leftover staging files so
+only `oemcfg.efi` + `config.txt` remain on the ESP. Verbose `report.txt` and
+raw dumps are opt-in diagnostics (`report=1`/`raw=1`) and stale copies are
+cleaned at boot and deep-clean. The loader derives SMBIOS Type 1
+serial/UUID/SKU/Family, Type 2 serial/asset, Type 3 serial/asset/OEM-defined,
+and Type 17 serial/part; ACPI/AML tables (including `MSDM`/`SLIC`) are not
+rewritten. Residual: the ESP path `\EFI\OemCfg\oemcfg.efi` stays visible in
+firmware NVRAM/`bcdedit /enum firmware` and `config.txt` holds mode/seed —
+unavoidable for an unsigned UEFI boot application.

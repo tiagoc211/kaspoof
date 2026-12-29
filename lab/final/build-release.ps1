@@ -26,7 +26,7 @@
 # V3 Free requires Secure Boot OFF only for the unsigned UEFI SMBIOS loader;
 # DSE can stay ON and testsigning is not required.
 param(
-    [string]$Version = '4.5.0',
+    [string]$Version = '4.5.17',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
@@ -232,6 +232,8 @@ $notes = @(
     '  disk signature are seed-derived consistently across Get-Disk/Get-Partition/MSFT_* WMI.',
     '  V4.5: raw low-offset disk reads containing a primary GPT header are patched in the filter',
     '  (DiskGUID, partition GUIDs when full entry array present, MBR signature, GPT CRCs fixed).',
+    '  V4.5.17: UEFI SMBIOS patch covers Type 2/3 asset tags + Type 3 OEM-defined field;',
+    '  diagnostic ESP report/raw dumps opt-in and stale staging files cleaned; generic boot-entry name.',
     '',
     'REQUIREMENTS: UEFI, Secure Boot OFF (unsigned UEFI SMBIOS loader), BitLocker OFF/suspended.',
     'DSE / Driver Signature Enforcement stays ON (testsigning OFF).'

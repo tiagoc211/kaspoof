@@ -32,7 +32,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.0 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.17 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -141,6 +141,14 @@ Remaining residuals:
   identity remains original)
 - `unload-driver`/restore remove the service key but leave the loaded filter
   attached until reboot (runtime detach of live disk-stack filters is unsafe).
+- UEFI SMBIOS loader: the firmware boot entry uses the generic description
+  `Windows Boot Manager`, but its ESP path `\EFI\OemCfg\oemcfg.efi` remains
+  visible in NVRAM/`bcdedit /enum firmware` (unavoidable for an unsigned UEFI
+  boot application), and `config.txt` on the ESP holds the active mode/seed.
+  Verbose `report.txt`/raw dumps are opt-in diagnostics; stale ESP diagnostic
+  files are cleaned at boot/by `stage-uefi.ps1`. ACPI tables are not rewritten
+  (no standard ACPI table carries the SMBIOS system UUID; AML/vendor tables
+  remain original).
 
 ## Recovery notes
 
