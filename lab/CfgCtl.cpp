@@ -25,6 +25,11 @@
 //             path and Services\disk|partmgr|EhStorClass\Enum remain original
 //             (renaming the instance breaks device binding), so
 //             Win32_DiskDrive.PNPDeviceID stays residual.
+//   storagectrl  Storage-controller PCI PnP instances (SCSIAdapter/HDC class):
+//             identifier-named string values (SerialNumber/UniqueId/FRU/etc.)
+//             -> format-preserving derived tokens. PCI VEN/DEV/SUBSYS hardware
+//             IDs, instance paths, FriendlyName/DeviceDesc and DeviceInstance
+//             stay hardware/boot-bound.
 //   volume    NTFS boot-sector serial (8 bytes at offset 0x48) of every fixed
 //             NTFS volume (all drive letters: C:, D:, E:, ...), patched through
 //             \\.\X: at both the primary VBR (sector 0) and the backup boot
@@ -54,7 +59,7 @@
 // rolls itself back).  `vmctl reset` discards the whole clone instead.
 //
 // Commands:
-//   apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-arp]
+//   apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-storagectrl] [--skip-arp]
 //   restore
 //   status [--json]
 //   scrub-net [--quiet]   (boot-time cache scrubber: DHCP gateway MAC/suffix)
@@ -1772,6 +1777,8 @@ const std::wstring kEnumPciKey = L"SYSTEM\\CurrentControlSet\\Enum\\PCI";
 const std::wstring kDisplayClassGuid = L"{4d36e968-e325-11ce-bfc1-08002be10318}";
 const std::wstring kEnumScsiKey = L"SYSTEM\\CurrentControlSet\\Enum\\SCSI";
 const std::wstring kDiskClassGuid = L"{4d36e967-e325-11ce-bfc1-08002be10318}";
+const std::wstring kScsiAdapterClassGuid = L"{4d36e97b-e325-11ce-bfc1-08002be10318}";
+const std::wstring kHdcClassGuid = L"{4d36e96a-e325-11ce-bfc1-08002be10318}";
 
 std::string CrockfordToken(const std::string& seed, const std::string& domain) {
     static const char kAlphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -2195,6 +2202,49 @@ Bytes EncodeMultiSzList(const std::vector<std::wstring>& items) {
     return data;
 }
 
+// Format-preserving derivation mirrored from OemCfgFilter.c
+// OemCfgFilterDerivePattern():
+//   SHA-256("hwidlab/disk-pattern/v1/" + domain + ":" + seed + ":" + orig)
+// Keeps length and character classes (digits/upper/lower; other chars unchanged).
+std::string DerivedStoragePattern(const std::string& seed, const std::string& domain,
+                                  const std::string& orig) {
+    Hash32 digest = Sha256("hwidlab/disk-pattern/v1/" + domain + ":" + seed + ":" + orig);
+    std::string out = orig;
+    size_t idx = 0;
+    for (size_t i = 0; i < orig.size(); ++i) {
+        const char c = orig[i];
+        if (idx >= 32) {
+            digest = Sha256(std::string(reinterpret_cast<const char*>(digest.data()), digest.size()));
+            idx = 0;
+        }
+        if (c >= '0' && c <= '9') out[i] = static_cast<char>('0' + (digest[idx++] % 10));
+        else if (c >= 'A' && c <= 'Z') out[i] = static_cast<char>('A' + (digest[idx++] % 26));
+        else if (c >= 'a' && c <= 'z') out[i] = static_cast<char>('a' + (digest[idx++] % 26));
+    }
+    return out;
+}
+
+bool IsStorageControllerClassGuid(const std::wstring& guid) {
+    return _wcsicmp(guid.c_str(), kScsiAdapterClassGuid.c_str()) == 0 ||
+           _wcsicmp(guid.c_str(), kHdcClassGuid.c_str()) == 0;
+}
+
+const wchar_t* const kStorageControllerIdentifierNames[] = {
+    L"SerialNumber", L"Serial", L"UniqueId", L"UniqueIdentifier",
+    L"FruId", L"AdapterSerialNumber", L"BoardSerial", L"AssetTag",
+    L"StorageId"};
+
+bool IsStorageControllerIdentifierValue(const std::wstring& name) {
+    for (const wchar_t* candidate : kStorageControllerIdentifierNames) {
+        if (_wcsicmp(name.c_str(), candidate) == 0) return true;
+    }
+    return false;
+}
+
+std::string DerivedStorageControllerValue(const std::string& seed, const std::string& orig) {
+    return DerivedStoragePattern(seed, "adapter-serial", orig);
+}
+
 // Display identity has to stay consistent with the PCI device ID (VEN/DEV in
 // the instance path), which user-mode code cannot change: a GPU name that
 // disagrees with its PCI ID (e.g. "GTX 1070" on a 10DE:1C20 = GTX 1060) is an
@@ -2336,6 +2386,7 @@ struct ApplyOptions {
     bool skipVolume = false;
     bool skipGpu = false;
     bool skipDiskPnp = false;
+    bool skipStorageCtrl = false;
     bool skipArp = false;
     bool skipNetProf = false;
     std::wstring seed;
@@ -2407,6 +2458,43 @@ std::wstring RegValueLogName(const std::wstring& subkey, const std::wstring& nam
         return L"<volume-guid-alias>";
     }
     return name;
+}
+
+void AddStorageControllerIdentifierPlan(Plan& plan, const std::wstring& keyPath,
+                                        const std::string& seedUtf8) {
+    for (const wchar_t* name : kStorageControllerIdentifierNames) {
+        RegValue v = RegQueryValue(keyPath, name);
+        if (!v.exists || v.type != REG_SZ) continue;
+        const std::string orig = WideToUtf8(RegStringFromBytes(v.data));
+        if (orig.empty()) continue;
+        const std::string next = DerivedStorageControllerValue(seedUtf8, orig);
+        if (next != orig) AddRegPlan(plan, keyPath, name, next);
+    }
+}
+
+void AddStorageControllerPlan(Plan& plan, const std::string& seedUtf8) {
+    const std::wstring pciRoot = L"SYSTEM\\CurrentControlSet\\Enum\\PCI";
+    for (const std::wstring& dev : RegEnumSubkeys(pciRoot)) {
+        const std::wstring devKey = pciRoot + L"\\" + dev;
+        for (const std::wstring& inst : RegEnumSubkeys(devKey)) {
+            const std::wstring instKey = devKey + L"\\" + inst;
+            RegValue cls = RegQueryValue(instKey, L"ClassGUID");
+            if (!cls.exists || cls.type != REG_SZ) continue;
+            if (!IsStorageControllerClassGuid(RegStringFromBytes(cls.data))) continue;
+            AddStorageControllerIdentifierPlan(plan, instKey, seedUtf8);
+            AddStorageControllerIdentifierPlan(plan, instKey + L"\\Device Parameters", seedUtf8);
+        }
+    }
+    for (const std::wstring& classGuid : {kScsiAdapterClassGuid, kHdcClassGuid}) {
+        const std::wstring classRoot =
+            L"SYSTEM\\CurrentControlSet\\Control\\Class\\" + classGuid;
+        for (const std::wstring& sub : RegEnumSubkeys(classRoot)) {
+            if (sub.empty() || sub[0] < L'0' || sub[0] > L'9') continue;
+            const std::wstring clsKey = classRoot + L"\\" + sub;
+            AddStorageControllerIdentifierPlan(plan, clsKey, seedUtf8);
+            AddStorageControllerIdentifierPlan(plan, clsKey + L"\\Device Parameters", seedUtf8);
+        }
+    }
 }
 
 const wchar_t* const kNetworkListKey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList";
@@ -2895,6 +2983,10 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
     }
 
 
+    if (!options.skipRegistry && !options.skipStorageCtrl) {
+        AddStorageControllerPlan(plan, seedUtf8);
+    }
+
     if (!options.skipDiskPnp) {
         std::vector<std::wstring> processedDiskClassKeys;
         for (const std::wstring& dev : RegEnumSubkeys(kEnumScsiKey)) {
@@ -3211,8 +3303,8 @@ int CmdApply(const ApplyOptions& options) {
                            ": run `CfgCtl.exe restore` first, or rebuild the work VM with vmctl reset",
                        3);
     }
-    if (options.skipRegistry && options.skipVolume && options.skipGpu && options.skipDiskPnp && options.skipArp &&
-        options.skipNetProf) {
+    if (options.skipRegistry && options.skipVolume && options.skipGpu && options.skipDiskPnp && options.skipStorageCtrl &&
+        options.skipArp && options.skipNetProf) {
         throw AppError("all layers skipped; nothing to do", 2);
     }
     const std::wstring seed = options.seedGiven ? options.seed : RandomSeed();
@@ -3331,6 +3423,7 @@ int CmdApply(const ApplyOptions& options) {
     if (options.skipVolume) Print(L"skipped: volume (VBR serial and mounted volume-GUID aliases)");
     if (options.skipGpu) Print(L"skipped: gpu");
     if (options.skipDiskPnp) Print(L"skipped: diskpnp");
+    if (options.skipStorageCtrl) Print(L"skipped: storagectrl");
     if (options.skipArp) Print(L"skipped: arp");
     if (options.skipNetProf) Print(L"skipped: netprof");
     Print(L"apply ok");
@@ -3906,6 +3999,24 @@ int CmdSelftest() {
               "multi-sz list roundtrip");
     }
 
+    // Storage controller derivation (mirror of OemCfgFilterDerivePattern).
+    {
+        const std::string p = DerivedStorageControllerValue("test-seed", "ADAPTER123");
+        check(p == "ZBZEGHM968", "storage controller pattern golden");
+        check(DerivedStorageControllerValue("test-seed", "ADAPTER123") == p &&
+                  DerivedStorageControllerValue("other-seed", "ADAPTER123") != p,
+              "storage controller pattern deterministic/seed separated");
+        check(IsStorageControllerClassGuid(kScsiAdapterClassGuid) &&
+                  IsStorageControllerClassGuid(kHdcClassGuid) &&
+                  !IsStorageControllerClassGuid(kDiskClassGuid),
+              "storage controller class guid match");
+        check(IsStorageControllerIdentifierValue(L"SerialNumber") &&
+                  IsStorageControllerIdentifierValue(L"fruid") &&
+                  !IsStorageControllerIdentifierValue(L"HardwareID") &&
+                  !IsStorageControllerIdentifierValue(L"FriendlyName"),
+              "storage controller identifier value names");
+    }
+
     // Journal encode/decode round trip, including binary data with NULs.
     std::vector<JournalRec> recs;
     JournalRec reg;
@@ -4085,13 +4196,14 @@ void PrintHelp() {
     Print(L"CfgCtl " + std::wstring(kVersion) + L" - OemCfg Phase 2 user-mode identifier layer");
     Print(L"");
     Print(L"usage:");
-    Print(L"  CfgCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-arp] [--skip-netprof]");
+    Print(L"  CfgCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-storagectrl] [--skip-arp] [--skip-netprof]");
     Print(L"      Journal original values, then set MachineGuid, hardware profile GUID(s),");
     Print(L"      SQMClient MachineId, NetworkList profile/signature GUIDs/names/dates/");
     Print(L"      gateway MAC/DNS suffix, display consistency (DeviceDesc/Mfg/DriverDesc/ChipType),");
     Print(L"      disk PnP FriendlyName/DeviceDesc/HardwareID/CompatibleIDs and model-bearing");
     Print(L"      disk class values (generic SCSI\\GenDisk preserved; PNPDeviceID/instance");
-    Print(L"      key path stays original), MountedDevices volume-GUID aliases for fixed");
+    Print(L"      key path stays original), storage-controller serial/FRU registry values,");
+    Print(L"      MountedDevices volume-GUID aliases for fixed");
     Print(L"      volumes (binary volume IDs and drive letters stay intact), every fixed");
     Print(L"      NTFS volume's primary + backup boot-sector serial and the default");
     Print(L"      gateway's ARP neighbor to values derived from the seed. Without --seed");
@@ -4148,6 +4260,8 @@ int wmain(int argc, wchar_t** argv) {
                     options.skipGpu = true;
                 } else if (arg == L"--skip-diskpnp") {
                     options.skipDiskPnp = true;
+                } else if (arg == L"--skip-storagectrl") {
+                    options.skipStorageCtrl = true;
                 } else if (arg == L"--skip-arp") {
                     options.skipArp = true;
                 } else if (arg == L"--skip-netprof") {

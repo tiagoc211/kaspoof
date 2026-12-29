@@ -29,6 +29,15 @@
 //   * IOCTL_STORAGE_FIRMWARE_GET_INFO (0x2D1C00): each STORAGE_HW_FIRMWARE_SLOT_INFO
 //       Revision[16] -> canonical 4-char revision token (Storage WMI
 //       FirmwareVersion / Get-StorageFirmwareInformation).
+//   * Additional IOCTL_STORAGE_QUERY_PROPERTY ids (v4.5.6):
+//       StorageAdapterSerialNumberProperty (53): printable ASCII wide serial ->
+//         same-length format-preserving derived token
+//       StorageFruIdProperty (65): ASCII FRU identifier -> derived token; binary
+//         identifiers are left untouched so FRU checksums/formats stay valid
+//       StorageAdapter/DeviceProtocolSpecificPropertyEx (67/68): parsed like the
+//         non-Ex properties; NVMe Identify Namespace CNS=0 NGUID/EUI64 derived.
+//       Topology/health properties (Location, Attributes, ManagementStatus,
+//       Endurance) are intentionally preserved (no identifier payload).
 //
 // String realism (v9): disk models come from real vendor model catalogs matched
 // by media class (HDD/SSD) and exact original length (mirrored in CfgCtl's
@@ -139,10 +148,18 @@ static OEMCFG_STATS g_Stats = { 0x4F454D53u, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 
 #define OEMCFG_PATCH_DEVICE_ID     4u
 #define OEMCFG_PATCH_SMART_IDENTIFY 5u
 #define OEMCFG_PATCH_FW_INFO       6u
+#define OEMCFG_PATCH_ADAPTER_SERIAL 7u
 #define OEMCFG_PATCH_DISK_LAYOUT   8u
 #define OEMCFG_PATCH_PART_INFO     9u
 #define OEMCFG_PATCH_SPACEPORT_INFO  10u
 #define OEMCFG_PATCH_SPACEPORT_DRIVES 11u
+#define OEMCFG_PATCH_FRU_ID        12u
+#define OEMCFG_PATCH_LAST_BUFFERED 12u
+/* Additional STORAGE_PROPERTY_ID values (ntddstor.h). */
+#define OEMCFG_PROP_ADAPTER_SERIAL     53
+#define OEMCFG_PROP_FRU_ID             65
+#define OEMCFG_PROP_ADAPTER_PROTO_EX   67
+#define OEMCFG_PROP_DEVICE_PROTO_EX    68
 /* CTL_CODE(IOCTL_STORAGE_BASE=0x2D, 0x0700, METHOD_BUFFERED, FILE_ANY_ACCESS) */
 #define OEMCFG_IOCTL_FW_GET_INFO   0x002D1C00u
 /* Storage Spaces spaceport control device (\\.\spaceport): CTL_CODE(0xE7,
@@ -1247,6 +1264,89 @@ static void OemCfgFilterPatchNvmeIdentify(PVOID Data, ULONG Length)
     RtlCopyMemory(d + 64, out, 8);
 }
 
+/* STORAGE_ADAPTER_SERIAL_NUMBER (StorageAdapterSerialNumberProperty):
+ * Version(0) Size(4) SerialNumber WCHAR[128] at +8. Derive printable ASCII
+ * wide serials format-preserving so length and character classes are kept;
+ * non-ASCII or empty serials are left intact. */
+static void OemCfgFilterPatchAdapterSerial(PVOID Buffer, ULONG Length)
+{
+    u8 *b = (u8 *)Buffer;
+    char orig[129];
+    char out[129];
+    ULONG chars, n = 0, i;
+
+    if (b == NULL || Length < 10) return;
+    chars = (Length - 8) / 2;
+    if (chars > 128) chars = 128;
+    for (i = 0; i < chars; ++i) {
+        unsigned short w = (unsigned short)((unsigned short)b[8 + i * 2] |
+                                             ((unsigned short)b[8 + i * 2 + 1] << 8));
+        if (w == 0) break;
+        if (w < 0x20 || w > 0x7E) return;
+        orig[n++] = (char)w;
+    }
+    orig[n] = 0;
+    if (n == 0) return;
+    OemCfgFilterDerivePattern("adapter-serial", orig, out);
+    for (i = 0; i < n; ++i) {
+        b[8 + i * 2] = (u8)out[i];
+        b[8 + i * 2 + 1] = 0;
+    }
+}
+
+/* STORAGE_FRU_ID_DESCRIPTOR (StorageFruIdProperty):
+ * Version(0) Size(4) IdentifierSize(8) Identifier[IdentifierSize] at +12.
+ * Derive only printable ASCII identifiers; binary (checksummed/IPMI-style)
+ * FRU blobs are left untouched. */
+static void OemCfgFilterPatchFruId(PVOID Buffer, ULONG Length)
+{
+    u8 *b = (u8 *)Buffer;
+    ULONG idSize, len, i;
+    char orig[256];
+    char out[256];
+
+    if (b == NULL || Length < 12) return;
+    idSize = (ULONG)b[8] | ((ULONG)b[9] << 8) | ((ULONG)b[10] << 16) | ((ULONG)b[11] << 24);
+    if (idSize == 0 || idSize > Length - 12) return;
+    len = idSize;
+    while (len > 0 && (b[12 + len - 1] == 0 || b[12 + len - 1] == ' ')) len--;
+    if (len == 0 || len >= sizeof(orig)) return;
+    for (i = 0; i < len; ++i) {
+        if (b[12 + i] < 0x20 || b[12 + i] > 0x7E) return;
+    }
+    for (i = 0; i < len; ++i) orig[i] = (char)b[12 + i];
+    orig[len] = 0;
+    OemCfgFilterDerivePattern("fru-id", orig, out);
+    RtlCopyMemory(b + 12, out, len);
+}
+
+/* NVMe Identify Namespace (CNS=0, 4096 bytes): NGUID at 104..119 and EUI64 at
+ * 120..127. Zero fields mean "not present" and stay zero. */
+static void OemCfgFilterPatchNvmeIdentifyNamespace(PVOID Data, ULONG Length)
+{
+    u8 *d = (u8 *)Data;
+    u8 orig[16];
+    u8 out[16];
+    ULONG i;
+    int nz;
+
+    if (d == NULL || Length < 128) return;
+    nz = 0;
+    for (i = 0; i < 16; ++i) if (d[104 + i] != 0) nz = 1;
+    if (nz) {
+        RtlCopyMemory(orig, d + 104, 16);
+        OemCfgFilterFillBytes("nvme-nguid", (const char *)orig, 16, out, 16);
+        RtlCopyMemory(d + 104, out, 16);
+    }
+    nz = 0;
+    for (i = 0; i < 8; ++i) if (d[120 + i] != 0) nz = 1;
+    if (nz) {
+        RtlCopyMemory(orig, d + 120, 8);
+        OemCfgFilterFillBytes("nvme-eui64", (const char *)orig, 8, out, 8);
+        RtlCopyMemory(d + 120, out, 8);
+    }
+}
+
 /* STORAGE_HW_FIRMWARE_INFO reply (IOCTL_STORAGE_FIRMWARE_GET_INFO):
  * Version(4) Size(4) flags(1) SlotCount(1 @9) ActiveSlot(1) Pending(1)
  * FirmwareShared(1) Reserved(3) ImagePayloadAlignment(4) ImagePayloadMaxSize(4)
@@ -1575,13 +1675,16 @@ static void OemCfgFilterPatchProtocolSpecific(PVOID Buffer, ULONG Length)
     reqValue = *(ULONG *)(b + 8 + 8);
     dataOff = *(ULONG *)(b + 8 + 16);
     dataLen = *(ULONG *)(b + 8 + 20);
-    /* ProtocolTypeNvme = 2, NVMeDataTypeIdentify = 1, NVME_IDENTIFY_CNS_CONTROLLER = 1 */
-    if (proto != 2 || dataType != 1 || reqValue != 1) return;
+    /* ProtocolTypeNvme = 2, NVMeDataTypeIdentify = 1,
+     * NVME_IDENTIFY_CNS_NAMESPACE = 0 / NVME_IDENTIFY_CNS_CONTROLLER = 1 */
+    if (proto != 2 || dataType != 1) return;
+    if (reqValue != 0 && reqValue != 1) return;
     if (dataOff < 40 || dataOff > Length - 8) return;
     start = 8 + dataOff;
     if (start >= Length) return;
     if (dataLen > Length - start) dataLen = Length - start;
-    OemCfgFilterPatchNvmeIdentify(b + start, dataLen);
+    if (reqValue == 1) OemCfgFilterPatchNvmeIdentify(b + start, dataLen);
+    else OemCfgFilterPatchNvmeIdentifyNamespace(b + start, dataLen);
 }
 
 static BOOLEAN OemCfgFilterIsScsiInquiry(PUCHAR cdb, UCHAR cdbLen)
@@ -1759,7 +1862,7 @@ static NTSTATUS OemCfgFilterPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 
     if (Context != NULL) {
         ULONG_PTR c = (ULONG_PTR)Context;
-        if (c <= OEMCFG_PATCH_SPACEPORT_DRIVES) {
+        if (c <= OEMCFG_PATCH_LAST_BUFFERED) {
             PVOID sys = Irp->AssociatedIrp.SystemBuffer;
             ULONG len = (ULONG)Irp->IoStatus.Information;
             if (len > 0x100000) len = 0x100000;
@@ -1791,6 +1894,10 @@ static NTSTATUS OemCfgFilterPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp,
                     if (OemCfgFilterPatchSpaceport(sys, len) > 0) {
                         InterlockedIncrement((LONG*)&g_Stats.spaceport_patched);
                     }
+                } else if (c == OEMCFG_PATCH_ADAPTER_SERIAL) {
+                    OemCfgFilterPatchAdapterSerial(sys, len);
+                } else if (c == OEMCFG_PATCH_FRU_ID) {
+                    OemCfgFilterPatchFruId(sys, len);
                 }
             }
         } else {
@@ -1978,9 +2085,15 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
                     InterlockedIncrement((LONG*)&g_Stats.prop_device_id);
                     completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_DEVICE_ID;
                 } else if (q->PropertyId == StorageDeviceProtocolSpecificProperty ||
-                           q->PropertyId == StorageAdapterProtocolSpecificProperty) {
+                           q->PropertyId == StorageAdapterProtocolSpecificProperty ||
+                           q->PropertyId == OEMCFG_PROP_ADAPTER_PROTO_EX ||
+                           q->PropertyId == OEMCFG_PROP_DEVICE_PROTO_EX) {
                     InterlockedIncrement((LONG*)&g_Stats.prop_protocol);
                     completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_PROTOCOL_SPEC;
+                } else if (q->PropertyId == OEMCFG_PROP_ADAPTER_SERIAL) {
+                    completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_ADAPTER_SERIAL;
+                } else if (q->PropertyId == OEMCFG_PROP_FRU_ID) {
+                    completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_FRU_ID;
                 }
             }
         } else if (code == IOCTL_DISK_GET_DRIVE_LAYOUT_EX) {

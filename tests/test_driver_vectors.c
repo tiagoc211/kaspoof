@@ -737,6 +737,115 @@ static void test_digest_policies_unchanged(void)
     CHECK(memcmp(bytes, kExpectedBytes, sizeof(bytes)) == 0, "fill-bytes golden");
 }
 
+static void test_additional_storage_properties(void)
+{
+    char got[160];
+
+    strcpy(g_Seed, "test-seed");
+
+    /* StorageAdapterSerialNumberProperty: printable wide serial derived. */
+    {
+        u8 buf[8 + 256];
+        static const char kOrig[] = "ADAPTER123";
+        static const char kExpected[] = "ZBZEGHM968";
+        ULONG i;
+        memset(buf, 0, sizeof(buf));
+        for (i = 0; kOrig[i] != 0; ++i) {
+            buf[8 + i * 2] = (u8)kOrig[i];
+            buf[8 + i * 2 + 1] = 0;
+        }
+        OemCfgFilterPatchAdapterSerial(buf, sizeof(buf));
+        for (i = 0; i < sizeof(kExpected) - 1; ++i) {
+            got[i] = (char)buf[8 + i * 2];
+            CHECK(buf[8 + i * 2 + 1] == 0, "adapter serial wide high byte");
+        }
+        got[sizeof(kExpected) - 1] = 0;
+        CHECK(strcmp(got, kExpected) == 0, "adapter serial wide derived");
+        CHECK(buf[8 + (sizeof(kExpected) - 1) * 2] == 0, "adapter serial NUL preserved");
+    }
+
+    /* Non-ASCII adapter serial is left untouched. */
+    {
+        u8 buf[8 + 16];
+        u8 before[8 + 16];
+        memset(buf, 0, sizeof(buf));
+        buf[8] = 0xC4; buf[9] = 0x00; /* U+00C4 */
+        buf[10] = '1'; buf[11] = 0;
+        memcpy(before, buf, sizeof(buf));
+        OemCfgFilterPatchAdapterSerial(buf, sizeof(buf));
+        CHECK(memcmp(buf, before, sizeof(buf)) == 0, "adapter serial non-ascii untouched");
+    }
+
+    /* StorageFruIdProperty: ASCII identifier derived, binary untouched. */
+    {
+        u8 buf[12 + 32];
+        static const char kOrig[] = "FRU-ABC123";
+        static const char kExpected[] = "BCR-NXN687";
+        ULONG idSize = (ULONG)(sizeof(kOrig) - 1);
+        u8 before[12 + 32];
+        memset(buf, 0, sizeof(buf));
+        buf[8] = (u8)idSize;
+        memcpy(buf + 12, kOrig, idSize);
+        OemCfgFilterPatchFruId(buf, sizeof(buf));
+        CHECK(memcmp(buf + 12, kExpected, idSize) == 0, "fru ascii derived");
+        CHECK(buf[12 + idSize] == 0, "fru tail untouched");
+
+        memset(buf, 0, sizeof(buf));
+        buf[8] = 0; buf[9] = 4; /* IdentifierSize = 4 */
+        buf[12] = 0x01; buf[13] = 0x41; buf[14] = 0x42; buf[15] = 0x43;
+        memcpy(before, buf, sizeof(buf));
+        OemCfgFilterPatchFruId(buf, sizeof(buf));
+        CHECK(memcmp(buf, before, sizeof(buf)) == 0, "fru binary untouched");
+    }
+
+    /* NVMe Identify Namespace: NGUID/EUI64 derived when non-zero. */
+    {
+        u8 ns[128];
+        u8 nsZero[128];
+        u8 nguidOrig[16];
+        u8 euiOrig[8];
+        ULONG i;
+        memset(ns, 0, sizeof(ns));
+        memset(nsZero, 0, sizeof(nsZero));
+        for (i = 0; i < 16; ++i) nguidOrig[i] = (u8)(0x10 + i);
+        for (i = 0; i < 8; ++i) euiOrig[i] = (u8)(0x80 + i);
+        memcpy(ns + 104, nguidOrig, 16);
+        memcpy(ns + 120, euiOrig, 8);
+        OemCfgFilterPatchNvmeIdentifyNamespace(ns, sizeof(ns));
+        CHECK(memcmp(ns + 104, nguidOrig, 16) != 0, "nvme namespace nguid derived");
+        CHECK(memcmp(ns + 120, euiOrig, 8) != 0, "nvme namespace eui64 derived");
+        {
+            u8 again[128];
+            memcpy(again, ns, sizeof(again));
+            memcpy(again + 104, nguidOrig, 16);
+            memcpy(again + 120, euiOrig, 8);
+            OemCfgFilterPatchNvmeIdentifyNamespace(again, sizeof(again));
+            CHECK(memcmp(again, ns, sizeof(ns)) == 0, "nvme namespace deterministic");
+        }
+        OemCfgFilterPatchNvmeIdentifyNamespace(nsZero, sizeof(nsZero));
+        {
+            int any = 0;
+            for (i = 0; i < sizeof(nsZero); ++i) if (nsZero[i] != 0) any = 1;
+            CHECK(!any, "nvme namespace zero fields untouched");
+        }
+
+        /* ProtocolSpecific wrapper chooses CNS=0 (namespace) vs CNS=1. */
+        {
+            u8 desc[8 + 40 + 128];
+            memset(desc, 0, sizeof(desc));
+            desc[8 + 0] = 2;  /* ProtocolTypeNvme */
+            desc[8 + 4] = 1;  /* NVMeDataTypeIdentify */
+            desc[8 + 8] = 0;  /* CNS namespace */
+            desc[8 + 16] = 40; /* ProtocolDataOffset */
+            desc[8 + 20] = 128; /* ProtocolDataLength */
+            memcpy(desc + 8 + 40, ns, 128);
+            OemCfgFilterPatchProtocolSpecific(desc, sizeof(desc));
+            CHECK(memcmp(desc + 8 + 40 + 104, nguidOrig, 16) != 0,
+                  "protocol specific nvme namespace patched");
+        }
+    }
+}
+
 int main(void)
 {
     test_serial_cross_surface();
@@ -748,6 +857,7 @@ int main(void)
     test_raw_read_backup_4kn();
     test_raw_read_mbr_only_and_validation();
     test_digest_policies_unchanged();
+    test_additional_storage_properties();
     if (failures != 0) {
         fprintf(stderr, "%d vector check(s) failed\n", failures);
         return 1;
