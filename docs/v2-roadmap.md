@@ -62,6 +62,26 @@
   raw bytes matched Get-Disk/Get-Partition GUID bytes; verify still 82/2.
   Residual: backup GPT at the end of disk and entry-array-only/partial reads
   are not fully covered.
+- [x] Less-used storage properties + controller registry scrub (4.5.6): filter
+  additionally derives `StorageAdapterSerialNumberProperty` (printable ASCII
+  wide serial, same-length format-preserving), `StorageFruIdProperty` (ASCII
+  FRU identifiers only; binary/checksummed FRUs untouched),
+  `StorageAdapterProtocolSpecificPropertyEx`/`StorageDeviceProtocolSpecificPropertyEx`
+  and NVMe Identify Namespace (`CNS=0`) NGUID/EUI64. Topology/health
+  properties (`StorageDeviceLocationProperty`, `StorageDeviceAttributesProperty`,
+  `StorageDeviceManagementStatus`, `StorageDeviceEnduranceProperty`) are
+  deliberately preserved. `CfgCtl` adds a journaled `storagectrl` layer for
+  storage-controller PCI PnP instances (`SCSIAdapter`/`HDC` classes): only
+  identifier-named `REG_SZ` values (`SerialNumber`, `UniqueId`, `FRUId`, etc.)
+  are derived with the same format-preserving pattern; PCI `HardwareID`/
+  `CompatibleIDs`, instance paths, `DeviceInstance`, `FriendlyName`/`DeviceDesc`
+  and `Services\*\Enum` caches stay untouched so PnP/driver binding cannot
+  break. Residual: controller PCI VEN/DEV/SUBSYS/REV IDs and PnP instance IDs
+  are hardware/boot-enumerated (matching descriptors/names to fake IDs would
+  break driver binding or disagree with PCI config space); non-ASCII adapter
+  serials, binary FRUs, Location/Attributes/ManagementStatus/Endurance values,
+  and adapter-property queries issued directly to a controller handle (not the
+  attached disk stack) remain original.
 - [ ] Remaining V4 stealth: reduce identity residuals
   (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
   GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads), two-phase window, and
@@ -293,4 +313,5 @@
 - [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` (hardware-backed; LWF OID interception confirmed ineffective — NDIS/CIM cache)
 - [ ] Adapter interface GUIDs / `NetCfgInstanceId` (renaming breaks NDIS miniport add in VM test; not enabled)
 - [ ] Disk `PNPDeviceID` / Enum\SCSI path (runtime filter intercepts storage IOCTLs only)
+- [ ] Storage-controller PCI/PNP IDs (`Enum\PCI` VEN/DEV/SUBSYS/instance path, `HardwareID`, driver `Enum` caches) — hardware/boot-enumerated; non-ASCII adapter serials and binary FRU IDs remain original
 - [ ] USB serials / Container IDs, Bluetooth radio, display-miniport EDID fields

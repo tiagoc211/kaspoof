@@ -29,7 +29,16 @@ the seed (while partition type GUIDs are preserved). Raw low-offset disk reads
 (IRP_MJ_READ) containing a valid primary GPT header are also patched in the
 filter: GPT DiskGUID, partition GUIDs when the complete entry array is in the
 same buffer, the MBR signature, and both GPT CRCs. Raw reads of the backup GPT
-or partial entry-array-only reads are not fully covered.
+or partial entry-array-only reads are not fully covered. V4.5.6 also derives
+`StorageAdapterSerialNumberProperty` (printable ASCII wide serial),
+`StorageFruIdProperty` (ASCII identifiers only; binary FRU blobs untouched),
+`StorageAdapterProtocolSpecificPropertyEx`/`StorageDeviceProtocolSpecificPropertyEx`,
+and NVMe Identify Namespace (`CNS=0`) NGUID/EUI64. `StorageDeviceLocationProperty`,
+`StorageDeviceAttributesProperty`, `StorageDeviceManagementStatus` and
+`StorageDeviceEnduranceProperty` are preserved because they carry topology or
+health data, not identifiers. Controller PCI/PNP IDs remain hardware/boot-
+enumerated (V4.5.6 CfgCtl scrubs only identifier-named controller registry
+strings).
 
 Requirements:
 - x64 Windows, administrator, Secure Boot OFF (unsigned UEFI SMBIOS loader),
