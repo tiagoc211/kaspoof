@@ -62,6 +62,24 @@
   raw bytes matched Get-Disk/Get-Partition GUID bytes; verify still 82/2.
   Residual: backup GPT at the end of disk and entry-array-only/partial reads
   are not fully covered.
+- [x] MSDM / ACPI OEM tables / OEM IDs / firmware UUIDs best-effort (4.5.14):
+  UEFI SMBIOS loader fixes the Type 3 serial offset (0x06) and derives Type 2/3
+  asset tags, Type 4 processor serial/asset/part, Type 22 battery serial, and
+  Type 11 OEM strings only where they contain known serial/UUID tokens (other
+  OEM strings untouched); UUID string copies in OEM strings are replaced too.
+  CfgCtl derives matching cached `SystemInformation` / `HardwareConfig\Current` /
+  `HARDWARE\DESCRIPTION\System\BIOS` OEM fields from the current SMBIOS strings,
+  journaled-deletes CHID caches and Secure Boot servicing `OEMModelSKU`/
+  `OEMModelSystemFamily`; the boot scrub (`scrub-net`/`scrub-oem`) syncs cached
+  OEM fields to live SMBIOS, removes stale `HardwareConfig` UUID keys and
+  refreshes the `mssmbios\Data\SMBiosData` registry table copy. `consistency-check`
+  now compares SMBIOS Type 2/3 vs WMI and reports ACPI/MSDM presence (hashes/lengths
+  only). Residual: ACPI table patching itself (`MSDM` key, DSDT/SSDT, FADT/xSDT
+  OEM IDs) and ACPI PnP `ACPI\...` instance/OEM IDs are not changed at runtime;
+  replacing XSDT/RSDP from the pre-boot UEFI app is boot-critical and would need
+  loader/boot changes, so it is deliberately left unchanged to keep boot stable.
+  Model/vendor strings (Manufacturer/Product/BIOS vendor/version) are kept as
+  shared model data, not per-device identifiers.
 - [ ] Remaining V4 stealth: reduce identity residuals
   (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
   GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads), two-phase window, and
@@ -287,7 +305,10 @@
 - [ ] CPUID / `Win32_Processor.ProcessorId`
 - [ ] GPU PCI ID / `PNPDeviceID` / VBIOS / driver version/date / GPU UUID / board serial
 - [ ] Bluetooth radio `BD_ADDR` / firmware-only MACs
-- [ ] ACPI tables / `MSDM` / firmware NVRAM copies
+- [ ] ACPI tables / `MSDM` / ACPI OEM IDs / firmware NVRAM copies (4.5.14 covers
+  SMBIOS/OEM ID fields, OEM-string token copies and cached Windows OEM/UUID
+  registry values; real ACPI XSDT/RSDP/MSDM table replacement is not
+  implemented and needs boot/loader changes)
 - [ ] `DigitalProductId` / Windows activation blobs
 - [ ] Server-side identities (MSA PUID/GDID, activation, remote service registrations)
 - [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` (hardware-backed; LWF OID interception confirmed ineffective — NDIS/CIM cache)

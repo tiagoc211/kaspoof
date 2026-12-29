@@ -724,7 +724,9 @@ function Clear-DeepTraces {
         @{ Path = 'HKCU:\Software\Microsoft\OneDrive'; Name = 'UserDomainCollection' },
         @{ Path = 'HKLM:\SOFTWARE\Microsoft\MSLicensing\HardwareID'; Name = 'ClientHWID' },
         @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\Servicing\DeviceAttributes'; Name = 'OEMModelSKU' },
-        @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\Servicing\DeviceAttributes'; Name = 'OEMModelSystemFamily' }
+        @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\Servicing\DeviceAttributes'; Name = 'OEMModelSystemFamily' },
+        @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\SystemInformation'; Name = 'ComputerHardwareIds' },
+        @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\SystemInformation'; Name = 'ComputerHardwareId' }
     )
     foreach ($r in $regVals) {
         if (-not (Test-Path -LiteralPath $r.Path)) { continue }

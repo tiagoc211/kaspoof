@@ -32,7 +32,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.0 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.14 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -141,6 +141,10 @@ Remaining residuals:
   identity remains original)
 - `unload-driver`/restore remove the service key but leave the loaded filter
   attached until reboot (runtime detach of live disk-stack filters is unsafe).
+- ACPI tables (`MSDM` product key, DSDT/SSDT/FADT/xSDT OEM IDs) and ACPI PnP
+  `ACPI\...` OEM IDs remain unpatched; SMBIOS/OEM IDs and cached OEM/UUID
+  registry copies are covered (4.5.14), but replacing ACPI XSDT/RSDP from the
+  pre-boot app is boot-critical and needs loader/boot changes.
 
 ## Recovery notes
 

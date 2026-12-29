@@ -15,6 +15,8 @@ public static class HwCheck
 {
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern uint GetSystemFirmwareTable(uint sig, uint id, byte[] buf, uint size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint EnumSystemFirmwareTables(uint sig, byte[] buf, uint size);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr templ);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -70,6 +72,99 @@ public static class HwCheck
         return new string[] { "", "", "", "", "", "" };
     }
 
+    // Returns baseboard: manufacturer, product, version, serial, asset tag.
+    public static string[] SmbiosBaseboard()
+    {
+        uint size = GetSystemFirmwareTable(0x52534D42, 0, null, 0);
+        if (size < 16) return new string[] { "", "", "", "", "" };
+        byte[] b = new byte[size];
+        if (GetSystemFirmwareTable(0x52534D42, 0, b, size) < 16) return new string[] { "", "", "", "", "" };
+        int tlen = BitConverter.ToInt32(b, 4);
+        int p = 8, end = 8 + tlen;
+        while (p + 4 <= end)
+        {
+            byte type = b[p], slen = b[p + 1];
+            if (slen < 4 || p + slen > end) break;
+            int s = p + slen, e = s;
+            while (e + 1 < end && !(b[e] == 0 && b[e + 1] == 0)) e++;
+            if (e + 1 >= end) break;
+            if (type == 2 && slen >= 8)
+            {
+                string asset = slen > 8 ? Str(b, s, e, b[p + 8]) : "";
+                return new string[] { Str(b, s, e, b[p + 4]), Str(b, s, e, b[p + 5]),
+                    Str(b, s, e, b[p + 6]), Str(b, s, e, b[p + 7]), asset };
+            }
+            p = e + 2;
+        }
+        return new string[] { "", "", "", "", "" };
+    }
+
+    // Returns chassis: manufacturer, version, serial, asset tag (SMBIOS offsets
+    // 0x06 serial / 0x07 asset tag).
+    public static string[] SmbiosChassis()
+    {
+        uint size = GetSystemFirmwareTable(0x52534D42, 0, null, 0);
+        if (size < 16) return new string[] { "", "", "", "" };
+        byte[] b = new byte[size];
+        if (GetSystemFirmwareTable(0x52534D42, 0, b, size) < 16) return new string[] { "", "", "", "" };
+        int tlen = BitConverter.ToInt32(b, 4);
+        int p = 8, end = 8 + tlen;
+        while (p + 4 <= end)
+        {
+            byte type = b[p], slen = b[p + 1];
+            if (slen < 4 || p + slen > end) break;
+            int s = p + slen, e = s;
+            while (e + 1 < end && !(b[e] == 0 && b[e + 1] == 0)) e++;
+            if (e + 1 >= end) break;
+            if (type == 3 && slen >= 7)
+            {
+                string asset = slen > 7 ? Str(b, s, e, b[p + 7]) : "";
+                return new string[] { Str(b, s, e, b[p + 4]), Str(b, s, e, b[p + 5]),
+                    Str(b, s, e, b[p + 6]), asset };
+            }
+            p = e + 2;
+        }
+        return new string[] { "", "", "", "" };
+    }
+
+    public static byte[] RawSmbios()
+    {
+        uint size = GetSystemFirmwareTable(0x52534D42, 0, null, 0);
+        if (size < 8) return null;
+        byte[] b = new byte[size];
+        uint got = GetSystemFirmwareTable(0x52534D42, 0, b, size);
+        if (got < 8 || got > size) return null;
+        if (got < size) Array.Resize(ref b, (int)got);
+        return b;
+    }
+
+    // ACPI table summary: signatures/counts and MSDM presence/length only; never
+    // returns table contents (MSDM contains the OEM product key).
+    public static string AcpiInfo()
+    {
+        uint n = EnumSystemFirmwareTables(0x41435049, null, 0);
+        if (n == 0) return "tables=0 msdm_present=False";
+        byte[] b = new byte[n];
+        n = EnumSystemFirmwareTables(0x41435049, b, n);
+        int tables = 0, msdmLen = 0;
+        bool msdm = false;
+        for (int i = 0; i + 4 <= n; i += 4)
+        {
+            tables++;
+            string sig = Encoding.ASCII.GetString(b, i, 4);
+            if (sig == "MSDM")
+            {
+                byte[] sb = Encoding.ASCII.GetBytes(sig);
+                uint id = (uint)(sb[0] | (sb[1] << 8) | (sb[2] << 16) | (sb[3] << 24));
+                uint sz = GetSystemFirmwareTable(0x41435049, id, null, 0);
+                msdm = true;
+                msdmLen = (int)sz;
+            }
+        }
+        return "tables=" + tables + " msdm_present=" + (msdm ? "True" : "False") +
+            (msdm ? " msdm_len=" + msdmLen : "");
+    }
+
     // Raw StorageDeviceProperty: vendor, product, revision, serial (trimmed).
     public static string[] Descriptor(string path)
     {
@@ -123,6 +218,8 @@ $sm = [HwCheck]::SmbiosSystem()
 $cs = Get-CimInstance Win32_ComputerSystem
 $bios = Get-CimInstance Win32_BIOS
 $csp = Get-CimInstance Win32_ComputerSystemProduct
+$bb = Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue
+$ch = Get-CimInstance Win32_SystemEnclosure -ErrorAction SilentlyContinue
 Check 'smbios.serial==bios.serial' $sm[0] $bios.SerialNumber
 Check 'smbios.serial==csp.identifyingNumber' $sm[0] $csp.IdentifyingNumber
 Check 'smbios.uuid==csp.uuid' $sm[1] $csp.UUID
@@ -131,6 +228,16 @@ Check 'smbios.family==cs.family' $sm[3] $cs.SystemFamily
 Check 'smbios.product==cs.model' $sm[4] $cs.Model
 Check 'smbios.manufacturer==cs.manufacturer' $sm[5] $cs.Manufacturer
 Check 'csp.uuid==vm.uuid' $csp.UUID (Get-CimInstance Win32_ComputerSystemProduct).UUID
+$bbSm = [HwCheck]::SmbiosBaseboard()
+Check 'smbios.baseboard.manufacturer==baseboard.manufacturer' $bbSm[0] $bb.Manufacturer
+Check 'smbios.baseboard.product==baseboard.product' $bbSm[1] $bb.Product
+Check 'smbios.baseboard.version==baseboard.version' $bbSm[2] $bb.Version
+Check 'smbios.baseboard.serial==baseboard.serialNumber' $bbSm[3] $bb.SerialNumber
+$chSm = [HwCheck]::SmbiosChassis()
+Check 'smbios.chassis.manufacturer==chassis.manufacturer' $chSm[0] $ch.Manufacturer
+Check 'smbios.chassis.version==chassis.version' $chSm[1] $ch.Version
+Check 'smbios.chassis.serial==chassis.serialNumber' $chSm[2] $ch.SerialNumber
+Check 'smbios.chassis.asset==chassis.smbiosAssetTag' $chSm[3] $ch.SMBIOSAssetTag
 
 # ---------- cached BIOS registry vs WMI ----------
 try {
@@ -142,6 +249,42 @@ try {
         if ($null -ne $breg.SystemProductName) { Check 'biosreg.SystemProductName==cs.model' ([string]$breg.SystemProductName) ([string]$cs.Model) }
         if ($null -ne $breg.SystemSKU) { Check 'biosreg.SystemSKU==cs.systemSku' ([string]$breg.SystemSKU) ([string]$cs.SystemSKUNumber) }
         if ($null -ne $breg.SystemFamily) { Check 'biosreg.SystemFamily==cs.family' ([string]$breg.SystemFamily) ([string]$cs.SystemFamily) }
+    }
+} catch { }
+
+# ---------- cached SystemInformation / HardwareConfig vs WMI ----------
+try {
+    $si = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\SystemInformation' -ErrorAction SilentlyContinue
+    if ($null -ne $si) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.SystemManufacturer)) { Check 'sysinfo.SystemManufacturer==cs.manufacturer' ([string]$si.SystemManufacturer) ([string]$cs.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.SystemProductName)) { Check 'sysinfo.SystemProductName==cs.model' ([string]$si.SystemProductName) ([string]$cs.Model) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.SystemVersion)) { Check 'sysinfo.SystemVersion==csp.version' ([string]$si.SystemVersion) ([string]$csp.Version) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.SystemSKU)) { Check 'sysinfo.SystemSKU==cs.systemSku' ([string]$si.SystemSKU) ([string]$cs.SystemSKUNumber) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.SystemFamily)) { Check 'sysinfo.SystemFamily==cs.family' ([string]$si.SystemFamily) ([string]$cs.SystemFamily) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.BIOSVendor)) { Check 'sysinfo.BIOSVendor==bios.manufacturer' ([string]$si.BIOSVendor) ([string]$bios.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.BIOSVersion)) { Check 'sysinfo.BIOSVersion==bios.smbiosBIOSVersion' ([string]$si.BIOSVersion) ([string]$bios.SMBIOSBIOSVersion) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.BaseBoardManufacturer) -and $null -ne $bb) { Check 'sysinfo.BaseBoardManufacturer==baseboard.manufacturer' ([string]$si.BaseBoardManufacturer) ([string]$bb.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.BaseBoardProduct) -and $null -ne $bb) { Check 'sysinfo.BaseBoardProduct==baseboard.product' ([string]$si.BaseBoardProduct) ([string]$bb.Product) }
+    }
+    $hc = Get-ItemProperty 'HKLM:\SYSTEM\HardwareConfig\Current' -ErrorAction SilentlyContinue
+    if ($null -ne $hc) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemManufacturer)) { Check 'hardwareconfig.SystemManufacturer==cs.manufacturer' ([string]$hc.SystemManufacturer) ([string]$cs.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemProductName)) { Check 'hardwareconfig.SystemProductName==cs.model' ([string]$hc.SystemProductName) ([string]$cs.Model) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemVersion)) { Check 'hardwareconfig.SystemVersion==csp.version' ([string]$hc.SystemVersion) ([string]$csp.Version) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemSKU)) { Check 'hardwareconfig.SystemSKU==cs.systemSku' ([string]$hc.SystemSKU) ([string]$cs.SystemSKUNumber) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemFamily)) { Check 'hardwareconfig.SystemFamily==cs.family' ([string]$hc.SystemFamily) ([string]$cs.SystemFamily) }
+    }
+} catch { }
+
+# ---------- ACPI / MSDM and mssmbios cache audit (INFO only) ----------
+try { Write-Output ("INFO acpi." + [HwCheck]::AcpiInfo()) } catch { }
+try {
+    $rawSm = [HwCheck]::RawSmbios()
+    $msCache = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\mssmbios\Data' -Name 'SMBiosData' -ErrorAction Stop).SMBiosData
+    if ($rawSm -is [byte[]] -and $msCache -is [byte[]]) {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $same = (($rawSm.Length -eq $msCache.Length) -and ([Convert]::ToBase64String($sha.ComputeHash($rawSm)) -eq [Convert]::ToBase64String($sha.ComputeHash($msCache))))
+        Write-Output ('INFO smbios.cache_matches_raw=' + $same)
     }
 } catch { }
 
