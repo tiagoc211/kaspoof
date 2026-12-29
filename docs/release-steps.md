@@ -32,7 +32,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.0 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.11 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -70,8 +70,14 @@ V3 BYOVD prerequisites (x64):
      serial/model/firmware/UniqueId, `netprof.*`, `monitor.*`, DHCP cache).
      `PNPDeviceID`/`Enum\SCSI` and `Get-PhysicalDisk.UniqueId` remain residual
      (cached provider unique ID; `Get-Disk.UniqueId`, WMI and raw IOCTLs are
-     spoofed). On the QEMU VM the VirtIO GPU quirk and baseline disk firmware
-     diff may remain documented failures.
+     spoofed). GPU VBIOS registry values (`HardwareInformation.BiosString`,
+     `VideoBiosVersion`, `VideoBiosDate`) are seed-derived and re-scrubbed by
+     `OemCfgNetScrub` after boot; direct NVAPI/NVML/NV-SMI GPU UUID/board
+     serial/VBIOS queries, PCI config space and driver version/date remain
+     hardware-backed residuals. On the QEMU VM the VirtIO GPU quirk and baseline
+     disk firmware diff may remain documented failures.
+     (4.5.11 GPU VBIOS registry derivation is implemented but not yet
+     re-validated on Windows hardware in this worktree.)
    - Confirm `Get-NetConnectionProfile` shows the derived profile name and
      internet connectivity still works after the network profile layer is applied
    - `kaspoof -Mode audit` → runs registry + filesystem leak audits if
@@ -139,6 +145,9 @@ Remaining residuals:
   (bus enumeration strings generated before the filter attaches)
 - ARM64 package has no BYOVD disk filter (user-mode layers only; raw disk
   identity remains original)
+- GPU UUID / board serial / VBIOS via NVAPI/NVML/NV-SMI, PCI config space,
+  `PNPDeviceID` and driver version/date remain hardware-backed; only the
+  registry/class VBIOS strings are derived and post-boot scrubbed (4.5.11)
 - `unload-driver`/restore remove the service key but leave the loaded filter
   attached until reboot (runtime detach of live disk-stack filters is unsafe).
 

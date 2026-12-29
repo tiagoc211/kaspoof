@@ -62,10 +62,23 @@
   raw bytes matched Get-Disk/Get-Partition GUID bytes; verify still 82/2.
   Residual: backup GPT at the end of disk and entry-array-only/partial reads
   are not fully covered.
+- [x] GPU VBIOS registry surfaces (4.5.11): CfgCtl derives display-class
+  `HardwareInformation.BiosString`, `VideoBiosVersion`, `VideoBiosDate` and
+  the volatile `HKLM\HARDWARE\DESCRIPTION\System`
+  `VideoBiosVersion`/`VideoBiosDate` cache from the seed with a format-
+  preserving version/date transform (same version token derives identically
+  across views; `Control\Video` adapter keys are registry links to the class
+  keys on WDDM). All changes are journaled/restored; the existing SYSTEM
+  `OemCfgNetScrub` task re-derives boot-reset VBIOS values from the journaled
+  originals (idempotent). Implementation + local vectors only; Windows build
+  and real x64 hardware validation are still pending. Residual: direct
+  NVAPI/NVML/NV-SMI VBIOS/UUID/board serial queries, PCI config space,
+  `Win32_VideoController.PNPDeviceID` and `DriverVersion`/`DriverDate` remain
+  hardware/vendor-driver backed (no safe user-mode registry backing).
 - [ ] Remaining V4 stealth: reduce identity residuals
   (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
-  GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads), two-phase window, and
-  environment footprint.
+  GPU UUID/serial + NVAPI/NVML/PCI config, TPM/ACPI/CPUID, backup GPT /
+  partial raw reads), two-phase window, and environment footprint.
   `Get-PhysicalDisk.UniqueId` investigation: provider caches it in
   `smphost`/`WmiPrvSE`, ignores `StorageProvider.Discover`, and the only
   device IOCTL it issues is `0x2D118C` (dependent-disk probe, input `2`,
@@ -285,7 +298,10 @@
 
 - [ ] TPM EK / EK certificate / AIK / measured boot
 - [ ] CPUID / `Win32_Processor.ProcessorId`
-- [ ] GPU PCI ID / `PNPDeviceID` / VBIOS / driver version/date / GPU UUID / board serial
+- [ ] GPU PCI ID / `PNPDeviceID` / driver version/date / GPU UUID / board serial
+  (4.5.11 mitigates registry VBIOS strings `HardwareInformation.BiosString`/
+  `VideoBiosVersion`/`VideoBiosDate`; direct NVAPI/NVML/NV-SMI VBIOS/UUID/serial
+  and PCI config queries remain hardware blockers)
 - [ ] Bluetooth radio `BD_ADDR` / firmware-only MACs
 - [ ] ACPI tables / `MSDM` / firmware NVRAM copies
 - [ ] `DigitalProductId` / Windows activation blobs
