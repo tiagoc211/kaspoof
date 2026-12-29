@@ -62,10 +62,19 @@
   raw bytes matched Get-Disk/Get-Partition GUID bytes; verify still 82/2.
   Residual: backup GPT at the end of disk and entry-array-only/partial reads
   are not fully covered.
+- [ ] Permanent NIC MAC mitigation (4.5.7): `netcfg` rewrites exact
+  original-MAC copies in the adapter class/Ndi tree, Enum device key,
+  Control\Network, Tcpip/Tcpip6 interface keys and NetworkCards (text/binary
+  formats preserved) and journals/restores them; `kaspoof` status + verify
+  report `permanent_differs` separately (`last-verify`/status JSON carry
+  `permanent_mac_residual=N`). Residual: `Get-NetAdapter.PermanentAddress` /
+  `MSFT_NetAdapterHardwareInfo` still returns the hardware MAC from the NDIS
+  miniport cache; changing it needs a signed NDIS miniport/filter driver (no
+  unsigned network driver path added).
 - [ ] Remaining V4 stealth: reduce identity residuals
-  (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
-  GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads), two-phase window, and
-  environment footprint.
+  (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC
+  runtime value, GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads),
+  two-phase window, and environment footprint.
   `Get-PhysicalDisk.UniqueId` investigation: provider caches it in
   `smphost`/`WmiPrvSE`, ignores `StorageProvider.Discover`, and the only
   device IOCTL it issues is `0x2D118C` (dependent-disk probe, input `2`,
@@ -190,8 +199,19 @@
     MAC. Instrumented counters showed zero `OID_802_3_PERMANENT_ADDRESS` /
     `OID_802_3_CURRENT_ADDRESS` queries reached the filter after boot: NDIS/NetAdapterCim
     read the miniport's cached permanent address, not a live OID. The LWF was removed.
-  - [ ] Remaining fix would need a non-LWF approach (miniport-level or WMI provider);
-    deferred and documented as residual.
+  - [x] 4.5.7 safe mitigation (no new driver): `netcfg.ps1` scans the adapter's
+    class/Ndi tree, Enum device key, `Control\Network`, Tcpip/Tcpip6 interface keys
+    and `NetworkCards` for exact original-MAC copies (bare/dash/colon text or
+    6-byte binary), rewrites them to the derived MAC, and stores original values in
+    the obfuscated journal for revert (legacy journal entries without `scrubs` stay
+    valid). `kaspoof` status/JSON and `consistency-check.ps1` report
+    `permanent_differs` counts/booleans and put `permanent_mac_residual=N` in
+    `last-verify.txt`/verify JSON without printing the hardware MAC.
+  - [ ] Residual: `Get-NetAdapter.PermanentAddress` / `MSFT_NetAdapter` /
+    `MSFT_NetAdapterHardwareInfo` still return the hardware MAC because NDIS caches
+    the miniport permanent address; no writable registry copy feeds it. Fixing the
+    reported value requires a signed miniport/filter driver or WMI provider; no
+    unsigned network driver path is introduced (DSE stays ON, disk filter untouched).
 
 - [ ] **Network profile / interface GUIDs**
   - [x] `NetworkList\Profiles\*` and `Signatures\*` (CfgCtl `netprof` layer):
@@ -290,7 +310,7 @@
 - [ ] ACPI tables / `MSDM` / firmware NVRAM copies
 - [ ] `DigitalProductId` / Windows activation blobs
 - [ ] Server-side identities (MSA PUID/GDID, activation, remote service registrations)
-- [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` (hardware-backed; LWF OID interception confirmed ineffective — NDIS/CIM cache)
+- [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` / `MSFT_NetAdapterHardwareInfo` (hardware-backed NDIS miniport cache; LWF OID interception confirmed ineffective; 4.5.7 scrubs/journals registry/NDI copies and reports `permanent_differs` as residual, but cannot change the NDIS value without a signed miniport/filter driver)
 - [ ] Adapter interface GUIDs / `NetCfgInstanceId` (renaming breaks NDIS miniport add in VM test; not enabled)
 - [ ] Disk `PNPDeviceID` / Enum\SCSI path (runtime filter intercepts storage IOCTLs only)
 - [ ] USB serials / Container IDs, Bluetooth radio, display-miniport EDID fields

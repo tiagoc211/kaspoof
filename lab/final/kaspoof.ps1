@@ -167,6 +167,20 @@ function Get-MacSeed {
 function Get-MacEntries {
     return @(Get-MacJournalEntries)
 }
+function Get-NetPermanentResidualInfo {
+    # Report only counts/booleans: PermanentAddress is the original hardware MAC
+    # cached in the NDIS miniport and cannot be changed by NetworkAddress.
+    $res = @{ differing = 0; total = 0 }
+    try {
+        foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Present' })) {
+            $res.total++
+            $cur = (([string]$na.MacAddress) -replace '[^0-9A-Fa-f]', '').ToUpper()
+            $perm = (([string]$na.PermanentAddress) -replace '[^0-9A-Fa-f]', '').ToUpper()
+            if ($perm.Length -eq 12 -and $cur.Length -eq 12 -and $perm -ne $cur) { $res.differing++ }
+        }
+    } catch { }
+    return $res
+}
 function Get-PhysicalAdapterNames {
     $phys = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -notmatch 'Bluetooth' -and [string]$_.InterfaceDescription -notmatch 'Bluetooth' } |
@@ -385,6 +399,9 @@ function Get-StatusReport {
         $nics = @(Get-NetAdapter -ErrorAction Stop | Sort-Object ifIndex)
         $L.Add('network  : ' + (($nics | ForEach-Object { $_.Name + '=' + $_.MacAddress }) -join '  '))
     } catch { }
+    $permInfo = Get-NetPermanentResidualInfo
+    $L.Add('permanent: differs=' + $permInfo.differing + '/' + $permInfo.total +
+           ' (hardware/NDIS PermanentAddress; unchanged by NetworkAddress; documented residual)')
     try {
         $disks = @(Get-Disk -ErrorAction Stop | Sort-Object Number)
         foreach ($d in $disks) { $L.Add('disk' + $d.Number + '    : serial=' + $d.SerialNumber + ' uniqueId=' + $d.UniqueId + ' model=' + $d.Model) }
@@ -478,6 +495,9 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
         $adapterArg = ($spoofAdapters -join ',')
         $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action apply -Seed $newSeed -Adapter $adapterArg -NoRestart 2>&1 | Out-String
         $log.Add('[mac-spoof apply] ' + (($r -split "`r?`n" | Where-Object { $_ -match '^adapter=' } | ForEach-Object { $_.Trim() }) -join ' | '))
+        if ($r -match 'permanent_differs=True') {
+            $log.Add('[mac-spoof apply] residual: NDIS PermanentAddress remains hardware-backed on at least one adapter')
+        }
     } else {
         $log.Add('[mac-spoof apply] no physical adapters found; skipped')
     }
@@ -1095,6 +1115,7 @@ function Get-StatusJson {
     $smb = Get-SmbiosConfig
     $state = (($text -split "`r?`n" | Where-Object { $_ -match '^STATE:' } | Select-Object -First 1) + '')
     $procInfo = Get-ProcCtlInfo
+    $permInfo = Get-NetPermanentResidualInfo
     $obj = [ordered]@{
         format = 'oemcfg-status-v1'
         timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -1105,7 +1126,7 @@ function Get-StatusJson {
         disk = @{ loaded = (Get-DiskDriverInfo).loaded; seed = (Get-DiskSeed); loader_present = (Test-Path -LiteralPath $DiskLoader) }
         cfgctl = @{ journal = (Test-Path -LiteralPath $HwidJournal); seed = (Get-HwidctlSeed) }
         procctl = @{ present = (Test-Path -LiteralPath $ProcCtl); journal = $procInfo.exists; records = $procInfo.records; error = $procInfo.error }
-        mac = @{ journal = (Test-Path -LiteralPath $MacJournal); entries = @(Get-MacEntries).Count; seed = (Get-MacSeed) }
+        mac = @{ journal = (Test-Path -LiteralPath $MacJournal); entries = @(Get-MacEntries).Count; seed = (Get-MacSeed); permanent_differs = $permInfo.differing; adapters = $permInfo.total; permanent_residual = 'hardware_ndis_miniport_cache' }
         edid = @{ journal = (Test-Path -LiteralPath $EdidJournal); seed = (Get-EdidSeed) }
         verify = (Get-LastVerifySummary)
         leak_audit = (Get-LeakAuditSummary)
@@ -1123,7 +1144,8 @@ function Invoke-Verify {
     $lines = @($out -split "`r?`n")
     $summary = @($lines | Where-Object { $_ -match '^SUMMARY ' } | Select-Object -Last 1)
     $fails = @($lines | Where-Object { $_ -match '^FAIL ' })
-    $cacheLine = 'pass_fail=' + $(if ($summary.Count) { (([string]$summary[0]) -replace '^SUMMARY ', '') } else { 'unknown' }) + ' exit=' + $rc + ' at=' + (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $permResidual = @($lines | Where-Object { $_ -match '^INFO nic\.permanent_differs=1\b' }).Count
+    $cacheLine = 'pass_fail=' + $(if ($summary.Count) { (([string]$summary[0]) -replace '^SUMMARY ', '') } else { 'unknown' }) + ' exit=' + $rc + ' permanent_mac_residual=' + $permResidual + ' at=' + (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     try { Set-Content -LiteralPath 'C:\ProgramData\OemCfg\last-verify.txt' -Value $cacheLine -Encoding ASCII } catch { }
     if ($Json) {
         $obj = [ordered]@{
@@ -1134,6 +1156,7 @@ function Invoke-Verify {
             summary = $(if ($summary.Count) { [string]$summary[0] } else { '' })
             fail_count = $fails.Count
             failures = $fails
+            residual = @{ permanent_mac = $permResidual; permanent_mac_source = 'hardware_ndis_miniport_cache'; registry_copies = 'scrubbed_by_netcfg' }
             output = $out
         }
         return ($obj | ConvertTo-Json -Depth 5)

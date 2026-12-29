@@ -32,7 +32,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.0 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.7 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -70,8 +70,11 @@ V3 BYOVD prerequisites (x64):
      serial/model/firmware/UniqueId, `netprof.*`, `monitor.*`, DHCP cache).
      `PNPDeviceID`/`Enum\SCSI` and `Get-PhysicalDisk.UniqueId` remain residual
      (cached provider unique ID; `Get-Disk.UniqueId`, WMI and raw IOCTLs are
-     spoofed). On the QEMU VM the VirtIO GPU quirk and baseline disk firmware
-     diff may remain documented failures.
+     spoofed). Permanent NIC MAC: `verify` emits `INFO nic.permanent_differs=1`
+     (not a failure; `last-verify`/verify JSON records `permanent_mac_residual=N`);
+     `netcfg` scrubs and journals registry/NDI MAC copies but the NDIS
+     `PermanentAddress` remains the hardware value. On the QEMU VM the VirtIO
+     GPU quirk and baseline disk firmware diff may remain documented failures.
    - Confirm `Get-NetConnectionProfile` shows the derived profile name and
      internet connectivity still works after the network profile layer is applied
    - `kaspoof -Mode audit` → runs registry + filesystem leak audits if
@@ -128,6 +131,7 @@ hardware must report `fail=0`.
   (`Trojan:Win32/Wacatac.B!ml` false positive) on some builds; add a local
   exclusion for `C:\ProgramData\OemCfg` + `C:\OemCfgLab` on the test machine.
 - [ ] `docs/v2-roadmap.md` residual list updated.
+- [ ] V4.5.7 permanent-MAC registry scrub/journal + verify/status reporting validated on real x64 hardware (not yet run; local/macOS tests only).
 
 ## V3 BYOVD disk residual
 
@@ -137,6 +141,10 @@ not a boot-start PnP filter, it must be reloaded after each boot (Phase 2).
 Remaining residuals:
 - `Win32_DiskDrive.PNPDeviceID`, `Enum\SCSI` instance path / HardwareID
   (bus enumeration strings generated before the filter attaches)
+- Permanent NIC MAC: `Get-NetAdapter.PermanentAddress` / `MSFT_NetAdapter*`
+  hardware info still exposes the NDIS miniport cached permanent address; 4.5.7
+  scrubs/journal-restores registry/NDI copies and reports `permanent_differs`
+  separately, but changing the NDIS value needs a signed miniport/filter driver.
 - ARM64 package has no BYOVD disk filter (user-mode layers only; raw disk
   identity remains original)
 - `unload-driver`/restore remove the service key but leave the loaded filter
