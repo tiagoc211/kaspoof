@@ -62,6 +62,25 @@
   raw bytes matched Get-Disk/Get-Partition GUID bytes; verify still 82/2.
   Residual: backup GPT at the end of disk and entry-array-only/partial reads
   are not fully covered.
+- [x] MAC/serial registry copies/history (4.5.9): CfgCtl `apply` journals the
+  adapter class `Ndi\Params\NetworkAddress\default` sync to the active spoof
+  and scrubs per-interface `Dhcpv6DUID`; `scrub-net` (boot task + apply) now
+  also rebuilds stale/new NetworkList signature `DefaultGatewayMac` (direct
+  wire ARP for the active gateway + journaled original values) and `DnsSuffix`
+  from the journal/active DHCP suffix, re-syncs NDI keyword defaults and DUID.
+  `kaspoof -Mode deep-clean` adds targeted cleanup for SetupAPI logs,
+  protected `Setup\Upgrade\PnP` values/children (best effort), TeamViewer
+  `LastMACUsed` (both registry views) and calls `scrub-net`; full event-log
+  wipe is now opt-in only (`-PurgeEventLogs`), not part of default deep-clean.
+  Residual: disk/network PnP instance paths and HardwareID/DeviceDesc copies in
+  `Enum\SCSI`, `Services\disk|partmgr|EhStorClass\Enum`, `DeviceClasses`,
+  `DeviceContainers`, `SWD\*` and ACL-protected `Setup\Upgrade\PnP` leftovers
+  cannot be renamed/derived safely at runtime (bus enumeration strings; rename
+  breaks PnP as documented in LAB-45/71). Event logs (`Setup`, `System`,
+  `WMI-Activity`, etc.), SetupAPI/Panther logs not covered by wildcard cleanup,
+  user MRU/jumplists, WMI repository caches, permanent NIC MAC
+  (`Get-NetAdapter PermanentAddress`) and hardware-backed TPM/GPU/CPUID/SPD
+  remain documented residuals.
 - [ ] Remaining V4 stealth: reduce identity residuals
   (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
   GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads), two-phase window, and

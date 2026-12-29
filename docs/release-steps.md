@@ -32,7 +32,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.0 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.9 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -87,7 +87,17 @@ V3 BYOVD prerequisites (x64):
    - Optional destructive trace cleanup (only when intended; not part of normal
      uninstall): `kaspoof -Mode deep-clean -PurgeVss -PurgeUsn` or the Restore-tab
      **Purge VSS + USN traces** button; deletes all VSS shadow copies and fixed-NTFS
-     USN journals. Test only on a disposable VM.
+     USN journals. Plain `deep-clean` runs targeted cleanup (SetupAPI logs,
+     network/registry identity copies, `scrub-net`) and does NOT wipe full event
+     logs; `-PurgeEventLogs` is the explicit opt-in for Setup/System/Application
+     log wipe. Test only on a disposable VM.
+   - MAC/serial copy scrub (4.5.9): after apply/reboot confirm `cfgctl status`
+     shows the journal, `scrub-net` reports `nic_default_updated=0`,
+     `duid_updated=0`, `sig_gw_updated=0`, `sig_suffix_updated=0`, and every
+     `Ndi\Params\NetworkAddress\default` matches the spoofed `NetworkAddress`.
+     Residual disk/network PnP instance IDs, HardwareID paths, event logs
+     (unless opt-in) and ACL-protected `Setup\Upgrade\PnP` entries are documented
+     in `docs/v2-roadmap.md`.
    - Volatile network cache: after reboot confirm `Tcpip\Parameters\Interfaces\*`
      `DhcpGatewayHardware` / `DhcpDomain` / `DhcpDomainSearchList` match the NetworkList
      signature values, the scheduled task `OemCfgNetScrub` is present and has run

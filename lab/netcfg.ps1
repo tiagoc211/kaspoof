@@ -14,7 +14,10 @@
 # Every change is journaled in C:\ProgramData\OemCfg\netcfg-journal.dat (per
 # adapter InterfaceGuid: original MAC, derived MAC, whether we created the
 # Ndi\Params\NetworkAddress subkey). The original MAC never leaves the machine;
-# console output prints only booleans and derived tokens.
+# console output prints only booleans and derived tokens. The Ndi keyword
+# default is synced to the spoofed value on every apply (it is world-readable);
+# CfgCtl scrub-net and deep-clean re-sync it for class keys left behind by
+# older builds. Hardware-backed PermanentAddress remains a documented residual.
 #
 # Actions:
 #   apply  - derive + set NetworkAddress for each -Adapter, journal, restart it
@@ -181,9 +184,17 @@ if ($Action -eq 'status') {
         $j = $entries | Where-Object { $_.guid -eq $a.InterfaceGuid } | Select-Object -First 1
         $hasVal = [bool]($ck -and ($null -ne $ck.Props.NetworkAddress))
         $paramKey = [bool]($ck -and (Test-Path -LiteralPath (Join-Path $ck.Path 'Ndi\Params\NetworkAddress')))
+        $ndiDefaultMatch = $false
+        if ($hasVal -and $paramKey) {
+            try {
+                $dp = Get-ItemProperty -LiteralPath (Join-Path $ck.Path 'Ndi\Params\NetworkAddress') -Name 'default' -ErrorAction Stop
+                $ndiDefaultMatch = ([string]$dp.default).ToUpper() -eq ([string]$ck.Props.NetworkAddress).ToUpper()
+            } catch { }
+        }
         $locally = ($cur.Length -eq 12 -and $cur.Substring(1, 1) -match '[26ae]')
         Out ("adapter=$name status=" + $a.Status + " class_key=" + $(if ($ck) { $ck.SubKey } else { 'none' }) +
              " has_network_address_value=" + $hasVal + " param_key_present=" + $paramKey +
+             " ndi_default_matches=" + $ndiDefaultMatch +
              " current_is_locally_administered=" + $locally + " journaled=" + [bool]$j +
              " current_equals_journal_spoof=" + [bool]($j -and ($j.spoof -eq $cur)))
     }
