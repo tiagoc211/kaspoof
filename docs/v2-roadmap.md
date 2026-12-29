@@ -62,8 +62,24 @@
   raw bytes matched Get-Disk/Get-Partition GUID bytes; verify still 82/2.
   Residual: backup GPT at the end of disk and entry-array-only/partial reads
   are not fully covered.
+- [x] Monitor `Enum\DISPLAY` registry scrub (4.5.12, user-mode EDID layer):
+  `edid-override.ps1` derives the monitor hardware ID (`<mfg><product>` from
+  derived EDID block 0) and rewrites matching string values in active
+  `Enum\DISPLAY` instance/model/Device Parameters and monitor class keys
+  (`HardwareID`/`CompatibleIDs`/`DeviceDesc`/`Mfg`/`FriendlyName`/`DriverDesc`/
+  `MatchingDeviceId` etc.) from the original hwid/name/serial text to derived
+  values. Exact original values are journaled in journal v2 (`pnp` section,
+  v1 journals still readable) and restored by `revert`; stale orphan
+  `Enum\DISPLAY` model/instance keys not present in PnP are snapshotted and
+  deleted when the present-monitor list is available. Honest residual: the
+  live kernel `PNPDeviceID` and active `Enum\DISPLAY\<hwid>\<instance>` key
+  path remain hardware/EDID-enumeration keyed (renaming breaks
+  `EDID_OVERRIDE` lookup/device binding), and PnP re-enumeration can rewrite
+  scrubbed values; rerun apply/repair after hardware changes. Implemented in
+  this isolated worktree; no Windows build/hardware E2E run here yet.
 - [ ] Remaining V4 stealth: reduce identity residuals
-  (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, permanent MAC,
+  (`Get-PhysicalDisk.UniqueId`, `PNPDeviceID`/`Enum\SCSI`, active monitor
+  `Enum\DISPLAY` key path/kernel PnP instance ID, permanent MAC,
   GPU/TPM/ACPI/CPUID, backup GPT / partial raw reads), two-phase window, and
   environment footprint.
   `Get-PhysicalDisk.UniqueId` investigation: provider caches it in
@@ -269,7 +285,11 @@
     EDID when the EDID journal is present. Verified on DESKTOP 2.1.0 with updated
     consistency-check: 82 pass / 0 fail (12 monitor checks across 2 monitors).
   - [ ] `DISPLAY\…` PnP instance path — still hardware/EDID-enumeration keyed;
-    would need display-miniport/EDID bus-level work. Kept residual.
+    would need display-miniport/EDID bus-level work. 4.5.12 partially mitigates
+    the persisted registry surface (journaled active-value rewrite to derived
+    hwid/name/serial + orphan `Enum\DISPLAY` key deletion), but the active
+    key path / live kernel `PNPDeviceID` and WMI monitor fields remain
+    residual.
 
 - [x] **Optional trace cleanup**
   - [x] VSS shadow copies (destructive, opt-in): `-Mode deep-clean -PurgeVss` /
@@ -293,4 +313,5 @@
 - [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` (hardware-backed; LWF OID interception confirmed ineffective — NDIS/CIM cache)
 - [ ] Adapter interface GUIDs / `NetCfgInstanceId` (renaming breaks NDIS miniport add in VM test; not enabled)
 - [ ] Disk `PNPDeviceID` / Enum\SCSI path (runtime filter intercepts storage IOCTLs only)
-- [ ] USB serials / Container IDs, Bluetooth radio, display-miniport EDID fields
+- [ ] USB serials / Container IDs, Bluetooth radio, display-miniport EDID fields,
+  active monitor `Enum\DISPLAY\<hwid>\<instance>` key path / live kernel `PNPDeviceID`

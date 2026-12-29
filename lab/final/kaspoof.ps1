@@ -485,7 +485,7 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     # 4b) monitor EDID override (block 0 identity fields; timing descriptors untouched)
     if (Test-Path -LiteralPath $EdidScript) {
         $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action apply -Seed $newSeed -Journal $EdidJournal 2>&1 | Out-String
-        $log.Add('[edid] ' + ((($r -split "`r?`n") | Where-Object { $_ -match '^(applied:|monitors=|override_written)' } | ForEach-Object { $_.Trim() }) -join ' | '))
+        $log.Add('[edid] ' + ((($r -split "`r?`n") | Where-Object { $_ -match '^(applied:|monitors=|override_written|pnp_)' } | ForEach-Object { $_.Trim() }) -join ' | '))
     }
 
     # 5) state check
@@ -607,7 +607,7 @@ function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
     }
     if (Test-Path -LiteralPath $EdidScript) {
         $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action revert -Journal $EdidJournal 2>&1 | Out-String
-        $log.Add('[edid revert] ' + ((($r -split "`r?`n") | Where-Object { $_ -match '^(reverted:|journal_removed)' } | ForEach-Object { $_.Trim() }) -join ' | '))
+        $log.Add('[edid revert] ' + ((($r -split "`r?`n") | Where-Object { $_ -match '^(reverted:|journal_removed|pnp_)' } | ForEach-Object { $_.Trim() }) -join ' | '))
     }
     try {
         $cfg = Get-SmbiosConfig
@@ -1039,10 +1039,16 @@ function Invoke-Repair {
         }
     } else { $L.Add('[mac] adapters not present on this machine; skipped') }
     if (Test-Path -LiteralPath $EdidScript) {
-        if ($eds -eq $expected) { $L.Add('[edid] ok (journal seed matches)') }
+        if ($eds -eq $expected) {
+            # v4.5.12: re-run idempotent apply to refresh the monitor Enum\DISPLAY
+            # value/orphan scrub if PnP re-enumerated or recreated original strings.
+            $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action apply -Seed $expected -Journal $EdidJournal 2>&1 | Out-String
+            $pnp = ((($r -split "`r?`n") | Where-Object { $_ -match '^(pnp_scrub:|pnp_prior_restored:)' } | ForEach-Object { $_.Trim() }) -join ' | ')
+            $L.Add('[edid] ok (journal seed matches)' + $(if ($pnp) { '; ' + $pnp } else { '' }))
+        }
         else {
             $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action apply -Seed $expected -Journal $EdidJournal 2>&1 | Out-String
-            $L.Add('[edid] applied expected seed: ' + ((($r -split "`r?`n") | Where-Object { $_ -match '^(applied:|monitors=|override_written)' } | ForEach-Object { $_.Trim() }) -join ' | '))
+            $L.Add('[edid] applied expected seed: ' + ((($r -split "`r?`n") | Where-Object { $_ -match '^(applied:|monitors=|override_written|pnp_)' } | ForEach-Object { $_.Trim() }) -join ' | '))
             if ($r -match 'override_written=True') { $needReboot = $true }
         }
     }
@@ -1238,7 +1244,7 @@ function Get-NewIdentityPlan([string]$SeedIn) {
     $L.Add('plan_4=SMBIOS ESP config -> mode=patch seed=' + $useSeed + ' (active after restart)')
     $ap = @(Get-SpoofAdapterNames | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
     $L.Add('plan_5=mac-spoof apply on adapters=' + $(if ($ap.Count) { $ap -join ',' } else { '(none present)' }))
-    $L.Add('plan_6=EDID override (monitor identity, block 0) seed=' + $useSeed)
+    $L.Add('plan_6=EDID override (monitor identity, block 0) + Enum\DISPLAY value/orphan-key scrub seed=' + $useSeed + ' (active PnP key path/kernel ID residual)')
     if (Test-Path -LiteralPath $DiskLoader) { $L.Add('plan_7=after restart: OemCfgLoader load (BYOVD runtime disk filter, Phase 2)') }
     $L.Add('reboot_required=True')
     return ($L -join [Environment]::NewLine)

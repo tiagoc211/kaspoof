@@ -244,17 +244,43 @@ try {
             $v = ([int]$edid[8] -shl 8) -bor [int]$edid[9]
             $mfg = '' + [char](64 + (($v -shr 10) -band 0x1F)) + [char](64 + (($v -shr 5) -band 0x1F)) + [char](64 + ($v -band 0x1F))
             $mfgOk = ($mfg -match '^[A-Z]{3}$')
+            $prod = [int]$edid[10] -bor ([int]$edid[11] -shl 8)
+            $expHwid = $mfg + ('{0:X4}' -f $prod)
             $week = [int]$edid[16]; $year = 1990 + [int]$edid[17]
             $dateOk = ($week -le 54 -and $year -ge 2000 -and $year -le 2100)
             Check ("monitor[" + $monIndex + "].edid.header") $hdrOk $true
             Check ("monitor[" + $monIndex + "].edid.checksum") $chkOk $true
             Check ("monitor[" + $monIndex + "].edid.mfgValid") $mfgOk $true
             Check ("monitor[" + $monIndex + "].edid.dateValid") $dateOk $true
+            # v4.5.12: scrubbed Enum\DISPLAY/class string values must agree with the
+            # EDID-derived monitor hardware ID (no original id left in values).
+            $pnpIds = @()
+            foreach ($vn in @('HardwareID', 'CompatibleIDs')) {
+                try {
+                    $pv = (Get-ItemProperty -LiteralPath $ik.PSPath -Name $vn -ErrorAction Stop).$vn
+                    if ($null -ne $pv) { foreach ($x in @($pv)) { if ($null -ne $x) { $pnpIds += [string]$x } } }
+                } catch { }
+            }
+            if ($pnpIds.Count -gt 0) {
+                $hwidOk = $false
+                $hwidRx = '(?i)^(MONITOR|DISPLAY)\\' + [regex]::Escape($expHwid) + '$'
+                foreach ($pnpIdStr in $pnpIds) { if ($pnpIdStr -match $hwidRx) { $hwidOk = $true } }
+                Check ("monitor[" + $monIndex + "].pnp.hwidMatchesEdid") $hwidOk $true
+            }
             $ov = $null
             $ovPaths = @((Join-Path $ik.PSPath 'EDID_OVERRIDE'))
             $drv = ''
             try { $drv = [string](Get-ItemProperty -LiteralPath $ik.PSPath -Name Driver -ErrorAction Stop).Driver } catch { }
-            if ($drv) { $ovPaths += (Join-Path ('HKLM:\SYSTEM\CurrentControlSet\Control\Class\' + $drv) 'EDID_OVERRIDE') }
+            if ($drv) {
+                $ovPaths += (Join-Path ('HKLM:\SYSTEM\CurrentControlSet\Control\Class\' + $drv) 'EDID_OVERRIDE')
+                try {
+                    $matchingId = [string](Get-ItemProperty -LiteralPath ('HKLM:\SYSTEM\CurrentControlSet\Control\Class\' + $drv) -Name 'MatchingDeviceId' -ErrorAction Stop).MatchingDeviceId
+                    if ($matchingId -match '(?i)^monitor\\([A-Z0-9]{7})$') {
+                        $matchHwid = $Matches[1].ToUpper()
+                        Check ("monitor[" + $monIndex + "].pnp.classMatchingIdMatchesEdid") $matchHwid $expHwid
+                    }
+                } catch { }
+            }
             foreach ($ovp in $ovPaths) {
                 try {
                     $cand = (Get-ItemProperty -LiteralPath $ovp -Name 0 -ErrorAction Stop).'0'
@@ -271,6 +297,7 @@ try {
             }
         }
     }
+    if ($monIndex -gt 0) { Write-Output ("INFO monitor.pnp.residual=kernel-enumerated-keypath active-keypath-not-rewritten") }
 } catch {
     Write-Output ("monitor.check.error=" + $_.Exception.Message)
 }
