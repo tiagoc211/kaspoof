@@ -376,13 +376,22 @@ try {
 }
 
 # ---------- NIC permanent address leak info (not pass/fail) ----------
+# Registry/NDI copies are scrubbed by netcfg, but NDIS miniport hardware info
+# (Get-NetAdapter.PermanentAddress / MSFT_NetAdapter*) remains the factory MAC.
+# Report only booleans/counts (never the original permanent MAC bytes).
 try {
+    $permDiff = 0
     foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Present' })) {
         $cur = ([string]$na.MacAddress -replace '[^0-9A-Fa-f]', '').ToUpper()
         $perm = ([string]$na.PermanentAddress -replace '[^0-9A-Fa-f]', '').ToUpper()
         if ($perm.Length -eq 12 -and $perm -ne $cur) {
-            Write-Output ("INFO nic.permanent_differs=1 name=" + $na.Name + " current_prefix=" + $cur.Substring(0,2) + " permanent_prefix=" + $perm.Substring(0,2))
+            $permDiff++
+            $isLocal = ($cur.Length -eq 12 -and $cur.Substring(1, 1) -match '[26ae]')
+            Write-Output ("INFO nic.permanent_differs=1 name=" + $na.Name + " current_is_locally_administered=" + $isLocal + " source=ndis_miniport_cache residual=documented")
         }
+    }
+    if ($permDiff -gt 0) {
+        Write-Output ("INFO nic.permanent_residual=" + $permDiff + " mitigation=registry_ndi_copies_scrubbed source=ndis_miniport_cache")
     }
 } catch { }
 

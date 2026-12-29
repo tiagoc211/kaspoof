@@ -16,13 +16,25 @@
 # Ndi\Params\NetworkAddress subkey). The original MAC never leaves the machine;
 # console output prints only booleans and derived tokens.
 #
+# Registry copies (v4.5.7): besides NetworkAddress and the Ndi parameter
+# default, apply scans the adapter's class/Ndi tree, its Enum device key,
+# Control\Network, Tcpip/Tcpip6 interface keys and NetworkCards for exact
+# copies of the original MAC (bare/dash/colon text or 6-byte binary) and
+# rewrites them to the derived MAC. Each rewritten value is recorded in the
+# journal entry's "scrubs" list and restored by revert. This scrubs registry
+# copies only: Get-NetAdapter.PermanentAddress (NDIS miniport cached permanent
+# address / MSFT_NetAdapter* hardware info) is hardware-backed and remains an
+# explicitly reported residual; changing it needs a signed NDIS miniport/filter
+# driver, which this layer does not install.
+#
 # Actions:
-#   apply  - derive + set NetworkAddress for each -Adapter, journal, restart it
-#            (idempotent; re-derives from the journal's original MAC, never from
-#            an already-spoofed MAC)
-#   revert - delete NetworkAddress (and the parameter subkey we created), drop
-#            the journal entry, restart the adapter
-#   status - tokens only: key found, value/subkey presence, matches journal
+#   apply  - derive + set NetworkAddress for each -Adapter, scrub registry
+#            copies, journal, restart it (idempotent; re-derives from the
+#            journal's original MAC, never from an already-spoofed MAC)
+#   revert - delete NetworkAddress (and the parameter subkey we created),
+#            restore scrubbed registry copies, drop the journal entry, restart
+#   status - tokens only: key found, value/subkey presence, matches journal,
+#            permanent_differs residual boolean
 #
 # Note: restarting the Wi-Fi adapter drops a T3/remote session carried over
 # Wi-Fi for a few seconds. Run apply/revert for Wi-Fi from a detached process
@@ -130,6 +142,206 @@ function Get-DerivedMac([string]$seed, [string]$orig12) {
 
 function Get-Mac12($a) { return (($a.MacAddress -replace '[^0-9A-Fa-f]', '').ToLower()) }
 
+function Get-PermanentDiffers($a) {
+    if (-not $a) { return $false }
+    try {
+        $cur = (([string]$a.MacAddress) -replace '[^0-9A-Fa-f]', '').ToUpper()
+        $perm = (([string]$a.PermanentAddress) -replace '[^0-9A-Fa-f]', '').ToUpper()
+        return ($perm.Length -eq 12 -and $cur.Length -eq 12 -and $perm -ne $cur)
+    } catch { return $false }
+}
+
+function Get-MacBytes([string]$mac12) {
+    $b = New-Object byte[] 6
+    for ($i = 0; $i -lt 6; $i++) { $b[$i] = [Convert]::ToByte($mac12.Substring($i * 2, 2), 16) }
+    return ,$b
+}
+
+function Test-MacBytesEqual([byte[]]$val, [byte[]]$orig) {
+    if ($null -eq $val -or $null -eq $orig -or $val.Length -ne 6 -or $orig.Length -ne 6) { return $false }
+    for ($i = 0; $i -lt 6; $i++) { if ([byte]$val[$i] -ne [byte]$orig[$i]) { return $false } }
+    return $true
+}
+
+function Get-MacTextStyle([string]$value, [string]$orig12) {
+    if ($null -eq $value) { return '' }
+    $t = $value.Trim()
+    $want = $orig12.ToUpper()
+    if ($t -match '^[0-9A-Fa-f]{12}$' -and $t.ToUpper() -eq $want) { return 'bare' }
+    if ($t -match '^([0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}$' -and (($t -replace '-', '').ToUpper() -eq $want)) { return 'dash' }
+    if ($t -match '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$' -and (($t -replace ':', '').ToUpper() -eq $want)) { return 'colon' }
+    return ''
+}
+
+function Format-MacLike([string]$original, [string]$spoof12, [string]$style) {
+    $spoof = $spoof12.ToLower()
+    if (-not ($original -cmatch '[a-f]')) { $spoof = $spoof.ToUpper() }
+    if ($style -eq 'dash' -or $style -eq 'colon') {
+        $sep = if ($style -eq 'dash') { '-' } else { ':' }
+        $parts = @()
+        for ($i = 0; $i -lt 12; $i += 2) { $parts += $spoof.Substring($i, 2) }
+        return ($parts -join $sep)
+    }
+    return $spoof
+}
+
+function Convert-RegProviderPath([string]$name) {
+    $prefix = 'HKEY_LOCAL_MACHINE\'
+    if ($name -and $name.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return ('HKLM:\' + $name.Substring($prefix.Length))
+    }
+    return $name
+}
+
+function Get-NicScrubRoots($a, $ck) {
+    $roots = New-Object System.Collections.Generic.List[string]
+    if ($ck -and $ck.Path) { $roots.Add([string]$ck.Path) }
+    $guid = '{' + ($a.InterfaceGuid.Trim('{}')) + '}'
+    $roots.Add('HKLM:\SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}\' + $guid)
+    $roots.Add('HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\' + $guid)
+    $roots.Add('HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\' + $guid)
+    if ($ck -and $ck.Props -and $ck.Props.DeviceInstanceID) {
+        $roots.Add('HKLM:\SYSTEM\CurrentControlSet\Enum\' + ([string]$ck.Props.DeviceInstanceID))
+    }
+    $ncRoot = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkCards'
+    foreach ($k in @(Get-ChildItem -LiteralPath $ncRoot -ErrorAction SilentlyContinue)) {
+        $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+        if ($null -eq $p) { continue }
+        $sn = [string]$p.ServiceName
+        if ($sn -and ($sn -ieq $guid -or $sn -ieq ([string]$a.InterfaceGuid))) { $roots.Add([string]$k.PSPath) }
+    }
+    $seen = @{}
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($r in $roots) {
+        if (-not $r) { continue }
+        $key = $r.ToLower()
+        if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; $out.Add($r) }
+    }
+    return @($out)
+}
+
+function Invoke-MacRegistryScrub($roots, [string]$orig12, [string]$spoof12, $priorScrubs) {
+    $list = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    foreach ($s in @($priorScrubs)) {
+        if ($null -eq $s) { continue }
+        $sp = [string]$s.path
+        $sn = [string]$s.name
+        if (-not $sp -or -not $sn) { continue }
+        $k = $sp.ToLower() + '|' + $sn.ToLower()
+        if (-not $seen.ContainsKey($k)) { $seen[$k] = $true; $list.Add($s) }
+    }
+    $origBytes = Get-MacBytes $orig12
+    $spoofBytes = Get-MacBytes $spoof12
+    $updated = 0
+    # Re-apply previously journaled copies first: on a new seed they still hold
+    # the previous derived MAC, so the scan below would not match the original.
+    foreach ($sc in @($list)) {
+        $sp = [string]$sc.path
+        $sn = [string]$sc.name
+        if (-not $sp -or -not $sn) { continue }
+        if (-not (Test-Path -LiteralPath $sp)) { continue }
+        $kind = if ($sc.kind) { [string]$sc.kind } else { 'String' }
+        $newVal = $null
+        if ([string]$sc.encoding -eq 'base64' -or ($kind -eq 'Binary' -and [string]$sc.encoding -ne 'text')) {
+            $newVal = [byte[]]$spoofBytes.Clone()
+        } else {
+            $origText = [string]$sc.original
+            $style = Get-MacTextStyle $origText $orig12
+            if ($style) { $newVal = Format-MacLike $origText $spoof12 $style }
+        }
+        if ($null -eq $newVal) { continue }
+        try {
+            New-ItemProperty -LiteralPath $sp -Name $sn -Value $newVal -PropertyType $kind -Force -ErrorAction Stop | Out-Null
+            $updated++
+        } catch { }
+    }
+    $skipNames = @('PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider', 'PSComputerName')
+    $skipDirs = @('Properties', 'Configuration', 'Security')
+    foreach ($root in @($roots)) {
+        if (-not $root) { continue }
+        $queue = New-Object System.Collections.Generic.Queue[string]
+        $queue.Enqueue([string]$root)
+        $visited = 0
+        while ($queue.Count -gt 0 -and $visited -lt 400) {
+            $p = $queue.Dequeue()
+            $key = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue
+            if (-not $key) { continue }
+            $visited++
+            $item = $null
+            try { $item = Get-ItemProperty -LiteralPath $p -ErrorAction Stop } catch { $item = $null }
+            if ($null -ne $item) {
+                foreach ($prop in $item.PSObject.Properties) {
+                    $name = [string]$prop.Name
+                    if ($skipNames -contains $name) { continue }
+                    $val = $prop.Value
+                    $kind = ''
+                    try { $kind = [string]$key.GetValueKind($name) } catch { $kind = '' }
+                    if (-not $kind) {
+                        if ($val -is [byte[]]) { $kind = 'Binary' } elseif ($val -is [string]) { $kind = 'String' } else { continue }
+                    }
+                    if ($kind -ne 'String' -and $kind -ne 'ExpandString' -and $kind -ne 'Binary') { continue }
+                    $newVal = $null
+                    if ($kind -eq 'Binary') {
+                        if ($val -is [byte[]] -and (Test-MacBytesEqual $val $origBytes)) { $newVal = [byte[]]$spoofBytes.Clone() }
+                    } else {
+                        $style = Get-MacTextStyle ([string]$val) $orig12
+                        if ($style) { $newVal = Format-MacLike ([string]$val) $spoof12 $style }
+                    }
+                    if ($null -eq $newVal) { continue }
+                    $storePath = Convert-RegProviderPath ([string]$key.Name)
+                    $writeOk = $true
+                    try {
+                        New-ItemProperty -LiteralPath $storePath -Name $name -Value $newVal -PropertyType $kind -Force -ErrorAction Stop | Out-Null
+                    } catch { $writeOk = $false }
+                    if (-not $writeOk) { continue }
+                    $rk = $storePath.ToLower() + '|' + $name.ToLower()
+                    if (-not $seen.ContainsKey($rk)) {
+                        $rec = [pscustomobject]@{
+                            path     = $storePath
+                            name     = $name
+                            kind     = $kind
+                            encoding = $(if ($kind -eq 'Binary') { 'base64' } else { 'text' })
+                            original = $(if ($kind -eq 'Binary') { [Convert]::ToBase64String([byte[]]$val) } else { [string]$val })
+                        }
+                        $seen[$rk] = $true
+                        $list.Add($rec)
+                    }
+                    $updated++
+                }
+            }
+            foreach ($c in @(Get-ChildItem -LiteralPath $p -ErrorAction SilentlyContinue)) {
+                $cn = [string]$c.PSChildName
+                if ($skipDirs -contains $cn) { continue }
+                $queue.Enqueue([string]$c.PSPath)
+            }
+        }
+    }
+    return [pscustomobject]@{ Scrubs = @($list); Updated = $updated }
+}
+
+function Restore-MacRegistryScrubs($scrubs) {
+    $restored = 0
+    foreach ($sc in @($scrubs)) {
+        if ($null -eq $sc) { continue }
+        $sp = [string]$sc.path
+        $sn = [string]$sc.name
+        if (-not $sp -or -not $sn) { continue }
+        if (-not (Test-Path -LiteralPath $sp)) {
+            try { New-Item -Path $sp -Force -ErrorAction Stop | Out-Null } catch { continue }
+        }
+        $val = $null
+        if ([string]$sc.encoding -eq 'base64') { $val = [Convert]::FromBase64String([string]$sc.original) }
+        else { $val = [string]$sc.original }
+        $kind = if ($sc.kind) { [string]$sc.kind } else { 'String' }
+        try {
+            New-ItemProperty -LiteralPath $sp -Name $sn -Value $val -PropertyType $kind -Force -ErrorAction Stop | Out-Null
+            $restored++
+        } catch { }
+    }
+    return $restored
+}
+
 # Create the Ndi\Params\NetworkAddress keyword definition when missing.
 # The "default" placeholder must hold the current spoofed MAC, never the
 # original one or a stale value from an earlier seed (it is world-readable in
@@ -182,9 +394,12 @@ if ($Action -eq 'status') {
         $hasVal = [bool]($ck -and ($null -ne $ck.Props.NetworkAddress))
         $paramKey = [bool]($ck -and (Test-Path -LiteralPath (Join-Path $ck.Path 'Ndi\Params\NetworkAddress')))
         $locally = ($cur.Length -eq 12 -and $cur.Substring(1, 1) -match '[26ae]')
+        $scrubCount = 0
+        if ($j -and ($j.PSObject.Properties.Name -contains 'scrubs')) { $scrubCount = @($j.scrubs).Count }
         Out ("adapter=$name status=" + $a.Status + " class_key=" + $(if ($ck) { $ck.SubKey } else { 'none' }) +
              " has_network_address_value=" + $hasVal + " param_key_present=" + $paramKey +
              " current_is_locally_administered=" + $locally + " journaled=" + [bool]$j +
+             " journal_scrubs=$scrubCount permanent_differs=" + (Get-PermanentDiffers $a) +
              " current_equals_journal_spoof=" + [bool]($j -and ($j.spoof -eq $cur)))
     }
     exit 0
@@ -236,6 +451,11 @@ if ($Action -eq 'apply') {
         if ($madeParam) { $createdParam = $true }
         New-ItemProperty -LiteralPath $ck.Path -Name 'NetworkAddress' -Value $spoof.ToUpper() -PropertyType String -Force | Out-Null
 
+        $priorScrubs = @()
+        if ($j -and ($j.PSObject.Properties.Name -contains 'scrubs')) { $priorScrubs = @($j.scrubs) }
+        $scrubRoots = @(Get-NicScrubRoots $a $ck)
+        $scrubRes = Invoke-MacRegistryScrub $scrubRoots $orig $spoof $priorScrubs
+
         $rec = [pscustomobject]@{
             guid            = $a.InterfaceGuid
             name            = $a.Name
@@ -248,6 +468,7 @@ if ($Action -eq 'apply') {
             paramKeyExisted = $paramKeyExisted
             hadDefault      = $hadDefault
             origDefault     = $origDefault
+            scrubs          = @($scrubRes.Scrubs)
         }
         $entries = @($entries | Where-Object { $_.guid -ne $a.InterfaceGuid }) + @($rec)
         Save-Journal $entries
@@ -257,8 +478,10 @@ if ($Action -eq 'apply') {
         if ($restarted) { Start-Sleep -Seconds 3 }
         $a2 = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
         $after = if ($a2) { Get-Mac12 $a2 } else { '' }
-        Out ("adapter=$name spoof=$spoof registry_set=True param_key_created=$madeParam restarted=$restarted " +
-             "mac_equals_spoof=" + ($after -eq $spoof) + " status=" + $(if ($a2) { $a2.Status } else { 'missing' }) +
+        Out ("adapter=$name spoof=$spoof registry_set=True param_key_created=$madeParam registry_copies_updated=" +
+             $scrubRes.Updated + " restarted=$restarted " +
+             "mac_equals_spoof=" + ($after -eq $spoof) + " permanent_differs=" + (Get-PermanentDiffers $a2) +
+             " status=" + $(if ($a2) { $a2.Status } else { 'missing' }) +
              " ipv4_count=" + $(if ($a2) { @(Get-NetIPAddress -InterfaceIndex $a2.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).Count } else { 0 }))
     }
     exit 0
@@ -294,13 +517,18 @@ if ($Action -eq 'revert') {
                 }
             }
         }
+        $restoredScrubs = 0
+        if ($j -and ($j.PSObject.Properties.Name -contains 'scrubs')) {
+            $restoredScrubs = Restore-MacRegistryScrubs @($j.scrubs)
+        }
         if ($j) { $entries = @($entries | Where-Object { $_.guid -ne $a.InterfaceGuid }); Save-Journal $entries }
         $restarted = $false
         if (-not $NoRestart) { $restarted = Restart-Adapter $name }
         if ($restarted) { Start-Sleep -Seconds 3 }
         $a2 = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
         $after = if ($a2) { Get-Mac12 $a2 } else { '' }
-        Out ("adapter=$name removed_value=$removedValue removed_param_key=$removedParam restarted=$restarted " +
+        Out ("adapter=$name removed_value=$removedValue removed_param_key=$removedParam restored_registry_copies=" +
+             $restoredScrubs + " restarted=$restarted " +
              "mac_is_globally_unique=" + ($after.Length -eq 12 -and $after.Substring(1, 1) -notmatch '[26ae]') +
              " status=" + $(if ($a2) { $a2.Status } else { 'missing' }))
     }
