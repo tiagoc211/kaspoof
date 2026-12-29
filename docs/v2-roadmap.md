@@ -33,6 +33,10 @@
     apply/reboot/verify, restore/reboot ORIGINAL, failed-apply rollback, reapply,
     upgrade preserving seed/journals/task, uninstall/reboot clean. Verified on
     ARM64 VM: `[e2e] OK`, all seven phases.
+  - [x] EventLog\State trace value is optional: CfgCtl skips planning
+    `LastComputerName` when the key is not writable (some systems protect it even
+    from elevated admins) and restore tolerates legacy 2.1.4 journal records for
+    that value instead of failing the whole apply/rollback.
   - [x] Fixed lifecycle bugs found during the run:
     - `Invoke-NewIdentity` now reinstalls `OemCfgFilter` when restore/uninstall removed it
     - `netcfg.ps1` keeps `Ndi\Params\NetworkAddress\default` synced to the current seed

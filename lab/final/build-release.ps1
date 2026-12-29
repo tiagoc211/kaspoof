@@ -22,7 +22,7 @@
 #
 # The package is test-signed by design (Secure Boot off + testsigning on).
 param(
-    [string]$Version = '2.1.4',
+    [string]$Version = '2.1.5',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',

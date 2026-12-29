@@ -443,6 +443,14 @@ RegValue RegQueryValue(const std::wstring& subkey, const std::wstring& name) {
     return out;
 }
 
+bool RegKeyWritable(const std::wstring& subkey) {
+    HKEY key = nullptr;
+    LONG rc = OpenHklm(&key, subkey, KEY_SET_VALUE);
+    if (rc != ERROR_SUCCESS) return false;
+    RegCloseKey(key);
+    return true;
+}
+
 void RegSetValueData(const std::wstring& subkey, const std::wstring& name, DWORD type,
                      const Bytes& data) {
     HKEY key = nullptr;
@@ -2076,9 +2084,13 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
         AddRegPlan(plan, L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters", L"NV Hostname", newName);
         // Event Log service keeps the pre-rename name here.
         {
+            // Optional trace copy only: some systems protect EventLog\State so
+            // even elevated administrators cannot write it (access denied).
+            // Skip it there rather than letting the whole apply fail.
             const std::wstring evKey = L"SYSTEM\\CurrentControlSet\\Services\\EventLog\\State";
             RegValue last = RegQueryValue(evKey, L"LastComputerName");
-            if (last.exists && last.type == REG_SZ && WideToUtf8(RegStringFromBytes(last.data)) != newName)
+            if (last.exists && last.type == REG_SZ && WideToUtf8(RegStringFromBytes(last.data)) != newName &&
+                RegKeyWritable(evKey))
                 AddRegPlan(plan, evKey, L"LastComputerName", newName);
         }
     }
@@ -2277,6 +2289,15 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                       L" static entry removed, cache flushed;" + note);
             }
         } catch (const std::exception& exc) {
+            const bool optionalEventLog =
+                rec.kind == RecKind::Reg &&
+                _wcsicmp(rec.a.c_str(), L"SYSTEM\\CurrentControlSet\\Services\\EventLog\\State") == 0 &&
+                _wcsicmp(rec.b.c_str(), L"LastComputerName") == 0;
+            if (optionalEventLog) {
+                Print(L"restore registry: HKLM\\" + rec.a + L"\\" + rec.b +
+                      L" skipped (optional trace value is not writable on this system)");
+                continue;
+            }
             allOk = false;
             std::wstring message = Utf8ToWide(exc.what());
             errors += L"\n  " + message;
