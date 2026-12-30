@@ -2981,6 +2981,16 @@ std::string DeriveSmbiosPattern(const std::string& seed, const std::string& doma
     return out;
 }
 
+// v4.5.18 Type 3 Chassis Serial policy: mirror OemCfgUefi.c and derive every
+// non-empty original string under the dedicated chassis-serial domain,
+// including generic firmware placeholders such as "Chassis Serial Number"
+// that Windows exposes as Win32_SystemEnclosure.SerialNumber. Empty/unset
+// stays untouched; other SMBIOS fields keep the placeholder-preserving policy.
+std::string DeriveSmbiosChassisSerial(const std::string& seed, const std::string& orig) {
+    if (orig.empty()) return std::string();
+    return DeriveSmbiosPattern(seed, "chassis-serial", orig);
+}
+
 std::string DeriveSmbiosFamily(const std::string& seed, const std::string& domain,
                                const std::string& orig) {
     std::string out;
@@ -4494,13 +4504,15 @@ void AddSmbiosOemCachePlan(Plan& plan, const std::string& seedUtf8) {
     const std::string sysFamily = deriveField(id.family, "system-family", true);
     const std::string boardSerial = deriveField(id.boardSerial, "baseboard-serial", false);
     const std::string boardAsset = deriveField(id.boardAsset, "baseboard-asset", false);
-    const std::string chassisSerial = deriveField(id.chassisSerial, "chassis-serial", false);
+    const std::string chassisSerial = DeriveSmbiosChassisSerial(seedUtf8, id.chassisSerial);
     const std::string chassisAsset = deriveField(id.chassisAsset, "chassis-asset", false);
     const Uuid16 sysUuid = DeriveSmbiosUuid(seedUtf8, "system-uuid");
 
     auto planCopy = [&](const std::wstring& key, const std::wstring& name,
-                        const std::string& orig, const std::string& derived) {
-        if (orig.empty() || derived.empty() || orig == derived || IsSmbiosPlaceholder(orig)) return;
+                        const std::string& orig, const std::string& derived,
+                        bool allowPlaceholderOrig = false) {
+        if (orig.empty() || derived.empty() || orig == derived) return;
+        if (!allowPlaceholderOrig && IsSmbiosPlaceholder(orig)) return;
         RegValue v;
         try { v = RegQueryValue(key, name); } catch (const std::exception&) { return; }
         if (!v.exists || v.type != REG_SZ) return;
@@ -4537,7 +4549,7 @@ void AddSmbiosOemCachePlan(Plan& plan, const std::string& seedUtf8) {
     planCopy(si, L"SystemFamily", id.family, sysFamily);
     planCopy(si, L"BaseBoardSerialNumber", id.boardSerial, boardSerial);
     planCopy(si, L"BaseBoardAssetTag", id.boardAsset, boardAsset);
-    planCopy(si, L"ChassisSerialNumber", id.chassisSerial, chassisSerial);
+    planCopy(si, L"ChassisSerialNumber", id.chassisSerial, chassisSerial, true);
     planCopy(si, L"ChassisAssetTag", id.chassisAsset, chassisAsset);
     planUuid(si, L"SystemUUID", id.uuid);
     planUuid(si, L"UUID", id.uuid);
@@ -4547,7 +4559,7 @@ void AddSmbiosOemCachePlan(Plan& plan, const std::string& seedUtf8) {
     planCopy(hc, L"SystemSKU", id.sku, sysSku);
     planCopy(hc, L"SystemFamily", id.family, sysFamily);
     planCopy(hc, L"BaseBoardSerialNumber", id.boardSerial, boardSerial);
-    planCopy(hc, L"ChassisSerialNumber", id.chassisSerial, chassisSerial);
+    planCopy(hc, L"ChassisSerialNumber", id.chassisSerial, chassisSerial, true);
     planCopy(hc, L"ChassisAssetTag", id.chassisAsset, chassisAsset);
     planUuid(hc, L"SystemUUID", id.uuid);
 
@@ -4556,7 +4568,7 @@ void AddSmbiosOemCachePlan(Plan& plan, const std::string& seedUtf8) {
     planCopy(hb, L"SystemSKU", id.sku, sysSku);
     planCopy(hb, L"SystemFamily", id.family, sysFamily);
     planCopy(hb, L"BaseBoardSerialNumber", id.boardSerial, boardSerial);
-    planCopy(hb, L"ChassisSerialNumber", id.chassisSerial, chassisSerial);
+    planCopy(hb, L"ChassisSerialNumber", id.chassisSerial, chassisSerial, true);
     planCopy(hb, L"ChassisAssetTag", id.chassisAsset, chassisAsset);
     planUuid(hb, L"SystemUUID", id.uuid);
 
@@ -6218,6 +6230,19 @@ int CmdSelftest() {
     // Type 3 layout sanity: serial is 0x07, asset tag 0x08 (SMBIOS Chassis spec offsets).
     check(DeriveSmbiosPattern("test-seed", "chassis-asset", "CASSET77") == "BFZJYX01",
           "smbios chassis asset domain");
+    check(DeriveSmbiosChassisSerial("test-seed", "CHASS123") == "HOKLP690",
+          "smbios chassis serial domain");
+    const std::string chassisPlaceholder =
+        DeriveSmbiosChassisSerial("test-seed", "Chassis Serial Number");
+    check(chassisPlaceholder == "Hoklpuv Uxtwsk Pycull" &&
+              chassisPlaceholder.size() == 21 && chassisPlaceholder[7] == ' ' &&
+              chassisPlaceholder[14] == ' ',
+          "smbios chassis serial placeholder derived");
+    check(DeriveSmbiosChassisSerial("other-seed", "Chassis Serial Number") !=
+              chassisPlaceholder,
+          "smbios chassis serial seed separated");
+    check(DeriveSmbiosChassisSerial("test-seed", "").empty(),
+          "smbios chassis serial empty kept");
 
     // Volume serial derivation and formatting.
     const Bytes s1 = DeriveSerial("seed-a", "C:");

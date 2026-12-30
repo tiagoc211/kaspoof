@@ -154,8 +154,10 @@ public static class UefiAudit
         }
     }
 
-    // SMBIOS fields that can carry identity (T2/T3 asset tags + T3 OEM-defined
-    // are derived by the UEFI loader since v4.5.17; others remain audit-only).
+    // SMBIOS fields that can carry identity (T2 serial/asset, T3 serial/asset
+    // and T3 OEM-defined are derived by the UEFI loader; since v4.5.18 T3
+    // serial also derives non-empty generic placeholders such as "Chassis
+    // Serial Number"; other placeholders remain audit-only).
     // Returns only field hashes/lengths (never raw strings).
     public static string ExtraTypes()
     {

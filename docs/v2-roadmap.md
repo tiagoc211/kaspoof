@@ -91,17 +91,20 @@
   `GET_DRIVES` replies and `load-driver` refreshes the provider cache
   (validated on LAPTOP; non-NAA/EUI provider formats remain residual).
 
-## V4.5 identity surface expansion (4.5.1–4.5.17)
+## V4.5 identity surface expansion (4.5.1–4.5.18)
 
 Each point was implemented on an isolated branch/worktree as `4.5.N` against
 the `4.5.0` baseline and then merged in order into the combined `4.5.17`
-release. Host-side vector/selftest coverage is present where applicable; the
-combined Windows x64/arm64 builds and `verify-reproducible-build.ps1` double-build
-checks pass (x64 cfgctl selftest 143 checks; `reproducible=True` for x64 and
-arm64), and the combined 4.5.17 package was validated on real x64 LAPTOP
-hardware (ORIGINAL verify 100/0 → apply → reboot → load-driver → SPOOF ACTIVE
-verify/consistency 94/0 → restore → reboot → ORIGINAL verify 100/0; see
+release; `4.5.18` is the follow-up Chassis serial point on top of that.
+Host-side vector/selftest coverage is present where applicable; the combined
+Windows x64/arm64 builds and `verify-reproducible-build.ps1` double-build
+checks pass for 4.5.17 (x64 cfgctl selftest 143 checks; `reproducible=True` for
+x64 and arm64), and the combined 4.5.17 package was validated on real x64
+LAPTOP hardware (ORIGINAL verify 100/0 → apply → reboot → load-driver → SPOOF
+ACTIVE verify/consistency 94/0 → restore → reboot → ORIGINAL verify 100/0; see
 `docs/release-steps.md` for per-surface results and residual/absent fields).
+The 4.5.18 Windows build/reproducibility and real-hardware validation remain
+pending; host-side vectors pass locally.
 
 - [x] **4.5.1 — `Get-PhysicalDisk.UniqueId`**: filter attaches above
   `\Device\spaceport` and patches `IOCTL_SPACEPORT_GET_DRIVE_INFO` (0xE70408) /
@@ -291,6 +294,24 @@ verify/consistency 94/0 → restore → reboot → ORIGINAL verify 100/0; see
   `\EFI\OemCfg\oemcfg.efi` remains visible in firmware NVRAM/`bcdedit /enum
   firmware` and `config.txt` holds mode/seed (unavoidable for unsigned UEFI
   app); ACPI tables (MSDM/SLIC/OEM/AML) are intentionally not rewritten.
+- [x] **4.5.18 — SMBIOS Type 3 Chassis Serial placeholder fallback**: UEFI
+  loader derives any non-empty Type 3 Serial Number at `0x07` under
+  `chassis-serial`, including generic firmware placeholders such as
+  `Chassis Serial Number` that Windows reports as
+  `Win32_SystemEnclosure.SerialNumber`; empty/unset chassis serial stays
+  unchanged and other placeholder surfaces (chassis asset, system/baseboard
+  serials, memory, battery) keep the 4.5.17 placeholder-preserving policy. Type
+  3 type byte/version offsets, asset tag and OEM zero/FF-unset/set behavior are
+  preserved, and placeholder text is not added to Type 11 OEM-token scrubbing.
+  CfgCtl mirrors the same helper and aligns cached `ChassisSerialNumber` copies
+  in `SystemInformation`, `HardwareConfig\Current` and
+  `HARDWARE\DESCRIPTION\System\BIOS` (including placeholder-origin caches);
+  `consistency-check.ps1` compares cached chassis serial/asset values against
+  WMI and `uefi-audit.ps1` continues to report Type 3 serial/asset/OEM hashes.
+  Host-side vectors cover non-placeholder/placeholder/empty serials,
+  repeated/seed-separated derivation, Type 3 offsets and OEM unset/set; CfgCtl
+  selftest covers the helper vector. Windows build/reproducibility and LAPTOP
+  validation for 4.5.18 remain pending.
 
 ## V3 BYOVD architecture (3.2.x, x64)
 
@@ -580,4 +601,6 @@ verify/consistency 94/0 → restore → reboot → ORIGINAL verify 100/0; see
   reboot → ORIGINAL 100/0), with per-surface results and residuals in
   `docs/release-steps.md`. Host-side tests cover SMBIOS/UEFI vectors (including
   corrected Type 3 offsets), driver derivation/spaceport UniqueId vectors and
-  CfgCtl selftest.
+  CfgCtl selftest. `4.5.18` adds the Type 3 Chassis Serial placeholder fallback
+  and cached chassis copy alignment; its Windows build/reproducibility and
+  LAPTOP lifecycle validation remain pending (host-side tests pass locally).

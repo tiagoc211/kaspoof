@@ -32,7 +32,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.17 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.18 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -84,7 +84,8 @@ V3 BYOVD prerequisites (x64):
      shows `spaceport_attached=1` and `spaceport_patched>0`. Non-EUI/NAA
      identifier formats, or a missing/inaccessible spaceport device, remain
      residual. On the QEMU VM the VirtIO GPU quirk and baseline disk firmware
-     diff may remain documented failures.
+     diff may remain documented failures. V4.5.18 adds the SMBIOS Type 3 Chassis
+     Serial placeholder fallback and cached chassis serial copy alignment.
    - Confirm `Get-NetConnectionProfile` shows the derived profile name and
      internet connectivity still works after the network profile layer is applied
    - `kaspoof -Mode audit` → runs registry + filesystem leak audits if
@@ -137,6 +138,8 @@ hardware must report `fail=0`.
 - [x] `ioctl-fuzz.ps1` / Driver Verifier: VM ARM64 V3 Free has no kernel driver; x64 BYOVD runtime filter still needs driver-verifier/fuzz pass.
 - [x] x64 BYOVD real hardware E2E (LAPTOP, 3.2.0 final; V4.0.0 stealth + V4.1.0 trace cleanup/randomized device + V4.2.0 loader obfuscation/random pool tag/rolling XOR + V4.4.0 disk/partition GUIDs + V4.5.0 raw GPT/MBR read patching re-verified: all 4 kernel trace cleanups=cleaned, no .sys/loader.log/service, seed in existing SystemProfile registry value, SPOOF ACTIVE 82/2): original 88/0 → apply + reboot → PHASE 2 PENDING with 8 disk verify diffs → load-driver (storage cache refresh) → SPOOF ACTIVE, 82/2 (UniqueId residual) → restore + reboot → ORIGINAL 88/0, service/task/journal gone. ARM64 release build also passes (no BYOVD payload).
 - [x] Host-side validation of combined V4.5.17: `python3 -m pytest -q tests/test_driver_vectors.py tests/test_uefi_vectors.py tests/test_uefi_smbios.py` and full `PYTHONPATH=src python3 -m pytest -q` pass (SMBIOS/UEFI vectors incl. Type 2/3/4/11/17/22, placeholder and Type 17 empty-slot cases; driver derivation/volume/journal vectors).
+- [x] Host-side validation of V4.5.18: `python3 -m pytest -q tests/test_driver_vectors.py tests/test_uefi_vectors.py tests/test_uefi_smbios.py` and full `PYTHONPATH=src python3 -m pytest -q` pass (SMBIOS Type 3 chassis serial non-placeholder/placeholder/empty vectors, repeated/seed-separated derivation, offsets and OEM unset/set; CfgCtl helper/selftest updated in source).
+- [ ] Combined V4.5.18 Windows x64/arm64 build with `build-release.ps1 -Version 4.5.18`, `verify-reproducible-build.ps1` double-build check and real LAPTOP lifecycle validation (pending; requires a Windows build host). `consistency-check.ps1` adds cached `ChassisSerialNumber`/`ChassisAssetTag` checks against WMI (not yet run on hardware for 4.5.18).
 - [x] Combined V4.5.17 Windows x64 + arm64 build with `build-release.ps1 -Version 4.5.17` and `verify-reproducible-build.ps1` double-build match on the Windows ARM64 VM: x64 cfgctl selftest 143 checks, procctl selftest, `oemcfg-x64.efi` 39424 B, `OemCfgFilter.sys` 42496 B, `OemCfgLoader.exe` 303104 B; arm64 cfgctl selftest 143 checks, `oemcfg-arm64.efi` 44032 B; `verify-reproducible-build.ps1` reported `reproducible=True` for both x64 and arm64.
 - [x] Combined V4.5.17 real x64 hardware validation on LAPTOP (Windows 26H2 26300.10251, DSE ON, Secure Boot OFF): ORIGINAL verify 100/0 → `new-identity` (134 cfg records, MACs, EDID, SMBIOS Type 1/2/17, NTFS VBR+backup, MountedDevices, TPM caches) → reboot → `load-driver` (trace_piddb/hash/unloaded/wdfilter cleaned, spaceport_attached=1, spaceport_patched=5, `storage_cache=refreshed physicaldisk_uniqueid=synced`) → `STATE: SPOOF ACTIVE`, verify/consistency `pass=94 fail=0`, `Get-Disk.UniqueId` == `Get-PhysicalDisk.UniqueId` for both disks, monitor HardwareID re-scrubbed automatically by the boot task and matched EDID → `restore` → reboot → ORIGINAL verify/consistency `pass=100 fail=0`, loader not loaded, task/journals/overrides gone, netcfg journal no longer left behind.
 - [x] Per-surface hardware validation checklist for 4.5.17 on LAPTOP (surfaces absent/placeholder on this unit are marked):
@@ -157,6 +160,7 @@ hardware must report `fail=0`.
   - [x] 4.5.15 CPU cosmetic registry caches: `ProcessorNameString`, `Update Revision`, `Previous Update Revision` changed, restored, and `Win32_Processor.Name` followed the derived cache on this build; `ProcessorId`/cores/logical/clock/manufacturer stayed original (CPUID hardware residual).
   - [x] 4.5.16 SMBIOS Type 17: populated DIMM manufacturer/serial/asset/part changed and restored; firmware/JEDEC IDs absent on this unit (host vectors cover them); empty-slot/placeholder/locator rules covered; direct SPD SMBus residual documented.
   - [x] 4.5.17 UEFI SMBIOS/boot footprint: Type 2 serial changed (asset absent on this unit); Type 3 fields placeholder/empty/unset left unchanged; ESP held only `oemcfg.efi` + `config.txt` (no `report.txt`/`raw-*.bin`), config `mode=patch`/`report=0` (probe on restore); firmware boot entry description `Windows Boot Manager`, no duplicate path, first in `{fwbootmgr}` displayorder; legacy entry migration handled by `stage-uefi.ps1` best-effort bcdedit state verification; ESP path/config residual documented.
+  - [ ] 4.5.18 Chassis serial placeholder fallback: Type 3 Serial Number derived even when firmware reports `Chassis Serial Number`, cached `ChassisSerialNumber` copies aligned, WMI/consistency checks pass; pending real hardware validation (host vectors pass).
 - [x] Validation fixes applied during LAPTOP run: corrected SMBIOS Type 3 offsets across UEFI/CfgCtl/consistency/audit/tests; NTFS backup sector offset + 4Kn aligned raw-volume IO with `FSCTL_ALLOW_EXTENDED_DASD_IO`; `CfgCtl` skipped ACL-protected Net class `Properties`; `stage-uefi.ps1` verifies bcdedit state before failing; `edid-override.ps1` skips unreadable ACL child keys and adds `reapply`; `OemCfgNetScrub` runs cfgctl scrub-net plus EDID reapply; `netcfg.ps1` handles generic list conversion and removes empty journal; `kaspoof.ps1` rolls back post-apply layer failures; MountedDevices supports Windows 26H2 UTF-16 path-data aliases; spaceport UniqueId derives printable/raw IDs to match `StorageDeviceUniqueIdProperty`.
 - [x] Package hashes recorded in `runs/release-4.5.17/SHA256SUMS.txt` (local artifacts; not pushed).
 - Note: the unsigned test-signed setup can trigger a Windows Defender heuristic

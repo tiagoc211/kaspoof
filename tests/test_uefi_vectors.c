@@ -151,6 +151,36 @@ static void build_placeholder_table(void) {
     add_struct(127, 0xFEFF, end, sizeof(end), 0, 0);
 }
 
+/* Single Type 3 table with configurable strings/OEM field.
+ * oem_mode: 0 = unset (00), 1 = unset (FF), 2 = set (0x44332211). */
+static void build_type3_table(const char *serial, const char *asset, int oem_mode) {
+    raw_reset();
+    u8 t3[0x15];
+    mem_zero(t3, sizeof(t3));
+    t3[4] = 1; t3[5] = 10; t3[6] = 2;
+    const char *strs[5];
+    u32 nstr = 0;
+    strs[nstr++] = "HP";
+    strs[nstr++] = "ChassisVer";
+    if (serial && serial[0] != 0) {
+        t3[7] = (u8)(nstr + 1);
+        strs[nstr++] = serial;
+    }
+    if (asset && asset[0] != 0) {
+        t3[8] = (u8)(nstr + 1);
+        strs[nstr++] = asset;
+    }
+    if (oem_mode == 1) {
+        t3[0x0E] = 0xFF; t3[0x0F] = 0xFF; t3[0x10] = 0xFF; t3[0x11] = 0xFF;
+    } else if (oem_mode == 2) {
+        t3[0x0E] = 0x11; t3[0x0F] = 0x22; t3[0x10] = 0x33; t3[0x11] = 0x44;
+    }
+    add_struct(3, 0x300, t3, sizeof(t3), strs, nstr);
+    u8 end[4];
+    mem_zero(end, sizeof(end));
+    add_struct(127, 0xFEFF, end, sizeof(end), 0, 0);
+}
+
 static void test_identity_patches(void) {
     build_identity_table();
     int pr = parse_table(g_t_raw, g_t_raw_len);
@@ -262,14 +292,18 @@ static void test_placeholders_kept(void) {
     u32 applied = 0, skipped = 0;
     g_fields = 0xFF;
     apply_patches("test-seed", &applied, &skipped);
-    CHECK(applied == 1, "only UUID patched in placeholder table");
+    CHECK(applied == 2, "UUID and chassis serial patched in placeholder table");
     CHECK(skipped > 0, "placeholder skips counted");
-    char val[64];
+    char val[64] = { 0 };
     STRUC *t3 = find_type(3, 0);
     CHECK(t3 != 0, "placeholder type3 present");
     if (t3) {
-        CHECK(get_string(t3, 0x07, val, sizeof(val)) && strcmp(val, "Chassis Serial Number") == 0,
-              "chassis serial placeholder kept");
+        CHECK(get_string(t3, 0x07, val, sizeof(val)) &&
+                  strcmp(val, "Hoklpuv Uxtwsk Pycull") == 0 &&
+                  strcmp(val, "Chassis Serial Number") != 0,
+              "chassis serial placeholder now derived");
+        CHECK(strlen(val) == strlen("Chassis Serial Number"),
+              "chassis serial placeholder length preserved");
         CHECK(get_string(t3, 0x08, val, sizeof(val)) && strcmp(val, "Asset Tag") == 0,
               "chassis asset placeholder kept");
     }
@@ -285,6 +319,126 @@ static void test_placeholders_kept(void) {
         CHECK(get_string(t1, 0x07, val, sizeof(val)) && strcmp(val, "System Serial Number") == 0,
               "system serial placeholder kept");
     }
+}
+
+static void test_chassis_serial_policy(void) {
+    static const char *const kPlaceholders[] = {
+        "Chassis Serial Number", "Chassis Serial", "Default string"
+    };
+    char val[64] = { 0 }, exp[64] = { 0 };
+    for (u32 i = 0; i < sizeof(kPlaceholders) / sizeof(kPlaceholders[0]); ++i) {
+        build_type3_table(kPlaceholders[i], "Asset Tag", 0);
+        CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "parse chassis placeholder table");
+        u32 applied = 0, skipped = 0;
+        g_fields = 4;
+        apply_patches("test-seed", &applied, &skipped);
+        STRUC *t3 = find_type(3, 0);
+        derive_pattern("test-seed", "chassis-serial", kPlaceholders[i], exp);
+        CHECK(t3 != 0 && get_string(t3, 0x07, val, sizeof(val)) &&
+                  strcmp(val, exp) == 0 && strcmp(val, kPlaceholders[i]) != 0,
+              "chassis serial placeholder derived by policy");
+        CHECK(strlen(val) == strlen(kPlaceholders[i]),
+              "chassis serial placeholder length preserved");
+        CHECK(strcmp(exp, kPlaceholders[i]) != 0, "chassis derivation changes placeholder");
+        CHECK(t3 != 0 && get_string(t3, 0x08, val, sizeof(val)) &&
+                  strcmp(val, "Asset Tag") == 0,
+              "unrelated chassis asset placeholder kept");
+        CHECK(t3 != 0 && get_string(t3, 0x06, val, sizeof(val)) &&
+                  strcmp(val, "ChassisVer") == 0,
+              "chassis version string kept");
+    }
+
+    /* Repeated same-seed derivation is stable; another seed changes it. */
+    char first[64] = { 0 }, repeated[64] = { 0 }, other[64] = { 0 }, expected_other[64] = { 0 };
+    build_type3_table("Chassis Serial Number", "Asset Tag", 0);
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "parse chassis repeated table");
+    u32 applied = 0, skipped = 0;
+    g_fields = 4;
+    apply_patches("test-seed", &applied, &skipped);
+    STRUC *t3 = find_type(3, 0);
+    CHECK(t3 != 0 && get_string(t3, 0x07, first, sizeof(first)),
+          "chassis serial first derived");
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "reparse chassis repeated table");
+    applied = 0; skipped = 0;
+    g_fields = 4;
+    apply_patches("test-seed", &applied, &skipped);
+    t3 = find_type(3, 0);
+    CHECK(t3 != 0 && get_string(t3, 0x07, repeated, sizeof(repeated)) &&
+              strcmp(first, repeated) == 0,
+          "chassis serial placeholder repeated seed deterministic");
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "reparse chassis other-seed table");
+    applied = 0; skipped = 0;
+    g_fields = 4;
+    apply_patches("other-seed", &applied, &skipped);
+    t3 = find_type(3, 0);
+    derive_pattern("other-seed", "chassis-serial", "Chassis Serial Number", expected_other);
+    CHECK(t3 != 0 && get_string(t3, 0x07, other, sizeof(other)) &&
+              strcmp(other, expected_other) == 0 && strcmp(first, other) != 0,
+          "chassis serial placeholder seed separated");
+}
+
+static void test_chassis_type3_offsets_oem(void) {
+    char val[64];
+    u8 h[32], exp_oem[4];
+
+    /* OEM set: derived at 0x0E; type byte/version/serial/asset offsets exact. */
+    build_type3_table("CHASS123", "CASSET77", 2);
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "parse type3 oem-set table");
+    u32 applied = 0, skipped = 0;
+    g_fields = 4;
+    apply_patches("test-seed", &applied, &skipped);
+    STRUC *t3 = find_type(3, 0);
+    CHECK(t3 != 0, "type3 oem-set present");
+    if (t3) {
+        CHECK(t3->fmt[5] == 10, "type3 chassis type byte at 0x05 kept");
+        CHECK(get_string(t3, 0x06, val, sizeof(val)) && strcmp(val, "ChassisVer") == 0,
+              "type3 version at 0x06 kept");
+        CHECK(get_string(t3, 0x07, val, sizeof(val)) && strcmp(val, "HOKLP690") == 0,
+              "type3 serial at 0x07 derived");
+        CHECK(get_string(t3, 0x08, val, sizeof(val)) && strcmp(val, "BFZJYX01") == 0,
+              "type3 asset at 0x08 derived");
+        derive_hash("test-seed", "chassis-oem", h);
+        mem_copy(exp_oem, h, 4);
+        CHECK(mem_cmp(t3->fmt + 0x0E, exp_oem, 4) == 0,
+              "type3 OEM at 0x0E derived");
+    }
+
+    /* OEM unset (00): kept and skipped. */
+    build_type3_table("CHASS123", "CASSET77", 0);
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "parse type3 oem-zero table");
+    applied = 0; skipped = 0;
+    g_fields = 4;
+    apply_patches("test-seed", &applied, &skipped);
+    t3 = find_type(3, 0);
+    CHECK(t3 != 0 && rd32(t3->fmt + 0x0E) == 0, "type3 OEM zero unset kept");
+    CHECK(t3 != 0 && get_string(t3, 0x07, val, sizeof(val)) &&
+              strcmp(val, "HOKLP690") == 0,
+          "type3 serial derived with OEM zero");
+
+    /* OEM unset (FF): kept and skipped. */
+    build_type3_table("CHASS123", "CASSET77", 1);
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "parse type3 oem-ff table");
+    applied = 0; skipped = 0;
+    g_fields = 4;
+    apply_patches("test-seed", &applied, &skipped);
+    t3 = find_type(3, 0);
+    CHECK(t3 != 0 && rd32(t3->fmt + 0x0E) == 0xFFFFFFFFu, "type3 OEM FF unset kept");
+    CHECK(t3 != 0 && get_string(t3, 0x08, val, sizeof(val)) &&
+              strcmp(val, "BFZJYX01") == 0,
+          "type3 asset derived with OEM FF");
+
+    /* Empty/unset serial index 0 is kept; asset still derived. */
+    build_type3_table("", "CASSET77", 2);
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "parse type3 empty-serial table");
+    applied = 0; skipped = 0;
+    g_fields = 4;
+    apply_patches("test-seed", &applied, &skipped);
+    t3 = find_type(3, 0);
+    CHECK(t3 != 0 && t3->fmt[7] == 0, "type3 empty serial index kept");
+    CHECK(t3 != 0 && get_string(t3, 0x08, val, sizeof(val)) &&
+              strcmp(val, "BFZJYX01") == 0,
+          "type3 asset derived when serial empty");
+    CHECK(skipped >= 1, "type3 empty serial counted skipped");
 }
 
 static void test_flags_and_determinism(void) {
@@ -310,6 +464,8 @@ static void test_flags_and_determinism(void) {
 int main(void) {
     test_identity_patches();
     test_placeholders_kept();
+    test_chassis_serial_policy();
+    test_chassis_type3_offsets_oem();
     test_flags_and_determinism();
     if (failures != 0) {
         fprintf(stderr, "%d failure(s)\n", failures);

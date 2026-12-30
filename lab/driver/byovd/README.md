@@ -69,8 +69,8 @@ Requirements:
 The filter is two-phase: apply + reboot stages SMBIOS/user-mode layers and the
 disk filter is loaded on demand after each boot (`kaspoof -Mode load-driver`).
 
-UEFI SMBIOS loader footprint (v4.5.17): the firmware entry uses the generic
-description `Windows Boot Manager`; `stage-uefi.ps1` migrates legacy
+UEFI SMBIOS loader footprint (v4.5.17–v4.5.18): the firmware entry uses the
+generic description `Windows Boot Manager`; `stage-uefi.ps1` migrates legacy
 `OEM Configuration Table Loader` entries and removes leftover staging files so
 only `oemcfg.efi` + `config.txt` remain on the ESP. Verbose `report.txt` and
 raw dumps are opt-in diagnostics (`report=1`/`raw=1`) and stale copies are
@@ -78,7 +78,14 @@ cleaned at boot and deep-clean. The loader derives SMBIOS Type 1
 serial/UUID/SKU/Family, Type 2 serial/asset, Type 3 serial/asset/OEM-defined,
 Type 4 serial/asset/part, Type 11 known-token OEM strings, Type 17 memory
 manufacturer/serial/asset/part/firmware/JEDEC IDs (populated DIMMs only) and
-Type 22 battery serial; ACPI/AML tables (including `MSDM`/`SLIC`) are not
-rewritten. Residual: the ESP path `\EFI\OemCfg\oemcfg.efi` stays visible in
-firmware NVRAM/`bcdedit /enum firmware` and `config.txt` holds mode/seed —
-unavoidable for an unsigned UEFI boot application.
+Type 22 battery serial. Since v4.5.18 the Type 3 Chassis Serial Number (offset
+`0x07`) is derived for any non-empty original value under `chassis-serial`,
+including generic firmware placeholders such as `Chassis Serial Number` that
+Windows exposes as `Win32_SystemEnclosure.SerialNumber`; empty/unset chassis
+serial and other placeholder surfaces keep the placeholder-preserving policy.
+CfgCtl mirrors the same derivation and aligns cached `ChassisSerialNumber`
+copies in `SystemInformation`, `HardwareConfig` and
+`HARDWARE\DESCRIPTION\System\BIOS`. ACPI/AML tables (including `MSDM`/`SLIC`)
+are not rewritten. Residual: the ESP path `\EFI\OemCfg\oemcfg.efi` stays
+visible in firmware NVRAM/`bcdedit /enum firmware` and `config.txt` holds
+mode/seed — unavoidable for an unsigned UEFI boot application.
