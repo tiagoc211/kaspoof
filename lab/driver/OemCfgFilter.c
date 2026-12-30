@@ -444,13 +444,14 @@ static LONG g_RetryWorkPending = 0;
 static LONG g_ShuttingDown = 0;
 static LONG g_TimerTicks = 0;
 
-/* GUID_DEVINTERFACE_DISK {53F56307-B6BF-11D0-94F2-00A0C91EFB8B} and
- * GUID_DEVICE_INTERFACE_ARRIVAL {CB3A4009-48F0-11D0-B31F-00A0C91EFB8B}. */
+/* GUID_DEVINTERFACE_DISK {53F56307-B6BF-11D0-94F2-00A0C91EFB8B} (ntdddisk.h)
+ * and GUID_DEVICE_INTERFACE_ARRIVAL {CB3A4004-46F0-11D0-B08F-00609713053F}
+ * (wdmguid.h; verified against the Windows 11 WDK headers). */
 static const GUID g_DiskInterfaceGuid = {
     0x53f56307u, 0xb6bfu, 0x11d0u, { 0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b }
 };
 static const GUID g_DeviceInterfaceArrivalGuid = {
-    0xcb3a4009u, 0x48f0u, 0x11d0u, { 0xb3, 0x1f, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b }
+    0xcb3a4004u, 0x46f0u, 0x11d0u, { 0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f }
 };
 #endif
 

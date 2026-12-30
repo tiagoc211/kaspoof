@@ -28,6 +28,8 @@ def test_driver_dynamic_attach_architecture_v2() -> None:
     assert "EventCategoryDeviceInterfaceChange" in src
     assert "PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES" in src
     assert "0x53f56307u" in src  # GUID_DEVINTERFACE_DISK value
+    assert "0xcb3a4004u" in src and "0x46f0u" in src and "0x00609713053f" not in src
+    assert "0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f" in src
     # Bounded initial scan above legacy 63 and fallback safety scan.
     assert re.search(r"#define\s+OEMCFG_DISK_SCAN_LIMIT\s+256u", src)
     assert re.search(r"#define\s+OEMCFG_DISK_SAFETY_SCAN_LIMIT\s+64u", src)
