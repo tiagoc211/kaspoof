@@ -156,17 +156,14 @@ hardware-exercised; NVMe passthrough covers only admin IDENTIFY CNS 0/1;
 SAT/VPD 0x89 depend on port/miniport CDB forwarding and leave SAT-layer
 vendor/product/revision strings and non-identify ATA/SCSI commands untouched.
 
-V4.5.22 Phase 2 autoload: after an active apply, task `OemCfgPhase2Load`
-(SYSTEM, boot 15s + logon 10s, bounded retries) runs hidden
-`kaspoof.ps1 -Mode auto-load-driver` to load the x64 filter and refresh the
-storage provider cache; manual `load-driver` remains available and idempotent.
-Validated on LAPTOP x64 (including TPM off): apply registered the task,
-post-reboot auto-load logged `result=loaded`, `LastTaskResult=0`, `STATE:
-SPOOF ACTIVE`, verify/consistency 98/0 without manual load; manual load
-reported `driver_already_loaded=True seed_match=True`; restore/uninstall
-removes the task and original state is a clean no-op. Residual: early
-user-mode/EDR before task completion still sees original disk identity
-(two-phase window reduced, not eliminated).
+V4.5.23 manual two-phase: automatic Phase 2 (`OemCfgPhase2Load` task,
+`auto-load-driver`/`phase2-task` modes, auto-load status fields/log) added in
+4.5.22 was removed per deployment preference; two-phase is again manual
+(Apply → Restart → `load-driver`). Legacy `OemCfgPhase2Load` task/log are
+removed best-effort on upgrade/apply/restore. Manual `load-driver` remains
+idempotent when the matching filter is already loaded (refreshes storage
+provider cache/spaceport without double-loading); spoofing coverage/IDs are
+unchanged.
 
 UEFI SMBIOS loader footprint (v4.5.17–v4.5.18): the firmware entry uses the
 generic description `Windows Boot Manager`; `stage-uefi.ps1` migrates legacy

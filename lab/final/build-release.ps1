@@ -26,7 +26,7 @@
 # V3 Free requires Secure Boot OFF only for the unsigned UEFI SMBIOS loader;
 # DSE can stay ON and testsigning is not required.
 param(
-    [string]$Version = '4.5.22',
+    [string]$Version = '4.5.23',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
@@ -255,6 +255,7 @@ $notes = @(
     '  V4.5.20: corrected storage property/protocol IDs (AdapterSerial=57, NVMe=3), canonical storage-id derivations across surfaces, UEFI/CfgCtl placeholder parity, strict 1-63 printable-ASCII seed contract with fail-closed driver/loader, write-ahead/transactional EDID+netcfg journals with safe planned-orphan recovery, stage-verification/rollback and strict unified status, security baseline restore, locale-resilient bcdedit/VSS + dynamic ESP mount letter, and volume-GUID identity checks before VBR restore writes.',
     '  V4.5.21: storage filter architecture v2: PnP GUID_DEVINTERFACE_DISK notifications attach hot-plugged/new disks (including disk numbers above the bounded initial scan) with dedupe tracking, a coalesced KTIMER/KDPC retry worker attaches later spaceport, NVMe admin Identify via IOCTL_STORAGE_PROTOCOL_COMMAND, SAT ATA PASS-THROUGH 0x85/0xA1 IDENTIFY, VPD 0x89 ATA Information, and new stats counters.',
     '  V4.5.22: OemCfgPhase2Load scheduled task (SYSTEM boot/logon trigger with bounded retries) runs an idempotent auto-load-driver mode after reboot to load the x64 BYOVD disk filter and refresh storage provider cache/spaceport; manual load-driver detects already-loaded matching seed and refreshes/no-ops; task registered on apply/repair/upgrade and removed on restore/uninstall/rollback; sanitized booleans/counts/rc logged to phase2-autoload.log; status/preflight/JSON report task state; early pre-task user-mode/EDR still sees original disk (two-phase residual).',
+    '  V4.5.23: removed automatic Phase 2 auto-load task/mode/status; two-phase is manual again (Apply -> Restart -> load-driver), keeping idempotent manual load-driver + storage cache sync and cleaning legacy OemCfgPhase2Load task/log on upgrade/apply/restore.',
     '',
     'REQUIREMENTS: UEFI, Secure Boot OFF (unsigned UEFI SMBIOS loader), BitLocker OFF/suspended.',
     'DSE / Driver Signature Enforcement stays ON (testsigning OFF).',
@@ -272,10 +273,9 @@ if ($byovd) {
         '  C:\OemCfgLab\kaspoof.exe                # GUI -> New identity -> Apply -> Restart now',
         '  or:  powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode new-identity',
         '',
-        'TWO-PHASE (x64 BYOVD; phase 2 once per boot):',
-        '  After restart OemCfgPhase2Load auto-loads the disk filter and syncs storage cache at boot/logon',
-        '  for an active staged identity. Manual fallback / idempotent refresh:',
-        '  powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode load-driver (or GUI button)',
+        'TWO-PHASE (x64 BYOVD; phase 2 manual once per boot):',
+        '  After restart run manual Load disk driver (Phase 2) to load the disk filter and sync storage cache:',
+        '  powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode load-driver (or GUI button; idempotent refresh)',
         '  Then: powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode verify',
         '  Model/SerialNumber/FirmwareVersion/UniqueId of Get-Disk, Win32_DiskDrive and raw IOCTLs are spoofed;',
         '  Get-PhysicalDisk.UniqueId is synced through spaceport drive-info patching (EUI/NAA hex forms);',

@@ -91,7 +91,7 @@
   `GET_DRIVES` replies and `load-driver` refreshes the provider cache
   (validated on LAPTOP; non-NAA/EUI provider formats remain residual).
 
-## V4.5 identity surface expansion (4.5.1–4.5.21)
+## V4.5 identity surface expansion (4.5.1–4.5.23)
 
 Each point was implemented on an isolated branch/worktree as `4.5.N` against
 the `4.5.0` baseline and then merged in order into the combined `4.5.17`
@@ -488,6 +488,17 @@ validated in the same combined cycle (see below).
   on original; TPM-off active/restore passed. Residual: early user-mode/EDR
   before task completion still sees original disk identity (two-phase window
   reduced, not eliminated).
+- [x] **4.5.23 — restore manual two-phase (remove auto-load)**:
+  removed the automatic Phase 2 `OemCfgPhase2Load` task registration/wiring and
+  the `auto-load-driver`/`phase2-task` modes plus status/preflight/JSON/
+  consistency auto-load fields and `phase2-autoload.log` writer added in
+  4.5.22. Two-phase is manual again: Apply → Restart → `load-driver`; spoofing
+  coverage and IDs are identical to manual load in 4.5.22. Legacy
+  `OemCfgPhase2Load` tasks/logs from 4.5.22 are removed best-effort on
+  upgrade/apply/restore. Manual `load-driver` keeps the idempotent
+  `driver_already_loaded=True seed_match=True` refresh/storage sync and
+  existing PHASE 2 PENDING/SPOOF ACTIVE status semantics. Host/contract tests
+  cover the removal and manual path.
 
 ## V3 BYOVD architecture (3.2.x, x64)
 

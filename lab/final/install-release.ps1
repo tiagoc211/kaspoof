@@ -12,9 +12,8 @@
 #      C:\ProgramData\OemCfg (cfgctl.exe, procctl.exe, UEFI app, loader with embedded payload)
 #   2. cleans up a legacy V2 OemCfgFilter driver registration/cert if present
 #   3. creates the normal-app shortcut to kaspoof.exe
-# Then run:  C:\OemCfgLab\kaspoof.exe  ->  New identity -> Apply -> Restart
-# After restart OemCfgPhase2Load auto-loads the x64 disk filter (Phase 2);
-# manual Load disk driver remains available (v4.5.22).
+# Then run:  C:\OemCfgLab\kaspoof.exe  ->  New identity -> Apply -> Restart -> Load disk driver (Phase 2)
+# v4.5.23: automatic Phase 2 task removed; two-phase is manual by design.
 param(
     [string]$Source = $PSScriptRoot,
     [string]$Repo = 'C:\OemCfgLab',
@@ -179,17 +178,17 @@ foreach ($store in @('Cert:\LocalMachine\My', 'Cert:\LocalMachine\Root', 'Cert:\
 Say ("legacy_filter_removed=" + $legacy + " legacy_certs_removed=" + $legacyCerts)
 if ($legacy) { Say 'legacy_filter_note=restart after applying a new identity (or run Restore originals if replacing an active V2 identity)' }
 
-# 2b) sync the early Phase 2 autoload task with the installed state: keeps/creates
-# it only for an active staged identity on x64 with OemCfgLoader.exe; removes a
-# stale task on inactive/restored/ARM64 installs (v4.5.22). Never loads here.
+# 2b) v4.5.23: remove legacy automatic Phase 2 task from earlier 4.5.22 builds;
+# Phase 2 is manual by design (never loads here).
 try {
-    $kasScript = Join-Path $Repo 'lab\final\kaspoof.ps1'
-    if (Test-Path -LiteralPath $kasScript) {
-        $p2Out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $kasScript -Mode phase2-task 2>&1 | Out-String
-        $p2Tail = (($p2Out -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -Last 1)
-        Say ('phase2_autoload: ' + $(if ($p2Tail) { $p2Tail.Trim() } else { 'unknown' }))
-    }
-} catch { Say ('phase2_autoload_error=' + $_.Exception.Message) }
+    $p2Name = 'OemCfgPhase2Load'
+    $p2Task = Get-ScheduledTask -TaskName $p2Name -ErrorAction SilentlyContinue
+    if ($p2Task) { Unregister-ScheduledTask -TaskName $p2Name -Confirm:$false -ErrorAction SilentlyContinue }
+    else { & schtasks.exe /Delete /TN $p2Name /F *> $null }
+    $p2Gone = -not [bool](Get-ScheduledTask -TaskName $p2Name -ErrorAction SilentlyContinue)
+    if ($p2Gone) { Remove-Item -LiteralPath (Join-Path $Pd 'phase2-autoload.log') -Force -ErrorAction SilentlyContinue }
+    Say ('legacy_phase2_autoload_removed=' + $p2Gone)
+} catch { Say ('legacy_phase2_autoload_error=' + $_.Exception.Message) }
 
 # 3) normal-app shortcut (double-click kaspoof.exe or Start Menu shortcut)
 $appExe = Join-Path $Repo 'kaspoof.exe'
@@ -217,6 +216,6 @@ if (Test-Path -LiteralPath $appExe) {
     Say 'app_exe_missing=True'
 }
 Say 'next: open kaspoof.exe -> New identity -> Apply -> Restart now'
-Say '      after restart: Phase 2 disk filter auto-loads at boot/logon (OemCfgPhase2Load); manual fallback:'
+Say '      after restart: run manual Load disk driver (Phase 2):'
 Say '      powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode load-driver'
 Say 'install_done=True'

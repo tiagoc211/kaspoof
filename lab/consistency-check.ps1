@@ -699,23 +699,5 @@ try {
     }
 } catch { }
 
-# ---------- Phase 2 autoload task info (boolean presence/state only) ----------
-try {
-    $p2Task = Get-ScheduledTask -TaskName 'OemCfgPhase2Load' -ErrorAction SilentlyContinue
-    $p2Present = [bool]$p2Task
-    $p2Enabled = $false; $p2State = 'absent'; $p2Last = -1; $p2Boot = $false; $p2Logon = $false
-    if ($p2Task) {
-        $p2State = [string]$p2Task.State
-        $p2Enabled = ($p2State -ne 'Disabled')
-        $p2Boot = (@($p2Task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' }).Count -gt 0)
-        $p2Logon = (@($p2Task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' }).Count -gt 0)
-        try {
-            $p2Info = Get-ScheduledTaskInfo -TaskName 'OemCfgPhase2Load' -ErrorAction SilentlyContinue
-            if ($p2Info) { $p2Last = [int]$p2Info.LastTaskResult }
-        } catch { }
-    }
-    Write-Output ('INFO phase2.autoload_task_present=' + $p2Present + ' enabled=' + $p2Enabled + ' state=' + $p2State + ' boot_trigger=' + $p2Boot + ' logon_trigger=' + $p2Logon + ' last_result=' + $p2Last + ' log_present=' + (Test-Path -LiteralPath 'C:\ProgramData\OemCfg\phase2-autoload.log'))
-} catch { }
-
 Write-Output ("SUMMARY pass=" + $script:pass + " fail=" + $script:fail)
 exit $(if ($script:fail -gt 0) { 1 } else { 0 })
