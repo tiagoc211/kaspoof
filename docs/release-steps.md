@@ -137,7 +137,7 @@ hardware must report `fail=0`.
 - [x] `ioctl-fuzz.ps1` / Driver Verifier: VM ARM64 V3 Free has no kernel driver; x64 BYOVD runtime filter still needs driver-verifier/fuzz pass.
 - [x] x64 BYOVD real hardware E2E (LAPTOP, 3.2.0 final; V4.0.0 stealth + V4.1.0 trace cleanup/randomized device + V4.2.0 loader obfuscation/random pool tag/rolling XOR + V4.4.0 disk/partition GUIDs + V4.5.0 raw GPT/MBR read patching re-verified: all 4 kernel trace cleanups=cleaned, no .sys/loader.log/service, seed in existing SystemProfile registry value, SPOOF ACTIVE 82/2): original 88/0 → apply + reboot → PHASE 2 PENDING with 8 disk verify diffs → load-driver (storage cache refresh) → SPOOF ACTIVE, 82/2 (UniqueId residual) → restore + reboot → ORIGINAL 88/0, service/task/journal gone. ARM64 release build also passes (no BYOVD payload).
 - [x] Host-side validation of combined V4.5.17: `python3 -m pytest -q tests/test_driver_vectors.py tests/test_uefi_vectors.py tests/test_uefi_smbios.py` and full `PYTHONPATH=src python3 -m pytest -q` pass (SMBIOS/UEFI vectors incl. Type 2/3/4/11/17/22, placeholder and Type 17 empty-slot cases; driver derivation/volume/journal vectors).
-- [ ] Combined V4.5.17 Windows x64 + arm64 build with `build-release.ps1 -Version 4.5.17` and `verify-reproducible-build.ps1` double-build match (MSVC CfgCtl/ProcCtl/filter/loader/UEFI); pending until run on the Windows build VM.
+- [x] Combined V4.5.17 Windows x64 + arm64 build with `build-release.ps1 -Version 4.5.17` and `verify-reproducible-build.ps1` double-build match on the Windows ARM64 VM: x64 cfgctl selftest 143 checks, procctl selftest, `oemcfg-x64.efi` 39424 B, `OemCfgFilter.sys` 45568 B, `OemCfgLoader.exe` 306176 B; arm64 cfgctl selftest 143 checks, `oemcfg-arm64.efi` 44032 B; `verify-reproducible-build.ps1` reported `reproducible=True` for both x64 and arm64.
 - [ ] Combined V4.5.17 real x64 hardware (LAPTOP) re-validation of all 17 surfaces, restore/reapply cycle and 4.5.1 UniqueId (`Get-PhysicalDisk.UniqueId` == `Get-Disk.UniqueId` after `load-driver`, `OemCfgLoader stats` reports `spaceport_attached=1`, `spaceport_patched>0`, verify drops from 82/2 to 84/0); ARM64 VM E2E for user-mode layers. Pending.
 - [ ] Per-surface hardware/VM validation checklist for 4.5.17:
   - 4.5.1 spaceport `UniqueId` sync + provider cache refresh on `load-driver`.
@@ -157,7 +157,7 @@ hardware must report `fail=0`.
   - 4.5.15 CPU ProcessorNameString/microcode registry caches derived, post-boot re-scrubbed, restored.
   - 4.5.16 SMBIOS Type 17 populated DIMM fields + JEDEC IDs derived; empty slots/placeholders/locator labels preserved; SPD SMBus residual documented.
   - 4.5.17 UEFI quiet diagnostics (no `report.txt`/`raw-*.bin` by default), generic `Windows Boot Manager` entry, legacy entry migration, SMBIOS Type 2/3 asset + Type 3 OEM, stale diagnostic cleanup.
-- [ ] Package hashes recorded in release notes.
+- [x] Package hashes recorded in `runs/release-4.5.17/SHA256SUMS.txt` (local artifacts; not pushed).
 - Note: the unsigned test-signed setup can trigger a Windows Defender heuristic
   (`Trojan:Win32/Wacatac.B!ml` false positive) on some builds; add a local
   exclusion for `C:\ProgramData\OemCfg` + `C:\OemCfgLab` on the test machine.

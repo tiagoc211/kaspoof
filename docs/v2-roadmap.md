@@ -98,8 +98,10 @@
 Each point was implemented on an isolated branch/worktree as `4.5.N` against
 the `4.5.0` baseline and then merged in order into the combined `4.5.17`
 release. Host-side vector/selftest coverage is present where applicable; the
-combined Windows x64/arm64 build and real-hardware/VM validation status is
-tracked in `docs/release-steps.md`.
+combined Windows x64/arm64 builds and `verify-reproducible-build.ps1` double-build
+checks pass (x64 cfgctl selftest 143 checks; `reproducible=True` for x64 and
+arm64), while real-hardware/VM end-to-end validation is still tracked in
+`docs/release-steps.md`.
 
 - [x] **4.5.1 — `Get-PhysicalDisk.UniqueId`**: filter attaches above
   `\Device\spaceport` and derives cached ASCII/UTF-16/raw identifier copies in

@@ -275,7 +275,7 @@ Bytes WStringToBytes(const std::wstring& text) {
 std::wstring BytesToWString(const Bytes& data) {
     if (data.size() % sizeof(wchar_t) != 0) throw AppError("invalid UTF-16 byte buffer", 1);
     std::wstring out(data.size() / sizeof(wchar_t), L'\0');
-    if (!out.empty()) std::memcpy(&out[0], data.data(), out.size());
+    if (!out.empty()) std::memcpy(&out[0], data.data(), data.size());
     return out;
 }
 
@@ -3313,7 +3313,7 @@ void AddRegDwordPlan(Plan& plan, const std::wstring& subkey, const std::wstring&
 }
 
 std::wstring RegValueLogName(const std::wstring& subkey, const std::wstring& name) {
-    if (_wcsicmp(subkey.c_str(), kMountedDevicesKey.c_str()) == 0 && IsMountedVolumeAliasValueName(name)) {
+    if (_wcsicmp(subkey.c_str(), kMountedDevicesKey) == 0 && IsMountedVolumeAliasValueName(name)) {
         return L"<volume-guid-alias>";
     }
     return name;
@@ -3506,8 +3506,6 @@ bool AddRegMultiSzPlan(Plan& plan, const std::wstring& subkey, const std::wstrin
 }
 
 const wchar_t* const kNetworkListKey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList";
-const wchar_t* const kNetClassRoot =
-    L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4D36E972-E325-11CE-BFC1-08002BE10318}";
 const wchar_t* const kTcpipInterfacesKey = L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces";
 const wchar_t* const kTcpip6ParametersKey = L"SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters";
 const wchar_t* const kTcpip6InterfacesKey = L"SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters\\Interfaces";
@@ -4687,8 +4685,8 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
             if (nameValue.exists && nameValue.type == REG_SZ) {
                 const std::string origName = WideToUtf8(RegStringFromBytes(nameValue.data));
                 if (!origName.empty()) {
-                    const std::string newName = DerivedCpuName(seedUtf8, origName);
-                    if (newName != origName) AddRegPlan(plan, cpuKey, L"ProcessorNameString", newName);
+                    const std::string cpuName = DerivedCpuName(seedUtf8, origName);
+                    if (cpuName != origName) AddRegPlan(plan, cpuKey, L"ProcessorNameString", cpuName);
                 }
             }
             for (const wchar_t* valueName : {L"Update Revision", L"Previous Update Revision"}) {
@@ -5195,7 +5193,7 @@ int CmdApply(const ApplyOptions& options) {
                     shownNew = L"<dword " + std::to_wstring(v) + L">";
                 } else if (change.type == REG_SZ || change.type == REG_EXPAND_SZ) {
                     shownNew = RegStringFromBytes(change.newData);
-                } else if (_wcsicmp(change.subkey.c_str(), kMountedDevicesKey.c_str()) == 0 &&
+                } else if (_wcsicmp(change.subkey.c_str(), kMountedDevicesKey) == 0 &&
                            IsMountedVolumeAliasValueName(change.name)) {
                     shownNew = L"<seed-derived volume-GUID alias>";
                 } else {
@@ -6145,7 +6143,7 @@ int CmdSelftest() {
     check(IsSmbiosPlaceholder("Default string") && IsSmbiosPlaceholder("Asset Tag") &&
               !IsSmbiosPlaceholder("SYS123456"),
           "smbios placeholder helper");
-    const std::string smUuid = FormatUuid(DeriveSmbiosUuid("test-seed", "system-uuid"), false, false, false);
+    const std::string smUuid = FormatUuid(DeriveSmbiosUuid("test-seed", "system-uuid"), false, true, false);
     check(smUuid == "AAAB674C-5F50-4900-92D3-20DEC781653D", "smbios uuid vector");
     // Type 3 layout sanity: serial is 0x06, asset tag 0x07 (audit/spec offsets).
     check(DeriveSmbiosPattern("test-seed", "chassis-asset", "CASSET77") == "BFZJYX01",
@@ -6437,31 +6435,31 @@ int CmdSelftest() {
         check(orig.valid && orig.hasSubsys && orig.hasRev && orig.ven == "10DE" &&
                   orig.dev == "1C20" && orig.subsys == "84DB103C" && orig.rev == "A1",
               "gpu pci parse");
-        const GpuPciId d1 = DeriveGpuPciIdentity("seed-a", orig);
-        const GpuPciId d2 = DeriveGpuPciIdentity("seed-a", orig);
-        const GpuPciId d3 = DeriveGpuPciIdentity("seed-b", orig);
-        check(d1.valid && d1.ven.size() == 4 && d1.dev.size() == 4 && d1.subsys.size() == 8 &&
-                  d1.rev.size() == 2,
+        const GpuPciId gd1 = DeriveGpuPciIdentity("seed-a", orig);
+        const GpuPciId gd2 = DeriveGpuPciIdentity("seed-a", orig);
+        const GpuPciId gd3 = DeriveGpuPciIdentity("seed-b", orig);
+        check(gd1.valid && gd1.ven.size() == 4 && gd1.dev.size() == 4 && gd1.subsys.size() == 8 &&
+                  gd1.rev.size() == 2,
               "gpu pci derive format");
-        check(d1.ven != orig.ven && d1.dev != orig.dev && d1.subsys != orig.subsys &&
-                  d1.rev != orig.rev,
+        check(gd1.ven != orig.ven && gd1.dev != orig.dev && gd1.subsys != orig.subsys &&
+                  gd1.rev != orig.rev,
               "gpu pci derive differs");
-        check(PciIdFieldValid(d1.ven, 2) && PciIdFieldValid(d1.dev, 2) &&
-                  PciIdFieldValid(d1.subsys, 4),
+        check(PciIdFieldValid(gd1.ven, 2) && PciIdFieldValid(gd1.dev, 2) &&
+                  PciIdFieldValid(gd1.subsys, 4),
               "gpu pci derive valid ids");
-        check(d1.ven == d2.ven && d1.dev == d2.dev && d1.subsys == d2.subsys && d1.rev == d2.rev,
+        check(gd1.ven == gd2.ven && gd1.dev == gd2.dev && gd1.subsys == gd2.subsys && gd1.rev == gd2.rev,
               "gpu pci deterministic");
-        check(d1.ven != d3.ven && d1.dev != d3.dev && d1.subsys != d3.subsys && d1.rev != d3.rev,
+        check(gd1.ven != gd3.ven && gd1.dev != gd3.dev && gd1.subsys != gd3.subsys && gd1.rev != gd3.rev,
               "gpu pci seed separated");
-        const std::wstring expected = L"PCI\\VEN_" + AsciiToWide(d1.ven) + L"&DEV_" +
-                                      AsciiToWide(d1.dev) + L"&SUBSYS_" + AsciiToWide(d1.subsys) +
-                                      L"&REV_" + AsciiToWide(d1.rev);
-        check(RewritePciIdentityText(pciText, orig, d1) == expected, "gpu pci token rewrite");
-        check(RewritePciIdentityText(L"PCI\\CC_030000", orig, d1) == L"PCI\\CC_030000",
+        const std::wstring expected = L"PCI\\VEN_" + AsciiToWide(gd1.ven) + L"&DEV_" +
+                                      AsciiToWide(gd1.dev) + L"&SUBSYS_" + AsciiToWide(gd1.subsys) +
+                                      L"&REV_" + AsciiToWide(gd1.rev);
+        check(RewritePciIdentityText(pciText, orig, gd1) == expected, "gpu pci token rewrite");
+        check(RewritePciIdentityText(L"PCI\\CC_030000", orig, gd1) == L"PCI\\CC_030000",
               "gpu pci class-only id unchanged");
-        check(RewritePciIdentityText(L"pci\\ven_10de&dev_1c20", orig, d1) ==
-                  L"pci\\ven_" + StyleHexWide(d1.ven, true) + L"&dev_" +
-                      StyleHexWide(d1.dev, true),
+        check(RewritePciIdentityText(L"pci\\ven_10de&dev_1c20", orig, gd1) ==
+                  L"pci\\ven_" + StyleHexWide(gd1.ven, true) + L"&dev_" +
+                      StyleHexWide(gd1.dev, true),
               "gpu pci lower-case preserve");
         check(!ParseGpuPciIdentity(L"PCI\\CC_030000").valid, "gpu pci parse rejects no-ven");
         const std::vector<std::wstring> msItems = {L"PCI\\VEN_10DE&DEV_1C20", L"PCI\\CC_030000"};
@@ -6470,6 +6468,7 @@ int CmdSelftest() {
         check(RegMultiStringFromBytes(RegMultiStringBytes(std::vector<std::wstring>{})) ==
                   std::vector<std::wstring>{},
               "reg multi-sz empty");
+    }
 
     // TPM EK cache plan/journal helpers (opaque keytree removal).
     {
