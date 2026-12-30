@@ -79,7 +79,11 @@ still cleaning stale Endorsement state. If TPM remains enabled in firmware, a
 direct TPM2 quote/credential challenge to the hardware EK/TPM key can still
 answer; disabling TPM in BIOS/UEFI firmware is the reliable way to remove that
 evidence, and the user-mode layers support that mode cleanly. No clear/disable/
-ownership/AIK/SRK/BitLocker/Windows Hello or PCR state is touched.
+ownership/AIK/SRK/BitLocker/Windows Hello or PCR state is touched. Validated
+on LAPTOP with TPM on (4.5.19): active `verify`/consistency 98/0, TPM caches
+0/absent and `EKPub` absent after boot re-scrub, idempotent second `scrub-net`,
+restore returned apply-time EK certs/EKPub and ORIGINAL 100/0; firmware TPM-off
+validation remains pending.
 
 UEFI SMBIOS loader footprint (v4.5.17–v4.5.18): the firmware entry uses the
 generic description `Windows Boot Manager`; `stage-uefi.ps1` migrates legacy
@@ -97,7 +101,9 @@ Windows exposes as `Win32_SystemEnclosure.SerialNumber`; empty/unset chassis
 serial and other placeholder surfaces keep the placeholder-preserving policy.
 CfgCtl mirrors the same derivation and aligns cached `ChassisSerialNumber`
 copies in `SystemInformation`, `HardwareConfig` and
-`HARDWARE\DESCRIPTION\System\BIOS`. ACPI/AML tables (including `MSDM`/`SLIC`)
+`HARDWARE\DESCRIPTION\System\BIOS` (validated on LAPTOP: WMI chassis serial
+changed from the placeholder, `smbios.chassis.*` 4/4 PASS, restore returned
+placeholder; cached copies were absent on this unit). ACPI/AML tables (including `MSDM`/`SLIC`)
 are not rewritten. Residual: the ESP path `\EFI\OemCfg\oemcfg.efi` stays
 visible in firmware NVRAM/`bcdedit /enum firmware` and `config.txt` holds
 mode/seed — unavoidable for an unsigned UEFI boot application.

@@ -98,16 +98,16 @@ the `4.5.0` baseline and then merged in order into the combined `4.5.17`
 release; `4.5.18` is the Chassis serial follow-up and `4.5.19` the TPM
 follow-up on top of that. Host-side vector/selftest coverage is present where
 applicable; the combined Windows x64/arm64 builds and
-`verify-reproducible-build.ps1` double-build checks pass for 4.5.17 (x64
-cfgctl selftest 143 checks; `reproducible=True` for x64 and arm64), and the
+`verify-reproducible-build.ps1` double-build checks pass for 4.5.17 and 4.5.19
+(4.5.19 x64/arm64 `reproducible=True`, cfgctl selftest 158 checks), and the
 combined 4.5.17 package was validated on real x64 LAPTOP hardware (ORIGINAL
 verify 100/0 → apply → reboot → load-driver → SPOOF ACTIVE
 verify/consistency 94/0 → restore → reboot → ORIGINAL verify 100/0; see
 `docs/release-steps.md` for per-surface results and residual/absent fields).
-The 4.5.18 Chassis serial and 4.5.19 TPM follow-up (boot-time EK cache
-re-scrub and TPM-off handling) Windows build/reproducibility and
-real-hardware validation remain pending; host-side vectors and TPM contract
-tests pass locally.
+The combined 4.5.19 package was validated on x64 LAPTOP with TPM enabled
+(active/restored verify+consistency 98/0 and 100/0, chassis serial placeholder
+derived, boot-time EK cache re-scrub, restore returns original TPM caches);
+firmware TPM-off validation remains pending until the laptop TPM is disabled.
 
 - [x] **4.5.1 — `Get-PhysicalDisk.UniqueId`**: filter attaches above
   `\Device\spaceport` and patches `IOCTL_SPACEPORT_GET_DRIVE_INFO` (0xE70408) /
@@ -313,8 +313,13 @@ tests pass locally.
   WMI and `uefi-audit.ps1` continues to report Type 3 serial/asset/OEM hashes.
   Host-side vectors cover non-placeholder/placeholder/empty serials,
   repeated/seed-separated derivation, Type 3 offsets and OEM unset/set; CfgCtl
-  selftest covers the helper vector. Windows build/reproducibility and LAPTOP
-  validation for 4.5.18 remain pending.
+  selftest covers the helper vector. Validated on LAPTOP with the combined
+  4.5.19 build (TPM on): WMI `Win32_SystemEnclosure.SerialNumber` changed from
+  the `Chassis Serial Number` placeholder (len 21, non-placeholder), all four
+  `smbios.chassis.*` consistency checks PASS, active verify/consistency 98/0,
+  and restore returned the placeholder. Cached `ChassisSerialNumber` values
+  were absent on this unit (0), so the cached-copy alignment path is covered by
+  host vectors/selftest only on this hardware.
 - [x] **4.5.19 — TPM EK cache re-scrub, TPM-off handling + attestation residual**:
   CfgCtl keeps the non-destructive TPM layer (removes cached leaf EK
   certificates under `Endorsement\EKCertStore`/`EKCertStoreECC`
@@ -343,8 +348,13 @@ tests pass locally.
   task ticks (brief window); TPM NV EK cert, EK key pair, AIK/SRK,
   owner/endorsement auth, PCR/measured-boot logs, `Admin\SRKPub`,
   `WindowsAIKPub`, `PlatformQuoteKeys`, `IntermediateCACertStore` and root/
-  intermediate CA stores remain untouched/hardware-backed. Windows validation
-  of 4.5.19 pending combined build (TPM-on re-scrub + firmware TPM-off run).
+  intermediate CA stores remain untouched/hardware-backed. Validated on
+  LAPTOP with TPM enabled: upgrade/legacy journal inference and clean apply
+  (`layerKnown=True`, `layerActive=True`), post-boot EK/EKPub re-scrub
+  (`ek_cert_cache_entries=0`, `ekpub_present=False`), idempotent second
+  `scrub-net`, active verify/consistency 98/0, and restore bringing back
+  `EKCertStore=1`/`EKCertStoreECC=1`/`EKPub` with ORIGINAL 100/0. Firmware
+  TPM-off hardware validation remains pending.
 
 ## V3 BYOVD architecture (3.2.x, x64)
 
@@ -649,10 +659,18 @@ tests pass locally.
   `docs/release-steps.md`. Host-side tests cover SMBIOS/UEFI vectors (including
   corrected Type 3 offsets), driver derivation/spaceport UniqueId vectors and
   CfgCtl selftest.
-- [ ] Windows validation status for `4.5.18` Chassis serial fallback and
-  `4.5.19` TPM follow-up: host/contract and Python tests pass; combined Windows
-  x64/arm64 build + reproducibility check and real-hardware validation (Type 3
-  placeholder serial derived + cached chassis copies aligned; TPM-on boot
-  EKPub/cache re-scrub, `--skip-tpm`, restore original caches; firmware
-  TPM-off apply/scrub/restore with no failures and zero stale Endorsement
-  caches) pending.
+- [x] Windows validation status for `4.5.18` Chassis serial fallback and
+  `4.5.19` TPM follow-up (TPM-on): combined Windows x64/arm64 build +
+  reproducibility pass (x64/arm64 `reproducible=True`, cfgctl selftest 158);
+  real x64 LAPTOP validation passed — Type 3 placeholder chassis serial
+  derived (WMI non-placeholder, `smbios.chassis.*` 4/4 PASS, restore reverts),
+  TPM-on legacy-journal upgrade and clean apply with boot EKPub/cert re-scrub,
+  idempotent `scrub-net`, restore of `EKCertStore=1`/`EKCertStoreECC=1`/`EKPub`;
+  active 98/0 and restored ORIGINAL 100/0. Cached `ChassisSerialNumber` copies
+  were absent on this unit (covered by host vectors).
+- [ ] Firmware TPM-off hardware validation for `4.5.19` (disable TPM Device/
+  State in BIOS/UEFI): consistency `tpm.off=True`/`present=False`/`ready=False`,
+  stale Endorsement EK cert/`EKPub` still scrubbed by apply/scrub-net with
+  exit 0 and no TPM service/device, `--skip-tpm` marker inactive, restore
+  returns originals; direct TPM/TBS challenge impossible while firmware TPM
+  is truly off. Pending laptop TPM disable.
