@@ -62,9 +62,14 @@
 //   tpm       user-mode TPM EK cache mitigation only: remove cached leaf EK
 //             certificates (EKCertStore/EKCertStoreECC Certificates) and the
 //             cached EKPub value under TPM\WMI\Endorsement, journaled via
-//             keytree/value records so restore brings them back. The hardware
-//             EK/TPM2 identity, TPM NV certificates, AIK/SRK and owner/auth
-//             values are never modified; no TPM commands are issued.
+//             keytree/value records so restore brings them back. scrub-net
+//             re-scrubs any cache Windows repopulates after boot (idempotent;
+//             journaled originals stay intact for restore). When TPM is
+//             absent/disabled in firmware the same plan/scrub is a successful
+//             no-op or cleans stale Endorsement caches. The hardware EK/TPM2
+//             identity, TPM NV certificates, AIK/SRK, owner/auth values,
+//             measured-boot/PCR state and intermediate/root CA stores are never
+//             modified; no TPM commands are issued.
 //   arp       flush the IPv4 neighbor cache and add a static spoofed neighbor
 //             entry for the default gateway on the active virtual NIC.
 //             Neighbor cache state is volatile: a reboot clears it.
@@ -88,7 +93,7 @@
 //   scrub-net [--quiet]   (boot-time cache/copy scrubber: DHCP gateway MAC/
 //                          suffix, NDI NetworkAddress default, DUID, stale
 //                          NetworkList signature gateway MAC/DNS suffix, NIC
-//                          PnP repair, GPU VBIOS and CPU registry caches)
+//                          PnP repair, GPU VBIOS, CPU and TPM EK registry caches)
 //   selftest
 //   version | help
 //
@@ -1599,6 +1604,11 @@ struct JournalRec {
 struct JournalFile {
     std::wstring seed;
     std::vector<JournalRec> recs;
+    // v4.5.19 optional header comment: "# tpm-layer active" (default apply) or
+    // "# tpm-layer skipped" (--skip-tpm / --skip-registry). Legacy journals
+    // lack this marker; scrub-net then infers from Endorsement records.
+    bool tpmLayerKnown = false;
+    bool tpmLayerActive = false;
 };
 
 std::string CheckedField(const std::wstring& text) {
@@ -1696,7 +1706,8 @@ std::string JournalUnprotect(const std::string& enc, bool* ok) {
     return r;
 }
 
-std::string JournalEncode(const std::wstring& seed, const std::vector<JournalRec>& recs) {
+std::string JournalEncode(const std::wstring& seed, const std::vector<JournalRec>& recs,
+                          int tpmLayer = -1) {
     const std::string seedUtf8 = WideToUtf8(seed);
     std::string body;
     for (const JournalRec& rec : recs) {
@@ -1713,6 +1724,8 @@ std::string JournalEncode(const std::wstring& seed, const std::vector<JournalRec
     }
     std::string v2 = "# cfgctl journal v2\n";
     v2 += "# seed " + HexEncode(StringToBytes(seedUtf8)) + "\n";
+    if (tpmLayer == 1) v2 += "# tpm-layer active\n";
+    else if (tpmLayer == 0) v2 += "# tpm-layer skipped\n";
     v2 += JournalBase64(JournalXor(seedUtf8, body)) + "\n";
     bool ok = false;
     const std::string prot = JournalProtect(v2, &ok);
@@ -1761,6 +1774,12 @@ JournalFile JournalDecodeV1(const std::string& text) {
                 } catch (const std::exception&) {
                     throw AppError("journal has an invalid seed header", 1);
                 }
+            } else if (line == "# tpm-layer active") {
+                out.tpmLayerKnown = true;
+                out.tpmLayerActive = true;
+            } else if (line == "# tpm-layer skipped") {
+                out.tpmLayerKnown = true;
+                out.tpmLayerActive = false;
             }
             continue;
         }
@@ -1813,25 +1832,43 @@ JournalFile JournalDecode(const std::string& text) {
         if (!ok) throw AppError("journal v3 DPAPI decrypt failed (journal was created on another machine?)", 1);
         return JournalDecode(inner);
     }
-    // v2 container: "# cfgctl journal v2" / "# seed <hex>" / <base64 blob>
+    // v2 container: "# cfgctl journal v2" / "# seed <hex>" / optional
+    // "# tpm-layer ..." comment / <base64 blob (possibly line-wrapped)>
     const std::string v2magic = "# cfgctl journal v2";
     const std::string v2magicLegacy = "# hwidctl journal v2";
     if (text.compare(0, v2magic.size(), v2magic) == 0 || text.compare(0, v2magicLegacy.size(), v2magicLegacy) == 0) {
         size_t p1 = text.find('\n');
         if (p1 == std::string::npos) throw AppError("journal v2 truncated", 1);
-        size_t p2 = text.find('\n', p1 + 1);
-        const std::string seedLine = text.substr(p1 + 1, (p2 == std::string::npos ? text.size() : p2) - (p1 + 1));
         const std::string prefix = "# seed ";
-        if (seedLine.compare(0, prefix.size(), prefix) != 0) throw AppError("journal v2 seed header missing", 1);
-        const std::string seedUtf8 = BytesToString(HexDecode(seedLine.substr(prefix.size())));
+        std::string seedHeader;
+        std::string extraHeaders;
         std::string blob;
-        if (p2 != std::string::npos) {
-            for (char c : text.substr(p2 + 1)) {
-                if (c != '\r' && c != '\n' && c != ' ' && c != '\t') blob.push_back(c);
+        bool inBlob = false;
+        size_t pos = p1 + 1;
+        while (pos <= text.size()) {
+            size_t eol = text.find('\n', pos);
+            std::string line = (eol == std::string::npos) ? text.substr(pos) : text.substr(pos, eol - pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!inBlob && !line.empty() && line[0] == '#') {
+                if (line.compare(0, prefix.size(), prefix) == 0) {
+                    seedHeader = line.substr(prefix.size());
+                } else if (line == "# tpm-layer active" || line == "# tpm-layer skipped") {
+                    extraHeaders += line + "\n";
+                }
+            } else {
+                inBlob = true;
+                for (char c : line) {
+                    if (c != '\r' && c != '\n' && c != ' ' && c != '\t') blob.push_back(c);
+                }
             }
+            if (eol == std::string::npos) break;
+            pos = eol + 1;
         }
+        if (seedHeader.empty()) throw AppError("journal v2 seed header missing", 1);
+        const std::string seedUtf8 = BytesToString(HexDecode(seedHeader));
         const std::string body = JournalXor(seedUtf8, JournalUnbase64(blob));
-        return JournalDecodeV1(std::string(kJournalMagic) + "\n# seed " + seedLine.substr(prefix.size()) + "\n" + body);
+        return JournalDecodeV1(std::string(kJournalMagic) + "\n# seed " + seedHeader + "\n" +
+                               extraHeaders + body);
     }
     return JournalDecodeV1(text);
 }
@@ -1884,7 +1921,8 @@ void WriteTextFileFlushed(const std::wstring& path, const std::string& text) {
     CloseHandle(h);
 }
 
-void WriteJournal(const std::wstring& seed, const std::vector<JournalRec>& recs) {
+void WriteJournal(const std::wstring& seed, const std::vector<JournalRec>& recs,
+                  int tpmLayer = -1) {
     if (!CreateDirectoryW(kProgramDir, nullptr)) {
         DWORD err = GetLastError();
         if (err != ERROR_ALREADY_EXISTS) {
@@ -1892,7 +1930,7 @@ void WriteJournal(const std::wstring& seed, const std::vector<JournalRec>& recs)
         }
     }
     const std::wstring tmp = std::wstring(kJournalPath) + L".tmp";
-    WriteTextFileFlushed(tmp, JournalEncode(seed, recs));
+    WriteTextFileFlushed(tmp, JournalEncode(seed, recs, tpmLayer));
     if (!MoveFileExW(tmp.c_str(), kJournalPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DWORD err = GetLastError();
         DeleteFileW(tmp.c_str());
@@ -3303,6 +3341,13 @@ struct ApplyOptions {
     bool seedGiven = false;
 };
 
+// The journal header records whether the TPM layer was enabled at apply so
+// scrub-net can re-scrub repopulated EK caches while honoring --skip-tpm
+// (and --skip-registry, which also skips the registry-based TPM plan).
+int TpmJournalMarker(const ApplyOptions& options) {
+    return (!options.skipRegistry && !options.skipTpm) ? 1 : 0;
+}
+
 void AddRegPlan(Plan& plan, const std::wstring& subkey, const std::wstring& name,
                 const std::string& newText) {
     RegValue old = RegQueryValue(subkey, name);
@@ -4400,12 +4445,42 @@ void ScrubNicPnpFromJournal(const std::string& seedUtf8, const JournalFile& jour
 
 const wchar_t* const kTpmEndorsementKey =
     L"SYSTEM\\CurrentControlSet\\Services\\TPM\\WMI\\Endorsement";
+const wchar_t* const kTpmCertStores[] = {L"EKCertStore", L"EKCertStoreECC"};
+// Only documented cached EK identity values belong here. TPM Admin\SRKPub,
+// WindowsAIKPub, PlatformQuoteKeys, owner/auth values, measured-boot PCR state
+// and intermediate/root CA stores are TPM state/keys, not safe cache values.
+const wchar_t* const kTpmIdentityValueNames[] = {L"EKPub"};
 
 bool IsTpmSensitivePath(const std::wstring& path) {
     const wchar_t prefix[] = L"SYSTEM\\CurrentControlSet\\Services\\TPM\\WMI\\Endorsement";
     const size_t prefixLen = sizeof(prefix) / sizeof(prefix[0]) - 1;
     return path.size() >= prefixLen &&
            _wcsnicmp(path.c_str(), prefix, prefixLen) == 0;
+}
+
+bool IsTpmIdentityCacheValueName(const std::wstring& name) {
+    for (const wchar_t* known : kTpmIdentityValueNames) {
+        if (_wcsicmp(name.c_str(), known) == 0) return true;
+    }
+    return false;
+}
+
+std::wstring TpmCertCachePath(const wchar_t* store) {
+    return std::wstring(kTpmEndorsementKey) + L"\\" + store + L"\\Certificates";
+}
+
+bool JournalTpmLayerActive(const JournalFile& journal) {
+    if (journal.tpmLayerKnown) return journal.tpmLayerActive;
+    // Legacy journals (pre-4.5.19) have no TPM marker: infer from Endorsement
+    // cache records only, so a legacy --skip-tpm journal with no TPM records
+    // stays untouched by scrub-net.
+    for (const JournalRec& rec : journal.recs) {
+        if ((rec.kind == RecKind::Reg || rec.kind == RecKind::KeyTree) &&
+            IsTpmSensitivePath(rec.a)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool RegTreeDeletable(const std::wstring& subkey) {
@@ -4421,29 +4496,40 @@ bool RegTreeDeletable(const std::wstring& subkey) {
 // EK key pair, TPM NV EK certificates, AIK/SRK or owner/endorsement auth without
 // dangerous TPM command tampering (which this tool never does). The only safe
 // mitigation in this architecture is to scrub the Windows registry cache of EK
-// leaf certificates and the cached EKPub value, journaled for restore. Auth
-// values, AIK/SRK keys, task state and intermediate/root CA stores are left
-// untouched. The OS TPM service may repopulate the cache from hardware later.
+// leaf certificates and the cached EKPub value, journaled for restore. The same
+// plan is a clean no-op when TPM is absent/disabled or the Endorsement key is
+// missing, and still removes stale Endorsement caches when the TPM device or
+// service is absent. Auth values, AIK/SRK keys, task state, measured-boot/PCR
+// state and intermediate/root CA stores are left untouched. The OS TPM service
+// may repopulate the cache from hardware after boot; scrub-net re-scrubs it.
 void AddTpmPlan(Plan& plan) {
-    if (!RegKeyExists(kTpmEndorsementKey)) return;
-    // Remove the cached EK public key value when the key is writable.
+    bool keyExists = false;
     try {
-        RegValue ekpub = RegQueryValue(kTpmEndorsementKey, L"EKPub");
-        if (ekpub.exists) {
+        keyExists = RegKeyExists(kTpmEndorsementKey);
+    } catch (const std::exception&) {
+        plan.tpmSkipped++;
+        return;
+    }
+    if (!keyExists) return;
+    // Remove cached EK public key value(s) when the key is writable.
+    for (const wchar_t* valueName : kTpmIdentityValueNames) {
+        try {
+            RegValue v = RegQueryValue(kTpmEndorsementKey, valueName);
+            if (!v.exists) continue;
             if (RegKeyWritable(kTpmEndorsementKey)) {
-                AddRegDeletePlan(plan, kTpmEndorsementKey, L"EKPub");
-                plan.tpmEkPubPlanned = true;
+                AddRegDeletePlan(plan, kTpmEndorsementKey, valueName);
+                if (_wcsicmp(valueName, L"EKPub") == 0) plan.tpmEkPubPlanned = true;
             } else {
                 plan.tpmSkipped++;
             }
+        } catch (const std::exception&) {
+            plan.tpmSkipped++;
         }
-    } catch (const std::exception&) {
-        plan.tpmSkipped++;
     }
     // Remove cached leaf EK certificate entries (subkey names are hardware-bound
     // thumbprints; whole subkeys are journaled and restored by keytree records).
-    for (const wchar_t* store : {L"EKCertStore", L"EKCertStoreECC"}) {
-        const std::wstring certs = std::wstring(kTpmEndorsementKey) + L"\\" + store + L"\\Certificates";
+    for (const wchar_t* store : kTpmCertStores) {
+        const std::wstring certs = TpmCertCachePath(store);
         std::vector<std::wstring> entries;
         try {
             entries = RegEnumSubkeys(certs);
@@ -4472,6 +4558,69 @@ void AddTpmPlan(Plan& plan) {
             }
         }
     }
+}
+
+struct TpmScrubResult {
+    int certEntriesRemoved = 0;
+    int identityValuesRemoved = 0;
+    int skipped = 0;
+    int failed = 0;
+};
+
+// Boot-time re-scrub of Windows-cached TPM EK identity values (called by
+// scrub-net when the journal says the TPM layer was active). It is idempotent,
+// never issues TPM/TBS commands and cleanly reports zeros when TPM is disabled
+// or the Endorsement key is absent. Journaled originals remain untouched so
+// `restore` still brings the apply-time values back.
+TpmScrubResult ScrubTpmCaches() {
+    TpmScrubResult result;
+    bool keyExists = false;
+    try {
+        keyExists = RegKeyExists(kTpmEndorsementKey);
+    } catch (const std::exception&) {
+        result.skipped++;
+        return result;
+    }
+    if (!keyExists) return result;
+    for (const wchar_t* valueName : kTpmIdentityValueNames) {
+        try {
+            RegValue v = RegQueryValue(kTpmEndorsementKey, valueName);
+            if (!v.exists) continue;
+            if (!RegKeyWritable(kTpmEndorsementKey)) {
+                result.skipped++;
+                continue;
+            }
+            if (RegDeleteValueIfExists(kTpmEndorsementKey, valueName)) {
+                result.identityValuesRemoved++;
+            }
+        } catch (const std::exception&) {
+            result.failed++;
+        }
+    }
+    for (const wchar_t* store : kTpmCertStores) {
+        const std::wstring certs = TpmCertCachePath(store);
+        std::vector<std::wstring> entries;
+        try {
+            entries = RegEnumSubkeys(certs);
+        } catch (const std::exception&) {
+            result.skipped++;
+            continue;
+        }
+        for (const std::wstring& thumb : entries) {
+            const std::wstring path = certs + L"\\" + thumb;
+            try {
+                if (!RegTreeDeletable(path)) {
+                    result.skipped++;
+                    continue;
+                }
+                DeleteRegKeyTree(path);
+                result.certEntriesRemoved++;
+            } catch (const std::exception&) {
+                result.failed++;
+            }
+        }
+    }
+    return result;
 }
 
 // Journaled derivation/scrub of cached OEM IDs and firmware UUID copies that
@@ -5200,7 +5349,7 @@ int CmdApply(const ApplyOptions& options) {
     Plan plan = BuildPlan(options, seed);
     std::vector<JournalRec> recs = PlanToRecords(plan);
     if (recs.empty()) throw AppError("nothing to change (no registry values, volume or ARP target)", 1);
-    WriteJournal(seed, recs);
+    WriteJournal(seed, recs, TpmJournalMarker(options));
 
     // Optional failure injection for exercising the journal rollback path:
     // set CFGCTL_FAIL_AFTER=N to throw after the Nth applied step.
@@ -5328,7 +5477,7 @@ int CmdApply(const ApplyOptions& options) {
         Print(L"tpm: ek_cert_cache_scrubbed=" + std::to_wstring(plan.tpmEkCertEntries) +
               L" ekpub_scrubbed=" + std::wstring(plan.tpmEkPubPlanned ? L"true" : L"false") +
               L" skipped=" + std::to_wstring(plan.tpmSkipped) +
-              L" (registry cache only; hardware EK/TPM2 not modified)");
+              L" (registry cache only; hardware EK/TPM2 not modified; TPM absent/disabled is a clean no-op)");
     }
     Print(L"apply ok");
     return 0;
@@ -5633,12 +5782,32 @@ int CmdScrubNet(bool quiet) {
     } catch (const std::exception&) {
         seed.clear();
     }
+    bool tpmLayerActive = false;
+    TpmScrubResult tpmScrub;
+    if (haveJournal) {
+        tpmLayerActive = JournalTpmLayerActive(journal);
+        if (tpmLayerActive) {
+            try {
+                tpmScrub = ScrubTpmCaches();
+            } catch (const std::exception&) {
+                tpmScrub.failed++;
+            }
+        }
+    }
     if (seed.empty()) {
         // Legacy V2 fallback: filter service stored the master seed.
         RegValue sv = RegQueryValue(L"SYSTEM\\CurrentControlSet\\Services\\OemCfgFilter\\Parameters", L"Seed");
         if (sv.exists && sv.type == REG_SZ) seed = RegStringFromBytes(sv.data);
     }
-    if (seed.empty()) return 0;
+    if (seed.empty()) {
+        if (!quiet && tpmLayerActive) {
+            Print(L"scrub-net: tpm_cert_cache_removed=" + std::to_wstring(tpmScrub.certEntriesRemoved) +
+                  L" tpm_identity_values_removed=" + std::to_wstring(tpmScrub.identityValuesRemoved) +
+                  L" tpm_skipped=" + std::to_wstring(tpmScrub.skipped) +
+                  L" tpm_failed=" + std::to_wstring(tpmScrub.failed));
+        }
+        return 0;
+    }
     const std::string seedUtf8 = WideToUtf8(seed);
     const Mac6 spoofGw = DeriveMac(seedUtf8);
 
@@ -5905,7 +6074,12 @@ int CmdScrubNet(bool quiet) {
               L" sig_suffix_updated=" + std::to_wstring(sigSuffixUpdated) +
               L" gpu_vbios_updated=" + std::to_wstring(gpuUpdated) +
               L" cpu_updated=" + std::to_wstring(cpuUpdated) +
-              L" cpu_skipped=" + std::to_wstring(cpuSkipped));
+              L" cpu_skipped=" + std::to_wstring(cpuSkipped) +
+              L" tpm_layer_active=" + std::wstring(tpmLayerActive ? L"true" : L"false") +
+              L" tpm_cert_cache_removed=" + std::to_wstring(tpmScrub.certEntriesRemoved) +
+              L" tpm_identity_values_removed=" + std::to_wstring(tpmScrub.identityValuesRemoved) +
+              L" tpm_skipped=" + std::to_wstring(tpmScrub.skipped) +
+              L" tpm_failed=" + std::to_wstring(tpmScrub.failed));
     }
     return 0;
 }
@@ -5952,6 +6126,8 @@ struct StatusSnapshot {
     size_t journalRecords = 0;
     std::wstring journalSeed;
     std::wstring journalError;
+    bool tpmLayerKnown = false;
+    bool tpmLayerActive = false;
 
     std::wstring registryError;
     std::wstring machineGuid;
@@ -5996,6 +6172,8 @@ StatusSnapshot CollectStatus() {
             s.journalParsed = true;
             s.journalRecords = j.recs.size();
             s.journalSeed = j.seed;
+            s.tpmLayerKnown = j.tpmLayerKnown;
+            s.tpmLayerActive = JournalTpmLayerActive(j);
         } catch (const std::exception& exc) {
             s.journalErrorDetail = Utf8ToWide(exc.what());
         }
@@ -6064,6 +6242,8 @@ int CmdStatus(bool asJson) {
             }
         }
         out += "},\n";
+        out += "  \"tpm\": {\"layerKnown\": " + std::string(s.tpmLayerKnown ? "true" : "false") +
+               ", \"layerActive\": " + std::string(s.tpmLayerActive ? "true" : "false") + "},\n";
         out += "  \"registry\": {";
         if (!s.registryErrorDetail.empty()) {
             out += "\"error\": " + JsonQuote(s.registryErrorDetail);
@@ -6113,6 +6293,8 @@ int CmdStatus(bool asJson) {
                                                       L" record(s), seed=" + s.journalSeed + L")"
                                                 : L"present but unreadable: " + s.journalErrorDetail)
                              : L"absent"));
+    Print(L"tpm: layerActive=" + std::wstring(s.tpmLayerActive ? L"true" : L"false") +
+          L" layerKnown=" + std::wstring(s.tpmLayerKnown ? L"true" : L"false"));
     if (!s.registryErrorDetail.empty()) {
         Print(L"registry: ERROR " + s.registryErrorDetail);
     } else {
@@ -6547,6 +6729,14 @@ int CmdSelftest() {
               "tpm cache path sensitive");
         check(!IsTpmSensitivePath(L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList"),
               "non-tpm path not sensitive");
+        check(IsTpmIdentityCacheValueName(L"EKPub"), "tpm ekpub value name");
+        check(!IsTpmIdentityCacheValueName(L"OwnerAuth") &&
+                  !IsTpmIdentityCacheValueName(L"SRKPub") &&
+                  !IsTpmIdentityCacheValueName(L"WindowsAIKPub"),
+              "tpm non-cache keys not scrubbed");
+        check(TpmCertCachePath(L"EKCertStoreECC") ==
+                  std::wstring(kTpmEndorsementKey) + L"\\EKCertStoreECC\\Certificates",
+              "tpm cert cache path");
         Plan tpmPlan;
         KeyOp rm;
         rm.oldPath = std::wstring(kTpmEndorsementKey) + L"\\EKCertStore\\Certificates\\TEST";
@@ -6565,6 +6755,49 @@ int CmdSelftest() {
               "tpm keytree removal journaled");
         tpmPlan.keyOps[0].oldExists = false;
         check(PlanToRecords(tpmPlan).empty(), "tpm remove absent skipped");
+        // EKPub value removal is journaled as a Reg record with the original
+        // bytes so restore can recreate it; absent values produce no record.
+        Plan ekPubPlan;
+        RegChange ekPubChange;
+        ekPubChange.subkey = kTpmEndorsementKey;
+        ekPubChange.name = L"EKPub";
+        ekPubChange.old.exists = true;
+        ekPubChange.old.type = REG_BINARY;
+        ekPubChange.old.data = Bytes{0xAA, 0xBB, 0xCC};
+        ekPubChange.remove = true;
+        ekPubPlan.regs.push_back(ekPubChange);
+        const std::vector<JournalRec> ekPubRecs = PlanToRecords(ekPubPlan);
+        check(ekPubRecs.size() == 1 && ekPubRecs[0].kind == RecKind::Reg &&
+                  ekPubRecs[0].a == kTpmEndorsementKey && ekPubRecs[0].b == L"EKPub" &&
+                  ekPubRecs[0].c == L"3" &&
+                  ekPubRecs[0].data == (Bytes{0xAA, 0xBB, 0xCC}),
+              "tpm ekpub removal journaled");
+        // TPM layer marker / --skip-tpm semantics and legacy journal inference.
+        ApplyOptions defaultOpts;
+        check(TpmJournalMarker(defaultOpts) == 1, "tpm marker default active");
+        ApplyOptions skipTpmOpts;
+        skipTpmOpts.skipTpm = true;
+        check(TpmJournalMarker(skipTpmOpts) == 0, "tpm marker --skip-tpm");
+        ApplyOptions skipRegOpts;
+        skipRegOpts.skipRegistry = true;
+        check(TpmJournalMarker(skipRegOpts) == 0, "tpm marker --skip-registry");
+        const JournalFile activeJournal = JournalDecode(JournalEncode(L"tpm-seed", ekPubRecs, 1));
+        check(activeJournal.tpmLayerKnown && activeJournal.tpmLayerActive &&
+                  JournalTpmLayerActive(activeJournal),
+              "tpm journal marker active roundtrip");
+        const JournalFile skippedJournal = JournalDecode(JournalEncode(L"tpm-seed", ekPubRecs, 0));
+        check(skippedJournal.tpmLayerKnown && !skippedJournal.tpmLayerActive &&
+                  !JournalTpmLayerActive(skippedJournal),
+              "tpm journal marker skipped roundtrip");
+        JournalFile legacyTpmJournal;
+        legacyTpmJournal.recs = tpmRecs;
+        check(!legacyTpmJournal.tpmLayerKnown && JournalTpmLayerActive(legacyTpmJournal),
+              "tpm legacy journal inference active");
+        JournalFile legacyPlainJournal;
+        legacyPlainJournal.recs = ekPubRecs;
+        legacyPlainJournal.recs[0].a = L"SOFTWARE\\Microsoft\\Cryptography";
+        check(!JournalTpmLayerActive(legacyPlainJournal),
+              "tpm legacy journal inference inactive");
     }
 
     // Journal encode/decode round trip, including binary data with NULs.
@@ -6739,7 +6972,7 @@ int CmdSelftest() {
     expectThrow([&] { ApplySectorPatch(sector, 510, replacement); }, "sector patch bounds");
 
     Print(L"PASS: " + std::to_wstring(passed) +
-          L" checks (hex, utf8, uuid, derive, smbios, serial, mac, gpu pci, journal, registry strings, decimal, ntfs geometry, sector patch)");
+          L" checks (hex, utf8, uuid, derive, smbios, serial, mac, gpu pci, tpm, journal, registry strings, decimal, ntfs geometry, sector patch)");
     return 0;
 }
 
@@ -6766,15 +6999,17 @@ void PrintHelp() {
     Print(L"      gateway's ARP neighbor to values derived from the seed. Without --seed");
     Print(L"      a random 16-byte hex seed is generated. Volume serial and GUID aliases show after reboot.");
     Print(L"      Also scrubs cached TPM EK leaf certificates (EKCertStore/EKCertStoreECC) and");
-    Print(L"      EKPub in the Endorsement registry key (journaled; hardware EK/TPM2 untouched).");
+    Print(L"      EKPub in the Endorsement registry key (journaled; hardware EK/TPM2 untouched;");
+    Print(L"      --skip-tpm opts out; TPM absent/disabled in firmware is a clean no-op).");
     Print(L"  CfgCtl.exe restore");
     Print(L"      Undo values recorded in the journal (no-op when no journal exists).");
     Print(L"  CfgCtl.exe status [--json]");
     Print(L"      Read-only report of current identifiers, journal and gateway neighbor.");
     Print(L"  CfgCtl.exe scrub-net [--quiet]");
     Print(L"      Idempotently align DHCP gateway MAC/DNS cache, NDI NetworkAddress default,");
-    Print(L"      DHCPv6 DUID, stale NetworkList signature MAC/suffix, GPU VBIOS and CPU");
-    Print(L"      registry values with the active seed.");
+    Print(L"      DHCPv6 DUID, stale NetworkList signature MAC/suffix, GPU VBIOS, CPU and");
+    Print(L"      TPM EK registry caches with the active seed/journal (TPM re-scrub only");
+    Print(L"      when the journal layer was active; no TPM commands).");
     Print(L"  CfgCtl.exe scrub-oem [--quiet]");
     Print(L"      Idempotently align cached OEM/SMBIOS registry copies and stale UUID keys.");
     Print(L"  CfgCtl.exe selftest");

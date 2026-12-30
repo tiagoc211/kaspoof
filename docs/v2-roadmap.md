@@ -91,7 +91,7 @@
   `GET_DRIVES` replies and `load-driver` refreshes the provider cache
   (validated on LAPTOP; non-NAA/EUI provider formats remain residual).
 
-## V4.5 identity surface expansion (4.5.1–4.5.17)
+## V4.5 identity surface expansion (4.5.1–4.5.19)
 
 Each point was implemented on an isolated branch/worktree as `4.5.N` against
 the `4.5.0` baseline and then merged in order into the combined `4.5.17`
@@ -102,6 +102,8 @@ arm64), and the combined 4.5.17 package was validated on real x64 LAPTOP
 hardware (ORIGINAL verify 100/0 → apply → reboot → load-driver → SPOOF ACTIVE
 verify/consistency 94/0 → restore → reboot → ORIGINAL verify 100/0; see
 `docs/release-steps.md` for per-surface results and residual/absent fields).
+The 4.5.19 TPM follow-up adds boot-time EK cache re-scrub and TPM-off handling
+(host tests/selftest checks added; combined Windows validation pending).
 
 - [x] **4.5.1 — `Get-PhysicalDisk.UniqueId`**: filter attaches above
   `\Device\spaceport` and patches `IOCTL_SPACEPORT_GET_DRIVE_INFO` (0xE70408) /
@@ -291,6 +293,36 @@ verify/consistency 94/0 → restore → reboot → ORIGINAL verify 100/0; see
   `\EFI\OemCfg\oemcfg.efi` remains visible in firmware NVRAM/`bcdedit /enum
   firmware` and `config.txt` holds mode/seed (unavoidable for unsigned UEFI
   app); ACPI tables (MSDM/SLIC/OEM/AML) are intentionally not rewritten.
+- [x] **4.5.19 — TPM EK cache re-scrub, TPM-off handling + attestation residual**:
+  CfgCtl keeps the non-destructive TPM layer (removes cached leaf EK
+  certificates under `Endorsement\EKCertStore`/`EKCertStoreECC`
+  `Certificates\*` and cached `EKPub`, journaled for restore; no TPM/TBS
+  commands) and records a `tpm-layer active|skipped` journal header so
+  `--skip-tpm`/`--skip-registry` opt-outs are preserved (legacy journals infer
+  from Endorsement records). `scrub-net` (driven by `OemCfgNetScrub` at boot/
+  logon and 1-minute ticks) idempotently re-scrubs EK caches Windows
+  repopulates after boot, is a clean no-op when TPM is absent/disabled, and
+  still removes stale `Endorsement` caches even if the TPM device/service is
+  absent. `restore` still restores apply-time originals. `consistency-check.ps1`
+  reports TPM present/ready/enabled/activated/off, service state, EK cert cache
+  counts, `EKPub` presence/hash and layer-active status, and fails (`Check`)
+  when the TPM layer is active but stale EK cert/`EKPub` caches remain (even
+  when TPM is disabled); `uefi-audit.ps1` reports TPM off/cache summary. CfgCtl
+  selftest covers TPM path/value allow-listing, EKPub/keytree journaling and
+  absent skip, marker active/skipped roundtrip, legacy journal inference and
+  `--skip-tpm`/`--skip-registry` markers. Residual: if TPM remains enabled in
+  firmware, direct TPM/TBS/TPM2 quote/credential or EK challenges still prove
+  the hardware identity; user-mode cannot change or hide that key without
+  unsafe TPM clear/disable/ownership changes (and pre-boot UEFI TPM command
+  manipulation is boot-risk/vendor-specific, not implemented; hiding PnP/
+  registry visibility is cosmetic against direct TPM/TBS/TPM2/NCrypt PCP
+  queries). Disabling TPM in BIOS/UEFI firmware is the reliable complete
+  mitigation for that evidence and the layers support TPM-off cleanly. Windows may repopulate caches between
+  task ticks (brief window); TPM NV EK cert, EK key pair, AIK/SRK,
+  owner/endorsement auth, PCR/measured-boot logs, `Admin\SRKPub`,
+  `WindowsAIKPub`, `PlatformQuoteKeys`, `IntermediateCACertStore` and root/
+  intermediate CA stores remain untouched/hardware-backed. Windows validation
+  of 4.5.19 pending combined build (TPM-on re-scrub + firmware TPM-off run).
 
 ## V3 BYOVD architecture (3.2.x, x64)
 
@@ -515,9 +547,23 @@ verify/consistency 94/0 → restore → reboot → ORIGINAL verify 100/0; see
 - [ ] TPM EK / EK certificate / AIK / measured boot — hardware-backed; 4.5.13
   scrubs Windows registry EK leaf-cert caches (`EKCertStore`/
   `EKCertStoreECC`) and `EKPub` journaledly. LAPTOP validation showed cert
-  caches stayed scrubbed while Windows repopulated `EKPub` after boot. TPM NV
-  EK cert, EK key pair, AIK/SRK, owner/endorsement auth and PCR/measured-boot
-  logs are untouched; attestation stays hardware-rooted.
+  caches stayed scrubbed while Windows repopulated `EKPub` after boot; 4.5.19
+  adds boot-time `scrub-net`/`OemCfgNetScrub` re-scrub of repopulated EK
+  caches (journal-marker-aware, `--skip-tpm`-safe, TPM-absent/disabled clean
+  no-op) and consistency-check stale-cache checks. Honest residual: if TPM
+  remains enabled in firmware, direct TPM/TBS/TPM2 quote/credential or EK
+  challenges still prove the hardware identity; user-mode cannot alter,
+  clear, disable or hide the hardware EK/TPM key safely without risking
+  BitLocker/Windows Hello/boot (clear/ownership/service-disable/device-disable
+  not done; pre-boot UEFI TPM manipulation is boot-risk/firmware-specific and
+  not implemented). The reliable complete mitigation for that evidence is
+  disabling TPM in BIOS/UEFI firmware; the user-mode layers work cleanly with
+  TPM off/absent and still scrub stale Endorsement caches. Windows may
+  repopulate caches between task ticks (brief window). TPM NV EK cert, EK key
+  pair, AIK/SRK, owner/endorsement auth, PCR/measured-boot logs,
+  `Admin\SRKPub`, `WindowsAIKPub`, `PlatformQuoteKeys`, `IntermediateCACertStore`
+  and root/intermediate CA stores are untouched; attestation stays
+  hardware-rooted when TPM is enabled.
 - [ ] CPUID / `Win32_Processor.ProcessorId` / CPU vendor-family-model-stepping,
   core/clock/cache specs, actual microcode revision (4.5.15 only derives
   cosmetic `ProcessorNameString` + microcode registry caches; full CPUID/MSR
@@ -581,3 +627,8 @@ verify/consistency 94/0 → restore → reboot → ORIGINAL verify 100/0; see
   `docs/release-steps.md`. Host-side tests cover SMBIOS/UEFI vectors (including
   corrected Type 3 offsets), driver derivation/spaceport UniqueId vectors and
   CfgCtl selftest.
+- [ ] Windows validation status for `4.5.19` TPM follow-up: host/contract and
+  Python tests pass; combined Windows x64/arm64 build + reproducibility check
+  and real-hardware validation (TPM-on boot EKPub/cache re-scrub,
+  `--skip-tpm`, restore original caches; firmware TPM-off apply/scrub/restore
+  with no failures and zero stale Endorsement caches) pending.

@@ -1,6 +1,7 @@
 # uefi-audit.ps1 - read-only UEFI / ACPI / SMBIOS / CHID audit (C2 + B10).
 #   - raw SMBIOS (RSMB) identity vs Windows WMI vs mssmbios cache value presence
 #   - ACPI firmware tables present (signatures + sizes only; no table contents)
+#   - TPM present/ready/off + registry EK cache counts/EKPub presence (no raw EK)
 #   - a few common UEFI variables (presence/length only)
 #   - CHID list via ComputerHardwareIds.exe (WDK): compare with a previous file
 # Output is tokens/hashes + booleans only (no original identifiers).
@@ -267,6 +268,45 @@ if ($ms) {
 
 # ACPI tables
 Write-Output ("acpi=" + [UefiAudit]::AcpiTables())
+
+# TPM state + registry EK cache presence (booleans/counts/hashes only; never raw EK)
+try {
+    $tpmEnd = 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Endorsement'
+    $tpmPresent = $false; $tpmReady = $false; $tpmProbe = 'unavailable'
+    try {
+        $t = Get-Tpm -ErrorAction Stop
+        $tpmPresent = [bool]$t.TpmPresent; $tpmReady = [bool]$t.TpmReady; $tpmProbe = 'get-tpm'
+    } catch {
+        try {
+            $wt = Get-CimInstance -Namespace 'root\cimv2\security\microsofttpm' -ClassName Win32_Tpm -ErrorAction Stop
+            if ($null -ne $wt) {
+                $tpmPresent = [bool]$wt.IsEnabled_InitialValue; $tpmReady = [bool]$wt.IsReady_InitialValue; $tpmProbe = 'win32_tpm'
+            }
+        } catch { }
+    }
+    $ekCert = 0; $ekCertEcc = 0
+    foreach ($ts in @('EKCertStore', 'EKCertStoreECC')) {
+        $tp = Join-Path $tpmEnd ($ts + '\Certificates')
+        if (Test-Path -LiteralPath $tp) {
+            $n = @(Get-ChildItem -LiteralPath $tp -ErrorAction SilentlyContinue).Count
+            if ($ts -eq 'EKCertStore') { $ekCert = $n } else { $ekCertEcc = $n }
+        }
+    }
+    $ekPub = $false; $ekPubSha8 = 'absent'
+    try {
+        $ekItem = Get-ItemProperty -LiteralPath $tpmEnd -ErrorAction Stop
+        $ekProp = $ekItem.PSObject.Properties['EKPub']
+        if ($null -ne $ekProp -and $null -ne $ekProp.Value) {
+            $ekPub = $true
+            if ($ekProp.Value -is [byte[]]) {
+                $sha = [System.Security.Cryptography.SHA256]::Create()
+                try { $ekPubSha8 = ([BitConverter]::ToString($sha.ComputeHash($ekProp.Value)) -replace '-', '').Substring(0, 8).ToLower() + '/len' + $ekProp.Value.Length }
+                finally { $sha.Dispose() }
+            }
+        }
+    } catch { }
+    Write-Output ("tpm=present:" + $tpmPresent + ",ready:" + $tpmReady + ",off:" + ((-not $tpmPresent) -or (-not $tpmReady)) + ",probe:" + $tpmProbe + ",ek_cert_cache:" + $ekCert + ",ek_cert_cache_ecc:" + $ekCertEcc + ",ekpub_present:" + $ekPub + ",ekpub_sha:" + $ekPubSha8)
+} catch { Write-Output 'tpm=inspect_error' }
 
 # UEFI variables (presence/length only; needs SeSystemEnvironmentPrivilege)
 [void][UefiAudit]::EnablePriv()
