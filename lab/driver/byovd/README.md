@@ -102,6 +102,50 @@ serial property 57 changed, topology property 53 stayed identical,
 UniqueId/DeviceId/DeviceProperty changed, active verify/consistency 98/0 and
 restored ORIGINAL 100/0.
 
+V4.5.21 storage filter architecture v2: dynamic disk attachment replaces the
+one-shot `Harddisk0..63` scan. `OemCfgFilter.sys` registers
+`IoRegisterPlugPlayNotification` for `GUID_DEVINTERFACE_DISK` with
+`PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES`, so existing/new/
+hot-plugged disks (including numbers above the initial bounded 0..255 scan)
+attach automatically without re-running `load-driver`; attachments are
+deduped by target/filter pointer in a mutex+spinlock-protected bounded
+512-entry tracker (duplicate/invalid/full attempts report
+`attach_duplicates`/`attach_failed` and never create a second filter device).
+A coalesced `KTIMER`/`KDPC` 1-second retry worker with bounded backoff (every
+tick for 10s, 5s up to 60s, then 30s) attaches `\Device\spaceport` /
+`\??\spaceport` if it appears after load and rescans disks (0..255) if PnP
+notification registration failed; the work item is only queued when a retry
+is actually due. `DriverUnload` unregisters notifications, cancels the timer,
+drains/frees the work item, deletes attached filter devices and removes the
+control device/symlink; the BYOVD loader still intentionally never unloads
+live filters (reboot required). Central storage IOCTL coverage is extended:
+`IOCTL_STORAGE_PROTOCOL_COMMAND` (verified `0x002DD3C0` =
+`CTL_CODE(0x2D, 0x04F0, METHOD_BUFFERED, FILE_READ_ACCESS|FILE_WRITE_ACCESS)`)
+handles NVMe admin IDENTIFY (opcode 0x06, CommandSpecific=1, success
+ReturnStatus) for CNS=1 Controller and CNS=0 Namespace with full
+offset/length validation reusing the existing NVMe Identify patch functions;
+SAT SCSI ATA PASS-THROUGH (0x85/0xA1) IDENTIFY DEVICE/PACKET DEVICE
+(0xEC/0xA1) data-in replies reuse the ATA Identify patch; `IOCTL_ATA_PASS_THROUGH(_DIRECT)`
+accepts 0xEC/0xA1 with hardened buffer bounds; VPD page 0x89 (ATA Information)
+patches its embedded 512-byte IDENTIFY block at +60. `OemCfgLoader stats`
+keeps all existing fields/`spaceport_attached`/`spaceport_patched` semantics
+and appends `attached_dynamic`, `attached_pnp`, `attached_retry`,
+`attach_attempts`, `attach_duplicates`, `attach_failed`,
+`pnp_notify_registered`, `pnp_notify_events`, `spaceport_retries`,
+`protocol_cmd_requests`, `protocol_cmd_patched`, `scsi_ata_patched` and
+`vpd89_patched` (loader change is stats struct/output only; CLI unchanged).
+Host vectors (normal + ASAN/UBSAN) cover name parsing, tracker dedupe/remove/
+capacity, retry cadence, ProtocolCommand malformed/bounds cases, SAT ATA
+pass-through and VPD 0x89 valid/malformed pages. Windows x64/arm64 build,
+reproducibility and real LAPTOP dynamic-attach/spaceport/passthrough
+validation are pending. Residuals: PnP notification/retry behavior is
+source/host-tested only until that run; tracker caps at 512 live attachments;
+NVMe passthrough covers only admin IDENTIFY CNS 0/1 (no NVM/vendor/log/feature
+passthrough); SAT/VPD 0x89 coverage depends on the port/miniport forwarding
+those commands and leaves SAT-layer vendor/product/revision strings and
+non-identify ATA commands untouched; vendor miniport passthrough remains
+unpatched.
+
 UEFI SMBIOS loader footprint (v4.5.17–v4.5.18): the firmware entry uses the
 generic description `Windows Boot Manager`; `stage-uefi.ps1` migrates legacy
 `OEM Configuration Table Loader` entries and removes leftover staging files so

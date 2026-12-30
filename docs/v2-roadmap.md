@@ -91,7 +91,7 @@
   `GET_DRIVES` replies and `load-driver` refreshes the provider cache
   (validated on LAPTOP; non-NAA/EUI provider formats remain residual).
 
-## V4.5 identity surface expansion (4.5.1–4.5.20)
+## V4.5 identity surface expansion (4.5.1–4.5.21)
 
 Each point was implemented on an isolated branch/worktree as `4.5.N` against
 the `4.5.0` baseline and then merged in order into the combined `4.5.17`
@@ -402,6 +402,44 @@ firmware TPM-off validation remains pending until the laptop TPM is disabled.
   first-run security baseline on pre-4.5.20 installs captures current values,
   localized bcdedit fallback source-tested only, ACL-protected orphan display
   key deletion remains residual.
+- [x] **4.5.21 — storage filter architecture v2 (dynamic attach + broader central storage IOCTLs)**:
+  `OemCfgFilter.sys` no longer relies only on the one-shot `Harddisk0..63`
+  scan in `DriverEntry`. It registers `IoRegisterPlugPlayNotification` for
+  `GUID_DEVINTERFACE_DISK` (`PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES`)
+  so existing and hot-plugged/new disks (including names above the bounded
+  initial scan) attach automatically with dedupe tracking by target/filter
+  pointer (mutex + spinlock, bounded 512-entry tracker), and an initial
+  0..255 name scan remains as fallback. A coalesced `KTIMER`/`KDPC` 1s-tick
+  retry worker with bounded backoff (1s for 10 ticks, 5s up to 60s, 30s
+  thereafter) attaches `\Device\spaceport`/`\??\spaceport` if it appears
+  after load and rescans disks if PnP notification registration failed;
+  `DriverUnload` unregisters notifications, cancels the timer, drains/frees
+  the work item and deletes attachments (the BYOVD loader still intentionally
+  never unloads live filters). Added `IOCTL_STORAGE_PROTOCOL_COMMAND`
+  (`0x002DD3C0`) NVMe admin IDENTIFY handling for CNS=1 Controller and CNS=0
+  Namespace (bounded `STORAGE_PROTOCOL_COMMAND` offsets/lengths, admin
+  CommandSpecific, success ReturnStatus only), SAT SCSI ATA PASS-THROUGH
+  (0x85/0xA1) IDENTIFY DEVICE/PACKET DEVICE (0xEC/0xA1) data-in, and VPD page
+  0x89 (ATA Information) embedded IDENTIFY patching; extended
+  `IOCTL_ATA_PASS_THROUGH(_DIRECT)` to 0xA1 and hardened data-buffer bounds.
+  `OemCfgLoader stats` now also reports `attach_attempts/attach_duplicates/
+  attach_failed/attached_dynamic/attached_pnp/attached_retry/
+  pnp_notify_registered/pnp_notify_events/spaceport_retries/
+  protocol_cmd_requests/protocol_cmd_patched/scsi_ata_patched/vpd89_patched`
+  while preserving existing fields and `spaceport_attached`/`spaceport_patched`
+  semantics (loader change is stats struct/output only; load interface
+  unchanged). Host vectors cover disk-name parsing, tracker dedupe/remove/
+  capacity, retry cadence, ProtocolCommand parser bounds/malformed cases,
+  SAT ATA pass-through accepted/rejected cases and VPD 0x89 valid/malformed
+  pages (normal + ASAN/UBSAN). Windows build/reproducibility and real LAPTOP
+  dynamic hot-plug/spaceport/NVMe-passthrough validation are pending.
+  Residuals: kernel PnP notification callback and later-spaceport retry path
+  are host-tested/source-reviewed only until Windows validation; tracker caps
+  at 512 live attachments; NVMe passthrough covers only admin IDENTIFY
+  CNS 0/1 (no NVM/vendor security-log/feature passthrough); SAT ATA
+  PASS-THROUGH/VPD 0x89 depend on the port/miniport forwarding those CDBs and
+  leave SAT translation vendor/product/revision strings and non-identify ATA
+  commands untouched; vendor-specific miniport passthrough remains residual.
 
 ## V3 BYOVD architecture (3.2.x, x64)
 

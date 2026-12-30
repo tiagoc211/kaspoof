@@ -20,12 +20,18 @@
 //       standard inquiry vendor/product/revision -> derived tokens
 //       VPD page 0x80 (unit serial) -> 12-char serial token, space padded
 //       VPD page 0x83 (device identification) -> ASCII runs derived
-//   * IOCTL_ATA_PASS_THROUGH(_DIRECT) IDENTIFY DEVICE (0xEC):
+//   * IOCTL_ATA_PASS_THROUGH(_DIRECT) IDENTIFY DEVICE (0xEC) /
+//     IDENTIFY PACKET DEVICE (0xA1):
 //       serial (words 10..19), firmware (23..26), model (27..46) -> derived
-//       (ATA byte order preserved)
+//       (ATA byte order preserved); v4.5.21 also handles SCSI SAT ATA
+//       PASS-THROUGH (12)=0xA1 / (16)=0x85 IDENTIFY data-in replies and VPD
+//       page 0x89 (ATA Information) embedded IDENTIFY data.
 //   * SMART_RCV_DRIVE_DATA (IOCTL_SMART_RCV_DRIVE_DATA 0x7C088) with bCommandReg =
 //       ID_CMD (0xEC) / ATAPI_ID_CMD (0xA1): the 512-byte ATA IDENTIFY block at
 //       SENDCMDOUTPARAMS.bBuffer (+16) is patched like IDENTIFY above.
+//   * IOCTL_STORAGE_PROTOCOL_COMMAND (0x002DD3C0) NVMe admin IDENTIFY
+//       (opcode 0x06, CommandSpecific admin): CNS=1 Identify Controller and
+//       CNS=0 Identify Namespace reuse the NVMe patch functions above.
 //   * IOCTL_STORAGE_FIRMWARE_GET_INFO (0x2D1C00): each STORAGE_HW_FIRMWARE_SLOT_INFO
 //       Revision[16] -> canonical 4-char revision token (Storage WMI
 //       FirmwareVersion / Get-StorageFirmwareInformation).
@@ -101,6 +107,27 @@ typedef struct _GUID {
 #define OEMCFG_PATCH_MAX  0x10000
 #define OEMCFG_REVISION_LEN 4
 
+/* IOCTL_STORAGE_PROTOCOL_COMMAND (ntddstor.h):
+ * CTL_CODE(IOCTL_STORAGE_BASE=0x2D, 0x04F0, METHOD_BUFFERED,
+ *          FILE_READ_ACCESS | FILE_WRITE_ACCESS) = 0x002DD3C0. */
+#define OEMCFG_IOCTL_STORAGE_PROTOCOL_CMD 0x002DD3C0u
+/* STORAGE_PROTOCOL_COMMAND fixed header up to Command[] (80 bytes on both
+ * x86/x64; CommandLength is 64 for NVMe). */
+#define OEMCFG_SPC_BASE_SIZE       80u
+#define OEMCFG_SPC_OFF_VERSION     0u
+#define OEMCFG_SPC_OFF_LENGTH      4u
+#define OEMCFG_SPC_OFF_PROTOCOL    8u
+#define OEMCFG_SPC_OFF_RETURN      16u
+#define OEMCFG_SPC_OFF_CMDLEN      24u
+#define OEMCFG_SPC_OFF_DATA_IN_LEN 36u
+#define OEMCFG_SPC_OFF_DATA_IN_OFF 52u
+#define OEMCFG_SPC_OFF_CMDSPEC     56u
+#define OEMCFG_SPC_OFF_COMMAND     OEMCFG_SPC_BASE_SIZE
+#define OEMCFG_SPC_CMD_NVME_ADMIN  1u
+#define OEMCFG_NVME_OPC_IDENTIFY   0x06u
+#define OEMCFG_NVME_IDENTIFY_CNS_CONTROLLER  1u
+#define OEMCFG_NVME_IDENTIFY_CNS_NAMESPACE   0u
+
 /* WDK ntddstor.h STORAGE_PROPERTY_ID / STORAGE_PROTOCOL_TYPE values.
  * Confirmed against the Windows SDK ntddstor.h:
  *   StorageAdapterSerialNumberProperty = 57
@@ -136,7 +163,8 @@ typedef struct _GUID {
 #define OEMCFG_PATCH_SPACEPORT_INFO  10u
 #define OEMCFG_PATCH_SPACEPORT_DRIVES 11u
 #define OEMCFG_PATCH_FRU_ID        12u
-#define OEMCFG_PATCH_LAST_BUFFERED 12u
+#define OEMCFG_PATCH_PROTOCOL_CMD  13u
+#define OEMCFG_PATCH_LAST_BUFFERED 13u
 
 #ifndef OEMCFG_HOST_TEST
 typedef struct _DEVICE_EXTENSION {
@@ -153,7 +181,9 @@ static UNICODE_STRING g_ControlSymLink;
 static WCHAR g_CtlDevNameBuf[64];
 static WCHAR g_CtlLinkNameBuf[64];
 
-/* Lightweight diagnostics counters exposed on the control device. */
+/* Lightweight diagnostics counters exposed on the control device.
+ * The original field order/size is preserved as a prefix; v4.5.21 appends
+ * dynamic-attach and new-IOCTL counters (mirrored in OemCfgLoader.cpp). */
 #define OEMCFG_IOCTL_STATS 0x00222000u
 typedef struct _OEMCFG_STATS {
     ULONG magic;
@@ -176,6 +206,19 @@ typedef struct _OEMCFG_STATS {
     ULONG spaceport_drive_info;
     ULONG spaceport_drive_list;
     ULONG spaceport_patched;
+    ULONG attach_attempts;
+    ULONG attach_duplicates;
+    ULONG attach_failed;
+    ULONG attached_dynamic;
+    ULONG attached_pnp;
+    ULONG attached_retry;
+    ULONG pnp_notify_registered;
+    ULONG pnp_notify_events;
+    ULONG spaceport_retries;
+    ULONG protocol_cmd_requests;
+    ULONG protocol_cmd_patched;
+    ULONG scsi_ata_patched;
+    ULONG vpd89_patched;
 } OEMCFG_STATS, *POEMCFG_STATS;
 static OEMCFG_STATS g_Stats = { 0x4F454D53u, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0 };
 
@@ -234,6 +277,178 @@ static int OemCfgFilterSeedValid(void)
 typedef unsigned char u8;
 typedef unsigned int u32;
 typedef unsigned long long u64;
+
+/* ---------------------------------------------------------------------------
+ * Dynamic attachment helpers (v4.5.21, host-testable).
+ *
+ * Disk discovery is driven by PnP device-interface notifications
+ * (GUID_DEVINTERFACE_DISK) plus a bounded initial/fallback name scan, and by a
+ * coalesced kernel work item for spaceport retry. These helpers keep the
+ * address parsing, attachment dedupe tracker and retry cadence deterministic
+ * and testable on the host. ------------------------------------------------------------------------- */
+#define OEMCFG_DISK_SCAN_LIMIT          256u
+#define OEMCFG_DISK_SAFETY_SCAN_LIMIT   64u
+#define OEMCFG_ATTACH_TRACK_MAX         512u
+
+#define OEMCFG_ATTACH_SRC_INITIAL       0u
+#define OEMCFG_ATTACH_SRC_PNP           1u
+#define OEMCFG_ATTACH_SRC_RETRY         2u
+
+/* \Device\HarddiskN\DRN (both numbers must match, no leading zeros, decimal
+ * N within ULONG). Returns 1 and optionally the disk number on success. */
+static int OemCfgFilterParseHarddiskName(const unsigned short *name, ULONG *diskNumber)
+{
+    static const unsigned short kPrefix[] = {
+        '\\', 'D', 'e', 'v', 'i', 'c', 'e', '\\',
+        'H', 'a', 'r', 'd', 'd', 'i', 's', 'k'
+    };
+    ULONG i = 0, p;
+    ULONG firstStart, firstDigits = 0, firstValue = 0;
+    ULONG secondDigits = 0, secondValue = 0;
+
+    if (name == NULL) return 0;
+    for (p = 0; p < (ULONG)(sizeof(kPrefix) / sizeof(kPrefix[0])); ++p) {
+        if (name[i] != kPrefix[p]) return 0;
+        ++i;
+    }
+    firstStart = i;
+    while (name[i] >= '0' && name[i] <= '9') {
+        ULONG d = (ULONG)(name[i] - '0');
+        if (firstDigits >= 10) return 0;
+        if (firstValue > (0xFFFFFFFFu - d) / 10u) return 0;
+        firstValue = firstValue * 10u + d;
+        ++firstDigits;
+        ++i;
+        if (i > 64) return 0;
+    }
+    if (firstDigits == 0) return 0;
+    if (firstDigits > 1 && name[firstStart] == '0') return 0;
+    if (name[i] != '\\' || name[i + 1] != 'D' || name[i + 2] != 'R') return 0;
+    i += 3;
+    while (name[i] >= '0' && name[i] <= '9') {
+        ULONG d = (ULONG)(name[i] - '0');
+        if (secondDigits >= 10) return 0;
+        if (secondValue > (0xFFFFFFFFu - d) / 10u) return 0;
+        secondValue = secondValue * 10u + d;
+        ++secondDigits;
+        ++i;
+        if (i > 64) return 0;
+    }
+    if (secondDigits != firstDigits || secondValue != firstValue) return 0;
+    if (name[i] != 0) return 0;
+    if (diskNumber != NULL) *diskNumber = firstValue;
+    return 1;
+}
+
+typedef struct _OEMCFG_ATTACH_TRACK_ENTRY {
+    PVOID Target;
+    PVOID Filter;
+    ULONG Source;
+    ULONG IsSpaceport;
+} OEMCFG_ATTACH_TRACK_ENTRY;
+
+typedef struct _OEMCFG_ATTACH_TRACKER {
+    ULONG Count;
+    OEMCFG_ATTACH_TRACK_ENTRY Entries[OEMCFG_ATTACH_TRACK_MAX];
+} OEMCFG_ATTACH_TRACKER;
+
+static void OemCfgFilterTrackerInit(OEMCFG_ATTACH_TRACKER *t)
+{
+    if (t != NULL) t->Count = 0;
+}
+
+static int OemCfgFilterTrackerFindTarget(const OEMCFG_ATTACH_TRACKER *t, PVOID target)
+{
+    ULONG i;
+    if (t == NULL || target == NULL) return -1;
+    for (i = 0; i < t->Count; ++i) {
+        if (t->Entries[i].Target == target) return (int)i;
+    }
+    return -1;
+}
+
+static int OemCfgFilterTrackerFindFilter(const OEMCFG_ATTACH_TRACKER *t, PVOID filter)
+{
+    ULONG i;
+    if (t == NULL || filter == NULL) return -1;
+    for (i = 0; i < t->Count; ++i) {
+        if (t->Entries[i].Filter == filter) return (int)i;
+    }
+    return -1;
+}
+
+/* Adds an attachment only when neither target nor filter is already tracked.
+ * Returns 1 when added, 0 on duplicate/invalid/full (caller treats as safe
+ * no-op rather than attaching a duplicate filter device). */
+static int OemCfgFilterTrackerAdd(OEMCFG_ATTACH_TRACKER *t, PVOID target,
+                                  PVOID filter, ULONG source, ULONG isSpaceport)
+{
+    OEMCFG_ATTACH_TRACK_ENTRY *e;
+    if (t == NULL || target == NULL || filter == NULL) return 0;
+    if (OemCfgFilterTrackerFindTarget(t, target) >= 0) return 0;
+    if (OemCfgFilterTrackerFindFilter(t, filter) >= 0) return 0;
+    if (t->Count >= OEMCFG_ATTACH_TRACK_MAX) return 0;
+    e = &t->Entries[t->Count++];
+    e->Target = target;
+    e->Filter = filter;
+    e->Source = source;
+    e->IsSpaceport = isSpaceport;
+    return 1;
+}
+
+static int OemCfgFilterTrackerRemoveFilter(OEMCFG_ATTACH_TRACKER *t, PVOID filter)
+{
+    int idx;
+    if (t == NULL || filter == NULL) return 0;
+    idx = OemCfgFilterTrackerFindFilter(t, filter);
+    if (idx < 0) return 0;
+    if ((ULONG)idx + 1 < t->Count) {
+        t->Entries[idx] = t->Entries[t->Count - 1];
+    }
+    t->Count--;
+    return 1;
+}
+
+/* Retry cadence in ~1-second KTIMER/KDPC ticks: every tick for the first
+ * 10s, every 5s up to 60s, then every 30s (bounded rate, coalesced work). */
+static int OemCfgFilterRetryDue(ULONG ticks)
+{
+    if (ticks == 0) return 0;
+    if (ticks <= 10) return 1;
+    if (ticks <= 60) return (ticks % 5u) == 0;
+    return (ticks % 30u) == 0;
+}
+
+#ifndef OEMCFG_HOST_TEST
+/* Dynamic attachment state (v4.5.21). All attach paths hold g_AttachMutex at
+ * PASSIVE_LEVEL; the tracker itself is also protected by a spin lock for the
+ * PnP remove completion path. The 1-second retry timer is a per-driver KTIMER
+ * + KDPC (works on every WDK architecture) and the DPC only coalesces one
+ * DelayedWorkQueue work item when a spaceport retry or notification-less
+ * disk scan is actually due. */
+static PDRIVER_OBJECT g_DriverObject = NULL;
+static PVOID g_PnpNotifyEntry = NULL;
+static PIO_WORKITEM g_RetryWorkItem = NULL;
+static KSPIN_LOCK g_AttachTrackLock;
+static KMUTEX g_AttachMutex;
+static OEMCFG_ATTACH_TRACKER g_AttachTracker;
+static KSPIN_LOCK g_RetryLock;
+static KEVENT g_RetryWorkIdle;
+static KTIMER g_RetryTimer;
+static KDPC g_RetryDpc;
+static LONG g_RetryWorkPending = 0;
+static LONG g_ShuttingDown = 0;
+static LONG g_TimerTicks = 0;
+
+/* GUID_DEVINTERFACE_DISK {53F56307-B6BF-11D0-94F2-00A0C91EFB8B} and
+ * GUID_DEVICE_INTERFACE_ARRIVAL {CB3A4009-48F0-11D0-B31F-00A0C91EFB8B}. */
+static const GUID g_DiskInterfaceGuid = {
+    0x53f56307u, 0xb6bfu, 0x11d0u, { 0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b }
+};
+static const GUID g_DeviceInterfaceArrivalGuid = {
+    0xcb3a4009u, 0x48f0u, 0x11d0u, { 0xb3, 0x1f, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b }
+};
+#endif
 
 static const u32 kSha256K[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
@@ -1713,17 +1928,49 @@ static void OemCfgFilterPatchProtocolSpecific(PVOID Buffer, ULONG Length)
     else OemCfgFilterPatchNvmeIdentifyNamespace(b + start, dataLen);
 }
 
+static void OemCfgFilterPatchAtaIdentify(PVOID Data, ULONG Length);
+
 static BOOLEAN OemCfgFilterIsScsiInquiry(PUCHAR cdb, UCHAR cdbLen)
 {
-    return (cdbLen >= 6 && cdb[0] == 0x12);
+    return (cdb != NULL && cdbLen >= 6 && cdb[0] == 0x12);
 }
 
-static void OemCfgFilterPatchScsiInquiry(PVOID Data, ULONG Length, PUCHAR Cdb, UCHAR CdbLen)
+/* SAT ATA PASS-THROUGH (12)=0xA1 / (16)=0x85 carrying IDENTIFY DEVICE (0xEC)
+ * or IDENTIFY PACKET DEVICE (0xA1) with a device-to-host data-in transfer.
+ * CDB layouts per SAT: protocol in CDB[1] bits 4:1, T_DIR/BYT_BLOK/T_LENGTH in
+ * CDB[2] (T_DIR=bit3, T_LENGTH=bits1:0), command at CDB[9] (12) or CDB[14] (16). */
+static BOOLEAN OemCfgFilterIsScsiAtaIdentify(PUCHAR cdb, UCHAR cdbLen)
+{
+    UCHAR flags;
+    UCHAR cmd;
+    if (cdb == NULL) return 0;
+    if (cdbLen >= 16 && cdb[0] == 0x85) {
+        flags = cdb[2];
+        cmd = cdb[14];
+    } else if (cdbLen >= 12 && cdb[0] == 0xA1) {
+        flags = cdb[2];
+        cmd = cdb[9];
+    } else {
+        return 0;
+    }
+    if ((flags & 0x08) == 0) return 0;           /* T_DIR data-in */
+    if ((flags & 0x03) == 0) return 0;           /* T_LENGTH non-zero */
+    if (cmd != 0xEC && cmd != 0xA1) return 0;
+    return 1;
+}
+
+/* Returns 1 when the INQUIRY response was patched. VPD 0x89 (ATA Information)
+ * carries the embedded 512-byte ATA IDENTIFY (PACKET) DEVICE block at +60
+ * (full page: 4 header bytes + 568 payload bytes); patch it through the same
+ * ATA Identify derivation when the command code is 0xEC/0xA1. The SAT-layer
+ * vendor/product/revision strings at +8..+35 are translation-layer metadata
+ * and are left unchanged. */
+static ULONG OemCfgFilterPatchScsiInquiry(PVOID Data, ULONG Length, PUCHAR Cdb, UCHAR CdbLen)
 {
     u8 *d = (u8 *)Data;
 
-    if (d == NULL || Length < 36 || CdbLen < 6 || !OemCfgFilterSeedValid()) return;
-    if (Cdb[0] != 0x12) return;
+    if (d == NULL || Length < 36 || Cdb == NULL || CdbLen < 6 || !OemCfgFilterSeedValid()) return 0;
+    if (Cdb[0] != 0x12) return 0;
 
     if ((Cdb[1] & 1) == 0) {
         /* Standard INQUIRY: vendor 8, product 16, revision 4 (space padded).
@@ -1734,16 +1981,17 @@ static void OemCfgFilterPatchScsiInquiry(PVOID Data, ULONG Length, PUCHAR Cdb, U
         OemCfgFilterPatchModelField((char *)d + 16, 16, 0);
         OemCfgFilterDeriveCanonicalRevision(rev);
         RtlCopyMemory(d + 32, rev, OEMCFG_REVISION_LEN);
-        return;
+        return 1;
     }
-    if (Length < 4) return;
+    if (Length < 4) return 0;
     {
         ULONG pageLen = ((ULONG)d[2] << 8) | d[3];
         UCHAR page = Cdb[2];
-        if (pageLen == 0 || pageLen > Length - 4) return;
+        if (pageLen == 0 || pageLen > Length - 4) return 0;
         if (page == 0x80) {
             /* Unit serial number: canonical token, space padded to page length. */
             OemCfgFilterWriteSerialField((char *)d + 4, pageLen, (const char *)d + 4, pageLen);
+            return 1;
         } else if (page == 0x83) {
             /* Device identification page: descriptors of
              * { codeSet, (assoc<<4)|type, reserved, len, payload... }.
@@ -1766,8 +2014,18 @@ static void OemCfgFilterPatchScsiInquiry(PVOID Data, ULONG Length, PUCHAR Cdb, U
                 }
                 off += 4 + len;
             }
+            return 1;
+        } else if (page == 0x89) {
+            /* ATA Information VPD page: page length 0x238 (568), page code at
+             * d[1], ATA command code at d[56], IDENTIFY data at d[60..571]. */
+            if (pageLen >= 568 && Length >= 572 && d[1] == 0x89 &&
+                (d[56] == 0xEC || d[56] == 0xA1)) {
+                OemCfgFilterPatchAtaIdentify(d + 60, 512);
+                return 1;
+            }
         }
     }
+    return 0;
 }
 
 /* Read an ATA-string field (16-bit words, chars byte-swapped per word) into ASCII. */
@@ -1818,6 +2076,83 @@ static void OemCfgFilterPatchAtaIdentify(PVOID Data, ULONG Length)
     OemCfgFilterAtaReadField(d + 54, 40, orig);
     OemCfgFilterDeriveModel(orig, 40, field, 40);
     OemCfgFilterAtaWriteField(d + 54, 40, field, 40);
+}
+
+#define OEMCFG_SCSI_PATCH_INQUIRY 1u
+#define OEMCFG_SCSI_PATCH_VPD89   2u
+#define OEMCFG_SCSI_PATCH_ATA     4u
+
+/* SAT ATA PASS-THROUGH IDENTIFY DEVICE/PACKET DEVICE data-in reply. */
+static int OemCfgFilterPatchScsiAtaPassthrough(PVOID Data, ULONG Length, PUCHAR Cdb, UCHAR CdbLen)
+{
+    if (Data == NULL || Length < 512 || !OemCfgFilterSeedValid()) return 0;
+    if (!OemCfgFilterIsScsiAtaIdentify(Cdb, CdbLen)) return 0;
+    OemCfgFilterPatchAtaIdentify(Data, 512);
+    return 1;
+}
+
+/* Dispatcher for SCSI pass-through reply data (host-testable). Returns a
+ * bitmask of OEMCFG_SCSI_PATCH_* for the surfaces actually patched. */
+static ULONG OemCfgFilterPatchScsiCommand(PVOID Data, ULONG Length, PUCHAR Cdb, UCHAR CdbLen)
+{
+    if (Cdb == NULL) return 0;
+    if (OemCfgFilterIsScsiInquiry(Cdb, CdbLen)) {
+        if (!OemCfgFilterPatchScsiInquiry(Data, Length, Cdb, CdbLen)) return 0;
+        if ((Cdb[1] & 1) != 0 && CdbLen >= 3 && Cdb[2] == 0x89) {
+            return OEMCFG_SCSI_PATCH_INQUIRY | OEMCFG_SCSI_PATCH_VPD89;
+        }
+        return OEMCFG_SCSI_PATCH_INQUIRY;
+    }
+    if (OemCfgFilterIsScsiAtaIdentify(Cdb, CdbLen)) {
+        if (OemCfgFilterPatchScsiAtaPassthrough(Data, Length, Cdb, CdbLen)) {
+            return OEMCFG_SCSI_PATCH_ATA;
+        }
+    }
+    return 0;
+}
+
+/* STORAGE_PROTOCOL_COMMAND reply to IOCTL_STORAGE_PROTOCOL_COMMAND
+ * (0x002DD3C0). Only NVMe admin IDENTIFY (opcode 0x06) with data-from-device
+ * is handled: CNS=1 Identify Controller reuses PatchNvmeIdentify, CNS=0
+ * Identify Namespace reuses PatchNvmeIdentifyNamespace. All offsets/lengths
+ * are validated against the actual SystemBuffer bound; malformed requests,
+ * non-NVMe protocols, non-admin/NVM commands, error completions and unsupported
+ * CNS/opcodes are left byte-for-byte untouched. Returns 1 when patched. */
+static ULONG OemCfgFilterPatchProtocolCommand(PVOID Buffer, ULONG Length)
+{
+    u8 *b = (u8 *)Buffer;
+    ULONG declared, proto, retStatus, cmdLen, dataLen, dataOff, specific, cns;
+
+    if (b == NULL || Length < OEMCFG_SPC_OFF_COMMAND + 64u || !OemCfgFilterSeedValid()) return 0;
+    if (OemCfgFilterRd32(b + OEMCFG_SPC_OFF_VERSION) != 1u) return 0;
+    declared = OemCfgFilterRd32(b + OEMCFG_SPC_OFF_LENGTH);
+    if (declared < OEMCFG_SPC_BASE_SIZE || declared > Length) return 0;
+    proto = OemCfgFilterRd32(b + OEMCFG_SPC_OFF_PROTOCOL);
+    if (proto != OEMCFG_PROTOCOL_NVME) return 0;
+    retStatus = OemCfgFilterRd32(b + OEMCFG_SPC_OFF_RETURN);
+    if (retStatus != 0) return 0;
+    cmdLen = OemCfgFilterRd32(b + OEMCFG_SPC_OFF_CMDLEN);
+    if (cmdLen < 64u || cmdLen > Length - OEMCFG_SPC_OFF_COMMAND) return 0;
+    specific = OemCfgFilterRd32(b + OEMCFG_SPC_OFF_CMDSPEC);
+    if (specific != OEMCFG_SPC_CMD_NVME_ADMIN) return 0;
+    if (b[OEMCFG_SPC_OFF_COMMAND] != OEMCFG_NVME_OPC_IDENTIFY) return 0;
+    dataLen = OemCfgFilterRd32(b + OEMCFG_SPC_OFF_DATA_IN_LEN);
+    dataOff = OemCfgFilterRd32(b + OEMCFG_SPC_OFF_DATA_IN_OFF);
+    if (dataLen == 0 || dataOff < OEMCFG_SPC_BASE_SIZE || dataOff >= Length) return 0;
+    if (dataLen > Length - dataOff) dataLen = Length - dataOff;
+    /* NVMe command CDW10 is at command+40; bits 7:0 are CNS. */
+    cns = OemCfgFilterRd32(b + OEMCFG_SPC_OFF_COMMAND + 40u) & 0xFFu;
+    if (cns == OEMCFG_NVME_IDENTIFY_CNS_CONTROLLER) {
+        if (dataLen < 72u) return 0;
+        OemCfgFilterPatchNvmeIdentify(b + dataOff, dataLen);
+        return 1;
+    }
+    if (cns == OEMCFG_NVME_IDENTIFY_CNS_NAMESPACE) {
+        if (dataLen < 128u) return 0;
+        OemCfgFilterPatchNvmeIdentifyNamespace(b + dataOff, dataLen);
+        return 1;
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1913,6 +2248,17 @@ static NTSTATUS OemCfgFilterPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp,
         if (c <= OEMCFG_PATCH_LAST_BUFFERED) {
             PVOID sys = Irp->AssociatedIrp.SystemBuffer;
             ULONG len = (ULONG)Irp->IoStatus.Information;
+            if (c == OEMCFG_PATCH_PROTOCOL_CMD) {
+                /* METHOD_BUFFERED SystemBuffer is max(input, output) bytes;
+                 * use that exact bound rather than a driver-reported count. */
+                PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+                ULONG cap = sp->Parameters.DeviceIoControl.InputBufferLength;
+                if (sp->Parameters.DeviceIoControl.OutputBufferLength > cap) {
+                    cap = sp->Parameters.DeviceIoControl.OutputBufferLength;
+                }
+                if (cap > 0x100000) cap = 0x100000;
+                len = cap;
+            }
             if (len > 0x100000) len = 0x100000;
             if (sys != NULL && NT_SUCCESS(Irp->IoStatus.Status)) {
                 if (c == OEMCFG_PATCH_DEVICE_PROP) {
@@ -1945,13 +2291,24 @@ static NTSTATUS OemCfgFilterPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp,
                     OemCfgFilterPatchAdapterSerial(sys, len);
                 } else if (c == OEMCFG_PATCH_FRU_ID) {
                     OemCfgFilterPatchFruId(sys, len);
+                } else if (c == OEMCFG_PATCH_PROTOCOL_CMD) {
+                    if (OemCfgFilterPatchProtocolCommand(sys, len)) {
+                        InterlockedIncrement((LONG*)&g_Stats.protocol_cmd_patched);
+                    }
                 }
             }
         } else {
             POEMCFG_PATCH_CTX ctx = (POEMCFG_PATCH_CTX)Context;
             if (NT_SUCCESS(Irp->IoStatus.Status)) {
                 if (ctx->Kind == PatchScsiBuffered || ctx->Kind == PatchScsiDirect) {
-                    OemCfgFilterPatchScsiInquiry(ctx->SystemAddress, ctx->Length, ctx->Cdb, ctx->CdbLength);
+                    ULONG mask = OemCfgFilterPatchScsiCommand(ctx->SystemAddress, ctx->Length,
+                                                              ctx->Cdb, ctx->CdbLength);
+                    if (mask & OEMCFG_SCSI_PATCH_ATA) {
+                        InterlockedIncrement((LONG*)&g_Stats.scsi_ata_patched);
+                    }
+                    if (mask & OEMCFG_SCSI_PATCH_VPD89) {
+                        InterlockedIncrement((LONG*)&g_Stats.vpd89_patched);
+                    }
                 } else if (ctx->Kind == PatchAtaBuffered || ctx->Kind == PatchAtaDirect) {
                     OemCfgFilterPatchAtaIdentify(ctx->SystemAddress, ctx->Length);
                 }
@@ -2052,10 +2409,10 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
         if (code == OEMCFG_IOCTL_STATS) {
             OEMCFG_STATS snap = g_Stats;
             ULONG need = (ULONG)sizeof(snap);
+            ULONG outCap = irpSp->Parameters.DeviceIoControl.OutputBufferLength;
             snap.attached_count = (ULONG)g_AttachedCount;
-            snap.detached = 0;
-            if (Irp->AssociatedIrp.SystemBuffer != NULL &&
-                irpSp->Parameters.DeviceIoControl.OutputBufferLength >= need) {
+            if (need > outCap) need = outCap;
+            if (Irp->AssociatedIrp.SystemBuffer != NULL && need >= sizeof(ULONG)) {
                 RtlCopyMemory(Irp->AssociatedIrp.SystemBuffer, &snap, need);
                 Irp->IoStatus.Information = need;
             }
@@ -2116,6 +2473,8 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
             g_Stats.prop_qtypes[slot] = qp->QueryType;
             InterlockedIncrement((LONG*)&g_Stats.prop_count);
         }
+    } else if (code == OEMCFG_IOCTL_STORAGE_PROTOCOL_CMD) {
+        InterlockedIncrement((LONG*)&g_Stats.protocol_cmd_requests);
     }
 
     if (Irp->MdlAddress == NULL && sys != NULL) {
@@ -2147,31 +2506,52 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
             completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_PART_INFO;
         } else if (code == IOCTL_SCSI_PASS_THROUGH && inLen >= sizeof(SCSI_PASS_THROUGH)) {
             PSCSI_PASS_THROUGH s = (PSCSI_PASS_THROUGH)sys;
-            if (OemCfgFilterIsScsiInquiry(s->Cdb, s->CdbLength) && s->DataTransferLength > 0 &&
-                s->DataBufferOffset + s->DataTransferLength <= outLen) {
-                completionContext = OemCfgFilterPrepareBuffered(PatchScsiBuffered,
-                    (PUCHAR)sys + s->DataBufferOffset, s->DataTransferLength, s->Cdb, s->CdbLength);
+            if (OemCfgFilterIsScsiInquiry(s->Cdb, s->CdbLength)) {
+                if (s->DataTransferLength > 0 && s->DataBufferOffset <= outLen &&
+                    s->DataTransferLength <= outLen - s->DataBufferOffset) {
+                    completionContext = OemCfgFilterPrepareBuffered(PatchScsiBuffered,
+                        (PUCHAR)sys + s->DataBufferOffset, s->DataTransferLength, s->Cdb, s->CdbLength);
+                }
+            } else if (OemCfgFilterIsScsiAtaIdentify(s->Cdb, s->CdbLength)) {
+                if (s->DataIn == SCSI_IOCTL_DATA_IN && s->DataTransferLength >= 512 &&
+                    s->DataBufferOffset <= outLen && 512 <= outLen - s->DataBufferOffset) {
+                    completionContext = OemCfgFilterPrepareBuffered(PatchScsiBuffered,
+                        (PUCHAR)sys + s->DataBufferOffset, 512, s->Cdb, s->CdbLength);
+                }
             }
         } else if (code == IOCTL_SCSI_PASS_THROUGH_DIRECT && inLen >= sizeof(SCSI_PASS_THROUGH_DIRECT)) {
             PSCSI_PASS_THROUGH_DIRECT s = (PSCSI_PASS_THROUGH_DIRECT)sys;
-            if (OemCfgFilterIsScsiInquiry(s->Cdb, s->CdbLength) && s->DataIn != 0) {
-                completionContext = OemCfgFilterPrepareDirect(PatchScsiDirect, &s->DataBuffer, s->DataBuffer,
-                    s->DataTransferLength, s->Cdb, s->CdbLength);
+            if (OemCfgFilterIsScsiInquiry(s->Cdb, s->CdbLength)) {
+                if (s->DataIn != 0) {
+                    completionContext = OemCfgFilterPrepareDirect(PatchScsiDirect, &s->DataBuffer, s->DataBuffer,
+                        s->DataTransferLength, s->Cdb, s->CdbLength);
+                }
+            } else if (OemCfgFilterIsScsiAtaIdentify(s->Cdb, s->CdbLength)) {
+                if (s->DataIn == SCSI_IOCTL_DATA_IN && s->DataTransferLength >= 512 &&
+                    s->DataBuffer != NULL) {
+                    completionContext = OemCfgFilterPrepareDirect(PatchScsiDirect, &s->DataBuffer, s->DataBuffer,
+                        512, s->Cdb, s->CdbLength);
+                }
             }
         } else if (code == IOCTL_ATA_PASS_THROUGH && inLen >= sizeof(ATA_PASS_THROUGH_EX)) {
             PATA_PASS_THROUGH_EX a = (PATA_PASS_THROUGH_EX)sys;
-            if ((a->AtaFlags & ATA_FLAGS_DATA_IN) && a->CurrentTaskFile[6] == 0xEC &&
-                a->DataTransferLength >= 512 && a->DataBufferOffset + 512 <= outLen) {
+            if ((a->AtaFlags & ATA_FLAGS_DATA_IN) &&
+                (a->CurrentTaskFile[6] == 0xEC || a->CurrentTaskFile[6] == 0xA1) &&
+                a->DataTransferLength >= 512 && a->DataBufferOffset <= outLen &&
+                512 <= outLen - a->DataBufferOffset) {
                 completionContext = OemCfgFilterPrepareBuffered(PatchAtaBuffered,
                     (PUCHAR)sys + a->DataBufferOffset, 512, NULL, 0);
             }
         } else if (code == IOCTL_ATA_PASS_THROUGH_DIRECT && inLen >= sizeof(ATA_PASS_THROUGH_DIRECT)) {
             PATA_PASS_THROUGH_DIRECT a = (PATA_PASS_THROUGH_DIRECT)sys;
-            if ((a->AtaFlags & ATA_FLAGS_DATA_IN) && a->CurrentTaskFile[6] == 0xEC &&
+            if ((a->AtaFlags & ATA_FLAGS_DATA_IN) &&
+                (a->CurrentTaskFile[6] == 0xEC || a->CurrentTaskFile[6] == 0xA1) &&
                 a->DataTransferLength >= 512) {
                 completionContext = OemCfgFilterPrepareDirect(PatchAtaDirect, &a->DataBuffer, a->DataBuffer,
                     512, NULL, 0);
             }
+        } else if (code == OEMCFG_IOCTL_STORAGE_PROTOCOL_CMD) {
+            completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_PROTOCOL_CMD;
         } else if (code == OEMCFG_IOCTL_FW_GET_INFO && outLen >= 24) {
             completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_FW_INFO;
         } else if (code == (ULONG)SMART_RCV_DRIVE_DATA && inLen >= 32 && outLen >= 16 + 512) {
@@ -2210,6 +2590,12 @@ static NTSTATUS OemCfgFilterDispatchPower(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 static NTSTATUS OemCfgFilterPnpRemoveComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
 {
     PDEVICE_EXTENSION devExt = (PDEVICE_EXTENSION)Context;
+    KIRQL oldIrql = PASSIVE_LEVEL;
+
+    KeAcquireSpinLock(&g_AttachTrackLock, &oldIrql);
+    OemCfgFilterTrackerRemoveFilter(&g_AttachTracker, DeviceObject);
+    KeReleaseSpinLock(&g_AttachTrackLock, oldIrql);
+    InterlockedIncrement((LONG*)&g_Stats.detached);
     IoDetachDevice(devExt->LowerDeviceObject);
     IoDeleteDevice(DeviceObject);
     if (Irp->PendingReturned) {
@@ -2280,15 +2666,55 @@ static NTSTATUS OemCfgFilterDispatchCreateClose(PDEVICE_OBJECT DeviceObject, PIR
     return OemCfgFilterPassThrough(DeviceObject, Irp);
 }
 
-static NTSTATUS OemCfgFilterAttachToTarget(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT TargetDevice, BOOLEAN IsSpaceport)
+static int OemCfgFilterGuidEqual(const GUID *a, const GUID *b)
+{
+    const u8 *pa = (const u8 *)a;
+    const u8 *pb = (const u8 *)b;
+    int i;
+    for (i = 0; i < 16; ++i) {
+        if (pa[i] != pb[i]) return 0;
+    }
+    return 1;
+}
+
+static NTSTATUS OemCfgFilterAttachToTarget(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT TargetDevice,
+                                           BOOLEAN IsSpaceport, ULONG Source)
 {
     PDEVICE_OBJECT filterDevice = NULL;
     PDEVICE_EXTENSION devExt;
     NTSTATUS status;
+    KIRQL oldIrql = PASSIVE_LEVEL;
+    int duplicate;
+    int full;
+    int added;
+
+    if (DriverObject == NULL || TargetDevice == NULL) return STATUS_INVALID_PARAMETER;
+    InterlockedIncrement((LONG*)&g_Stats.attach_attempts);
+    KeWaitForSingleObject(&g_AttachMutex, Executive, KernelMode, FALSE, NULL);
+
+    /* Dedupe by target device and by our own filter pointer; also covers the
+     * case where an interface opens the device object above our filter. */
+    KeAcquireSpinLock(&g_AttachTrackLock, &oldIrql);
+    duplicate = (OemCfgFilterTrackerFindTarget(&g_AttachTracker, (PVOID)TargetDevice) >= 0 ||
+                 OemCfgFilterTrackerFindFilter(&g_AttachTracker, (PVOID)TargetDevice) >= 0);
+    full = (g_AttachTracker.Count >= OEMCFG_ATTACH_TRACK_MAX);
+    KeReleaseSpinLock(&g_AttachTrackLock, oldIrql);
+    if (duplicate) {
+        InterlockedIncrement((LONG*)&g_Stats.attach_duplicates);
+        KeReleaseMutex(&g_AttachMutex, FALSE);
+        return STATUS_SUCCESS;
+    }
+    if (full) {
+        InterlockedIncrement((LONG*)&g_Stats.attach_failed);
+        KeReleaseMutex(&g_AttachMutex, FALSE);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
 
     status = IoCreateDevice(DriverObject, sizeof(DEVICE_EXTENSION), NULL, TargetDevice->DeviceType,
                             FILE_DEVICE_SECURE_OPEN, FALSE, &filterDevice);
     if (!NT_SUCCESS(status)) {
+        InterlockedIncrement((LONG*)&g_Stats.attach_failed);
+        KeReleaseMutex(&g_AttachMutex, FALSE);
         return status;
     }
     devExt = (PDEVICE_EXTENSION)filterDevice->DeviceExtension;
@@ -2300,6 +2726,8 @@ static NTSTATUS OemCfgFilterAttachToTarget(PDRIVER_OBJECT DriverObject, PDEVICE_
         status = IoAttachDeviceToDeviceStackSafe(filterDevice, TargetDevice, &attached);
         if (!NT_SUCCESS(status) || attached == NULL) {
             IoDeleteDevice(filterDevice);
+            InterlockedIncrement((LONG*)&g_Stats.attach_failed);
+            KeReleaseMutex(&g_AttachMutex, FALSE);
             return NT_SUCCESS(status) ? STATUS_NO_SUCH_DEVICE : status;
         }
         devExt->LowerDeviceObject = attached;
@@ -2309,16 +2737,36 @@ static NTSTATUS OemCfgFilterAttachToTarget(PDRIVER_OBJECT DriverObject, PDEVICE_
     if (devExt->LowerDeviceObject->Flags & DO_DIRECT_IO) filterDevice->Flags |= DO_DIRECT_IO;
     if (devExt->LowerDeviceObject->Flags & DO_POWER_PAGABLE) filterDevice->Flags |= DO_POWER_PAGABLE;
     if (devExt->LowerDeviceObject->Characteristics & FILE_REMOVABLE_MEDIA) filterDevice->Characteristics |= FILE_REMOVABLE_MEDIA;
-
     filterDevice->Flags &= ~DO_DEVICE_INITIALIZING;
+
+    KeAcquireSpinLock(&g_AttachTrackLock, &oldIrql);
+    added = OemCfgFilterTrackerAdd(&g_AttachTracker, (PVOID)TargetDevice, (PVOID)filterDevice,
+                                   Source, IsSpaceport ? 1u : 0u);
+    KeReleaseSpinLock(&g_AttachTrackLock, oldIrql);
+    if (!added) {
+        IoDetachDevice(devExt->LowerDeviceObject);
+        IoDeleteDevice(filterDevice);
+        InterlockedIncrement((LONG*)&g_Stats.attach_failed);
+        KeReleaseMutex(&g_AttachMutex, FALSE);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
     InterlockedIncrement(&g_AttachedCount);
     if (IsSpaceport) InterlockedIncrement((LONG*)&g_Stats.spaceport_attached);
+    if (Source == OEMCFG_ATTACH_SRC_PNP) {
+        InterlockedIncrement((LONG*)&g_Stats.attached_dynamic);
+        InterlockedIncrement((LONG*)&g_Stats.attached_pnp);
+    } else if (Source == OEMCFG_ATTACH_SRC_RETRY) {
+        InterlockedIncrement((LONG*)&g_Stats.attached_dynamic);
+        InterlockedIncrement((LONG*)&g_Stats.attached_retry);
+    }
+    KeReleaseMutex(&g_AttachMutex, FALSE);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS OemCfgFilterAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalDeviceObject)
 {
-    return OemCfgFilterAttachToTarget(DriverObject, PhysicalDeviceObject, FALSE);
+    return OemCfgFilterAttachToTarget(DriverObject, PhysicalDeviceObject, FALSE, OEMCFG_ATTACH_SRC_INITIAL);
 }
 
 /* Build \Device\HarddiskN\DRN without CRT swprintf. */
@@ -2349,18 +2797,18 @@ static VOID OemCfgFilterBuildDiskName(PULONG DiskNumber, PWCHAR Buffer, ULONG Bu
     Buffer[i] = 0;
 }
 
-static BOOLEAN OemCfgFilterAttachOne(PDRIVER_OBJECT DriverObject, const WCHAR* nameText, BOOLEAN IsSpaceport)
+static BOOLEAN OemCfgFilterAttachUnicode(PDRIVER_OBJECT DriverObject, PUNICODE_STRING name,
+                                         BOOLEAN IsSpaceport, ULONG Source)
 {
-    UNICODE_STRING name;
     PFILE_OBJECT fileObject = NULL;
     PDEVICE_OBJECT targetDevice = NULL;
     NTSTATUS status;
     BOOLEAN attached = FALSE;
 
-    RtlInitUnicodeString(&name, nameText);
-    status = IoGetDeviceObjectPointer(&name, FILE_READ_ATTRIBUTES, &fileObject, &targetDevice);
+    if (name == NULL || name->Length == 0 || name->Buffer == NULL) return FALSE;
+    status = IoGetDeviceObjectPointer(name, FILE_READ_ATTRIBUTES, &fileObject, &targetDevice);
     if (NT_SUCCESS(status) && targetDevice != NULL) {
-        NTSTATUS ast = OemCfgFilterAttachToTarget(DriverObject, targetDevice, IsSpaceport);
+        NTSTATUS ast = OemCfgFilterAttachToTarget(DriverObject, targetDevice, IsSpaceport, Source);
         if (NT_SUCCESS(ast)) attached = TRUE;
         if (fileObject != NULL) {
             ObDereferenceObject(fileObject);
@@ -2369,24 +2817,158 @@ static BOOLEAN OemCfgFilterAttachOne(PDRIVER_OBJECT DriverObject, const WCHAR* n
     return attached;
 }
 
-static VOID OemCfgFilterAttachExistingDisks(PDRIVER_OBJECT DriverObject)
+static BOOLEAN OemCfgFilterAttachName(PDRIVER_OBJECT DriverObject, const WCHAR *nameText,
+                                      BOOLEAN IsSpaceport, ULONG Source)
+{
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, nameText);
+    return OemCfgFilterAttachUnicode(DriverObject, &name, IsSpaceport, Source);
+}
+
+/* Bounded disk-name scan used at load (256) and as a fallback when a PnP
+ * notification registration is unavailable. Disk numbers above the scan
+ * bound are still covered by GUID_DEVINTERFACE_DISK notifications. */
+static VOID OemCfgFilterScanDisks(PDRIVER_OBJECT DriverObject, ULONG Limit, ULONG Source)
 {
     ULONG n;
-
-    for (n = 0; n < 64; ++n) {
+    for (n = 0; n < Limit; ++n) {
         WCHAR nameBuf[64];
+        ULONG parsed = 0;
         OemCfgFilterBuildDiskName(&n, nameBuf, (ULONG)(sizeof(nameBuf) / sizeof(nameBuf[0])));
-        OemCfgFilterAttachOne(DriverObject, nameBuf, FALSE);
+        /* Validate the generated name through the same parser used by host
+         * vectors so malformed/overflowing names are never opened. */
+        if (!OemCfgFilterParseHarddiskName((const unsigned short *)nameBuf, &parsed) ||
+            parsed != n) {
+            continue;
+        }
+        OemCfgFilterAttachName(DriverObject, nameBuf, FALSE, Source);
     }
 }
 
 /* Attach above the Spaceport control device so cached PhysicalDisk identity
  * (Get-PhysicalDisk.UniqueId) returned to the storage provider matches the
- * live disk filter derivation. Missing device is non-fatal. */
-static VOID OemCfgFilterAttachSpaceport(PDRIVER_OBJECT DriverObject)
+ * live disk filter derivation. Missing device is non-fatal; the retry worker
+ * keeps probing on a bounded schedule. */
+static BOOLEAN OemCfgFilterAttachSpaceport(PDRIVER_OBJECT DriverObject, ULONG Source)
 {
-    if (OemCfgFilterAttachOne(DriverObject, L"\\Device\\spaceport", TRUE)) return;
-    OemCfgFilterAttachOne(DriverObject, L"\\??\\spaceport", TRUE);
+    if (OemCfgFilterAttachName(DriverObject, L"\\Device\\spaceport", TRUE, Source)) return TRUE;
+    return OemCfgFilterAttachName(DriverObject, L"\\??\\spaceport", TRUE, Source);
+}
+
+static NTSTATUS OemCfgFilterPnpNotify(PVOID NotificationStructure, PVOID Context)
+{
+    PDEVICE_INTERFACE_CHANGE_NOTIFICATION n = (PDEVICE_INTERFACE_CHANGE_NOTIFICATION)NotificationStructure;
+    UNREFERENCED_PARAMETER(Context);
+    if (n == NULL) return STATUS_SUCCESS;
+    InterlockedIncrement((LONG*)&g_Stats.pnp_notify_events);
+    if (n->Version != 1 ||
+        (ULONG)n->Size < (ULONG)sizeof(DEVICE_INTERFACE_CHANGE_NOTIFICATION)) {
+        return STATUS_SUCCESS;
+    }
+    if (!OemCfgFilterGuidEqual(&n->InterfaceClassGuid, &g_DiskInterfaceGuid)) return STATUS_SUCCESS;
+    if (OemCfgFilterGuidEqual(&n->Event, &g_DeviceInterfaceArrivalGuid) &&
+        n->SymbolicLinkName != NULL && g_DriverObject != NULL) {
+        OemCfgFilterAttachUnicode(g_DriverObject, n->SymbolicLinkName, FALSE, OEMCFG_ATTACH_SRC_PNP);
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID OemCfgFilterRetryWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
+{
+    PDRIVER_OBJECT drv = g_DriverObject;
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Context);
+
+    if (drv != NULL && InterlockedCompareExchange(&g_ShuttingDown, 0, 0) == 0) {
+        if (g_Stats.spaceport_attached == 0) {
+            InterlockedIncrement((LONG*)&g_Stats.spaceport_retries);
+            OemCfgFilterAttachSpaceport(drv, OEMCFG_ATTACH_SRC_RETRY);
+        }
+        if (g_PnpNotifyEntry == NULL) {
+            /* Notification registration failed: periodic bounded fallback. */
+            OemCfgFilterScanDisks(drv, OEMCFG_DISK_SCAN_LIMIT, OEMCFG_ATTACH_SRC_RETRY);
+        } else if (g_Stats.spaceport_attached == 0) {
+            OemCfgFilterScanDisks(drv, OEMCFG_DISK_SAFETY_SCAN_LIMIT, OEMCFG_ATTACH_SRC_RETRY);
+        }
+    }
+    InterlockedExchange(&g_RetryWorkPending, 0);
+    KeSetEvent(&g_RetryWorkIdle, IO_NO_INCREMENT, FALSE);
+}
+
+static VOID OemCfgFilterRetryDpc(PKDPC Dpc, PVOID DeferredContext,
+                                 PVOID SystemArgument1, PVOID SystemArgument2)
+{
+    LONG tick;
+    KIRQL oldIrql = PASSIVE_LEVEL;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(DeferredContext);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+
+    if (InterlockedCompareExchange(&g_ShuttingDown, 0, 0) != 0) return;
+    tick = InterlockedIncrement(&g_TimerTicks);
+    if (!OemCfgFilterRetryDue((ULONG)tick)) return;
+    if (g_Stats.spaceport_attached != 0 && g_PnpNotifyEntry != NULL) return;
+
+    KeAcquireSpinLock(&g_RetryLock, &oldIrql);
+    if (g_ShuttingDown == 0 && g_RetryWorkItem != NULL && g_RetryWorkPending == 0) {
+        KeClearEvent(&g_RetryWorkIdle);
+        InterlockedExchange(&g_RetryWorkPending, 1);
+        IoQueueWorkItem(g_RetryWorkItem, OemCfgFilterRetryWorker, DelayedWorkQueue, NULL);
+    }
+    KeReleaseSpinLock(&g_RetryLock, oldIrql);
+}
+
+/* Never reached through the BYOVD loader (it intentionally leaves the filter
+ * attached until reboot). Provided for framework/unload cleanup: stop timer,
+ * unregister PnP notifications, drain/free the retry work item, delete any
+ * filter devices we attached and remove the control device/symlink. */
+static VOID OemCfgFilterUnload(PDRIVER_OBJECT DriverObject)
+{
+    KIRQL oldIrql = PASSIVE_LEVEL;
+    PDEVICE_OBJECT filterDevice;
+    UNREFERENCED_PARAMETER(DriverObject);
+
+    InterlockedExchange(&g_ShuttingDown, 1);
+    KeAcquireSpinLock(&g_RetryLock, &oldIrql);
+    KeReleaseSpinLock(&g_RetryLock, oldIrql);
+    KeCancelTimer(&g_RetryTimer);
+    KeRemoveQueueDpc(&g_RetryDpc);
+    if (g_PnpNotifyEntry != NULL) {
+        IoUnregisterPlugPlayNotification(g_PnpNotifyEntry);
+        g_PnpNotifyEntry = NULL;
+    }
+    if (InterlockedCompareExchange(&g_RetryWorkPending, 0, 0) != 0) {
+        KeWaitForSingleObject(&g_RetryWorkIdle, Executive, KernelMode, FALSE, NULL);
+    }
+    if (g_RetryWorkItem != NULL) {
+        IoFreeWorkItem(g_RetryWorkItem);
+        g_RetryWorkItem = NULL;
+    }
+
+    for (;;) {
+        PDEVICE_EXTENSION ext;
+        filterDevice = NULL;
+        KeAcquireSpinLock(&g_AttachTrackLock, &oldIrql);
+        if (g_AttachTracker.Count > 0) {
+            filterDevice = (PDEVICE_OBJECT)g_AttachTracker.Entries[g_AttachTracker.Count - 1].Filter;
+            OemCfgFilterTrackerRemoveFilter(&g_AttachTracker, (PVOID)filterDevice);
+        }
+        KeReleaseSpinLock(&g_AttachTrackLock, oldIrql);
+        if (filterDevice == NULL) break;
+        ext = (PDEVICE_EXTENSION)filterDevice->DeviceExtension;
+        if (ext != NULL && ext->LowerDeviceObject != NULL) {
+            IoDetachDevice(ext->LowerDeviceObject);
+        }
+        IoDeleteDevice(filterDevice);
+        InterlockedIncrement((LONG*)&g_Stats.detached);
+    }
+
+    if (g_ControlDevice != NULL) {
+        if (g_ControlSymLink.Buffer != NULL) IoDeleteSymbolicLink(&g_ControlSymLink);
+        IoDeleteDevice(g_ControlDevice);
+        g_ControlDevice = NULL;
+    }
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
@@ -2399,10 +2981,21 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     OemCfgFilterReadSeed();
 
-    /* Runtime BYOVD driver: no runtime unload path. The filter stays attached
-     * until reboot so cached storage/volume handles never point at a deleted
-     * filter; unload-driver just reports restart_required. */
-    DriverObject->DriverUnload = NULL;
+    g_DriverObject = DriverObject;
+    OemCfgFilterTrackerInit(&g_AttachTracker);
+    KeInitializeSpinLock(&g_AttachTrackLock);
+    KeInitializeMutex(&g_AttachMutex, 0);
+    KeInitializeSpinLock(&g_RetryLock);
+    KeInitializeEvent(&g_RetryWorkIdle, NotificationEvent, TRUE);
+    KeInitializeTimerEx(&g_RetryTimer, NotificationTimer);
+    KeInitializeDpc(&g_RetryDpc, OemCfgFilterRetryDpc, NULL);
+
+    /* The BYOVD loader never unloads the filter (it stays attached until
+     * reboot so cached storage/volume handles never point at deleted filter
+     * devices); unload-driver only cleans user-mode state. DriverUnload is
+     * provided so a framework/standard unload can unregister notifications,
+     * cancel the retry timer, free the work item and delete filter instances. */
+    DriverObject->DriverUnload = OemCfgFilterUnload;
     for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i) {
         DriverObject->MajorFunction[i] = OemCfgFilterPassThrough;
     }
@@ -2441,10 +3034,32 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         return STATUS_UNSUCCESSFUL;
     }
 
-    /* Runtime BYOVD load: attach to disks that already exist. When loaded as
-     * a PnP class filter this loop simply finds nothing and AddDevice is used. */
-    OemCfgFilterAttachExistingDisks(DriverObject);
-    OemCfgFilterAttachSpaceport(DriverObject);
+    /* Runtime BYOVD load: scan existing disk names (including >63 up to the
+     * bounded initial scan), register for all future GUID_DEVINTERFACE_DISK
+     * arrivals (including existing interfaces, which also covers arbitrary
+     * disk numbers beyond the scan bound), and attach spaceport if present.
+     * Missing spaceport or a failed notification registration enables the
+     * coalesced 1s-tick retry worker with a bounded backoff schedule. */
+    OemCfgFilterScanDisks(DriverObject, OEMCFG_DISK_SCAN_LIMIT, OEMCFG_ATTACH_SRC_INITIAL);
+    status = IoRegisterPlugPlayNotification(
+        EventCategoryDeviceInterfaceChange,
+        PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES,
+        (PVOID)&g_DiskInterfaceGuid,
+        DriverObject,
+        OemCfgFilterPnpNotify,
+        NULL,
+        &g_PnpNotifyEntry);
+    if (!NT_SUCCESS(status)) g_PnpNotifyEntry = NULL;
+    g_Stats.pnp_notify_registered = (g_PnpNotifyEntry != NULL) ? 1u : 0u;
+    OemCfgFilterAttachSpaceport(DriverObject, OEMCFG_ATTACH_SRC_INITIAL);
+    if (g_Stats.spaceport_attached == 0 || g_PnpNotifyEntry == NULL) {
+        g_RetryWorkItem = IoAllocateWorkItem(g_ControlDevice);
+        if (g_RetryWorkItem != NULL) {
+            LARGE_INTEGER due;
+            due.QuadPart = -10000000LL; /* relative 1 second, then 1s ticks */
+            KeSetTimerEx(&g_RetryTimer, due, 1000, &g_RetryDpc);
+        }
+    }
     return STATUS_SUCCESS;
 }
 #endif /* OEMCFG_HOST_TEST */
