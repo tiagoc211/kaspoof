@@ -498,7 +498,13 @@ validated in the same combined cycle (see below).
   upgrade/apply/restore. Manual `load-driver` keeps the idempotent
   `driver_already_loaded=True seed_match=True` refresh/storage sync and
   existing PHASE 2 PENDING/SPOOF ACTIVE status semantics. Host/contract tests
-  cover the removal and manual path.
+  cover the removal and manual path. Validated on LAPTOP (TPM off): legacy
+  dummy `OemCfgPhase2Load` removed by install; apply registered no task and
+  post-reboot stayed `PHASE 2 PENDING`/`missing=disk_phase2`; manual
+  `load-driver` reached `SPOOF ACTIVE` 98/0 (`attached=3`, spaceport 1/5,
+  storage cache synced), second manual load idempotent; auto-load mode
+  rejected by ValidateSet; restore returned ORIGINAL 100/0 with no task/log/
+  journals/baseline and TPM originals restored.
 
 ## V3 BYOVD architecture (3.2.x, x64)
 

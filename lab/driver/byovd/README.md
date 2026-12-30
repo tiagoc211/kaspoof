@@ -163,7 +163,9 @@ V4.5.23 manual two-phase: automatic Phase 2 (`OemCfgPhase2Load` task,
 removed best-effort on upgrade/apply/restore. Manual `load-driver` remains
 idempotent when the matching filter is already loaded (refreshes storage
 provider cache/spaceport without double-loading); spoofing coverage/IDs are
-unchanged.
+unchanged. Validated on LAPTOP (TPM off): no auto task registered, post-reboot
+stayed `PHASE 2 PENDING`, manual load reached `SPOOF ACTIVE` 98/0, second
+manual load idempotent, restore returned ORIGINAL 100/0.
 
 UEFI SMBIOS loader footprint (v4.5.17–v4.5.18): the firmware entry uses the
 generic description `Windows Boot Manager`; `stage-uefi.ps1` migrates legacy
