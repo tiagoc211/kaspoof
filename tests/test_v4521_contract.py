@@ -64,6 +64,8 @@ def test_driver_protocol_command_and_passthrough_coverage() -> None:
     assert re.search(r"#define\s+OEMCFG_IOCTL_STORAGE_PROTOCOL_CMD\s+0x002DD3C0u", src)
     assert re.search(r"#define\s+OEMCFG_SPC_BASE_SIZE\s+80u", src)
     assert "OemCfgFilterPatchProtocolCommand" in src
+    assert "OEMCFG_SPC_STATUS_SUCCESS" in src
+    assert "if (retStatus != OEMCFG_SPC_STATUS_SUCCESS) return 0;" in src
     assert "OemCfgFilterPatchNvmeIdentify(b + dataOff" in src
     assert "OemCfgFilterPatchNvmeIdentifyNamespace(b + dataOff" in src
     assert "OEMCFG_NVME_OPC_IDENTIFY" in src
@@ -106,6 +108,8 @@ def test_host_vectors_cover_new_parsers() -> None:
         "OemCfgFilterIsScsiAtaIdentify",
         "OEMCFG_SCSI_PATCH_VPD89",
         "protocol command wrong version rejected",
+        "protocol command pending return status rejected",
+        "protocol command error return status rejected",
         "protocol command zero namespace fields preserved",
         "sat16 data-out rejected",
         "vpd89 short page rejected",

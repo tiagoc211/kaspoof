@@ -124,6 +124,10 @@ typedef struct _GUID {
 #define OEMCFG_SPC_OFF_CMDSPEC     56u
 #define OEMCFG_SPC_OFF_COMMAND     OEMCFG_SPC_BASE_SIZE
 #define OEMCFG_SPC_CMD_NVME_ADMIN  1u
+/* STORAGE_PROTOCOL_STATUS_PENDING=0, STORAGE_PROTOCOL_STATUS_SUCCESS=1
+ * (ntddstor.h: successful pass-through replies set ReturnStatus=1, not 0). */
+#define OEMCFG_SPC_STATUS_PENDING  0u
+#define OEMCFG_SPC_STATUS_SUCCESS  1u
 #define OEMCFG_NVME_OPC_IDENTIFY   0x06u
 #define OEMCFG_NVME_IDENTIFY_CNS_CONTROLLER  1u
 #define OEMCFG_NVME_IDENTIFY_CNS_NAMESPACE   0u
@@ -2130,7 +2134,7 @@ static ULONG OemCfgFilterPatchProtocolCommand(PVOID Buffer, ULONG Length)
     proto = OemCfgFilterRd32(b + OEMCFG_SPC_OFF_PROTOCOL);
     if (proto != OEMCFG_PROTOCOL_NVME) return 0;
     retStatus = OemCfgFilterRd32(b + OEMCFG_SPC_OFF_RETURN);
-    if (retStatus != 0) return 0;
+    if (retStatus != OEMCFG_SPC_STATUS_SUCCESS) return 0;
     cmdLen = OemCfgFilterRd32(b + OEMCFG_SPC_OFF_CMDLEN);
     if (cmdLen < 64u || cmdLen > Length - OEMCFG_SPC_OFF_COMMAND) return 0;
     specific = OemCfgFilterRd32(b + OEMCFG_SPC_OFF_CMDSPEC);

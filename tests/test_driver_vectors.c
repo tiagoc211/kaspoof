@@ -1300,7 +1300,7 @@ static void init_spc_buffer(u8 *buf, size_t total, ULONG dataLen)
     put_le32(buf + OEMCFG_SPC_OFF_VERSION, 1);
     put_le32(buf + OEMCFG_SPC_OFF_LENGTH, 84);
     put_le32(buf + OEMCFG_SPC_OFF_PROTOCOL, OEMCFG_PROTOCOL_NVME);
-    put_le32(buf + OEMCFG_SPC_OFF_RETURN, 0);
+    put_le32(buf + OEMCFG_SPC_OFF_RETURN, OEMCFG_SPC_STATUS_SUCCESS);
     put_le32(buf + OEMCFG_SPC_OFF_CMDLEN, 64);
     put_le32(buf + OEMCFG_SPC_OFF_DATA_IN_LEN, dataLen);
     put_le32(buf + OEMCFG_SPC_OFF_DATA_IN_OFF, OEMCFG_SPC_OFF_COMMAND + 64);
@@ -1426,8 +1426,10 @@ static void test_storage_protocol_command(void)
             put_le32(bad + OEMCFG_SPC_OFF_PROTOCOL, OEMCFG_PROTOCOL_ATA));
     BAD_SPC("protocol command unknown protocol rejected",
             put_le32(bad + OEMCFG_SPC_OFF_PROTOCOL, 0));
+    BAD_SPC("protocol command pending return status rejected",
+            put_le32(bad + OEMCFG_SPC_OFF_RETURN, OEMCFG_SPC_STATUS_PENDING));
     BAD_SPC("protocol command error return status rejected",
-            put_le32(bad + OEMCFG_SPC_OFF_RETURN, 1));
+            put_le32(bad + OEMCFG_SPC_OFF_RETURN, 2));
     BAD_SPC("protocol command zero command length rejected",
             put_le32(bad + OEMCFG_SPC_OFF_CMDLEN, 0));
     BAD_SPC("protocol command short command length rejected",
