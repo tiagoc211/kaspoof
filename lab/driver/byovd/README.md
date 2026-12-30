@@ -96,7 +96,11 @@ spaceport raw/printable and NVMe NGUID/EUI64 agree; vendor strings share the
 a missing/invalid seed means no derived storage values. CfgCtl volume journal
 records also store the volume GUID path and restore refuses to write if the
 drive letter now maps to a different volume (legacy no-GUID journals keep the
-drive-letter fallback).
+drive-letter fallback). Validated on LAPTOP (4.5.20, active vs restored):
+NVMe protocol-specific property 50 with `ProtocolTypeNvme=3` changed, adapter
+serial property 57 changed, topology property 53 stayed identical,
+UniqueId/DeviceId/DeviceProperty changed, active verify/consistency 98/0 and
+restored ORIGINAL 100/0.
 
 UEFI SMBIOS loader footprint (v4.5.17–v4.5.18): the firmware entry uses the
 generic description `Windows Boot Manager`; `stage-uefi.ps1` migrates legacy

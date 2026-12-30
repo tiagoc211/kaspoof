@@ -386,8 +386,22 @@ firmware TPM-off validation remains pending until the laptop TPM is disabled.
   selects a free temporary drive letter instead of assuming `S:`. CfgCtl
   volume journal records include the volume GUID path and restore refuses VBR
   writes when the drive letter maps to a different volume (legacy no-GUID
-  journals keep the documented fallback). Host vectors/selftests updated;
-  Windows x64/arm64 rebuild + real-hardware validation remains pending.
+  journals keep the documented fallback). Validated on LAPTOP with the combined
+  4.5.20 build (TPM on): ORIGINAL 100/0 → fail-closed seed checks → apply
+  134 records + write-ahead cfg/netcfg/edid journals + `PHASE 2 PENDING`
+  (`missing=disk_phase2`) → load-driver (`physicaldisk_uniqueid=synced`,
+  spaceport 1/5, trace clean) → `SPOOF ACTIVE`, `unified=YES`, `missing=none`,
+  verify/consistency 98/0, UniqueId/SerialNumber matches 2/2, TPM caches 0/
+  EKPub absent, chassis serial derived, ESP mode=patch → restore (after an
+  EDID orphan-key journal fix: record only actually deleted keys and skip
+  still-existing planned orphan on revert) → ORIGINAL 100/0, journals/task/
+  baseline absent, ESP probe/report=0 without seed, TPM originals restored,
+  chassis placeholder restored. Probe confirmed property 50 NVMe proto=3 and
+  property 57 adapter serial changed active vs original while property 53
+  topology remained identical. Residuals: legacy no-GUID volume journals,
+  first-run security baseline on pre-4.5.20 installs captures current values,
+  localized bcdedit fallback source-tested only, ACL-protected orphan display
+  key deletion remains residual.
 
 ## V3 BYOVD architecture (3.2.x, x64)
 
@@ -701,9 +715,9 @@ firmware TPM-off validation remains pending until the laptop TPM is disabled.
   idempotent `scrub-net`, restore of `EKCertStore=1`/`EKCertStoreECC=1`/`EKPub`;
   active 98/0 and restored ORIGINAL 100/0. Cached `ChassisSerialNumber` copies
   were absent on this unit (covered by host vectors).
-- [ ] Firmware TPM-off hardware validation for `4.5.19` (disable TPM Device/
-  State in BIOS/UEFI): consistency `tpm.off=True`/`present=False`/`ready=False`,
-  stale Endorsement EK cert/`EKPub` still scrubbed by apply/scrub-net with
-  exit 0 and no TPM service/device, `--skip-tpm` marker inactive, restore
-  returns originals; direct TPM/TBS challenge impossible while firmware TPM
-  is truly off. Pending laptop TPM disable.
+- [ ] Firmware TPM-off hardware validation for `4.5.19`/`4.5.20` (disable TPM
+  Device/State in BIOS/UEFI): consistency `tpm.off=True`/`present=False`/
+  `ready=False`, stale Endorsement EK cert/`EKPub` still scrubbed by apply/
+  scrub-net with exit 0 and no TPM service/device, `--skip-tpm` marker
+  inactive, restore returns originals; direct TPM/TBS challenge impossible
+  while firmware TPM is truly off. Pending laptop TPM disable.

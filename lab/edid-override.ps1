@@ -289,6 +289,14 @@ function Restore-PnpState($pnp) {
         if ($null -eq $dk) { continue }
         try {
             $keyPath = [string]$dk.key
+            $root = [Microsoft.Win32.Registry]::LocalMachine
+            $still = $root.OpenSubKey($keyPath, $false)
+            if ($null -ne $still) {
+                $still.Close()
+                # Write-ahead journals may list orphan keys whose deletion
+                # failed (e.g. ACL-protected child); the key is still original.
+                continue
+            }
             Delete-RegKeyTree $keyPath
             Write-RegTree $keyPath $dk.tree
             $res.orphan_keys = [int]$res.orphan_keys + 1
@@ -880,13 +888,22 @@ if ($Action -eq 'apply') {
     }
     $pnpDeleteFailed = 0
     $pnpDeletedCount = 0
+    $pnpDeleted = New-Object System.Collections.ArrayList
     foreach ($oe in @($orphans.entries)) {
         if ($null -eq $oe) { continue }
         $kp = [string]$oe.key
         try {
             Delete-RegKeyTree $kp
+            [void]$pnpDeleted.Add($oe)
             $pnpDeletedCount++
         } catch { $pnpDeleteFailed++ }
+    }
+    if ($pnpDeletedCount -ne @($orphans.entries).Count) {
+        # Keep only keys actually removed in the journal before continuing;
+        # write-ahead originally listed all planned orphan deletions.
+        $pnpObj = [ordered]@{ valueEdits = @($pnpValueEdits.ToArray()); deletedKeys = @($pnpDeleted.ToArray()) }
+        $obj['pnp'] = $pnpObj
+        Save-EdidJournal $obj
     }
     Write-Output ("pnp_scrub: value_edits=" + $pnpScrubCount + " journaled_values=" + $pnpValueEdits.Count + " orphan_keys_deleted=" + $pnpDeletedCount + " orphan_delete_failed=" + $pnpDeleteFailed + " orphan_scan_skipped=" + [bool]$orphans.skipped + " active_keypath_rewritten=False kernel_pnp_residual=True")
     Write-Output ("override_written=True entries=" + $entries.Count + " reboot_required=True")

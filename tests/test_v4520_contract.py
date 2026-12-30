@@ -145,6 +145,10 @@ def test_edid_write_ahead_journal_contract() -> None:
     assert apply.index("Get-MonitorKeyScrubPlan") < save_pos
     assert "deletedKeys = @($orphans.entries)" in apply
     assert apply.index("Get-OrphanMonitorKeys $present") < save_pos
+    assert "Keep only keys actually removed in the journal" in apply
+    assert "$obj['pnp'] = $pnpObj" in apply
+    assert "Write-ahead journals may list orphan keys whose deletion" in src
+    assert "if ($null -ne $still)" in src
 
 
 def test_netcfg_write_ahead_journal_contract() -> None:
