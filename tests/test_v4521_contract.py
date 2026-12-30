@@ -208,7 +208,9 @@ def test_v4521_version_docs_and_release_notes() -> None:
     assert "IOCTL_STORAGE_PROTOCOL_COMMAND" in roadmap
     assert "VPD" in roadmap and "0x89" in roadmap
     assert "V4.5.21 host-side tests" in release
-    assert "V4.5.21 Windows" in release and "pending" in release
+    assert "V4.5.21 Windows" in release and "validated" in release.lower()
+    assert "CB3A4004-46F0-11D0-B08F-00609713053F" in roadmap
+    assert "STORAGE_PROTOCOL_STATUS_SUCCESS" in readme
     assert "storage filter architecture v2" in readme.lower()
     assert "GUID_DEVINTERFACE_DISK" in readme
     assert "IOCTL_STORAGE_PROTOCOL_COMMAND" in readme

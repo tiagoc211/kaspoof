@@ -211,11 +211,11 @@ def test_release_version_and_notes_4522() -> None:
     for text in (roadmap, release):
         lowered = text.lower()
         assert "oemcfgphase2load" in lowered or "phase2 load" in lowered
-        assert "pending" in lowered
+        assert "validated" in lowered
         assert "restore" in lowered
         assert "edge" in lowered or "edr" in lowered or "early user-mode" in lowered
-    assert "Windows runtime validation" in roadmap
-    assert "task timing" in release.lower()
+    assert "Validated on LAPTOP" in roadmap
+    assert "phase2-autoload.log" in release
     assert "storage provider" in release.lower()
     assert "V4.5.22 host-side tests" in release
-    assert "pending parent validation" in roadmap
+    assert "LastTaskResult=0" in release and "LastTaskResult=0" in roadmap

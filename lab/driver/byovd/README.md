@@ -83,7 +83,10 @@ ownership/AIK/SRK/BitLocker/Windows Hello or PCR state is touched. Validated
 on LAPTOP with TPM on (4.5.19): active `verify`/consistency 98/0, TPM caches
 0/absent and `EKPub` absent after boot re-scrub, idempotent second `scrub-net`,
 restore returned apply-time EK certs/EKPub and ORIGINAL 100/0; firmware TPM-off
-validation remains pending.
+validated on LAPTOP (4.5.22 cycle): Get-Tpm present/ready false, service
+Stopped, consistency `tpm.off=True layer_active=True` caches 0/EKPub absent,
+active 98/0; restore with TPM off restored apply-time EK certs/EKPub and
+ORIGINAL 100/0. `--skip-tpm` remains host-tested only.
 
 V4.5.20 hardening: `StorageAdapterSerialNumberProperty` is 57 (53 is
 topology and left untouched) and NVMe protocol-specific parsing accepts only
@@ -122,7 +125,8 @@ live filters (reboot required). Central storage IOCTL coverage is extended:
 `IOCTL_STORAGE_PROTOCOL_COMMAND` (verified `0x002DD3C0` =
 `CTL_CODE(0x2D, 0x04F0, METHOD_BUFFERED, FILE_READ_ACCESS|FILE_WRITE_ACCESS)`)
 handles NVMe admin IDENTIFY (opcode 0x06, CommandSpecific=1, success
-ReturnStatus) for CNS=1 Controller and CNS=0 Namespace with full
+ReturnStatus; `STORAGE_PROTOCOL_STATUS_SUCCESS=1` is required, pending/error
+responses are left untouched) for CNS=1 Controller and CNS=0 Namespace with full
 offset/length validation reusing the existing NVMe Identify patch functions;
 SAT SCSI ATA PASS-THROUGH (0x85/0xA1) IDENTIFY DEVICE/PACKET DEVICE
 (0xEC/0xA1) data-in replies reuse the ATA Identify patch; `IOCTL_ATA_PASS_THROUGH(_DIRECT)`
@@ -136,15 +140,33 @@ and appends `attached_dynamic`, `attached_pnp`, `attached_retry`,
 `vpd89_patched` (loader change is stats struct/output only; CLI unchanged).
 Host vectors (normal + ASAN/UBSAN) cover name parsing, tracker dedupe/remove/
 capacity, retry cadence, ProtocolCommand malformed/bounds cases, SAT ATA
-pass-through and VPD 0x89 valid/malformed pages. Windows x64/arm64 build,
-reproducibility and real LAPTOP dynamic-attach/spaceport/passthrough
-validation are pending. Residuals: PnP notification/retry behavior is
-source/host-tested only until that run; tracker caps at 512 live attachments;
-NVMe passthrough covers only admin IDENTIFY CNS 0/1 (no NVM/vendor/log/feature
-passthrough); SAT/VPD 0x89 coverage depends on the port/miniport forwarding
-those commands and leaves SAT-layer vendor/product/revision strings and
-non-identify ATA commands untouched; vendor miniport passthrough remains
-unpatched.
+pass-through and VPD 0x89 valid/malformed pages. Validated on LAPTOP x64 in
+the combined 4.5.22 build: PnP notification registered, existing 2 disks +
+spaceport attached, active verify/consistency 98/0; after fixing the WDK
+arrival GUID (`CB3A4004-46F0-11D0-B08F-00609713053F`) and adding a bounded
+rescan on arrival, temporary VHD attach raised `attached 3->4` with
+`attached_dynamic=1`, `attached_pnp=1`, `attach_failed=0`, detach
+`detached=1` (`attached` counter is cumulative). NVMe
+`IOCTL_STORAGE_PROTOCOL_COMMAND` admin Identify is rejected by Windows 26H2
+(`ioctl_err:317`) both active and original/flags0/adapter; active dispatch was
+confirmed (`protocol_cmd_requests 0->8`) and response patching is covered by
+host/WDK vectors; SCSI SAT ATA/VPD 0x89 are host/ASAN-tested only on the NVMe
+unit. Residuals: tracker caps at 512 attachments; later-spaceport retry not
+hardware-exercised; NVMe passthrough covers only admin IDENTIFY CNS 0/1;
+SAT/VPD 0x89 depend on port/miniport CDB forwarding and leave SAT-layer
+vendor/product/revision strings and non-identify ATA/SCSI commands untouched.
+
+V4.5.22 Phase 2 autoload: after an active apply, task `OemCfgPhase2Load`
+(SYSTEM, boot 15s + logon 10s, bounded retries) runs hidden
+`kaspoof.ps1 -Mode auto-load-driver` to load the x64 filter and refresh the
+storage provider cache; manual `load-driver` remains available and idempotent.
+Validated on LAPTOP x64 (including TPM off): apply registered the task,
+post-reboot auto-load logged `result=loaded`, `LastTaskResult=0`, `STATE:
+SPOOF ACTIVE`, verify/consistency 98/0 without manual load; manual load
+reported `driver_already_loaded=True seed_match=True`; restore/uninstall
+removes the task and original state is a clean no-op. Residual: early
+user-mode/EDR before task completion still sees original disk identity
+(two-phase window reduced, not eliminated).
 
 UEFI SMBIOS loader footprint (v4.5.17–v4.5.18): the firmware entry uses the
 generic description `Windows Boot Manager`; `stage-uefi.ps1` migrates legacy

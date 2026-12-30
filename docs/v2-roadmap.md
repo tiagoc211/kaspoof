@@ -106,8 +106,10 @@ verify/consistency 94/0 → restore → reboot → ORIGINAL verify 100/0; see
 `docs/release-steps.md` for per-surface results and residual/absent fields).
 The combined 4.5.19 package was validated on x64 LAPTOP with TPM enabled
 (active/restored verify+consistency 98/0 and 100/0, chassis serial placeholder
-derived, boot-time EK cache re-scrub, restore returns original TPM caches);
-firmware TPM-off validation remains pending until the laptop TPM is disabled.
+derived, boot-time EK cache re-scrub, restore returns original TPM caches) and
+with TPM disabled in firmware (active `tpm.off=True`, layer active, caches 0/
+EKPub absent, 98/0; restore originals and ORIGINAL 100/0). 4.5.21/4.5.22 were
+validated in the same combined cycle (see below).
 
 - [x] **4.5.1 — `Get-PhysicalDisk.UniqueId`**: filter attaches above
   `\Device\spaceport` and patches `IOCTL_SPACEPORT_GET_DRIVE_INFO` (0xE70408) /
@@ -354,7 +356,11 @@ firmware TPM-off validation remains pending until the laptop TPM is disabled.
   (`ek_cert_cache_entries=0`, `ekpub_present=False`), idempotent second
   `scrub-net`, active verify/consistency 98/0, and restore bringing back
   `EKCertStore=1`/`EKCertStoreECC=1`/`EKPub` with ORIGINAL 100/0. Firmware
-  TPM-off hardware validation remains pending.
+  TPM-off validated on LAPTOP: `Get-Tpm` present/ready false, service Stopped,
+  consistency `tpm.off=True layer_active=True layer_known=True`, caches 0/
+  `EKPub` absent/`stale_ek_cache_clear=True`, active 98/0; restore with TPM off
+  restored apply-time caches (1/1/EKPub) and ORIGINAL 100/0; apply/scrub-net/
+  restore exit 0 without TPM device/service; `--skip-tpm` remains host-tested.
 - [x] **4.5.20 — correctness/hardening follow-up (P0 review findings)**:
   driver `StorageAdapterSerialNumberProperty` corrected to 57 (`53` is
   `StorageAdapterPhysicalTopologyProperty`, never treated as adapter serial)
@@ -431,15 +437,23 @@ firmware TPM-off validation remains pending until the laptop TPM is disabled.
   unchanged). Host vectors cover disk-name parsing, tracker dedupe/remove/
   capacity, retry cadence, ProtocolCommand parser bounds/malformed cases,
   SAT ATA pass-through accepted/rejected cases and VPD 0x89 valid/malformed
-  pages (normal + ASAN/UBSAN). Windows build/reproducibility and real LAPTOP
-  dynamic hot-plug/spaceport/NVMe-passthrough validation are pending.
-  Residuals: kernel PnP notification callback and later-spaceport retry path
-  are host-tested/source-reviewed only until Windows validation; tracker caps
-  at 512 live attachments; NVMe passthrough covers only admin IDENTIFY
-  CNS 0/1 (no NVM/vendor security-log/feature passthrough); SAT ATA
-  PASS-THROUGH/VPD 0x89 depend on the port/miniport forwarding those CDBs and
-  leave SAT translation vendor/product/revision strings and non-identify ATA
-  commands untouched; vendor-specific miniport passthrough remains residual.
+  pages (normal + ASAN/UBSAN). Validated on LAPTOP in combined 4.5.22 build:
+  `pnp_notify_registered=1`, existing 2 disks + spaceport attached
+  (`attached=3`, `spaceport_attached=1`, `spaceport_patched=9..15`), active
+  verify/consistency 98/0; fixing two validation findings (PnP arrival GUID
+  corrected to `CB3A4004-46F0-11D0-B08F-00609713053F` + bounded rescan on
+  arrival, and NVMe `STORAGE_PROTOCOL_STATUS_SUCCESS=1`) enabled dynamic VHD
+  attach: `attached 3->4`, `attached_dynamic=1`, `attached_pnp=1`,
+  `attach_attempts 7->10`, `attach_duplicates 4->6`, `pnp_notify_events 2->3`,
+  `attach_failed=0`; detach `detached=1` (`attached` counter is cumulative).
+  NVMe `IOCTL_STORAGE_PROTOCOL_COMMAND` admin Identify is rejected by Windows
+  26H2 with `ioctl_err:317` both active/original and flags0/adapter; active
+  filter dispatch confirmed `protocol_cmd_requests 0->8`, response patching
+  remains host/WDK-vector covered. Residuals: tracker caps at 512; NVMe
+  passthrough covers only admin IDENTIFY CNS 0/1; SCSI SAT ATA/VPD 0x89
+  host-tested only on NVMe unit and depend on port/miniport CDB forwarding;
+  SAT-layer vendor/product/revision and non-identify ATA/SCSI commands remain
+  unpatched; later-spaceport retry path still not exercised on hardware.
 - [x] **4.5.22 — early automatic Phase 2 autoload/sync (two-phase preserved)**:
   `new-identity` apply (and `repair`/upgrade install) registers scheduled task
   `OemCfgPhase2Load` only when a staged active identity exists (cfgctl journal
@@ -462,11 +476,18 @@ firmware TPM-off validation remains pending until the laptop TPM is disabled.
   auto-load task presence/enabled/boot/logon triggers/action/last-result/log
   booleans; `STATE: PHASE 2 PENDING` remains valid before loader completion and
   successful autoload yields `STATE: SPOOF ACTIVE` when seed/layers match.
-  Source-contract host tests added. Windows runtime validation (task timing,
-  boot/login behavior, early-boot storage provider readiness, real
-  boot/logon auto-load lifecycle) is pending parent validation. Residual:
-  early user-mode readers or EDR scanning before task completion still see the
-  original disk identity (two-phase window reduced, not eliminated).
+  Source-contract host tests added. Validated on LAPTOP x64: apply registered
+  the task (post-apply `PHASE 2 PENDING`/`missing=disk_phase2`, task last result
+  267011 not yet run); after reboot auto-load succeeded without manual
+  `load-driver` (`phase2-autoload.log` `result=loaded attempt=1 ... rc=0
+  storage_cache_refreshed=True uniqueid_synced=True`, `LastTaskResult=0`),
+  `STATE: SPOOF ACTIVE`, `unified=YES`, `missing=none`, verify/consistency
+  98/0; manual `load-driver` idempotent (`driver_already_loaded=True
+  seed_match=True`, attached count unchanged); restore removed the task,
+  returned ORIGINAL 100/0 with task/journals/baseline absent and clean no-op
+  on original; TPM-off active/restore passed. Residual: early user-mode/EDR
+  before task completion still sees original disk identity (two-phase window
+  reduced, not eliminated).
 
 ## V3 BYOVD architecture (3.2.x, x64)
 
@@ -780,9 +801,13 @@ firmware TPM-off validation remains pending until the laptop TPM is disabled.
   idempotent `scrub-net`, restore of `EKCertStore=1`/`EKCertStoreECC=1`/`EKPub`;
   active 98/0 and restored ORIGINAL 100/0. Cached `ChassisSerialNumber` copies
   were absent on this unit (covered by host vectors).
-- [ ] Firmware TPM-off hardware validation for `4.5.19`/`4.5.20` (disable TPM
-  Device/State in BIOS/UEFI): consistency `tpm.off=True`/`present=False`/
-  `ready=False`, stale Endorsement EK cert/`EKPub` still scrubbed by apply/
-  scrub-net with exit 0 and no TPM service/device, `--skip-tpm` marker
-  inactive, restore returns originals; direct TPM/TBS challenge impossible
-  while firmware TPM is truly off. Pending laptop TPM disable.
+- [x] Firmware TPM-off hardware validation for `4.5.19`–`4.5.22` on LAPTOP
+  (TPM Device/State disabled in BIOS/UEFI, user confirmed off): Get-Tpm
+  present/ready false, service Stopped, consistency `tpm.off=True`,
+  `layer_active=True`, `layer_known=True`, `ek_cert_cache_entries=0`,
+  `ekpub_present=False`, `stale_ek_cache=False`, active 98/0; apply/scrub-net/
+  restore exit 0 without TPM device/service; restore with TPM off returned
+  apply-time Endorsement originals (`EKCertStore=1`, `EKCertStoreECC=1`,
+  `EKPub` present) and ORIGINAL 100/0; Phase 2 auto-load/restore worked with
+  TPM off. `--skip-tpm` remains host-tested only; direct TPM/TBS challenge
+  impossible while firmware TPM is truly off.
