@@ -1156,6 +1156,511 @@ static void test_storage_id_canonical_consistency(void)
     }
 }
 
+static void make_u16_name(const char *ascii, unsigned short *out, size_t cap)
+{
+    size_t i = 0;
+    while (ascii[i] != 0 && i + 1 < cap) {
+        out[i] = (unsigned short)(unsigned char)ascii[i];
+        i++;
+    }
+    out[i] = 0;
+}
+
+static void test_dynamic_attach_helpers(void)
+{
+    static const char *const kValidNames[] = {
+        "\\Device\\Harddisk0\\DR0",
+        "\\Device\\Harddisk2\\DR2",
+        "\\Device\\Harddisk12\\DR12",
+        "\\Device\\Harddisk63\\DR63",
+        "\\Device\\Harddisk64\\DR64",
+        "\\Device\\Harddisk127\\DR127",
+        "\\Device\\Harddisk1024\\DR1024",
+        "\\Device\\Harddisk4294967295\\DR4294967295"
+    };
+    static const ULONG kExpectedNums[] = { 0, 2, 12, 63, 64, 127, 1024, 0xFFFFFFFFu };
+    static const char *const kInvalidNames[] = {
+        "",
+        "\\Device\\Harddisk\\DR",
+        "\\Device\\Harddisk0",
+        "\\Device\\Harddisk0\\DR1",
+        "\\Device\\Harddisk1\\DR0",
+        "\\Device\\Harddisk01\\DR01",
+        "\\Device\\Harddisk0\\DR00",
+        "\\Device\\Harddisk0\\DR0x",
+        "\\Device\\Harddisk0\\DR0 ",
+        "\\Device\\Harddisk-1\\DR-1",
+        "\\Device\\Harddisk4294967296\\DR4294967296",
+        "\\Device\\Harddisk99999999999\\DR99999999999",
+        "\\Device\\Harddisks0\\DR0",
+        "Device\\Harddisk0\\DR0"
+    };
+    size_t i;
+    OEMCFG_ATTACH_TRACKER tracker;
+    OEMCFG_ATTACH_TRACKER full;
+    ULONG dueCount = 0, t;
+
+    for (i = 0; i < sizeof(kValidNames) / sizeof(kValidNames[0]); ++i) {
+        unsigned short name[128];
+        ULONG n = 0xDEADBEEFu;
+        make_u16_name(kValidNames[i], name, sizeof(name) / sizeof(name[0]));
+        CHECK(OemCfgFilterParseHarddiskName(name, &n) == 1, "valid harddisk name parses");
+        CHECK(n == kExpectedNums[i], "harddisk name number matches");
+        CHECK(OemCfgFilterParseHarddiskName(name, NULL) == 1, "null out number allowed");
+    }
+    for (i = 0; i < sizeof(kInvalidNames) / sizeof(kInvalidNames[0]); ++i) {
+        unsigned short name[128];
+        ULONG n = 0x1234u;
+        make_u16_name(kInvalidNames[i], name, sizeof(name) / sizeof(name[0]));
+        CHECK(OemCfgFilterParseHarddiskName(name, &n) == 0, "invalid harddisk name rejected");
+        CHECK(n == 0x1234u, "invalid harddisk name leaves output untouched");
+    }
+    CHECK(OemCfgFilterParseHarddiskName(NULL, NULL) == 0, "null harddisk name rejected");
+
+    OemCfgFilterTrackerInit(&tracker);
+    CHECK(tracker.Count == 0, "tracker init empty");
+    CHECK(OemCfgFilterTrackerFindTarget(&tracker, (PVOID)(size_t)0x1000) < 0,
+          "empty tracker has no target");
+    CHECK(OemCfgFilterTrackerAdd(&tracker, (PVOID)(size_t)0x1000, (PVOID)(size_t)0x2000,
+                                 OEMCFG_ATTACH_SRC_INITIAL, 0) == 1, "tracker adds disk");
+    CHECK(tracker.Count == 1, "tracker count after add");
+    CHECK(OemCfgFilterTrackerFindTarget(&tracker, (PVOID)(size_t)0x1000) == 0,
+          "tracker finds target");
+    CHECK(OemCfgFilterTrackerFindFilter(&tracker, (PVOID)(size_t)0x2000) == 0,
+          "tracker finds filter");
+    CHECK(OemCfgFilterTrackerAdd(&tracker, (PVOID)(size_t)0x1000, (PVOID)(size_t)0x3000,
+                                 OEMCFG_ATTACH_SRC_PNP, 0) == 0, "duplicate target rejected");
+    CHECK(OemCfgFilterTrackerAdd(&tracker, (PVOID)(size_t)0x4000, (PVOID)(size_t)0x2000,
+                                 OEMCFG_ATTACH_SRC_PNP, 0) == 0, "duplicate filter rejected");
+    CHECK(tracker.Count == 1, "duplicate adds keep count");
+    CHECK(OemCfgFilterTrackerAdd(&tracker, (PVOID)(size_t)0x4000, (PVOID)(size_t)0x5000,
+                                 OEMCFG_ATTACH_SRC_PNP, 0) == 1, "tracker adds second disk");
+    CHECK(OemCfgFilterTrackerAdd(&tracker, (PVOID)(size_t)0x6000, (PVOID)(size_t)0x7000,
+                                 OEMCFG_ATTACH_SRC_RETRY, 1) == 1, "tracker adds spaceport");
+    CHECK(tracker.Count == 3, "tracker count three");
+    CHECK(tracker.Entries[2].IsSpaceport == 1 && tracker.Entries[2].Source == OEMCFG_ATTACH_SRC_RETRY,
+          "spaceport tracker entry metadata");
+    CHECK(OemCfgFilterTrackerRemoveFilter(&tracker, (PVOID)(size_t)0x2000) == 1,
+          "tracker removes by filter");
+    CHECK(tracker.Count == 2, "tracker count after remove");
+    CHECK(OemCfgFilterTrackerFindFilter(&tracker, (PVOID)(size_t)0x2000) < 0,
+          "removed filter no longer found");
+    CHECK(OemCfgFilterTrackerFindTarget(&tracker, (PVOID)(size_t)0x6000) >= 0,
+          "remove keeps other entries");
+    CHECK(OemCfgFilterTrackerRemoveFilter(&tracker, (PVOID)(size_t)0x2000) == 0,
+          "double remove is no-op");
+    CHECK(OemCfgFilterTrackerAdd(&tracker, NULL, (PVOID)(size_t)0x8000, 0, 0) == 0,
+          "tracker rejects null target");
+    CHECK(OemCfgFilterTrackerAdd(NULL, (PVOID)(size_t)0x9000, (PVOID)(size_t)0xA000, 0, 0) == 0,
+          "tracker rejects null tracker");
+
+    OemCfgFilterTrackerInit(&full);
+    for (i = 0; i < OEMCFG_ATTACH_TRACK_MAX; ++i) {
+        int ok = OemCfgFilterTrackerAdd(&full,
+            (PVOID)(size_t)(0x10000u + i * 2u),
+            (PVOID)(size_t)(0x10001u + i * 2u),
+            OEMCFG_ATTACH_SRC_PNP, 0);
+        if (!ok) {
+            CHECK(0, "tracker fills capacity");
+            break;
+        }
+    }
+    CHECK(full.Count == OEMCFG_ATTACH_TRACK_MAX, "tracker reaches capacity");
+    CHECK(OemCfgFilterTrackerAdd(&full, (PVOID)(size_t)0x90000, (PVOID)(size_t)0x90001,
+                                 OEMCFG_ATTACH_SRC_PNP, 0) == 0, "tracker rejects overflow");
+    CHECK(full.Count == OEMCFG_ATTACH_TRACK_MAX, "tracker overflow keeps count");
+
+    CHECK(OemCfgFilterRetryDue(0) == 0, "retry tick 0 not due");
+    for (t = 1; t <= 10; ++t) {
+        CHECK(OemCfgFilterRetryDue(t) == 1, "retry first 10 ticks due");
+    }
+    CHECK(OemCfgFilterRetryDue(11) == 0, "retry 11s backoff");
+    CHECK(OemCfgFilterRetryDue(14) == 0, "retry 14s backoff");
+    CHECK(OemCfgFilterRetryDue(15) == 1, "retry 15s due");
+    CHECK(OemCfgFilterRetryDue(59) == 0, "retry 59s backoff");
+    CHECK(OemCfgFilterRetryDue(60) == 1, "retry 60s due");
+    CHECK(OemCfgFilterRetryDue(61) == 0, "retry 61s backoff");
+    CHECK(OemCfgFilterRetryDue(89) == 0, "retry 89s backoff");
+    CHECK(OemCfgFilterRetryDue(90) == 1, "retry 90s due");
+    CHECK(OemCfgFilterRetryDue(300) == 1, "retry 300s due");
+    for (t = 1; t <= 300; ++t) {
+        if (OemCfgFilterRetryDue(t)) dueCount++;
+    }
+    CHECK(dueCount == 28, "retry cadence is bounded");
+    CHECK(OEMCFG_DISK_SCAN_LIMIT > 63, "initial disk scan exceeds legacy 63 bound");
+    CHECK(OEMCFG_DISK_SAFETY_SCAN_LIMIT <= OEMCFG_DISK_SCAN_LIMIT,
+          "safety scan bounded by initial scan");
+    CHECK(OEMCFG_ATTACH_TRACK_MAX >= OEMCFG_DISK_SCAN_LIMIT,
+          "tracker capacity covers initial scan");
+}
+
+static void init_spc_buffer(u8 *buf, size_t total, ULONG dataLen)
+{
+    memset(buf, 0, total);
+    put_le32(buf + OEMCFG_SPC_OFF_VERSION, 1);
+    put_le32(buf + OEMCFG_SPC_OFF_LENGTH, 84);
+    put_le32(buf + OEMCFG_SPC_OFF_PROTOCOL, OEMCFG_PROTOCOL_NVME);
+    put_le32(buf + OEMCFG_SPC_OFF_RETURN, 0);
+    put_le32(buf + OEMCFG_SPC_OFF_CMDLEN, 64);
+    put_le32(buf + OEMCFG_SPC_OFF_DATA_IN_LEN, dataLen);
+    put_le32(buf + OEMCFG_SPC_OFF_DATA_IN_OFF, OEMCFG_SPC_OFF_COMMAND + 64);
+    put_le32(buf + OEMCFG_SPC_OFF_CMDSPEC, OEMCFG_SPC_CMD_NVME_ADMIN);
+    buf[OEMCFG_SPC_OFF_COMMAND] = OEMCFG_NVME_OPC_IDENTIFY;
+}
+
+static void test_storage_protocol_command(void)
+{
+    static const char kOrig[] = "S3Z9N0X12345";
+    static const char kExpected[] = "H7Q3X2U89069";
+    static const u8 kRaw8[8] = { 0x50, 0x00, 0xCC, 0xA8, 0xE6, 0xF4, 0x01, 0xC1 };
+    static const u8 kDerived8[8] = { 0x5D, 0x15, 0xC1, 0x92, 0xD6, 0x16, 0x7E, 0xC2 };
+    static const u8 kRaw16[16] = {
+        0x64, 0x79, 0xA7, 0x80, 0x40, 0x00, 0x4F, 0x2E,
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88
+    };
+    static const u8 kDerived16[16] = {
+        0x69, 0xF2, 0xC4, 0xC7, 0x85, 0xA4, 0x7B, 0xC8,
+        0xDE, 0x98, 0x0E, 0xD2, 0x8C, 0x24, 0x37, 0x6F
+    };
+    enum {
+        kDataOff = OEMCFG_SPC_OFF_COMMAND + 64,
+        kDataLen = 4096,
+        kGuard = 16,
+        kBufSize = kDataOff + kDataLen + kGuard
+    };
+    u8 buf[kBufSize];
+    u8 baseline[kBufSize];
+    u8 bad[kBufSize];
+    u8 beforeBad[kBufSize];
+    u8 *data;
+    char got[64];
+    char rev[OEMCFG_REVISION_LEN + 1];
+    int k;
+
+    strcpy(g_Seed, "test-seed");
+    OemCfgFilterDeriveCanonicalRevision(rev);
+    CHECK(OEMCFG_IOCTL_STORAGE_PROTOCOL_CMD == 0x002DD3C0u,
+          "IOCTL_STORAGE_PROTOCOL_COMMAND CTL_CODE");
+    CHECK(OEMCFG_SPC_OFF_COMMAND == 80u, "STORAGE_PROTOCOL_COMMAND Command offset");
+
+    /* Valid NVMe Identify Controller (CNS=1). */
+    init_spc_buffer(buf, sizeof(buf), kDataLen);
+    put_le32(buf + OEMCFG_SPC_OFF_COMMAND + 40u, OEMCFG_NVME_IDENTIFY_CNS_CONTROLLER);
+    data = buf + kDataOff;
+    memset(data, ' ', kDataLen);
+    memcpy(data + 4, kOrig, sizeof(kOrig) - 1);
+    memcpy(data + 24, "ACME NVME DISK", 14);
+    memcpy(data + 64, "1.0", 3);
+    memset(data + kDataLen, 0xCC, kGuard);
+    memcpy(beforeBad, buf, sizeof(buf));
+    CHECK(OemCfgFilterPatchProtocolCommand(buf, sizeof(buf)) == 1,
+          "protocol command controller identify patched");
+    trim_field(got, sizeof(got), (const char *)data + 4, 20);
+    CHECK(strcmp(got, kExpected) == 0, "protocol command serial canonical");
+    CHECK(memcmp(data + 64, rev, OEMCFG_REVISION_LEN) == 0,
+          "protocol command firmware canonical revision");
+    CHECK(memcmp(data + 24, beforeBad + kDataOff + 24, 40) != 0,
+          "protocol command model derived");
+    CHECK(memcmp(buf, beforeBad, kDataOff) == 0,
+          "protocol command header/command bytes preserved");
+    CHECK(memcmp(data + kDataLen, beforeBad + kDataOff + kDataLen, kGuard) == 0,
+          "protocol command guard bytes untouched");
+    memcpy(baseline, buf, sizeof(buf));
+
+    /* Valid NVMe Identify Namespace (CNS=0): NGUID/EUI64 canonical bytes. */
+    init_spc_buffer(buf, sizeof(buf), kDataLen);
+    put_le32(buf + OEMCFG_SPC_OFF_COMMAND + 40u, OEMCFG_NVME_IDENTIFY_CNS_NAMESPACE);
+    data = buf + kDataOff;
+    memset(data, 0, kDataLen);
+    memcpy(data + 104, kRaw16, 16);
+    memcpy(data + 120, kRaw8, 8);
+    memset(data + kDataLen, 0xCC, kGuard);
+    CHECK(OemCfgFilterPatchProtocolCommand(buf, sizeof(buf)) == 1,
+          "protocol command namespace identify patched");
+    CHECK(memcmp(data + 104, kDerived16, 16) == 0,
+          "protocol command NGUID canonical");
+    CHECK(memcmp(data + 120, kDerived8, 8) == 0,
+          "protocol command EUI64 canonical");
+    CHECK(memcmp(data + kDataLen, "\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC"
+                                    "\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", kGuard) == 0,
+          "protocol command namespace guard untouched");
+    CHECK(OemCfgFilterPatchProtocolCommand(buf, sizeof(buf)) == 1,
+          "protocol command namespace repatch allowed");
+
+    /* Zero NGUID/EUI64 fields stay zero (zero means not present). */
+    memset(data, 0, 128);
+    CHECK(OemCfgFilterPatchProtocolCommand(buf, sizeof(buf)) == 1,
+          "protocol command zero namespace handled");
+    for (k = 0; k < 128; ++k) {
+        if (data[k] != 0) {
+            CHECK(0, "protocol command zero namespace fields preserved");
+            break;
+        }
+    }
+
+#define BAD_SPC(label, stmt) do { \
+        memcpy(bad, baseline, sizeof(bad)); \
+        stmt; \
+        memcpy(beforeBad, bad, sizeof(bad)); \
+        CHECK(OemCfgFilterPatchProtocolCommand(bad, sizeof(bad)) == 0, label); \
+        CHECK(memcmp(bad, beforeBad, sizeof(bad)) == 0, label " unchanged"); \
+    } while (0)
+
+    CHECK(OemCfgFilterPatchProtocolCommand(NULL, sizeof(bad)) == 0,
+          "protocol command null buffer rejected");
+    memcpy(bad, baseline, sizeof(bad));
+    memcpy(beforeBad, baseline, sizeof(bad));
+    CHECK(OemCfgFilterPatchProtocolCommand(bad, kDataOff - 1) == 0,
+          "protocol command short buffer rejected");
+    CHECK(memcmp(bad, beforeBad, sizeof(bad)) == 0,
+          "protocol command short buffer unchanged");
+    BAD_SPC("protocol command wrong version rejected",
+            put_le32(bad + OEMCFG_SPC_OFF_VERSION, 2));
+    BAD_SPC("protocol command short declared length rejected",
+            put_le32(bad + OEMCFG_SPC_OFF_LENGTH, 79));
+    BAD_SPC("protocol command oversized declared length rejected",
+            put_le32(bad + OEMCFG_SPC_OFF_LENGTH, (ULONG)sizeof(bad) + 1));
+    BAD_SPC("protocol command SCSI protocol rejected",
+            put_le32(bad + OEMCFG_SPC_OFF_PROTOCOL, OEMCFG_PROTOCOL_SCSI));
+    BAD_SPC("protocol command ATA protocol rejected",
+            put_le32(bad + OEMCFG_SPC_OFF_PROTOCOL, OEMCFG_PROTOCOL_ATA));
+    BAD_SPC("protocol command unknown protocol rejected",
+            put_le32(bad + OEMCFG_SPC_OFF_PROTOCOL, 0));
+    BAD_SPC("protocol command error return status rejected",
+            put_le32(bad + OEMCFG_SPC_OFF_RETURN, 1));
+    BAD_SPC("protocol command zero command length rejected",
+            put_le32(bad + OEMCFG_SPC_OFF_CMDLEN, 0));
+    BAD_SPC("protocol command short command length rejected",
+            put_le32(bad + OEMCFG_SPC_OFF_CMDLEN, 63));
+    BAD_SPC("protocol command oversized command length rejected",
+            put_le32(bad + OEMCFG_SPC_OFF_CMDLEN, (ULONG)sizeof(bad) - OEMCFG_SPC_OFF_COMMAND + 1));
+    BAD_SPC("protocol command NVM command specific rejected",
+            put_le32(bad + OEMCFG_SPC_OFF_CMDSPEC, 2));
+    BAD_SPC("protocol command zero command specific rejected",
+            put_le32(bad + OEMCFG_SPC_OFF_CMDSPEC, 0));
+    BAD_SPC("protocol command non-identify opcode rejected",
+            bad[OEMCFG_SPC_OFF_COMMAND] = 0x01);
+    BAD_SPC("protocol command NVM read opcode rejected",
+            bad[OEMCFG_SPC_OFF_COMMAND] = 0x02);
+    BAD_SPC("protocol command unsupported CNS rejected",
+            put_le32(bad + OEMCFG_SPC_OFF_COMMAND + 40u, 2));
+    BAD_SPC("protocol command zero data length rejected",
+            put_le32(bad + OEMCFG_SPC_OFF_DATA_IN_LEN, 0));
+    BAD_SPC("protocol command data offset below header rejected",
+            put_le32(bad + OEMCFG_SPC_OFF_DATA_IN_OFF, 79));
+    BAD_SPC("protocol command data offset beyond buffer rejected",
+            put_le32(bad + OEMCFG_SPC_OFF_DATA_IN_OFF, (ULONG)sizeof(bad)));
+    BAD_SPC("protocol command truncated data length rejected",
+            put_le32(bad + OEMCFG_SPC_OFF_DATA_IN_OFF, (ULONG)sizeof(bad) - 16);
+            put_le32(bad + OEMCFG_SPC_OFF_DATA_IN_LEN, 0xFFFFFFFFu));
+#undef BAD_SPC
+
+    /* Truncated data length is clamped to the actual buffer; fields fully
+     * present are patched without touching trailing canary bytes. */
+    {
+        ULONG off = (ULONG)sizeof(bad) - 100;
+        memcpy(bad, baseline, sizeof(bad));
+        put_le32(bad + OEMCFG_SPC_OFF_DATA_IN_OFF, off);
+        put_le32(bad + OEMCFG_SPC_OFF_DATA_IN_LEN, 0xFFFFFFFFu);
+        memset(bad + off, ' ', 100);
+        memcpy(bad + off + 4, kOrig, sizeof(kOrig) - 1);
+        memset(bad + off + 72, 0xCC, 28);
+        CHECK(OemCfgFilterPatchProtocolCommand(bad, sizeof(bad)) == 1,
+              "protocol command clamped data patched");
+        trim_field(got, sizeof(got), (const char *)bad + off + 4, 20);
+        CHECK(strcmp(got, kExpected) == 0, "protocol command clamped serial canonical");
+        for (k = 0; k < 28; ++k) {
+            if (bad[off + 72 + k] != 0xCC) {
+                CHECK(0, "protocol command clamped trailing bytes untouched");
+                break;
+            }
+        }
+    }
+
+    /* Empty seed fails closed. */
+    memcpy(bad, baseline, sizeof(bad));
+    memcpy(beforeBad, baseline, sizeof(bad));
+    g_Seed[0] = 0;
+    CHECK(OemCfgFilterPatchProtocolCommand(bad, sizeof(bad)) == 0,
+          "protocol command empty seed fail-closed");
+    CHECK(memcmp(bad, beforeBad, sizeof(bad)) == 0,
+          "protocol command empty seed unchanged");
+    strcpy(g_Seed, "test-seed");
+}
+
+static void init_ata_identify(u8 *ata)
+{
+    memset(ata, 0, 512);
+    OemCfgFilterAtaWriteField(ata + 20, 20, "S3Z9N0X12345", 12);
+    OemCfgFilterAtaWriteField(ata + 46, 8, "1.0", 3);
+    OemCfgFilterAtaWriteField(ata + 54, 40, "ACME DISK MODEL", 15);
+}
+
+static void test_scsi_ata_and_vpd89(void)
+{
+    static const char kExpected[] = "H7Q3X2U89069";
+    u8 data[512 + 16];
+    u8 ataBefore[512];
+    u8 vpdBefore[4 + 568];
+    u8 cdb[16];
+    u8 vpd[4 + 568 + 16];
+    char rev[OEMCFG_REVISION_LEN + 1];
+    char got[64];
+    ULONG mask;
+    int k;
+
+    strcpy(g_Seed, "test-seed");
+    OemCfgFilterDeriveCanonicalRevision(rev);
+
+    /* SAT ATA PASS-THROUGH (16), PIO Data-In IDENTIFY DEVICE 0xEC. */
+    init_ata_identify(data);
+    memset(data + 512, 0xCC, 16);
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x85;
+    cdb[1] = (u8)(4u << 1);
+    cdb[2] = (u8)((1u << 3) | (1u << 2) | 2u); /* T_DIR=1, BYT_BLOK=1, T_LENGTH=2 */
+    cdb[6] = 1;
+    cdb[14] = 0xEC;
+    CHECK(OemCfgFilterIsScsiAtaIdentify(cdb, 16) == 1, "sat16 identify recognized");
+    CHECK(OemCfgFilterIsScsiAtaIdentify(cdb, 15) == 0, "sat16 short cdb rejected");
+    mask = OemCfgFilterPatchScsiCommand(data, sizeof(data), cdb, 16);
+    CHECK(mask == OEMCFG_SCSI_PATCH_ATA, "sat16 identify patched");
+    OemCfgFilterAtaReadField(data + 20, 20, got);
+    trim_field(got, sizeof(got), got, 20);
+    CHECK(strcmp(got, kExpected) == 0, "sat16 identify serial canonical");
+    OemCfgFilterAtaReadField(data + 46, 8, got);
+    CHECK(memcmp(got, rev, OEMCFG_REVISION_LEN) == 0, "sat16 identify fw derived");
+    for (k = 0; k < 16; ++k) {
+        if (data[512 + k] != 0xCC) {
+            CHECK(0, "sat16 identify guard untouched");
+            break;
+        }
+    }
+
+    /* SAT ATA PASS-THROUGH (12), IDENTIFY PACKET DEVICE 0xA1 accepted. */
+    init_ata_identify(data);
+    memset(data + 512, 0xCC, 16);
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0xA1;
+    cdb[1] = (u8)(4u << 1);
+    cdb[2] = (u8)((1u << 3) | 2u);
+    cdb[9] = 0xA1;
+    CHECK(OemCfgFilterIsScsiAtaIdentify(cdb, 12) == 1, "sat12 identify packet recognized");
+    CHECK(OemCfgFilterIsScsiAtaIdentify(cdb, 11) == 0, "sat12 short cdb rejected");
+    CHECK(OemCfgFilterIsScsiAtaIdentify(NULL, 16) == 0, "sat null cdb rejected");
+    mask = OemCfgFilterPatchScsiCommand(data, sizeof(data), cdb, 12);
+    CHECK(mask == OEMCFG_SCSI_PATCH_ATA, "sat12 identify packet patched");
+    OemCfgFilterAtaReadField(data + 20, 20, got);
+    trim_field(got, sizeof(got), got, 20);
+    CHECK(strcmp(got, kExpected) == 0, "sat12 identify packet serial canonical");
+
+    /* Malformed / non-identify SCSI ATA pass-through leaves data unchanged. */
+    init_ata_identify(data);
+    memcpy(ataBefore, data, 512);
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x85;
+    cdb[1] = (u8)(4u << 1);
+    cdb[2] = 2; /* T_DIR=0 data-out */
+    cdb[14] = 0xEC;
+    CHECK(OemCfgFilterIsScsiAtaIdentify(cdb, 16) == 0, "sat16 data-out rejected");
+    CHECK(OemCfgFilterPatchScsiCommand(data, sizeof(data), cdb, 16) == 0,
+          "sat16 data-out not patched");
+    CHECK(memcmp(data, ataBefore, 512) == 0, "sat16 data-out unchanged");
+    cdb[2] = (u8)(1u << 3); /* T_LENGTH=0 */
+    CHECK(OemCfgFilterIsScsiAtaIdentify(cdb, 16) == 0, "sat16 zero t_length rejected");
+    cdb[2] = (u8)((1u << 3) | 2u);
+    cdb[14] = 0x30; /* WRITE SECTORS */
+    CHECK(OemCfgFilterIsScsiAtaIdentify(cdb, 16) == 0, "sat16 non-identify rejected");
+    cdb[14] = 0xEC;
+    CHECK(OemCfgFilterPatchScsiCommand(data, 511, cdb, 16) == 0, "sat16 short data rejected");
+    CHECK(memcmp(data, ataBefore, 512) == 0, "sat16 short data unchanged");
+    CHECK(OemCfgFilterPatchScsiCommand(data, sizeof(data), NULL, 16) == 0,
+          "scsi null cdb rejected");
+    CHECK(OemCfgFilterPatchScsiCommand(data, sizeof(data), cdb, 0) == 0,
+          "scsi zero cdb length rejected");
+    CHECK(OemCfgFilterPatchScsiInquiry(data, sizeof(data), NULL, 16) == 0,
+          "inquiry null cdb rejected");
+
+    /* VPD page 0x89 (ATA Information): embedded IDENTIFY at +60. */
+    memset(vpd, 0, sizeof(vpd));
+    vpd[1] = 0x89;
+    vpd[2] = 0x02;
+    vpd[3] = 0x38; /* page length 568 */
+    vpd[56] = 0xEC;
+    init_ata_identify(vpd + 60);
+    memset(vpd + 4 + 568, 0xCC, 16);
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x12;
+    cdb[1] = 1;
+    cdb[2] = 0x89;
+    cdb[4] = 0x02;
+    cdb[5] = 0x3C;
+    mask = OemCfgFilterPatchScsiCommand(vpd, sizeof(vpd), cdb, 6);
+    CHECK(mask == (OEMCFG_SCSI_PATCH_INQUIRY | OEMCFG_SCSI_PATCH_VPD89),
+          "vpd89 patched mask");
+    OemCfgFilterAtaReadField(vpd + 60 + 20, 20, got);
+    trim_field(got, sizeof(got), got, 20);
+    CHECK(strcmp(got, kExpected) == 0, "vpd89 embedded serial canonical");
+    OemCfgFilterAtaReadField(vpd + 60 + 46, 8, got);
+    CHECK(memcmp(got, rev, OEMCFG_REVISION_LEN) == 0, "vpd89 embedded firmware revision derived");
+    for (k = 0; k < 16; ++k) {
+        if (vpd[4 + 568 + k] != 0xCC) {
+            CHECK(0, "vpd89 guard untouched");
+            break;
+        }
+    }
+
+    /* VPD 0x89 command 0xA1 also handled; malformed variants rejected. */
+    memset(vpd, 0, sizeof(vpd));
+    vpd[1] = 0x89;
+    vpd[2] = 0x02;
+    vpd[3] = 0x38;
+    vpd[56] = 0xA1;
+    init_ata_identify(vpd + 60);
+    CHECK(OemCfgFilterPatchScsiCommand(vpd, 572, cdb, 6) ==
+          (OEMCFG_SCSI_PATCH_INQUIRY | OEMCFG_SCSI_PATCH_VPD89),
+          "vpd89 identify packet patched");
+    /* Short page (pageLen < 568) left unchanged. */
+    memset(vpd, 0, sizeof(vpd));
+    vpd[1] = 0x89;
+    vpd[2] = 0x02;
+    vpd[3] = 0x37; /* 567 */
+    vpd[56] = 0xEC;
+    memset(vpd + 60, 'A', 512);
+    memcpy(vpdBefore, vpd, sizeof(vpdBefore));
+    CHECK(OemCfgFilterPatchScsiCommand(vpd, 572, cdb, 6) == 0,
+          "vpd89 short page rejected");
+    CHECK(memcmp(vpd, vpdBefore, sizeof(vpdBefore)) == 0, "vpd89 short page unchanged");
+    /* Declared full page but buffer one byte too short. */
+    memset(vpd, 0, sizeof(vpd));
+    vpd[1] = 0x89;
+    vpd[2] = 0x02;
+    vpd[3] = 0x38;
+    vpd[56] = 0xEC;
+    memset(vpd + 60, 'A', 512);
+    memcpy(vpdBefore, vpd, sizeof(vpdBefore));
+    CHECK(OemCfgFilterPatchScsiCommand(vpd, 571, cdb, 6) == 0,
+          "vpd89 short buffer rejected");
+    CHECK(memcmp(vpd, vpdBefore, sizeof(vpdBefore)) == 0, "vpd89 short buffer unchanged");
+    /* Page code mismatch / non-identify command code left unchanged. */
+    memset(vpd, 0, sizeof(vpd));
+    vpd[1] = 0x89;
+    vpd[2] = 0x02;
+    vpd[3] = 0x38;
+    vpd[56] = 0x2F; /* READ LOG EXT */
+    init_ata_identify(vpd + 60);
+    memcpy(vpdBefore, vpd, sizeof(vpdBefore));
+    CHECK(OemCfgFilterPatchScsiCommand(vpd, 572, cdb, 6) == 0,
+          "vpd89 non-identify command rejected");
+    CHECK(memcmp(vpd, vpdBefore, sizeof(vpdBefore)) == 0, "vpd89 non-identify unchanged");
+    vpd[56] = 0xEC;
+    vpd[1] = 0x80;
+    memcpy(vpdBefore, vpd, sizeof(vpdBefore));
+    CHECK(OemCfgFilterPatchScsiCommand(vpd, 572, cdb, 6) == 0,
+          "vpd89 wrong returned page code rejected");
+    CHECK(memcmp(vpd, vpdBefore, sizeof(vpdBefore)) == 0, "vpd89 wrong page unchanged");
+}
+
 int main(void)
 {
     test_serial_cross_surface();
@@ -1172,6 +1677,9 @@ int main(void)
     test_vpd80_large_page_padding();
     test_seed_fail_closed();
     test_storage_id_canonical_consistency();
+    test_dynamic_attach_helpers();
+    test_storage_protocol_command();
+    test_scsi_ata_and_vpd89();
     if (failures != 0) {
         fprintf(stderr, "%d vector check(s) failed\n", failures);
         return 1;

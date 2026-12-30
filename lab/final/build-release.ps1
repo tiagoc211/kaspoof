@@ -26,7 +26,7 @@
 # V3 Free requires Secure Boot OFF only for the unsigned UEFI SMBIOS loader;
 # DSE can stay ON and testsigning is not required.
 param(
-    [string]$Version = '4.5.20',
+    [string]$Version = '4.5.21',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
@@ -253,6 +253,7 @@ $notes = @(
     '  V4.5.18: SMBIOS Type 3 Chassis Serial Number derived for any non-empty value (including placeholder "Chassis Serial Number"); cached chassis serial copies synced.',
     '  V4.5.19: TPM EK cache scrub re-runs after boot via scrub-net/OemCfgNetScrub; TPM-off/absent is handled cleanly and stale Endorsement caches are still removed; --skip-tpm honored in journal; hardware EK/TPM2 challenge residual remains if TPM stays enabled in firmware.',
     '  V4.5.20: corrected storage property/protocol IDs (AdapterSerial=57, NVMe=3), canonical storage-id derivations across surfaces, UEFI/CfgCtl placeholder parity, strict 1-63 printable-ASCII seed contract with fail-closed driver/loader, write-ahead/transactional EDID+netcfg journals with safe planned-orphan recovery, stage-verification/rollback and strict unified status, security baseline restore, locale-resilient bcdedit/VSS + dynamic ESP mount letter, and volume-GUID identity checks before VBR restore writes.',
+    '  V4.5.21: storage filter architecture v2: PnP GUID_DEVINTERFACE_DISK notifications attach hot-plugged/new disks (including disk numbers above the bounded initial scan) with dedupe tracking, a coalesced KTIMER/KDPC retry worker attaches later spaceport, NVMe admin Identify via IOCTL_STORAGE_PROTOCOL_COMMAND, SAT ATA PASS-THROUGH 0x85/0xA1 IDENTIFY, VPD 0x89 ATA Information, and new stats counters.',
     '',
     'REQUIREMENTS: UEFI, Secure Boot OFF (unsigned UEFI SMBIOS loader), BitLocker OFF/suspended.',
     'DSE / Driver Signature Enforcement stays ON (testsigning OFF).',

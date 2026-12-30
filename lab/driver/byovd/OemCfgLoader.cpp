@@ -156,6 +156,19 @@ typedef struct _OEMCFG_STATS {
     uint32_t spaceport_drive_info;
     uint32_t spaceport_drive_list;
     uint32_t spaceport_patched;
+    uint32_t attach_attempts;
+    uint32_t attach_duplicates;
+    uint32_t attach_failed;
+    uint32_t attached_dynamic;
+    uint32_t attached_pnp;
+    uint32_t attached_retry;
+    uint32_t pnp_notify_registered;
+    uint32_t pnp_notify_events;
+    uint32_t spaceport_retries;
+    uint32_t protocol_cmd_requests;
+    uint32_t protocol_cmd_patched;
+    uint32_t scsi_ata_patched;
+    uint32_t vpd89_patched;
 } OEMCFG_STATS;
 
 typedef struct _COPY_MEMORY_BUFFER_INFO {
@@ -1492,6 +1505,13 @@ int wmain(int argc, wchar_t** argv) {
         wprintf(L" spaceport_attached=%u spaceport_info=%u spaceport_list=%u spaceport_patched=%u\n",
                 st.spaceport_attached, st.spaceport_drive_info,
                 st.spaceport_drive_list, st.spaceport_patched);
+        wprintf(L" attached_dynamic=%u attached_pnp=%u attached_retry=%u attach_attempts=%u attach_duplicates=%u attach_failed=%u pnp_notify_registered=%u pnp_notify_events=%u spaceport_retries=%u\n",
+                st.attached_dynamic, st.attached_pnp, st.attached_retry,
+                st.attach_attempts, st.attach_duplicates, st.attach_failed,
+                st.pnp_notify_registered, st.pnp_notify_events, st.spaceport_retries);
+        wprintf(L" protocol_cmd_requests=%u protocol_cmd_patched=%u scsi_ata_patched=%u vpd89_patched=%u\n",
+                st.protocol_cmd_requests, st.protocol_cmd_patched,
+                st.scsi_ata_patched, st.vpd89_patched);
         return st.attached_count > 0 ? 0 : 1;
     }
     if (cmd == L"unload" || cmd == L"remove") {
