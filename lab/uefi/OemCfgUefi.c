@@ -49,9 +49,14 @@
 //            keeps the '#' layout, DIMM part "16ATF2G64HZ-2G6E1" stays 20 chars).
 //            system-family additionally keeps pure-letter words (e.g. "HP OMEN")
 //            and only derives code tokens containing digits/underscores/dashes.
-//            OEM placeholder strings ("Chassis Serial Number", "Default string",
-//            "To Be Filled By O.E.M.", "Not Specified", "Chassis Asset Tag", ...)
-//            are left unchanged.
+//            OEM placeholder strings ("Default string", "To Be Filled By
+//            O.E.M.", "Not Specified", "Chassis Asset Tag", ...) are left
+//            unchanged. Dedicated exception (v4.5.18): SMBIOS Type 3 Chassis
+//            Serial Number (0x07) is derived for any non-empty original value,
+//            including generic firmware placeholders such as "Chassis Serial
+//            Number" that Windows exposes via Win32_SystemEnclosure.SerialNumber;
+//            empty/unset chassis serial and all other placeholder surfaces stay
+//            unchanged.
 //   domains: system-uuid, system-serial, system-sku, system-family,
 //            baseboard-serial, baseboard-asset, chassis-serial, chassis-asset,
 //            processor-serial, processor-asset, processor-part,
@@ -829,7 +834,8 @@ static void record_uuid_tokens(const u8 *old_raw, const u8 *new_raw) {
     }
 }
 
-static int set_string_logged(STRUC *s, u32 off, const char *val, const char *label, u32 *applied) {
+static int set_string_logged_opt(STRUC *s, u32 off, const char *val, const char *label,
+                                 u32 *applied, int record_tokens) {
     r_s("patch type="); r_dec(s->fmt[0]);
     r_s(" handle=0x"); r_hex(s->handle, 4);
     r_s(" "); r_s(label); r_s(": ");
@@ -848,10 +854,14 @@ static int set_string_logged(STRUC *s, u32 off, const char *val, const char *lab
         r_s("(none) -> ");
     }
     if (!set_string(s, off, val)) { r_s("(no room) FAILED\r\n"); return 0; }
-    if (had) record_token(prev, val);
+    if (had && record_tokens) record_token(prev, val);
     r_ch('"'); r_s(val); r_s("\" (idx "); r_dec(s->fmt[off]); r_s(")\r\n");
     *applied += 1;
     return 1;
+}
+
+static int set_string_logged(STRUC *s, u32 off, const char *val, const char *label, u32 *applied) {
+    return set_string_logged_opt(s, off, val, label, applied, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -1146,12 +1156,18 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                 // 0x07 Serial Number string, 0x08 Asset Tag Number string,
                 // 0x0E OEM-defined DWORD (SMBIOS 2.7+).
                 if ((u32)s->fmt[1] > 0x07) {
-                    if (get_string(s, 0x07, orig, sizeof(orig)) && !is_placeholder(orig)) {
+                    // v4.5.18: derive every non-empty chassis serial, including
+                    // firmware placeholders ("Chassis Serial Number") that
+                    // Windows reports as the chassis serial via WMI. Empty/
+                    // unset stays untouched. Do not record placeholder text as
+                    // a Type 11 OEM token so unrelated OEM strings are kept.
+                    if (get_string(s, 0x07, orig, sizeof(orig)) && orig[0] != 0) {
                         derive_pattern(seed, "chassis-serial", orig, val);
-                        set_string_logged(s, 0x07, val, "chassis-serial", applied);
+                        set_string_logged_opt(s, 0x07, val, "chassis-serial", applied,
+                                              !is_placeholder(orig));
                     } else {
                         r_s("patch type=3 handle=0x"); r_hex(s->handle, 4);
-                        r_s(" chassis-serial: placeholder/empty original kept\r\n");
+                        r_s(" chassis-serial: empty/unset original kept\r\n");
                         *skipped += 1;
                     }
                 }

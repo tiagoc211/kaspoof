@@ -26,7 +26,7 @@
 # V3 Free requires Secure Boot OFF only for the unsigned UEFI SMBIOS loader;
 # DSE can stay ON and testsigning is not required.
 param(
-    [string]$Version = '4.5.17',
+    [string]$Version = '4.5.18',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
@@ -250,6 +250,7 @@ $notes = @(
     '  V4.5.15: cosmetic CPU ProcessorNameString and microcode registry caches derived and re-scrubbed after boot; CPUID/hardware specs residual.',
     '  V4.5.16: SMBIOS Type 17 memory manufacturer/serial/asset/part/firmware/JEDEC IDs derived; direct SPD SMBus reads remain original.',
     '  V4.5.17: SMBIOS Type 2/3 asset + Type 3 OEM field derived; UEFI report/raw diagnostics opt-in and stale files removed; generic boot description.',
+    '  V4.5.18: SMBIOS Type 3 Chassis Serial Number derived for any non-empty value (including placeholder "Chassis Serial Number"); cached chassis serial copies synced.',
     '',
     'REQUIREMENTS: UEFI, Secure Boot OFF (unsigned UEFI SMBIOS loader), BitLocker OFF/suspended.',
     'DSE / Driver Signature Enforcement stays ON (testsigning OFF).'
