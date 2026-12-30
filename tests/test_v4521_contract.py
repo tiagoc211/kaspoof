@@ -44,6 +44,7 @@ def test_driver_dynamic_attach_architecture_v2() -> None:
     assert "OemCfgFilterRetryWorker" in src
     assert "OemCfgFilterRetryDpc" in src
     assert "OemCfgFilterPnpNotify" in src
+    assert "OemCfgFilterScanDisks(g_DriverObject, OEMCFG_DISK_SCAN_LIMIT, OEMCFG_ATTACH_SRC_PNP)" in src
     assert "KeSetTimerEx" in src and "KeCancelTimer" in src
     assert "IoAllocateWorkItem" in src and "IoQueueWorkItem" in src and "IoFreeWorkItem" in src
     assert "OemCfgFilterUnload" in src

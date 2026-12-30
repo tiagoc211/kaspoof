@@ -2870,9 +2870,12 @@ static NTSTATUS OemCfgFilterPnpNotify(PVOID NotificationStructure, PVOID Context
         return STATUS_SUCCESS;
     }
     if (!OemCfgFilterGuidEqual(&n->InterfaceClassGuid, &g_DiskInterfaceGuid)) return STATUS_SUCCESS;
-    if (OemCfgFilterGuidEqual(&n->Event, &g_DeviceInterfaceArrivalGuid) &&
-        n->SymbolicLinkName != NULL && g_DriverObject != NULL) {
-        OemCfgFilterAttachUnicode(g_DriverObject, n->SymbolicLinkName, FALSE, OEMCFG_ATTACH_SRC_PNP);
+    if (OemCfgFilterGuidEqual(&n->Event, &g_DeviceInterfaceArrivalGuid) && g_DriverObject != NULL) {
+        /* The interface symbolic link is a \\??\\SCSI#Disk... path, which
+         * IoGetDeviceObjectPointer cannot resolve directly as an NT device
+         * name. Rescan the bounded HarddiskN device-name set on arrival;
+         * existing attached disks are deduped and the new disk is attached. */
+        OemCfgFilterScanDisks(g_DriverObject, OEMCFG_DISK_SCAN_LIMIT, OEMCFG_ATTACH_SRC_PNP);
     }
     return STATUS_SUCCESS;
 }
