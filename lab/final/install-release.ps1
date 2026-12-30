@@ -184,8 +184,11 @@ try {
     $p2Name = 'OemCfgPhase2Load'
     $p2Task = Get-ScheduledTask -TaskName $p2Name -ErrorAction SilentlyContinue
     if ($p2Task) { Unregister-ScheduledTask -TaskName $p2Name -Confirm:$false -ErrorAction SilentlyContinue }
-    else { & schtasks.exe /Delete /TN $p2Name /F *> $null }
     $p2Gone = -not [bool](Get-ScheduledTask -TaskName $p2Name -ErrorAction SilentlyContinue)
+    if (-not $p2Gone) {
+        try { & schtasks.exe /Delete /TN $p2Name /F *> $null } catch { }
+        $p2Gone = -not [bool](Get-ScheduledTask -TaskName $p2Name -ErrorAction SilentlyContinue)
+    }
     if ($p2Gone) { Remove-Item -LiteralPath (Join-Path $Pd 'phase2-autoload.log') -Force -ErrorAction SilentlyContinue }
     Say ('legacy_phase2_autoload_removed=' + $p2Gone)
 } catch { Say ('legacy_phase2_autoload_error=' + $_.Exception.Message) }
