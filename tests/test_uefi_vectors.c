@@ -461,12 +461,52 @@ static void test_flags_and_determinism(void) {
     CHECK(strlen(a) == strlen("SYS12345"), "length preserved");
 }
 
+
+static void test_placeholder_parity_and_seed_contract(void) {
+    static const char *const extras[] = {
+        "System Asset Tag", "Asset-1234567890", "OEM Asset Tag",
+        "Not Applicable", "Not Present", "Not Known"
+    };
+    for (u32 i = 0; i < sizeof(extras) / sizeof(extras[0]); ++i) {
+        CHECK(is_placeholder(extras[i]), "uefi placeholder parity extra");
+        char lower[64];
+        u32 n = s_len(extras[i]);
+        for (u32 k = 0; k <= n; ++k) {
+            char c = extras[i][k];
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+            lower[k] = c;
+        }
+        CHECK(is_placeholder(lower), "uefi placeholder parity case-insensitive");
+    }
+    CHECK(!is_placeholder("UNIQUE-ASSET-42"), "uefi placeholder parity real asset");
+
+    CHECK(seed_text_valid("phase3-lab07-vm", 15), "uefi seed 15 valid");
+    CHECK(seed_text_valid("phase3-lab07-vm-1234567", 23), "uefi seed 23 valid");
+    {
+        char s63[64];
+        mem_zero(s63, sizeof(s63));
+        for (u32 i = 0; i < 63; ++i) s63[i] = 'a';
+        CHECK(seed_text_valid(s63, 63), "uefi seed 63 valid");
+        s63[63] = 'a';
+        CHECK(!seed_text_valid(s63, 64), "uefi seed 64 rejected");
+    }
+    CHECK(!seed_text_valid("", 0), "uefi empty seed rejected");
+    CHECK(!seed_text_valid("bad\nseed", 8), "uefi newline seed rejected");
+    {
+        char tab[4] = { 'a', '\t', 'b', 0 };
+        CHECK(!seed_text_valid(tab, 3), "uefi control seed rejected");
+        char hi[3] = { 'a', (char)0xC3, 0 };
+        CHECK(!seed_text_valid(hi, 2), "uefi non-ascii seed rejected");
+    }
+}
+
 int main(void) {
     test_identity_patches();
     test_placeholders_kept();
     test_chassis_serial_policy();
     test_chassis_type3_offsets_oem();
     test_flags_and_determinism();
+    test_placeholder_parity_and_seed_contract();
     if (failures != 0) {
         fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

@@ -91,7 +91,7 @@
   `GET_DRIVES` replies and `load-driver` refreshes the provider cache
   (validated on LAPTOP; non-NAA/EUI provider formats remain residual).
 
-## V4.5 identity surface expansion (4.5.1–4.5.19)
+## V4.5 identity surface expansion (4.5.1–4.5.20)
 
 Each point was implemented on an isolated branch/worktree as `4.5.N` against
 the `4.5.0` baseline and then merged in order into the combined `4.5.17`
@@ -355,6 +355,39 @@ firmware TPM-off validation remains pending until the laptop TPM is disabled.
   `scrub-net`, active verify/consistency 98/0, and restore bringing back
   `EKCertStore=1`/`EKCertStoreECC=1`/`EKPub` with ORIGINAL 100/0. Firmware
   TPM-off hardware validation remains pending.
+- [x] **4.5.20 — correctness/hardening follow-up (P0 review findings)**:
+  driver `StorageAdapterSerialNumberProperty` corrected to 57 (`53` is
+  `StorageAdapterPhysicalTopologyProperty`, never treated as adapter serial)
+  and NVMe protocol-specific parsing corrected to `ProtocolTypeNvme=3`
+  (`ProtocolTypeAta=2` left untouched); canonical storage identifier
+  derivation unified (`uid-id` bytes + hex decode/re-encode for printable
+  tokens) across `StorageDeviceIdProperty`/`StorageDeviceUniqueIdProperty`,
+  VPD 0x83, spaceport raw/printable and NVMe namespace NGUID/EUI64, with
+  `vendor` unified for StorageDeviceProperty/SCSI INQUIRY; VPD 0x80 >256-byte
+  page padding regression vector added. UEFI `is_placeholder` and CfgCtl
+  `IsSmbiosPlaceholder` lists are now identical (including the six previously
+  divergent asset/placeholder strings) while preserving the v4.5.18 Type 3
+  chassis-serial policy. Shared seed contract is non-empty printable ASCII
+  (0x20..0x7E) 1–63 chars (existing 23-char seeds valid), enforced in
+  CfgCtl `--seed`/apply, UEFI config (`seed_valid`), `OemCfgLoader load`,
+  stage-uefi.ps1 and kaspoof; driver/loader no longer fall back to a default
+  seed and fail closed on missing/invalid seeds. EDID and netcfg layers now
+  persist atomic write-ahead journals before the first mutation (planned PnP/
+  registry scrub originals included) with partial-apply recovery/PermanentAddress
+  fallback; kaspoof checks stage-uefi exit/config and verifies live layer
+  effects, rolls back staged layers on failure, and `unified`/STATE now require
+  the expected SMBIOS/cfgctl/MAC/EDID layers (and disk loader seed when loaded)
+  and report `missing:` explicitly. Security env changes (`VulnerableDriver
+  BlocklistEnable`, HVCI/VBS, Defender exclusions) save a non-overwritten
+  baseline under `C:\ProgramData\OemCfg\security-baseline.json` and
+  restore/uninstall put originals back; restore/probe ESP config no longer
+  carries the old seed. bcdedit parsing has locale-resilient GUID/EFI-path
+  fallbacks, vssadmin shadow counting accepts GUID patterns, and ESP staging
+  selects a free temporary drive letter instead of assuming `S:`. CfgCtl
+  volume journal records include the volume GUID path and restore refuses VBR
+  writes when the drive letter maps to a different volume (legacy no-GUID
+  journals keep the documented fallback). Host vectors/selftests updated;
+  Windows x64/arm64 rebuild + real-hardware validation remains pending.
 
 ## V3 BYOVD architecture (3.2.x, x64)
 

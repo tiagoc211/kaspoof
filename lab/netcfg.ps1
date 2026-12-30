@@ -123,7 +123,9 @@ function Save-Journal($entries) {
     $enc = Convert-JournalXor $seed $bytes
     $seedHex = (([Text.Encoding]::UTF8.GetBytes($seed)) | ForEach-Object { $_.ToString('x2') }) -join ''
     $text = "# netcfg journal v2`n# seed $seedHex`n" + [Convert]::ToBase64String($enc) + "`n"
-    Set-Content -LiteralPath $Journal -Value $text -Encoding ASCII
+    $tmp = $Journal + '.tmp'
+    [IO.File]::WriteAllText($tmp, $text, [Text.Encoding]::ASCII)
+    Move-Item -LiteralPath $tmp -Destination $Journal -Force
 }
 
 function Find-ClassKey($a) {
@@ -227,8 +229,12 @@ function Get-NicScrubRoots($a, $ck) {
     return $out
 }
 
-function Invoke-MacRegistryScrub($roots, [string]$orig12, [string]$spoof12, $priorScrubs) {
+function Get-MacRegistryScrubPlan($roots, [string]$orig12, [string]$spoof12, $priorScrubs) {
+    # Read-only planning pass: compute all registry copy rewrites and the
+    # journal records (original values) BEFORE any mutation. The caller saves
+    # the write-ahead journal first, then applies Updates.
     $list = New-Object System.Collections.Generic.List[object]
+    $updates = New-Object System.Collections.Generic.List[object]
     $seen = @{}
     foreach ($s in @($priorScrubs)) {
         if ($null -eq $s) { continue }
@@ -240,9 +246,6 @@ function Invoke-MacRegistryScrub($roots, [string]$orig12, [string]$spoof12, $pri
     }
     $origBytes = Get-MacBytes $orig12
     $spoofBytes = Get-MacBytes $spoof12
-    $updated = 0
-    # Re-apply previously journaled copies first: on a new seed they still hold
-    # the previous derived MAC, so the scan below would not match the original.
     foreach ($sc in $list) {
         $sp = [string]$sc.path
         $sn = [string]$sc.name
@@ -258,10 +261,7 @@ function Invoke-MacRegistryScrub($roots, [string]$orig12, [string]$spoof12, $pri
             if ($style) { $newVal = Format-MacLike $origText $spoof12 $style }
         }
         if ($null -eq $newVal) { continue }
-        try {
-            New-ItemProperty -LiteralPath $sp -Name $sn -Value $newVal -PropertyType $kind -Force -ErrorAction Stop | Out-Null
-            $updated++
-        } catch { }
+        [void]$updates.Add([pscustomobject]@{ path = $sp; name = $sn; kind = $kind; newValue = $newVal })
     }
     $skipNames = @('PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider', 'PSComputerName')
     $skipDirs = @('Properties', 'Configuration', 'Security')
@@ -297,24 +297,18 @@ function Invoke-MacRegistryScrub($roots, [string]$orig12, [string]$spoof12, $pri
                     }
                     if ($null -eq $newVal) { continue }
                     $storePath = Convert-RegProviderPath ([string]$key.Name)
-                    $writeOk = $true
-                    try {
-                        New-ItemProperty -LiteralPath $storePath -Name $name -Value $newVal -PropertyType $kind -Force -ErrorAction Stop | Out-Null
-                    } catch { $writeOk = $false }
-                    if (-not $writeOk) { continue }
                     $rk = $storePath.ToLower() + '|' + $name.ToLower()
-                    if (-not $seen.ContainsKey($rk)) {
-                        $rec = [pscustomobject]@{
-                            path     = $storePath
-                            name     = $name
-                            kind     = $kind
-                            encoding = $(if ($kind -eq 'Binary') { 'base64' } else { 'text' })
-                            original = $(if ($kind -eq 'Binary') { [Convert]::ToBase64String([byte[]]$val) } else { [string]$val })
-                        }
-                        $seen[$rk] = $true
-                        $list.Add($rec)
+                    if ($seen.ContainsKey($rk)) { continue }
+                    $rec = [pscustomobject]@{
+                        path     = $storePath
+                        name     = $name
+                        kind     = $kind
+                        encoding = $(if ($kind -eq 'Binary') { 'base64' } else { 'text' })
+                        original = $(if ($kind -eq 'Binary') { [Convert]::ToBase64String([byte[]]$val) } else { [string]$val })
                     }
-                    $updated++
+                    $seen[$rk] = $true
+                    $list.Add($rec)
+                    [void]$updates.Add([pscustomobject]@{ path = $storePath; name = $name; kind = $kind; newValue = $newVal })
                 }
             }
             foreach ($c in @(Get-ChildItem -LiteralPath $p -ErrorAction SilentlyContinue)) {
@@ -324,7 +318,22 @@ function Invoke-MacRegistryScrub($roots, [string]$orig12, [string]$spoof12, $pri
             }
         }
     }
-    return [pscustomobject]@{ Scrubs = $list.ToArray(); Updated = $updated }
+    return [pscustomobject]@{ Scrubs = $list.ToArray(); Updates = $updates.ToArray() }
+}
+
+function Invoke-MacRegistryScrubApply($updates) {
+    $updated = 0
+    foreach ($u in @($updates)) {
+        if ($null -eq $u) { continue }
+        $sp = [string]$u.path
+        $sn = [string]$u.name
+        if (-not $sp -or -not $sn) { continue }
+        try {
+            New-ItemProperty -LiteralPath $sp -Name $sn -Value $u.newValue -PropertyType ([string]$u.kind) -Force -ErrorAction Stop | Out-Null
+            $updated++
+        } catch { }
+    }
+    return $updated
 }
 
 function Restore-MacRegistryScrubs($scrubs) {
@@ -453,8 +462,21 @@ if ($Action -eq 'apply') {
                 $hadDefault = $hadDefaultNow
                 $origDefault = $defaultNow
             }
+            $origSource = 'journal'
         } else {
-            $orig = $cur
+            # No journal: recover original from PermanentAddress when the live
+            # MAC is already locally administered (partial prior apply/crash)
+            # instead of treating the spoofed MAC as the original.
+            $perm = ''
+            try { $perm = (([string]$a.PermanentAddress) -replace '[^0-9A-Fa-f]', '').ToLower() } catch { }
+            $curLocal = ($cur.Length -eq 12 -and $cur.Substring(1, 1) -match '[26ae]')
+            if ($curLocal -and $perm.Length -eq 12 -and $perm -ne $cur) {
+                $orig = $perm
+                $origSource = 'permanent_fallback'
+            } else {
+                $orig = $cur
+                $origSource = 'current'
+            }
             $createdParam = $false
             $hadValue = ($null -ne $ck.Props.NetworkAddress)
             $paramKeyExisted = $keyNow
@@ -462,15 +484,13 @@ if ($Action -eq 'apply') {
             $origDefault = $defaultNow
         }
         $spoof = Get-DerivedMac $Seed $orig
-        $madeParam = Ensure-ParamKey $ck.Path $spoof
-        if ($madeParam) { $createdParam = $true }
-        New-ItemProperty -LiteralPath $ck.Path -Name 'NetworkAddress' -Value $spoof.ToUpper() -PropertyType String -Force | Out-Null
-
+        if (-not $keyNow) { $createdParam = $true }
         $priorScrubs = @()
         if ($j -and ($j.PSObject.Properties.Name -contains 'scrubs')) { $priorScrubs = @($j.scrubs) }
         $scrubRoots = @(Get-NicScrubRoots $a $ck)
-        $scrubRes = Invoke-MacRegistryScrub $scrubRoots $orig $spoof $priorScrubs
-
+        # Plan registry copy rewrites (read-only) before persisting the
+        # write-ahead journal and before the first mutation.
+        $scrubPlan = Get-MacRegistryScrubPlan $scrubRoots $orig $spoof $priorScrubs
         $rec = [pscustomobject]@{
             guid            = $a.InterfaceGuid
             name            = $a.Name
@@ -483,10 +503,16 @@ if ($Action -eq 'apply') {
             paramKeyExisted = $paramKeyExisted
             hadDefault      = $hadDefault
             origDefault     = $origDefault
-            scrubs          = @($scrubRes.Scrubs)
+            origSource      = $origSource
+            scrubs          = @($scrubPlan.Scrubs)
         }
         $entries = @($entries | Where-Object { $_.guid -ne $a.InterfaceGuid }) + @($rec)
         Save-Journal $entries
+
+        $madeParam = Ensure-ParamKey $ck.Path $spoof
+        if ($madeParam) { $createdParam = $true }
+        New-ItemProperty -LiteralPath $ck.Path -Name 'NetworkAddress' -Value $spoof.ToUpper() -PropertyType String -Force | Out-Null
+        $updated = Invoke-MacRegistryScrubApply $scrubPlan.Updates
 
         $restarted = $false
         if (-not $NoRestart) { $restarted = Restart-Adapter $name }
@@ -494,7 +520,7 @@ if ($Action -eq 'apply') {
         $a2 = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
         $after = if ($a2) { Get-Mac12 $a2 } else { '' }
         Out ("adapter=$name spoof=$spoof registry_set=True param_key_created=$madeParam registry_copies_updated=" +
-             $scrubRes.Updated + " restarted=$restarted " +
+             $updated + " restarted=$restarted " +
              "mac_equals_spoof=" + ($after -eq $spoof) + " permanent_differs=" + (Get-PermanentDiffers $a2) +
              " status=" + $(if ($a2) { $a2.Status } else { 'missing' }) +
              " ipv4_count=" + $(if ($a2) { @(Get-NetIPAddress -InterfaceIndex $a2.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).Count } else { 0 }))
@@ -511,13 +537,36 @@ if ($Action -eq 'revert') {
         $ck = Find-ClassKey $a
         if (-not $ck) { Out ("adapter=$name class_key_found=False"); continue }
         $j = $entries | Where-Object { $_.guid -eq $a.InterfaceGuid } | Select-Object -First 1
+        $curMac = Get-Mac12 $a
         $removedValue = $false
         if ($null -ne $ck.Props.NetworkAddress) {
             Remove-ItemProperty -LiteralPath $ck.Path -Name 'NetworkAddress' -ErrorAction SilentlyContinue
             $removedValue = $true
         }
         $removedParam = $false
+        $restoredScrubs = 0
         $p = Join-Path $ck.Path 'Ndi\Params\NetworkAddress'
+        if (-not $j) {
+            # Journal absent (e.g. crash before write-ahead or legacy manual
+            # apply): fall back to PermanentAddress to restore param default
+            # and any registry copies that equal the current derived MAC.
+            $perm = ''
+            try { $perm = (([string]$a.PermanentAddress) -replace '[^0-9A-Fa-f]', '').ToUpper() } catch { }
+            if ($perm.Length -eq 12 -and $perm -ne $curMac.ToUpper()) {
+                try {
+                    $fbPlan = Get-MacRegistryScrubPlan (Get-NicScrubRoots $a $ck) $curMac $perm.ToLower() @()
+                    $restoredScrubs = Invoke-MacRegistryScrubApply $fbPlan.Updates
+                } catch { }
+                if (Test-Path -LiteralPath $p) {
+                    try {
+                        $def = [string](Get-ItemProperty -LiteralPath $p -Name 'default' -ErrorAction Stop).default
+                        if ($def -and $def.ToUpper() -eq $curMac.ToUpper()) {
+                            New-ItemProperty -LiteralPath $p -Name 'default' -Value $perm -PropertyType String -Force | Out-Null
+                        }
+                    } catch { }
+                }
+            }
+        }
         if ($j -and $j.createdParamKey -eq $true) {
             if (Test-Path -LiteralPath $p) {
                 Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
@@ -532,7 +581,6 @@ if ($Action -eq 'revert') {
                 }
             }
         }
-        $restoredScrubs = 0
         if ($j -and ($j.PSObject.Properties.Name -contains 'scrubs')) {
             $restoredScrubs = Restore-MacRegistryScrubs @($j.scrubs)
         }
@@ -543,7 +591,7 @@ if ($Action -eq 'revert') {
         $a2 = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
         $after = if ($a2) { Get-Mac12 $a2 } else { '' }
         Out ("adapter=$name removed_value=$removedValue removed_param_key=$removedParam restored_registry_copies=" +
-             $restoredScrubs + " restarted=$restarted " +
+             $restoredScrubs + " journal_present=" + [bool]$j + " restarted=$restarted " +
              "mac_is_globally_unique=" + ($after.Length -eq 12 -and $after.Substring(1, 1) -notmatch '[26ae]') +
              " status=" + $(if ($a2) { $a2.Status } else { 'missing' }))
     }

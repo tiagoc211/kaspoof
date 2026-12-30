@@ -30,7 +30,7 @@
 //       Revision[16] -> canonical 4-char revision token (Storage WMI
 //       FirmwareVersion / Get-StorageFirmwareInformation).
 //   * Additional IOCTL_STORAGE_QUERY_PROPERTY ids (v4.5.6):
-//       StorageAdapterSerialNumberProperty (53): printable ASCII wide serial ->
+//       StorageAdapterSerialNumberProperty (57): printable ASCII wide serial ->
 //         same-length format-preserving derived token
 //       StorageFruIdProperty (65): ASCII FRU identifier -> derived token; binary
 //         identifiers are left untouched so FRU checksums/formats stay valid
@@ -95,10 +95,48 @@ typedef struct _GUID {
 #endif
 
 #define OEMCFG_SEED_MAX   96
+#define OEMCFG_SEED_MAX_LEN 63
 #define OEMCFG_TOKEN_LEN  12
 #define OEMCFG_HASH_MAX   512
 #define OEMCFG_PATCH_MAX  0x10000
 #define OEMCFG_REVISION_LEN 4
+
+/* WDK ntddstor.h STORAGE_PROPERTY_ID / STORAGE_PROTOCOL_TYPE values.
+ * Confirmed against the Windows SDK ntddstor.h:
+ *   StorageAdapterSerialNumberProperty = 57
+ *   StorageTopologyTypeProperty / StorageAdapterPhysicalTopologyProperty = 53
+ *   StorageFruIdProperty = 65
+ *   StorageAdapterProtocolSpecificPropertyEx = 67
+ *   StorageDeviceProtocolSpecificPropertyEx = 68
+ *   ProtocolTypeScsi = 1, ProtocolTypeAta = 2, ProtocolTypeNvme = 3 */
+#define OEMCFG_PROP_DEVICE             0
+#define OEMCFG_PROP_DEVICE_ID          2
+#define OEMCFG_PROP_UNIQUE_ID          3
+#define OEMCFG_PROP_ADAPTER_PROTO      49
+#define OEMCFG_PROP_DEVICE_PROTO       50
+#define OEMCFG_PROP_TOPOLOGY           53
+#define OEMCFG_PROP_ADAPTER_SERIAL     57
+#define OEMCFG_PROP_FRU_ID             65
+#define OEMCFG_PROP_ADAPTER_PROTO_EX   67
+#define OEMCFG_PROP_DEVICE_PROTO_EX    68
+#define OEMCFG_PROTOCOL_SCSI           1u
+#define OEMCFG_PROTOCOL_ATA            2u
+#define OEMCFG_PROTOCOL_NVME           3u
+
+/* Query-property patch kinds (small integers passed directly as completion context). */
+#define OEMCFG_PATCH_DEVICE_PROP   1u
+#define OEMCFG_PATCH_UNIQUE_ID     2u
+#define OEMCFG_PATCH_PROTOCOL_SPEC 3u
+#define OEMCFG_PATCH_DEVICE_ID     4u
+#define OEMCFG_PATCH_SMART_IDENTIFY 5u
+#define OEMCFG_PATCH_FW_INFO       6u
+#define OEMCFG_PATCH_ADAPTER_SERIAL 7u
+#define OEMCFG_PATCH_DISK_LAYOUT   8u
+#define OEMCFG_PATCH_PART_INFO     9u
+#define OEMCFG_PATCH_SPACEPORT_INFO  10u
+#define OEMCFG_PATCH_SPACEPORT_DRIVES 11u
+#define OEMCFG_PATCH_FRU_ID        12u
+#define OEMCFG_PATCH_LAST_BUFFERED 12u
 
 #ifndef OEMCFG_HOST_TEST
 typedef struct _DEVICE_EXTENSION {
@@ -141,25 +179,6 @@ typedef struct _OEMCFG_STATS {
 } OEMCFG_STATS, *POEMCFG_STATS;
 static OEMCFG_STATS g_Stats = { 0x4F454D53u, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0 };
 
-/* Query-property patch kinds (small integers passed directly as completion context). */
-#define OEMCFG_PATCH_DEVICE_PROP   1u
-#define OEMCFG_PATCH_UNIQUE_ID     2u
-#define OEMCFG_PATCH_PROTOCOL_SPEC 3u
-#define OEMCFG_PATCH_DEVICE_ID     4u
-#define OEMCFG_PATCH_SMART_IDENTIFY 5u
-#define OEMCFG_PATCH_FW_INFO       6u
-#define OEMCFG_PATCH_ADAPTER_SERIAL 7u
-#define OEMCFG_PATCH_DISK_LAYOUT   8u
-#define OEMCFG_PATCH_PART_INFO     9u
-#define OEMCFG_PATCH_SPACEPORT_INFO  10u
-#define OEMCFG_PATCH_SPACEPORT_DRIVES 11u
-#define OEMCFG_PATCH_FRU_ID        12u
-#define OEMCFG_PATCH_LAST_BUFFERED 12u
-/* Additional STORAGE_PROPERTY_ID values (ntddstor.h). */
-#define OEMCFG_PROP_ADAPTER_SERIAL     53
-#define OEMCFG_PROP_FRU_ID             65
-#define OEMCFG_PROP_ADAPTER_PROTO_EX   67
-#define OEMCFG_PROP_DEVICE_PROTO_EX    68
 /* CTL_CODE(IOCTL_STORAGE_BASE=0x2D, 0x0700, METHOD_BUFFERED, FILE_ANY_ACCESS) */
 #define OEMCFG_IOCTL_FW_GET_INFO   0x002D1C00u
 /* Storage Spaces spaceport control device (\\.\spaceport): CTL_CODE(0xE7,
@@ -191,6 +210,23 @@ DRIVER_ADD_DEVICE OemCfgFilterAddDevice;
 #endif
 
 static char g_Seed[OEMCFG_SEED_MAX] = { 0 };
+
+/* Seed contract (v4.5.20): a non-empty printable ASCII string (0x20..0x7E,
+ * no controls/newlines/NUL) of at most 63 characters. The same contract is
+ * enforced by CfgCtl --seed, the UEFI config loader and stage-uefi.ps1.
+ * An empty/invalid seed fails closed: no storage identity is derived. */
+static int OemCfgFilterSeedValid(void)
+{
+    ULONG i = 0;
+    while (i < OEMCFG_SEED_MAX_LEN && g_Seed[i] != 0) {
+        unsigned char c = (unsigned char)g_Seed[i];
+        if (c < 0x20 || c > 0x7E) return 0;
+        ++i;
+    }
+    if (i == 0) return 0;
+    if (g_Seed[i] != 0) return 0;
+    return 1;
+}
 
 // ---------------------------------------------------------------------------
 // SHA-256 (compact, byte-oriented)
@@ -279,7 +315,6 @@ static const u8 kEncPrefixField[] = { 0x32, 0x2D, 0x33, 0x3E, 0x36, 0x3B, 0x38, 
 static const u8 kEncPrefixModel[] = { 0x32, 0x2D, 0x33, 0x3E, 0x36, 0x3B, 0x38, 0x75, 0x3E, 0x33, 0x29, 0x31, 0x77, 0x37, 0x35, 0x3E, 0x3F, 0x36, 0x75, 0x2C, 0x68, 0x75 };
 static const u8 kEncPrefixBytes[] = { 0x32, 0x2D, 0x33, 0x3E, 0x36, 0x3B, 0x38, 0x75, 0x3E, 0x33, 0x29, 0x31, 0x77, 0x38, 0x23, 0x2E, 0x3F, 0x29, 0x75, 0x2C, 0x6B, 0x75 };
 static const u8 kEncCtlPrefix[] = { 0x31, 0x2D, 0x39, 0x2E, 0x36, 0x60 };
-static const u8 kEncDefaultSeed[] = { 0x35, 0x3F, 0x37, 0x39, 0x3C, 0x3D, 0x77, 0x3E, 0x3F, 0x3C, 0x3B, 0x2F, 0x36, 0x2E };
 static const u8 kEncRegKey[] = { 0x06, 0x5A, 0x08, 0x5A, 0x3F, 0x5A, 0x3D, 0x5A, 0x33, 0x5A, 0x29, 0x5A, 0x2E, 0x5A, 0x28, 0x5A, 0x23, 0x5A, 0x06, 0x5A, 0x17, 0x5A, 0x3B, 0x5A, 0x39, 0x5A, 0x32, 0x5A, 0x33, 0x5A, 0x34, 0x5A, 0x3F, 0x5A, 0x06, 0x5A, 0x09, 0x5A, 0x35, 0x5A, 0x3C, 0x5A, 0x2E, 0x5A, 0x2D, 0x5A, 0x3B, 0x5A, 0x28, 0x5A, 0x3F, 0x5A, 0x06, 0x5A, 0x17, 0x5A, 0x33, 0x5A, 0x39, 0x5A, 0x28, 0x5A, 0x35, 0x5A, 0x29, 0x5A, 0x35, 0x5A, 0x3C, 0x5A, 0x2E, 0x5A, 0x06, 0x5A, 0x0D, 0x5A, 0x33, 0x5A, 0x34, 0x5A, 0x3E, 0x5A, 0x35, 0x5A, 0x2D, 0x5A, 0x29, 0x5A, 0x7A, 0x5A, 0x14, 0x5A, 0x0E, 0x5A, 0x06, 0x5A, 0x19, 0x5A, 0x2F, 0x5A, 0x28, 0x5A, 0x28, 0x5A, 0x3F, 0x5A, 0x34, 0x5A, 0x2E, 0x5A, 0x0C, 0x5A, 0x3F, 0x5A, 0x28, 0x5A, 0x29, 0x5A, 0x33, 0x5A, 0x35, 0x5A, 0x34, 0x5A, 0x06, 0x5A, 0x17, 0x5A, 0x2F, 0x5A, 0x36, 0x5A, 0x2E, 0x5A, 0x33, 0x5A, 0x37, 0x5A, 0x3F, 0x5A, 0x3E, 0x5A, 0x33, 0x5A, 0x3B, 0x5A, 0x06, 0x5A, 0x09, 0x5A, 0x23, 0x5A, 0x29, 0x5A, 0x2E, 0x5A, 0x3F, 0x5A, 0x37, 0x5A, 0x0A, 0x5A, 0x28, 0x5A, 0x35, 0x5A, 0x3C, 0x5A, 0x33, 0x5A, 0x36, 0x5A, 0x3F, 0x5A };
 static const u8 kEncSeedValue[] = { 0x16, 0x5A, 0x3B, 0x5A, 0x29, 0x5A, 0x2E, 0x5A, 0x0A, 0x5A, 0x28, 0x5A, 0x35, 0x5A, 0x3C, 0x5A, 0x33, 0x5A, 0x36, 0x5A, 0x3F, 0x5A, 0x0F, 0x5A, 0x2A, 0x5A, 0x3E, 0x5A, 0x3B, 0x5A, 0x2E, 0x5A, 0x3F, 0x5A };
 static const u8 kEncDevPrefix[] = { 0x06, 0x5A, 0x1E, 0x5A, 0x3F, 0x5A, 0x2C, 0x5A, 0x33, 0x5A, 0x39, 0x5A, 0x3F, 0x5A, 0x06, 0x5A };
@@ -320,8 +355,10 @@ static void OemCfgFilterReadSeed(VOID)
     NTSTATUS status;
     WCHAR keyBuf[128];
     WCHAR valBuf[32];
+    char candidate[OEMCFG_SEED_MAX];
 
-    OemCfgDecodeAscii(g_Seed, sizeof(g_Seed), kEncDefaultSeed, sizeof(kEncDefaultSeed));
+    /* Fail closed: never fall back to a known default seed. */
+    g_Seed[0] = 0;
     OemCfgDecodeWide(keyBuf, (ULONG)(sizeof(keyBuf) / sizeof(keyBuf[0])), kEncRegKey, sizeof(kEncRegKey));
     RtlInitUnicodeString(&keyName, keyBuf);
     InitializeObjectAttributes(&oa, &keyName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -333,16 +370,26 @@ static void OemCfgFilterReadSeed(VOID)
         OemCfgDecodeWide(valBuf, (ULONG)(sizeof(valBuf) / sizeof(valBuf[0])), kEncSeedValue, sizeof(kEncSeedValue));
         RtlInitUnicodeString(&valName, valBuf);
         status = ZwQueryValueKey(hKey, &valName, KeyValuePartialInformation, buf, sizeof(buf), &len);
-        if (NT_SUCCESS(status)) {
+        if (NT_SUCCESS(status) && len >= sizeof(KEY_VALUE_PARTIAL_INFORMATION)) {
             KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
-            if (info->Type == REG_SZ && info->DataLength >= sizeof(WCHAR)) {
+            if (info->Type == REG_SZ && info->DataLength >= sizeof(WCHAR) &&
+                info->DataLength <= sizeof(buf) - sizeof(KEY_VALUE_PARTIAL_INFORMATION)) {
                 WCHAR *ws = (WCHAR *)info->Data;
                 ULONG n = info->DataLength / sizeof(WCHAR);
-                ULONG i;
-                for (i = 0; i < n && i < 63 && ws[i] != 0; ++i) {
-                    g_Seed[i] = (char)(ws[i] & 0x7F);
+                ULONG i = 0;
+                int valid = 1;
+                while (i < n && ws[i] != 0) {
+                    if (i >= OEMCFG_SEED_MAX_LEN || ws[i] < 0x20 || ws[i] > 0x7E) {
+                        valid = 0;
+                        break;
+                    }
+                    candidate[i] = (char)ws[i];
+                    ++i;
                 }
-                g_Seed[i] = 0;
+                if (valid && i > 0 && i <= OEMCFG_SEED_MAX_LEN) {
+                    candidate[i] = 0;
+                    RtlCopyMemory(g_Seed, candidate, i + 1);
+                }
             }
         }
         ZwClose(hKey);
@@ -782,7 +829,7 @@ static void OemCfgFilterPatchDescriptor(PVOID Buffer, ULONG Length)
     char orig[128];
     char token[128];
 
-    if (Buffer == NULL || Length < sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
+    if (Buffer == NULL || Length < sizeof(STORAGE_DEVICE_DESCRIPTOR) || !OemCfgFilterSeedValid()) {
         return;
     }
     desc = (PSTORAGE_DEVICE_DESCRIPTOR)Buffer;
@@ -837,14 +884,58 @@ static void OemCfgFilterPatchDescriptor(PVOID Buffer, ULONG Length)
     }
 }
 
+/* Canonical binary storage identifier derivation (v4.5.20): every surface
+ * carrying the same logical identifier bytes (StorageDeviceIdProperty /
+ * StorageDeviceUniqueIdProperty binary descriptors, SCSI VPD 0x83 binary
+ * descriptors, Spaceport raw NAA/EUI field, NVMe Identify Namespace NGUID /
+ * EUI64) uses the single "uid-id" domain with the top nibble of byte 0
+ * preserved. This keeps derived bytes identical across tools/IOCTL paths. */
+static void OemCfgFilterDeriveStorageIdBytes(const u8 *orig, ULONG origLen, u8 *out, ULONG n)
+{
+    OemCfgFilterFillBytes("uid-id", (const char *)orig, origLen, out, n);
+    if (n > 0 && origLen > 0) {
+        out[0] = (u8)((orig[0] & 0xF0) | (out[0] & 0x0F));
+    }
+}
+
+typedef struct _OEMCFG_SKIP_RANGE {
+    ULONG Off;
+    ULONG Len;
+} OEMCFG_SKIP_RANGE;
+#define OEMCFG_MAX_SKIP_RANGES 64
+
+static void OemCfgFilterAddSkip(OEMCFG_SKIP_RANGE *ranges, ULONG *count, ULONG off, ULONG len)
+{
+    if (ranges == NULL || count == NULL || *count >= OEMCFG_MAX_SKIP_RANGES) return;
+    ranges[*count].Off = off;
+    ranges[*count].Len = len;
+    (*count)++;
+}
+
+static int OemCfgFilterSkipEnd(const OEMCFG_SKIP_RANGE *ranges, ULONG count, ULONG pos, ULONG *end)
+{
+    ULONG i;
+    for (i = 0; i < count; ++i) {
+        if (pos >= ranges[i].Off && pos < ranges[i].Off + ranges[i].Len) {
+            *end = ranges[i].Off + ranges[i].Len;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Parse a STORAGE_DEVICE_ID_DESCRIPTOR list (Version, Size, NumberOfIdentifiers,
  * then STORAGE_IDENTIFIER entries: CodeSet ULONG, Type ULONG, IdentifierSize
  * USHORT, NextOffset USHORT, Association ULONG, Identifier[idSize]) and derive
- * binary (NAA/EUI) identifier payloads in place. */
-static void OemCfgFilterPatchIdentifierList(u8 *b, ULONG Length, ULONG off)
+ * binary (NAA/EUI) identifier payloads in place. Binary payload ranges are
+ * recorded so the printable-run pass never double-derives already-derived
+ * binary bytes. */
+static void OemCfgFilterPatchIdentifierList(u8 *b, ULONG Length, ULONG off,
+                                            OEMCFG_SKIP_RANGE *ranges, ULONG *rangeCount)
 {
     ULONG count, cur, k;
 
+    if (b == NULL || !OemCfgFilterSeedValid()) return;
     if (off + 12 > Length) return;
     count = *(ULONG *)(b + off + 8);
     if (count > 64) return;
@@ -863,67 +954,15 @@ static void OemCfgFilterPatchIdentifierList(u8 *b, ULONG Length, ULONG off)
         payload = b + cur + 16;
         if (idSize == 0 || cur + 16 + idSize > Length) return;
         if (codeSet == 1 && idSize >= 4) {
-            /* binary designator (NAA type 3, EUI-64 type 2, ...): keep the top
-             * nibble of byte 0 (NAA format), derive the rest. */
             ULONG n = idSize > sizeof(derived) ? sizeof(derived) : idSize;
-            OemCfgFilterFillBytes("uid-id", (const char *)payload, idSize, derived, n);
-            derived[0] = (u8)((payload[0] & 0xF0) | (derived[0] & 0x0F));
+            OemCfgFilterDeriveStorageIdBytes(payload, idSize, derived, n);
             RtlCopyMemory(payload, derived, n);
+            OemCfgFilterAddSkip(ranges, rangeCount, cur + 16, idSize);
         }
         UNREFERENCED_PARAMETER(type);
         if (nextOff < 16) return;
         cur += nextOff;
     }
-}
-
-/* UniqueId / DeviceId descriptors: replace printable ASCII runs (>= 4 chars)
- * with same-length derived tokens; also derive binary NAA/EUI identifiers. */
-static void OemCfgFilterPatchUniqueId(PVOID Buffer, ULONG Length)
-{
-    u8 *b = (u8 *)Buffer;
-    ULONG i = 0;
-
-    if (b == NULL) return;
-    if (Length >= 28 && *(ULONG *)(b + 0) == 1) {
-        /* STORAGE_DEVICE_UNIQUE_IDENTIFIER: Version, Size, IdOffset, DeviceOffset */
-        OemCfgFilterPatchIdentifierList(b, Length, *(ULONG *)(b + 8));
-    }
-    while (i < Length) {
-        ULONG start = i;
-        while (i < Length && b[i] >= 0x20 && b[i] <= 0x7E) i++;
-        if (i - start >= 4) {
-            char out[64];
-            ULONG off, run = i - start;
-            for (off = 0; off < run; off += 64) {
-                ULONG chunk = run - off;
-                if (chunk > 64) chunk = 64;
-                OemCfgFilterFillDerived("uid", (const char *)b + start + off, chunk, out, chunk);
-                RtlCopyMemory(b + start + off, out, chunk);
-            }
-        }
-        if (i == start) i++;
-    }
-}
-
-/* ------------------------------------------------------------------------- */
-/* Storage Spaces spaceport cached drive identity. Get-PhysicalDisk.UniqueId
- * is built from the cached identifier returned by spaceport.sys
- * (IOCTL_SPACEPORT_GET_DRIVE_INFO = 0xE70408 / GET_DRIVES = 0xE70404), not
- * from a live StorageDeviceIdProperty query. The cached UniqueId is an ASCII
- * rendering of the same binary identifier exposed through VPD 0x83 /
- * StorageDeviceIdProperty (e.g. "eui.<16hex>" or bare "<16hex>"). Decode each
- * identifier token, apply the same "uid-id" byte derivation (with the NAA/EUI
- * top-nibble rule) used for those properties, and re-encode in place keeping
- * prefix, case and width; matching raw binary copies in the reply are patched
- * too. The reply is a METHOD_BUFFERED SystemBuffer copy, so this only edits
- * the caller's output data and cannot corrupt kernel structures. */
-
-static int OemCfgFilterHexVal(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
 }
 
 #ifdef OEMCFG_HOST_TEST
@@ -939,6 +978,14 @@ static char OemCfgFilterLowerHex(u8 v)
     return kLower[v & 15];
 }
 #endif
+
+static int OemCfgFilterHexVal(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
 
 static int OemCfgFilterSpaceportPrefixCI(const char *s, const char *prefix)
 {
@@ -973,10 +1020,135 @@ static int OemCfgFilterSpaceportIsUidToken(const char *s, ULONG n, int allowBare
     return 1;
 }
 
-/* StorageDeviceUniqueIdProperty / Get-Disk render a printable UniqueId run and
- * apply OemCfgFilterPatchUniqueId's ASCII "uid" transform over the whole run
- * (including any eui./naa. prefix). Spaceport replies carry that same printable
- * UniqueId; use the identical transform so Get-PhysicalDisk.UniqueId matches. */
+/* Canonical printable storage-id token derivation (v4.5.20): decode the
+ * eui./naa./bare hex rendering to identifier bytes, apply the same
+ * "uid-id" byte derivation (+ top-nibble preservation) as binary surfaces,
+ * and re-encode in place keeping prefix, digit count and per-digit case.
+ * A token therefore produces the same derived identifier bytes whether it is
+ * observed as a printable UniqueId string or as raw binary data. */
+static int OemCfgFilterDeriveUidToken(const char *tok, ULONG n, char *out)
+{
+    ULONG prefix = 0, hexLen, byteLen, i;
+    u8 bytes[16];
+    u8 derived[16];
+
+    if (n == 20 || n == 36) {
+        if (OemCfgFilterSpaceportPrefixCI(tok, "eui.") ||
+            OemCfgFilterSpaceportPrefixCI(tok, "naa.")) prefix = 4;
+    }
+    hexLen = n - prefix;
+    if (hexLen != 16 && hexLen != 32) return 0;
+    if (!OemCfgFilterSpaceportIsUidToken(tok, n, prefix == 0)) return 0;
+    byteLen = hexLen / 2;
+    for (i = 0; i < byteLen; ++i) {
+        int hi = OemCfgFilterHexVal(tok[prefix + i * 2]);
+        int lo = OemCfgFilterHexVal(tok[prefix + i * 2 + 1]);
+        if (hi < 0 || lo < 0) return 0;
+        bytes[i] = (u8)((hi << 4) | lo);
+    }
+    OemCfgFilterDeriveStorageIdBytes(bytes, byteLen, derived, byteLen);
+    {
+        static const char kUpper[] = "0123456789ABCDEF";
+        static const char kLower[] = "0123456789abcdef";
+        int lower = 0;
+        const char *hex;
+        for (i = 0; i < hexLen; ++i) {
+            char c = tok[prefix + i];
+            if (c >= 'a' && c <= 'f') { lower = 1; break; }
+        }
+        hex = lower ? kLower : kUpper;
+        for (i = 0; i < prefix; ++i) out[i] = tok[i];
+        for (i = 0; i < byteLen; ++i) {
+            out[prefix + i * 2] = hex[derived[i] >> 4];
+            out[prefix + i * 2 + 1] = hex[derived[i] & 0x0F];
+        }
+    }
+    return 1;
+}
+
+/* Derive printable ASCII runs (>= 4 chars). Pure UniqueId tokens use the
+ * canonical hex<->bytes derivation; other runs keep the legacy "uid" token
+ * transform. Bytes inside structural binary identifier payloads are skipped. */
+static void OemCfgFilterPatchPrintableRuns(u8 *b, ULONG Length,
+                                           const OEMCFG_SKIP_RANGE *ranges, ULONG rangeCount)
+{
+    ULONG i = 0;
+
+    while (i < Length) {
+        ULONG skipEnd;
+        if (OemCfgFilterSkipEnd(ranges, rangeCount, i, &skipEnd)) {
+            i = skipEnd;
+            continue;
+        }
+        if (b[i] >= 0x20 && b[i] <= 0x7E) {
+            ULONG start = i;
+            while (i < Length && b[i] >= 0x20 && b[i] <= 0x7E) i++;
+            if (i - start >= 4) {
+                ULONG run = i - start;
+                char tokenOut[64];
+                if (run <= 36 &&
+                    OemCfgFilterDeriveUidToken((const char *)b + start, run, tokenOut)) {
+                    RtlCopyMemory(b + start, tokenOut, run);
+                } else {
+                    char out[64];
+                    ULONG off;
+                    for (off = 0; off < run; off += 64) {
+                        ULONG chunk = run - off;
+                        if (chunk > 64) chunk = 64;
+                        OemCfgFilterFillDerived("uid", (const char *)b + start + off, chunk, out, chunk);
+                        RtlCopyMemory(b + start + off, out, chunk);
+                    }
+                }
+            }
+        } else {
+            i++;
+        }
+    }
+}
+
+/* STORAGE_DEVICE_ID_DESCRIPTOR (DeviceIdProperty): header at +0. */
+static void OemCfgFilterPatchDeviceIdDescriptor(PVOID Buffer, ULONG Length)
+{
+    u8 *b = (u8 *)Buffer;
+    OEMCFG_SKIP_RANGE ranges[OEMCFG_MAX_SKIP_RANGES];
+    ULONG rangeCount = 0;
+
+    if (b == NULL || !OemCfgFilterSeedValid()) return;
+    OemCfgFilterPatchIdentifierList(b, Length, 0, ranges, &rangeCount);
+    OemCfgFilterPatchPrintableRuns(b, Length, ranges, rangeCount);
+}
+
+/* STORAGE_DEVICE_UNIQUE_IDENTIFIER (UniqueIdProperty) and generic buffers:
+ * derive structured binary identifiers, then printable ASCII runs. */
+static void OemCfgFilterPatchUniqueId(PVOID Buffer, ULONG Length)
+{
+    u8 *b = (u8 *)Buffer;
+    OEMCFG_SKIP_RANGE ranges[OEMCFG_MAX_SKIP_RANGES];
+    ULONG rangeCount = 0;
+
+    if (b == NULL || !OemCfgFilterSeedValid()) return;
+    if (Length >= 28 && *(ULONG *)(b + 0) == 1) {
+        /* STORAGE_DEVICE_UNIQUE_IDENTIFIER: Version, Size, IdOffset, DeviceOffset */
+        ULONG idOff = *(ULONG *)(b + 8);
+        if (idOff >= 16 && idOff + 12 <= Length) {
+            OemCfgFilterPatchIdentifierList(b, Length, idOff, ranges, &rangeCount);
+        }
+    }
+    OemCfgFilterPatchPrintableRuns(b, Length, ranges, rangeCount);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Storage Spaces spaceport cached drive identity. Get-PhysicalDisk.UniqueId
+ * is built from the cached identifier returned by spaceport.sys
+ * (IOCTL_SPACEPORT_GET_DRIVE_INFO = 0xE70408 / GET_DRIVES = 0xE70404), not
+ * from a live StorageDeviceIdProperty query. The cached UniqueId is an ASCII
+ * rendering of the same binary identifier exposed through VPD 0x83 /
+ * StorageDeviceIdProperty (e.g. "eui.<16hex>" or bare "<16hex>"). Decode each
+ * identifier token with the canonical byte derivation, and re-encode in place
+ * keeping prefix, case and width; matching raw binary copies in the reply are
+ * patched too. The reply is a METHOD_BUFFERED SystemBuffer copy, so this only
+ * edits the caller's output data and cannot corrupt kernel structures. */
+
 static ULONG OemCfgFilterSpaceportPatchAscii(u8 *buf, ULONG len, ULONG *tokens)
 {
     ULONG i = 0, changed = 0;
@@ -987,10 +1159,9 @@ static ULONG OemCfgFilterSpaceportPatchAscii(u8 *buf, ULONG len, ULONG *tokens)
             char out[64];
             while (i < len && buf[i] >= 0x20 && buf[i] <= 0x7E) i++;
             n = i - start;
-            if (n >= 16 && n <= 48 &&
-                OemCfgFilterSpaceportIsUidToken((const char *)buf + start, n, 1)) {
+            if (n >= 16 && n <= 36 &&
+                OemCfgFilterDeriveUidToken((const char *)buf + start, n, out)) {
                 (*tokens)++;
-                OemCfgFilterFillDerived("uid", (const char *)buf + start, n, out, n);
                 if (memcmp(buf + start, out, n) != 0) {
                     RtlCopyMemory(buf + start, out, n);
                     changed++;
@@ -1016,10 +1187,10 @@ static ULONG OemCfgFilterSpaceportPatchUtf16(u8 *buf, ULONG len, ULONG *tokens)
                 tmp[n++] = (char)buf[i];
                 i += 2;
             }
-            if (n >= 16 && n <= 48 &&
-                OemCfgFilterSpaceportIsUidToken(tmp, n, 0)) {
+            if (n >= 16 && n <= 36 &&
+                OemCfgFilterSpaceportIsUidToken(tmp, n, 1) &&
+                OemCfgFilterDeriveUidToken(tmp, n, out)) {
                 (*tokens)++;
-                OemCfgFilterFillDerived("uid", tmp, n, out, n);
                 for (k = 0; k < n; ++k) {
                     if (buf[runStart + k * 2] != (u8)out[k]) {
                         buf[runStart + k * 2] = (u8)out[k];
@@ -1040,7 +1211,7 @@ static ULONG OemCfgFilterSpaceportPatchUtf16(u8 *buf, ULONG len, ULONG *tokens)
  * SATA/SAS drives expose the 8-byte identifier here and Windows formats it as
  * uppercase hex for Get-PhysicalDisk.UniqueId. NVMe drives carry a printable
  * eui./naa. token elsewhere in the record (handled above). Derive 8 bytes for
- * NAA type 2/5 and 16 bytes for NAA type 6 with the same uid-id rule. */
+ * NAA type 2/5 and 16 bytes for NAA type 6 with the canonical uid-id rule. */
 static ULONG OemCfgFilterSpaceportPatchRawField(u8 *buf, ULONG len)
 {
     const ULONG off = 0xCAA;
@@ -1064,8 +1235,7 @@ static ULONG OemCfgFilterSpaceportPatchRawField(u8 *buf, ULONG len)
         }
     }
     if (!nonzero) return 0;
-    OemCfgFilterFillBytes("uid-id", (const char *)p, n, derived, n);
-    derived[0] = (u8)((p[0] & 0xF0) | (derived[0] & 0x0F));
+    OemCfgFilterDeriveStorageIdBytes(p, n, derived, n);
     if (memcmp(p, derived, n) == 0) return 0;
     RtlCopyMemory(p, derived, n);
     return 1;
@@ -1076,7 +1246,7 @@ static ULONG OemCfgFilterPatchSpaceport(PVOID Buffer, ULONG Length)
     u8 *buf = (u8 *)Buffer;
     ULONG tokens = 0, changed = 0;
 
-    if (buf == NULL || Length == 0) return 0;
+    if (buf == NULL || Length == 0 || !OemCfgFilterSeedValid()) return 0;
     changed += OemCfgFilterSpaceportPatchAscii(buf, Length, &tokens);
     changed += OemCfgFilterSpaceportPatchUtf16(buf, Length, &tokens);
     if (tokens == 0) changed += OemCfgFilterSpaceportPatchRawField(buf, Length);
@@ -1098,7 +1268,7 @@ static void OemCfgFilterPatchNvmeIdentify(PVOID Data, ULONG Length)
     char out[64];
     ULONG i;
 
-    if (d == NULL || Length < 72) return;
+    if (d == NULL || Length < 72 || !OemCfgFilterSeedValid()) return;
 
     /* Serial number (20 bytes, ASCII, space padded) -> format-preserving serial. */
     for (i = 0; i < 20 && i < sizeof(orig) - 1; ++i) orig[i] = (char)d[4 + i];
@@ -1127,7 +1297,7 @@ static void OemCfgFilterPatchAdapterSerial(PVOID Buffer, ULONG Length)
     char out[129];
     ULONG chars, n = 0, i;
 
-    if (b == NULL || Length < 10) return;
+    if (b == NULL || Length < 10 || !OemCfgFilterSeedValid()) return;
     chars = (Length - 8) / 2;
     if (chars > 128) chars = 128;
     for (i = 0; i < chars; ++i) {
@@ -1157,7 +1327,7 @@ static void OemCfgFilterPatchFruId(PVOID Buffer, ULONG Length)
     char orig[256];
     char out[256];
 
-    if (b == NULL || Length < 12) return;
+    if (b == NULL || Length < 12 || !OemCfgFilterSeedValid()) return;
     idSize = (ULONG)b[8] | ((ULONG)b[9] << 8) | ((ULONG)b[10] << 16) | ((ULONG)b[11] << 24);
     if (idSize == 0 || idSize > Length - 12) return;
     len = idSize;
@@ -1182,19 +1352,22 @@ static void OemCfgFilterPatchNvmeIdentifyNamespace(PVOID Data, ULONG Length)
     ULONG i;
     int nz;
 
-    if (d == NULL || Length < 128) return;
+    if (d == NULL || Length < 128 || !OemCfgFilterSeedValid()) return;
     nz = 0;
     for (i = 0; i < 16; ++i) if (d[104 + i] != 0) nz = 1;
     if (nz) {
         RtlCopyMemory(orig, d + 104, 16);
-        OemCfgFilterFillBytes("nvme-nguid", (const char *)orig, 16, out, 16);
+        /* NGUID is a logical namespace identifier: same canonical "uid-id"
+         * byte derivation as StorageDeviceIdProperty / VPD83 / spaceport. */
+        OemCfgFilterDeriveStorageIdBytes(orig, 16, out, 16);
         RtlCopyMemory(d + 104, out, 16);
     }
     nz = 0;
     for (i = 0; i < 8; ++i) if (d[120 + i] != 0) nz = 1;
     if (nz) {
         RtlCopyMemory(orig, d + 120, 8);
-        OemCfgFilterFillBytes("nvme-eui64", (const char *)orig, 8, out, 8);
+        /* EUI64 identifier bytes use the same canonical bytes domain. */
+        OemCfgFilterDeriveStorageIdBytes(orig, 8, out, 8);
         RtlCopyMemory(d + 120, out, 8);
     }
 }
@@ -1209,7 +1382,7 @@ static void OemCfgFilterPatchFirmwareInfo(PVOID Buffer, ULONG Length)
     u8 *b = (u8 *)Buffer;
     ULONG count, i;
 
-    if (b == NULL || Length < 24) return;
+    if (b == NULL || Length < 24 || !OemCfgFilterSeedValid()) return;
     count = b[9];
     if (count > 16) count = 16;
     for (i = 0; i < count; ++i) {
@@ -1424,7 +1597,7 @@ static void OemCfgFilterPatchRawDiskRead(PVOID Buffer, ULONG Length, u64 AbsOffs
     OEMCFG_RAW_ARRAY_MARK marks[OEMCFG_RAW_MAX_PATCHED_ARRAYS];
     ULONG markCount = 0;
 
-    if (buf == NULL || Length < 92) return;
+    if (buf == NULL || Length < 92 || !OemCfgFilterSeedValid()) return;
     if (AbsOffset > (~(u64)0) - (u64)Length) return;
     RtlZeroMemory(marks, sizeof(marks));
 
@@ -1460,7 +1633,7 @@ static void OemCfgFilterPatchPartitionEntry(PARTITION_INFORMATION_EX *pe)
     GUID orig;
     GUID out;
 
-    if (pe == NULL || pe->PartitionLength.QuadPart == 0) return;
+    if (pe == NULL || pe->PartitionLength.QuadPart == 0 || !OemCfgFilterSeedValid()) return;
     if (pe->PartitionStyle == PARTITION_STYLE_GPT) {
         if (OemCfgFilterGuidIsZero(&pe->Gpt.PartitionId)) return;
         RtlCopyMemory(&orig, &pe->Gpt.PartitionId, sizeof(orig));
@@ -1481,7 +1654,7 @@ static void OemCfgFilterPatchDiskLayout(PVOID Buffer, ULONG Length)
     ULONG off;
     ULONG i;
 
-    if (Buffer == NULL) return;
+    if (Buffer == NULL || !OemCfgFilterSeedValid()) return;
     header = FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
     if (Length < header) return;
     dl = (PDRIVE_LAYOUT_INFORMATION_EX)Buffer;
@@ -1508,7 +1681,7 @@ static void OemCfgFilterPatchDiskLayout(PVOID Buffer, ULONG Length)
 
 static void OemCfgFilterPatchPartitionInfo(PVOID Buffer, ULONG Length)
 {
-    if (Buffer == NULL || Length < sizeof(PARTITION_INFORMATION_EX)) return;
+    if (Buffer == NULL || Length < sizeof(PARTITION_INFORMATION_EX) || !OemCfgFilterSeedValid()) return;
     OemCfgFilterPatchPartitionEntry((PARTITION_INFORMATION_EX *)Buffer);
 }
 
@@ -1521,15 +1694,16 @@ static void OemCfgFilterPatchProtocolSpecific(PVOID Buffer, ULONG Length)
     u8 *b = (u8 *)Buffer;
     ULONG proto, dataType, reqValue, dataOff, dataLen, start;
 
-    if (b == NULL || Length < 8 + 40) return;
+    if (b == NULL || Length < 8 + 40 || !OemCfgFilterSeedValid()) return;
     proto = *(ULONG *)(b + 8 + 0);
     dataType = *(ULONG *)(b + 8 + 4);
     reqValue = *(ULONG *)(b + 8 + 8);
     dataOff = *(ULONG *)(b + 8 + 16);
     dataLen = *(ULONG *)(b + 8 + 20);
-    /* ProtocolTypeNvme = 2, NVMeDataTypeIdentify = 1,
-     * NVME_IDENTIFY_CNS_NAMESPACE = 0 / NVME_IDENTIFY_CNS_CONTROLLER = 1 */
-    if (proto != 2 || dataType != 1) return;
+    /* WDK ntddstor.h: ProtocolTypeScsi=1, ProtocolTypeAta=2, ProtocolTypeNvme=3.
+     * NVMeDataTypeIdentify = 1; CNS namespace=0 / controller=1. ATA (proto=2)
+     * identify-like buffers must be left untouched (no NVMe corruption). */
+    if (proto != OEMCFG_PROTOCOL_NVME || dataType != 1) return;
     if (reqValue != 0 && reqValue != 1) return;
     if (dataOff < 40 || dataOff > Length - 8) return;
     start = 8 + dataOff;
@@ -1548,13 +1722,15 @@ static void OemCfgFilterPatchScsiInquiry(PVOID Data, ULONG Length, PUCHAR Cdb, U
 {
     u8 *d = (u8 *)Data;
 
-    if (d == NULL || Length < 36 || CdbLen < 6) return;
+    if (d == NULL || Length < 36 || CdbLen < 6 || !OemCfgFilterSeedValid()) return;
     if (Cdb[0] != 0x12) return;
 
     if ((Cdb[1] & 1) == 0) {
-        /* Standard INQUIRY: vendor 8, product 16, revision 4 (space padded). */
+        /* Standard INQUIRY: vendor 8, product 16, revision 4 (space padded).
+         * Vendor uses the same "vendor" domain as StorageDeviceProperty
+         * VendorId so the same original vendor string derives identically. */
         char rev[OEMCFG_REVISION_LEN + 1];
-        OemCfgFilterPatchFixedField((char *)d + 8, 8, "scsi-vendor");
+        OemCfgFilterPatchFixedField((char *)d + 8, 8, "vendor");
         OemCfgFilterPatchModelField((char *)d + 16, 16, 0);
         OemCfgFilterDeriveCanonicalRevision(rev);
         RtlCopyMemory(d + 32, rev, OEMCFG_REVISION_LEN);
@@ -1571,7 +1747,10 @@ static void OemCfgFilterPatchScsiInquiry(PVOID Data, ULONG Length, PUCHAR Cdb, U
         } else if (page == 0x83) {
             /* Device identification page: descriptors of
              * { codeSet, (assoc<<4)|type, reserved, len, payload... }.
-             * Derive binary NAA/EUI payloads structurally, then printable runs. */
+             * Binary identifiers share the canonical "uid-id" byte derivation
+             * with StorageDeviceIdProperty/spaceport; ASCII descriptor payloads
+             * use the canonical printable-token/uid derivation. Binary payloads
+             * are skipped by the printable pass so they are never double-derived. */
             ULONG off = 0;
             while (off + 4 <= pageLen) {
                 UCHAR codeSet = d[4 + off];
@@ -1580,13 +1759,13 @@ static void OemCfgFilterPatchScsiInquiry(PVOID Data, ULONG Length, PUCHAR Cdb, U
                 if (codeSet == 1 && len >= 4) {
                     u8 derived[64];
                     ULONG n = len > sizeof(derived) ? sizeof(derived) : len;
-                    OemCfgFilterFillBytes("vpd83-id", (const char *)(d + 4 + off + 4), len, derived, n);
-                    derived[0] = (u8)((d[4 + off + 4] & 0xF0) | (derived[0] & 0x0F));
+                    OemCfgFilterDeriveStorageIdBytes(d + 4 + off + 4, len, derived, n);
                     RtlCopyMemory(d + 4 + off + 4, derived, n);
+                } else {
+                    OemCfgFilterPatchPrintableRuns(d + 4 + off + 4, len, NULL, 0);
                 }
                 off += 4 + len;
             }
-            OemCfgFilterPatchUniqueId(d + 4, pageLen);
         }
     }
 }
@@ -1620,7 +1799,7 @@ static void OemCfgFilterPatchAtaIdentify(PVOID Data, ULONG Length)
     char orig[80];
     char field[80];
 
-    if (d == NULL || Length < 512) return;
+    if (d == NULL || Length < 512 || !OemCfgFilterSeedValid()) return;
 
     /* Serial words 10..19 -> bytes 20..39 (20 bytes): format-preserving,
      * written back in ATA 16-bit word byte order like model/firmware. */
@@ -1644,6 +1823,23 @@ static void OemCfgFilterPatchAtaIdentify(PVOID Data, ULONG Length)
 // ---------------------------------------------------------------------------
 // Dispatch
 // ---------------------------------------------------------------------------
+/* Standard-query property classification (host-testable). Property 53 is
+ * StorageAdapterPhysicalTopologyProperty (no identifier payload) and must not
+ * be treated as StorageAdapterSerialNumberProperty (57). */
+static ULONG OemCfgFilterClassifyStandardProperty(ULONG propertyId)
+{
+    if (propertyId == OEMCFG_PROP_DEVICE) return OEMCFG_PATCH_DEVICE_PROP;
+    if (propertyId == OEMCFG_PROP_UNIQUE_ID) return OEMCFG_PATCH_UNIQUE_ID;
+    if (propertyId == OEMCFG_PROP_DEVICE_ID) return OEMCFG_PATCH_DEVICE_ID;
+    if (propertyId == OEMCFG_PROP_DEVICE_PROTO ||
+        propertyId == OEMCFG_PROP_ADAPTER_PROTO ||
+        propertyId == OEMCFG_PROP_ADAPTER_PROTO_EX ||
+        propertyId == OEMCFG_PROP_DEVICE_PROTO_EX) return OEMCFG_PATCH_PROTOCOL_SPEC;
+    if (propertyId == OEMCFG_PROP_ADAPTER_SERIAL) return OEMCFG_PATCH_ADAPTER_SERIAL;
+    if (propertyId == OEMCFG_PROP_FRU_ID) return OEMCFG_PATCH_FRU_ID;
+    return 0;
+}
+
 #ifndef OEMCFG_HOST_TEST
 static POEMCFG_PATCH_CTX OemCfgFilterPrepareBuffered(OEMCFG_PATCH_KIND kind, PVOID data, ULONG len,
                                                    PUCHAR cdb, UCHAR cdbLen)
@@ -1727,8 +1923,7 @@ static NTSTATUS OemCfgFilterPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp,
                     OemCfgFilterPatchProtocolSpecific(sys, len);
                 } else if (c == OEMCFG_PATCH_DEVICE_ID) {
                     /* STORAGE_DEVICE_ID_DESCRIPTOR: identifiers start at +12 */
-                    OemCfgFilterPatchIdentifierList((u8 *)sys, len, 0);
-                    OemCfgFilterPatchUniqueId(sys, len);
+                    OemCfgFilterPatchDeviceIdDescriptor(sys, len);
                 } else if (c == OEMCFG_PATCH_FW_INFO) {
                     OemCfgFilterPatchFirmwareInfo(sys, len);
                 } else if (c == OEMCFG_PATCH_SMART_IDENTIFY) {
@@ -1927,25 +2122,23 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
         if (code == IOCTL_STORAGE_QUERY_PROPERTY && inLen >= sizeof(STORAGE_PROPERTY_QUERY)) {
             PSTORAGE_PROPERTY_QUERY q = (PSTORAGE_PROPERTY_QUERY)sys;
             if (q->QueryType == PropertyStandardQuery) {
-                if (q->PropertyId == StorageDeviceProperty) {
+                ULONG kind = OemCfgFilterClassifyStandardProperty(q->PropertyId);
+                if (kind == OEMCFG_PATCH_DEVICE_PROP) {
                     InterlockedIncrement((LONG*)&g_Stats.prop_device);
-                    completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_DEVICE_PROP;
-                } else if (q->PropertyId == StorageDeviceUniqueIdProperty) {
+                    completionContext = (PVOID)(ULONG_PTR)kind;
+                } else if (kind == OEMCFG_PATCH_UNIQUE_ID) {
                     InterlockedIncrement((LONG*)&g_Stats.prop_unique_id);
-                    completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_UNIQUE_ID;
-                } else if (q->PropertyId == StorageDeviceIdProperty) {
+                    completionContext = (PVOID)(ULONG_PTR)kind;
+                } else if (kind == OEMCFG_PATCH_DEVICE_ID) {
                     InterlockedIncrement((LONG*)&g_Stats.prop_device_id);
-                    completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_DEVICE_ID;
-                } else if (q->PropertyId == StorageDeviceProtocolSpecificProperty ||
-                           q->PropertyId == StorageAdapterProtocolSpecificProperty ||
-                           q->PropertyId == OEMCFG_PROP_ADAPTER_PROTO_EX ||
-                           q->PropertyId == OEMCFG_PROP_DEVICE_PROTO_EX) {
+                    completionContext = (PVOID)(ULONG_PTR)kind;
+                } else if (kind == OEMCFG_PATCH_PROTOCOL_SPEC) {
                     InterlockedIncrement((LONG*)&g_Stats.prop_protocol);
-                    completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_PROTOCOL_SPEC;
-                } else if (q->PropertyId == OEMCFG_PROP_ADAPTER_SERIAL) {
-                    completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_ADAPTER_SERIAL;
-                } else if (q->PropertyId == OEMCFG_PROP_FRU_ID) {
-                    completionContext = (PVOID)(ULONG_PTR)OEMCFG_PATCH_FRU_ID;
+                    completionContext = (PVOID)(ULONG_PTR)kind;
+                } else if (kind == OEMCFG_PATCH_ADAPTER_SERIAL) {
+                    completionContext = (PVOID)(ULONG_PTR)kind;
+                } else if (kind == OEMCFG_PATCH_FRU_ID) {
+                    completionContext = (PVOID)(ULONG_PTR)kind;
                 }
             }
         } else if (code == IOCTL_DISK_GET_DRIVE_LAYOUT_EX) {
