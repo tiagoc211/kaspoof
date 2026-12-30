@@ -440,6 +440,33 @@ firmware TPM-off validation remains pending until the laptop TPM is disabled.
   PASS-THROUGH/VPD 0x89 depend on the port/miniport forwarding those CDBs and
   leave SAT translation vendor/product/revision strings and non-identify ATA
   commands untouched; vendor-specific miniport passthrough remains residual.
+- [x] **4.5.22 — early automatic Phase 2 autoload/sync (two-phase preserved)**:
+  `new-identity` apply (and `repair`/upgrade install) registers scheduled task
+  `OemCfgPhase2Load` only when a staged active identity exists (cfgctl journal
+  seed == SMBIOS ESP config `mode=patch` valid seed) and the x64
+  `OemCfgLoader.exe` exists; restore/uninstall and apply rollback remove the
+  task. Task runs as SYSTEM (`S-1-5-18`, highest privileges) with a 15 s delayed
+  `BootTrigger` plus 10 s delayed `LogonTrigger` fallback,
+  `StartWhenAvailable=true`, `IgnoreNew`, 5-minute execution limit and bounded
+  retries (3 attempts / 10 s delay) so boot/login never hangs. The hidden
+  action runs `kaspoof.ps1 -Mode auto-load-driver`, which validates the active
+  seed (rejects missing/invalid/mismatched seed, probe/restored/original
+  state), reuses the manual `load-driver` load + storage-provider/spaceport
+  cache refresh path, no-ops cleanly (exit 0, no GUI) on restored/original,
+  no-seed, ARM64, or missing-loader states, and writes only sanitized
+  booleans/counts/rc to `C:\ProgramData\OemCfg\phase2-autoload.log` (no seed or
+  raw IDs). Manual `-Mode load-driver` stays supported and idempotent:
+  `driver_loaded=True` with matching seed refreshes/no-ops instead of
+  double-loading (different loaded seed fails safely). Status report,
+  preflight, status JSON (`phase2_autoload`) and consistency-check INFO expose
+  auto-load task presence/enabled/boot/logon triggers/action/last-result/log
+  booleans; `STATE: PHASE 2 PENDING` remains valid before loader completion and
+  successful autoload yields `STATE: SPOOF ACTIVE` when seed/layers match.
+  Source-contract host tests added. Windows runtime validation (task timing,
+  boot/login behavior, early-boot storage provider readiness, real
+  boot/logon auto-load lifecycle) is pending parent validation. Residual:
+  early user-mode readers or EDR scanning before task completion still see the
+  original disk identity (two-phase window reduced, not eliminated).
 
 ## V3 BYOVD architecture (3.2.x, x64)
 

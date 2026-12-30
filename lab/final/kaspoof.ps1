@@ -16,9 +16,13 @@
 #                  loaded at runtime through a signed vulnerable driver (BYOVD).
 #                  DSE stays ON; Secure Boot stays OFF (unsigned UEFI loader).
 #                  Two-phase: apply -> restart -> Load disk driver (Phase 2).
+#                  v4.5.22: after an active apply, scheduled task OemCfgPhase2Load
+#                  early auto-loads the x64 disk filter at boot/logon and syncs
+#                  storage cache; manual load-driver remains valid and idempotent.
 #
 # Modes: -Mode gui (default) | status | verify | audit | new-identity | restore |
-#        uninstall | deep-clean | preflight | repair | backup-seed | restore-seed |
+#        uninstall | deep-clean | preflight | repair | load-driver | unload-driver |
+#        auto-load-driver | phase2-task | backup-seed | restore-seed |
 #        profile-save | profile-list | profile-apply | profile-delete
 #        -Seed <hex> for new-identity (default: random 16-byte hex)
 #        -Path <file> for backup-seed / restore-seed
@@ -29,7 +33,7 @@
 #        -PurgeVss / -PurgeUsn / -PurgeEventLogs (with deep-clean: destructive opt-in trace cleanup;
 #        full event-log wipe is opt-in only, targeted network/registry scrub runs by default)
 param(
-    [ValidateSet('gui', 'status', 'verify', 'audit', 'new-identity', 'restore', 'uninstall', 'deep-clean', 'preflight', 'repair', 'load-driver', 'unload-driver', 'backup-seed', 'restore-seed', 'profile-save', 'profile-list', 'profile-apply', 'profile-delete')]
+    [ValidateSet('gui', 'status', 'verify', 'audit', 'new-identity', 'restore', 'uninstall', 'deep-clean', 'preflight', 'repair', 'load-driver', 'unload-driver', 'auto-load-driver', 'phase2-task', 'backup-seed', 'restore-seed', 'profile-save', 'profile-list', 'profile-apply', 'profile-delete')]
     [string]$Mode = 'gui',
     [string]$Seed = '',
     [string]$Path = '',
@@ -59,6 +63,10 @@ $ProcCtl = 'C:\ProgramData\OemCfg\procctl.exe'
 $EdidScript = Join-Path $Repo 'lab\edid-override.ps1'
 $SavedSmbios = 'C:\ProgramData\OemCfg\config.original.txt'
 $SecurityBaseline = 'C:\ProgramData\OemCfg\security-baseline.json'
+$Phase2TaskName = 'OemCfgPhase2Load'
+$Phase2Log = 'C:\ProgramData\OemCfg\phase2-autoload.log'
+$Phase2MaxAttempts = 3
+$Phase2RetrySeconds = 10
 $UefiEntryPath = '\EFI\OemCfg\oemcfg.efi'
 $LegacyUefiEntryDesc = 'OEM Configuration Table Loader'
 
@@ -484,6 +492,162 @@ function Invoke-RefreshStorageCache {
     else { $notes += 'physicaldisk_uniqueid=unknown' }
     return ($notes -join ' ')
 }
+function Write-Phase2AutoloadLog([string]$line) {
+    # Sanitized status only (booleans/counts/rc); never log seed or raw IDs.
+    try {
+        $dir = Split-Path -Parent $Phase2Log
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) { return }
+        $entry = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') + ' ' + $line
+        if ((Test-Path -LiteralPath $Phase2Log) -and ((Get-Item -LiteralPath $Phase2Log).Length -gt 32768)) {
+            $tail = @(Get-Content -LiteralPath $Phase2Log -Tail 40 -ErrorAction SilentlyContinue)
+            Set-Content -LiteralPath $Phase2Log -Value $tail -Encoding ASCII -ErrorAction SilentlyContinue
+        }
+        Add-Content -LiteralPath $Phase2Log -Value $entry -Encoding ASCII -ErrorAction SilentlyContinue
+    } catch { }
+}
+function Format-Phase2AutoloadLog([int]$Attempt, [int]$MaxAttempts, [string]$Result, [string]$Reason,
+    [bool]$SeedPresent, [bool]$SeedValid, [bool]$SeedMatch, [bool]$LoaderPresent,
+    [bool]$DriverLoaded, [bool]$AlreadyLoaded, [int]$Rc, [string]$CacheLine) {
+    $synced = ([string]$CacheLine -match 'physicaldisk_uniqueid=synced')
+    $mismatch = ([string]$CacheLine -match 'physicaldisk_uniqueid=mismatch')
+    $smphost = ([string]$CacheLine -match 'smphost=restarted')
+    $refreshed = ([string]$CacheLine -match 'storage_cache=refreshed')
+    $cacheError = ([string]$CacheLine -match 'storage_cache=error|smphost_restart=error')
+    $parts = @(
+        'action=autoload',
+        'result=' + $Result,
+        'attempt=' + $Attempt,
+        'max_attempts=' + $MaxAttempts,
+        'seed_present=' + $SeedPresent,
+        'seed_valid=' + $SeedValid,
+        'seed_match=' + $SeedMatch,
+        'loader_present=' + $LoaderPresent,
+        'driver_loaded=' + $DriverLoaded,
+        'already_loaded=' + $AlreadyLoaded,
+        'rc=' + $Rc,
+        'storage_cache_refreshed=' + $refreshed,
+        'storage_cache_error=' + $cacheError,
+        'smphost_restarted=' + $smphost,
+        'uniqueid_synced=' + $synced,
+        'uniqueid_mismatch=' + $mismatch
+    )
+    if ($Reason) { $parts += ('reason=' + $Reason) }
+    return ($parts -join ' ')
+}
+function Test-Arm64Host {
+    $pa = [string]$env:PROCESSOR_ARCHITECTURE
+    if ($env:PROCESSOR_ARCHITEW6432) { $pa = [string]$env:PROCESSOR_ARCHITEW6432 }
+    return ($pa -match 'ARM64')
+}
+function Get-Phase2ActiveSeed {
+    # Active identity requires both the cfgctl journal seed and the staged
+    # SMBIOS ESP config (mode=patch, same valid seed). Restored/original or
+    # restore-pending states fail closed here so autoload no-ops safely.
+    $res = @{ ok = $false; seed = ''; reason = ''; seed_present = $false; seed_valid = $false; seed_source = 'none' }
+    $ctlSeed = ''
+    try { $ctlSeed = [string](Get-HwidctlSeed) } catch { $ctlSeed = '' }
+    if (-not $ctlSeed) { $res.reason = 'no_active_seed'; return $res }
+    $res.seed_present = $true
+    if (-not (Test-ValidSeed $ctlSeed)) { $res.reason = 'invalid_seed'; return $res }
+    $smb = $null
+    try { $smb = Get-SmbiosConfig } catch { $smb = $null }
+    if ($null -eq $smb) { $res.reason = 'smbios_unavailable'; return $res }
+    if ([string]$smb.mode -ne 'patch') { $res.reason = 'smbios_not_patch'; return $res }
+    $smbSeed = if ([string]$smb.seed) { [string]$smb.seed } else { '' }
+    if (-not $smbSeed) { $res.reason = 'smbios_no_seed'; return $res }
+    if (-not (Test-ValidSeed $smbSeed)) { $res.reason = 'invalid_seed'; return $res }
+    if ($ctlSeed -ne $smbSeed) { $res.reason = 'seed_mismatch'; return $res }
+    $res.seed_valid = $true
+    $res.ok = $true
+    $res.seed = $ctlSeed
+    $res.seed_source = 'cfgctl+smbios'
+    return $res
+}
+function Get-Phase2TaskInfo {
+    $r = @{ present = $false; enabled = $false; state = 'absent'; has_boot_trigger = $false; has_logon_trigger = $false; action_auto = $false; last_result = -1 }
+    try {
+        $t = Get-ScheduledTask -TaskName $Phase2TaskName -ErrorAction SilentlyContinue
+        if ($t) {
+            $r.present = $true
+            $r.state = [string]$t.State
+            $r.enabled = ($r.state -ne 'Disabled')
+            $trigs = @($t.Triggers)
+            $r.has_boot_trigger = (@($trigs | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' }).Count -gt 0)
+            $r.has_logon_trigger = (@($trigs | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' }).Count -gt 0)
+            $acts = @($t.Actions | ForEach-Object { [string]$_.Arguments })
+            $r.action_auto = (@($acts | Where-Object { $_ -match 'auto-load-driver' }).Count -gt 0)
+            $info = Get-ScheduledTaskInfo -TaskName $Phase2TaskName -ErrorAction SilentlyContinue
+            if ($info) { $r.last_result = [int]$info.LastTaskResult }
+        }
+    } catch { }
+    return $r
+}
+function Ensure-Phase2LoadTask {
+    # Register the early Phase 2 autoload task only when an active staged
+    # identity exists and the x64 DiskLoader is present; otherwise clear it.
+    if (Test-Arm64Host) { $null = Remove-Phase2LoadTask; return $false }
+    if (-not (Test-Path -LiteralPath $DiskLoader)) { $null = Remove-Phase2LoadTask; return $false }
+    $active = Get-Phase2ActiveSeed
+    if (-not $active.ok) { $null = Remove-Phase2LoadTask; return $false }
+    $name = $Phase2TaskName
+    $tmp = Join-Path $env:TEMP 'oemcfg-phase2-autoload-task.xml'
+    try {
+        $xml = @'
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>OEM Configuration Phase 2 disk-filter autoload (BYOVD runtime filter + storage provider cache sync; no-op when inactive/restored)</Description></RegistrationInfo>
+  <Triggers>
+    <BootTrigger><Enabled>true</Enabled><Delay>PT15S</Delay></BootTrigger>
+    <LogonTrigger><Enabled>true</Enabled><Delay>PT10S</Delay></LogonTrigger>
+  </Triggers>
+  <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd></IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>__POWERSHELL__</Command><Arguments>-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "__KASPOOF__" -Mode auto-load-driver</Arguments></Exec>
+  </Actions>
+</Task>
+'@
+        $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $kasScript = Join-Path $Repo 'lab\final\kaspoof.ps1'
+        if (-not (Test-Path -LiteralPath $kasScript) -and $PSCommandPath) { $kasScript = $PSCommandPath }
+        $xml = $xml.Replace('__POWERSHELL__', $psExe).Replace('__KASPOOF__', $kasScript)
+        Set-Content -LiteralPath $tmp -Value $xml -Encoding Unicode
+        $out = & schtasks.exe /Create /TN $name /XML $tmp /F 2>&1 | Out-String
+        $rc = $LASTEXITCODE
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        if ($rc -ne 0) { return $false }
+        return [bool](Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)
+    } catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        return $false
+    }
+}
+function Remove-Phase2LoadTask {
+    $name = $Phase2TaskName
+    try {
+        $t = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+        if ($t) { Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction Stop }
+        return (-not [bool](Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue))
+    } catch {
+        try { & schtasks.exe /Delete /TN $name /F *> $null } catch { }
+        return (-not [bool](Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue))
+    }
+}
 function Invoke-LoadDiskDriver([string]$seedText) {
     if (-not (Test-Admin)) { throw 'Administrator rights are required.' }
     if (-not (Test-Path -LiteralPath $DiskLoader)) { throw ('disk loader not found: ' + $DiskLoader) }
@@ -493,8 +657,29 @@ function Invoke-LoadDiskDriver([string]$seedText) {
     if (-not (Test-ValidSeed $seedText)) {
         throw 'invalid seed: must be 1-63 printable ASCII characters (no control/newline/NUL)'
     }
+    # Idempotent: if the autoload task (or a prior manual run) already loaded
+    # the filter this boot with the same seed, refresh storage cache and no-op
+    # instead of double-loading (which the loader rejects as already loaded).
+    $di = Get-DiskDriverInfo
+    if ($di.loaded) {
+        if ($di.seed -and ([string]$di.seed -ne $seedText)) {
+            throw 'disk driver already loaded with a different seed (restart required to reload)'
+        }
+        $cacheLine = Invoke-RefreshStorageCache
+        $match = if ([string]$di.seed -eq $seedText) { 'True' } else { 'unknown' }
+        return ('driver_loaded=True driver_already_loaded=True seed_match=' + $match + [Environment]::NewLine + $cacheLine)
+    }
     $r = Invoke-DiskLoader @('load', $seedText)
-    if ($r.rc -ne 0) { throw ('disk driver load failed (rc=' + $r.rc + '): ' + $r.out) }
+    if ($r.rc -ne 0) {
+        # Close the race with an early-boot autoload that completed just now.
+        $di2 = Get-DiskDriverInfo
+        if ($di2.loaded -and (-not $di2.seed -or ([string]$di2.seed -eq $seedText))) {
+            $cacheLine = Invoke-RefreshStorageCache
+            $match = if ([string]$di2.seed -eq $seedText) { 'True' } else { 'unknown' }
+            return ('driver_loaded=True driver_already_loaded=True seed_match=' + $match + [Environment]::NewLine + $cacheLine)
+        }
+        throw ('disk driver load failed (rc=' + $r.rc + '): ' + $r.out)
+    }
     $cacheLine = Invoke-RefreshStorageCache
     return ($r.out + [Environment]::NewLine + $cacheLine)
 }
@@ -503,6 +688,84 @@ function Invoke-UnloadDiskDriver([switch]$RemoveService) {
     $cmd = if ($RemoveService) { 'remove' } else { 'unload' }
     $r = Invoke-DiskLoader @($cmd)
     return @{ ok = ($r.rc -eq 0); out = $r.out }
+}
+function Invoke-AutoLoadPhase2 {
+    # Non-GUI boot/logon path: always returns/exit 0 cleanly; bounded retries;
+    # sanitized log only. Reuses Invoke-LoadDiskDriver (load + cache refresh).
+    $max = [int]$Phase2MaxAttempts
+    if ($max -lt 1) { $max = 1 }
+    $delay = [int]$Phase2RetrySeconds
+    if ($delay -lt 0) { $delay = 0 }
+    $attempt = 0
+    $result = 'skipped'
+    $reason = ''
+    $seedPresent = $false; $seedValid = $false; $seedMatch = $false
+    $loaderPresent = Test-Path -LiteralPath $DiskLoader
+    $driverLoaded = $false; $alreadyLoaded = $false; $didLoad = $false
+    $rc = 0; $cacheLine = ''
+    $finalLine = ''
+    while ($attempt -lt $max) {
+        $attempt++
+        $result = 'skipped'
+        $reason = ''
+        $cacheLine = ''
+        $rc = 0
+        try {
+            if (-not (Test-Admin)) { $result = 'skipped'; $reason = 'not_admin'; break }
+            if (Test-Arm64Host) { $result = 'skipped'; $reason = 'arm64'; break }
+            if (-not $loaderPresent) { $result = 'skipped'; $reason = 'loader_missing'; break }
+            $active = Get-Phase2ActiveSeed
+            $seedPresent = [bool]$active.seed_present
+            $seedValid = [bool]$active.seed_valid
+            if (-not $active.ok) {
+                $result = 'skipped'
+                $reason = [string]$active.reason
+                if ($reason -eq 'smbios_unavailable' -and $attempt -lt $max) {
+                    $finalLine = Format-Phase2AutoloadLog $attempt $max 'retry' $reason $seedPresent $seedValid $false $loaderPresent $driverLoaded $alreadyLoaded 0 ''
+                    Write-Phase2AutoloadLog $finalLine
+                    if ($delay -gt 0) { Start-Sleep -Seconds $delay }
+                    continue
+                }
+                break
+            }
+            $seedMatch = $true
+            $di = Get-DiskDriverInfo
+            if ($di.loaded -and $di.seed -and ([string]$di.seed -ne $active.seed)) {
+                $result = 'skipped'; $reason = 'loaded_seed_mismatch'; $driverLoaded = $true
+                break
+            }
+            if ($di.loaded) { $alreadyLoaded = $true }
+            $out = [string](Invoke-LoadDiskDriver -seedText ([string]$active.seed))
+            $cacheLine = $out
+            $driverLoaded = $true
+            if (-not $alreadyLoaded) { $didLoad = $true }
+            $result = if ($didLoad) { 'loaded' } else { 'already_loaded' }
+            $cacheNotReady = ($cacheLine -match 'physicaldisk_uniqueid=(mismatch|unknown)') -or ($cacheLine -match 'storage_cache=error|smphost_restart=error')
+            if ($cacheNotReady -and $attempt -lt $max) {
+                $finalLine = Format-Phase2AutoloadLog $attempt $max 'retry' 'storage_provider_not_ready' $seedPresent $seedValid $seedMatch $loaderPresent $driverLoaded $alreadyLoaded 0 $cacheLine
+                Write-Phase2AutoloadLog $finalLine
+                if ($delay -gt 0) { Start-Sleep -Seconds $delay }
+                continue
+            }
+            break
+        } catch {
+            $result = 'failed'; $reason = 'load_error'; $rc = 1
+            if ($attempt -lt $max) {
+                $finalLine = Format-Phase2AutoloadLog $attempt $max 'retry' $reason $seedPresent $seedValid $seedMatch $loaderPresent $driverLoaded $alreadyLoaded $rc $cacheLine
+                Write-Phase2AutoloadLog $finalLine
+                if ($delay -gt 0) { Start-Sleep -Seconds $delay }
+                continue
+            }
+            break
+        }
+    }
+    $finalLine = Format-Phase2AutoloadLog $attempt $max $result $reason $seedPresent $seedValid $seedMatch $loaderPresent $driverLoaded $alreadyLoaded $rc $cacheLine
+    Write-Phase2AutoloadLog $finalLine
+    return $finalLine
+}
+function Invoke-Phase2TaskSync {
+    $task = Ensure-Phase2LoadTask
+    return ('phase2_autoload_loader_present=' + (Test-Path -LiteralPath $DiskLoader) + ' phase2_autoload_task=' + $task)
 }
 
 function Get-DerivedNetMac([string]$seed, [string]$orig12) {
@@ -641,6 +904,8 @@ function Get-StatusReport {
     $L.Add('=== SEED ===')
     $L.Add('smbios   : mode=' + $smbMode + ' seed=' + $(if ($smbSeed) { $smbSeed } else { '<none>' }))
     $L.Add('diskdrv  : loaded=' + $diskInfo.loaded + ' loader=' + $diskInfo.loader + ' payload=' + $diskInfo.payload + ' seed=' + $(if ($diskInfo.seed) { $diskInfo.seed } else { '<none>' }))
+    $p2 = Get-Phase2TaskInfo
+    $L.Add('phase2   : autoload_task=' + $p2.present + ' enabled=' + $p2.enabled + ' boot_trigger=' + $p2.has_boot_trigger + ' logon_trigger=' + $p2.has_logon_trigger + ' action_auto=' + $p2.action_auto + ' last_result=' + $p2.last_result + ' log=' + $(if (Test-Path -LiteralPath $Phase2Log) { 'present' } else { 'absent' }))
     $L.Add('cfgctl  : journal=' + $(if ($ctlJournal) { 'present' } else { 'absent' }) + ' seed=' + $(if ($ctlSeed) { $ctlSeed } else { '<none>' }))
     $L.Add('proc    : journal=' + $(if ($procInfo.exists) { 'present' } else { 'absent' }) + ' patches=' + $(if ($procInfo.exists) { [string]$procInfo.records } else { '0' }) + $(if ($procInfo.error) { ' error=' + $procInfo.error } else { '' }))
     $L.Add('mac      : expected=' + $macExpected + ' journal=' + $(if (Test-Path -LiteralPath $MacJournal) { 'present' } else { 'absent' }) + ' entries=' + $macEntries.Count + ' seed=' + $(if ($macSeed) { $macSeed } else { '<none>' }))
@@ -709,6 +974,8 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
 
     # 1) undo any existing spoof (originals become the baseline again)
     Add-ProcCtlRestoreLog $log
+    $oldPhase2 = Remove-Phase2LoadTask
+    $log.Add('[phase2-autoload] old task cleared=' + $oldPhase2)
     $du = Invoke-UnloadDiskDriver -RemoveService
     if ($du.out -notmatch 'loader_missing') { $log.Add('[oemcfgfilter] detach skipped at runtime (filter stays attached until restart)') }
     if (Test-Path -LiteralPath $HwidJournal) {
@@ -836,6 +1103,13 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
         throw ("post-apply layer failed (staged layers rolled back to originals): " + $_.Exception.Message + " | rollback: " + $rbTail)
     }
 
+    # 4c) register early Phase 2 autoload task only when the staged identity is
+    # active and the x64 BYOVD loader exists (no-op on ARM64/no loader).
+    try {
+        $phase2Task = Ensure-Phase2LoadTask
+    } catch { $phase2Task = $false }
+    $log.Add('[phase2-autoload] task registered=' + $phase2Task)
+
     # 5) state check
     $st = Get-StatusReport
     $unified = $st -match 'unified  : YES'
@@ -844,7 +1118,7 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     if (-not $NoRebootFlag) {
         $log.Add('')
         if (Test-Path -LiteralPath $DiskLoader) {
-            $log.Add('RESTART REQUIRED: SMBIOS (pre-boot), computer name, MACs, mounted volume serials and volume-GUID aliases activate after a restart. Then run Load disk driver (Phase 2).')
+            $log.Add('RESTART REQUIRED: SMBIOS (pre-boot), computer name, MACs, mounted volume serials and volume-GUID aliases activate after a restart. Phase 2 disk driver auto-loads at boot/logon via OemCfgPhase2Load (manual Load disk driver remains available).')
         } else {
             $log.Add('RESTART REQUIRED: SMBIOS (pre-boot), computer name, MACs, mounted volume serials and volume-GUID aliases activate after a restart.')
         }
@@ -940,6 +1214,8 @@ function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
     $log = New-Object System.Collections.Generic.List[string]
     if (-not (Test-Admin)) { throw 'Administrator rights are required.' }
     Add-ProcCtlRestoreLog $log
+    $phase2Removed = Remove-Phase2LoadTask
+    $log.Add('[phase2-autoload] task removed=' + $phase2Removed)
     if (Test-Path -LiteralPath $HwidJournal) {
         $r = & $Hwidctl restore 2>&1 | Out-String
         $log.Add('[cfgctl restore] rc=' + $LASTEXITCODE + ' ' + (($r -split "`r?`n" | Select-Object -Last 1)))
@@ -1001,7 +1277,8 @@ function Clear-Artifacts {
         'C:\ProgramData\OemCfg\cfgctl.obj', 'C:\ProgramData\OemCfg\Inventory.cpp', 'C:\ProgramData\OemCfg\inventory.exe',
         'C:\ProgramData\OemCfg\inventory.obj', 'C:\ProgramData\OemCfg\laptop-provision.json',
         'C:\ProgramData\OemCfg\winget-Git.Git.err.log', 'C:\ProgramData\OemCfg\winget-Git.Git.out.log',
-        'C:\ProgramData\OemCfg\winget-Python.Python.3.12.err.log', 'C:\ProgramData\OemCfg\winget-Python.Python.3.12.out.log'
+        'C:\ProgramData\OemCfg\winget-Python.Python.3.12.err.log', 'C:\ProgramData\OemCfg\winget-Python.Python.3.12.out.log',
+        'C:\ProgramData\OemCfg\phase2-autoload.log'
     )
     foreach ($f in $junk) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
 }
@@ -1483,6 +1760,8 @@ function Invoke-Preflight {
     $di = Get-DiskDriverInfo
     $L.Add('disk_loader=' + $di.loader + ' disk_payload_embedded=' + $di.payload)
     $L.Add('disk_driver_loaded=' + $di.loaded)
+    $p2 = Get-Phase2TaskInfo
+    $L.Add('phase2_autoload_task=' + $p2.present + ' phase2_autoload_enabled=' + $p2.enabled + ' phase2_autoload_boot_trigger=' + $p2.has_boot_trigger + ' phase2_autoload_logon_trigger=' + $p2.has_logon_trigger + ' phase2_autoload_action_auto=' + $p2.action_auto + ' phase2_autoload_last_result=' + $p2.last_result + ' phase2_autoload_log=' + (Test-Path -LiteralPath $Phase2Log))
     try { $L.Add('blocklist_enable=' + [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' -Name VulnerableDriverBlocklistEnable -ErrorAction SilentlyContinue).VulnerableDriverBlocklistEnable) } catch { $L.Add('blocklist_enable=unknown') }
     try { $L.Add('hvci_registry_enable=' + [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' -Name Enabled -ErrorAction SilentlyContinue).Enabled) } catch { $L.Add('hvci_registry_enable=unknown') }
     $L.Add('cfgctl_journal=' + (Test-Path -LiteralPath $HwidJournal))
@@ -1581,6 +1860,8 @@ function Invoke-Repair {
     $scrubTask = Ensure-NetScrubTask
     $L.Add('[net-scrub] task registered=' + $scrubTask)
     if ($scrubTask) { $null = & $Hwidctl scrub-net --quiet 2>&1 | Out-String }
+    $phase2Task = Ensure-Phase2LoadTask
+    $L.Add('[phase2-autoload] task registered=' + $phase2Task)
     $st = Get-StatusReport
     $L.Add('unified_after=' + [bool]($st -match 'unified  : YES'))
     $L.Add('reboot_required=' + $needReboot)
@@ -1633,6 +1914,7 @@ function Get-StatusJson {
     $missing = ($missingLine -replace '^missing\s*:\s*', '').Trim()
     $procInfo = Get-ProcCtlInfo
     $permInfo = Get-NetPermanentResidualInfo
+    $p2 = Get-Phase2TaskInfo
     $obj = [ordered]@{
         format = 'oemcfg-status-v1'
         timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -1642,6 +1924,7 @@ function Get-StatusJson {
         missing = $missing
         smbios = @{ mode = $(if ($smb) { $smb.mode } else { '' }); seed = $(if ($smb) { [string]$smb.seed } else { '' }) }
         disk = @{ loaded = (Get-DiskDriverInfo).loaded; seed = (Get-DiskSeed); loader_present = (Test-Path -LiteralPath $DiskLoader) }
+        phase2_autoload = @{ task_present = $p2.present; task_enabled = $p2.enabled; task_state = $p2.state; boot_trigger = $p2.has_boot_trigger; logon_trigger = $p2.has_logon_trigger; action_auto = $p2.action_auto; last_result = $p2.last_result; log_present = (Test-Path -LiteralPath $Phase2Log) }
         cfgctl = @{ journal = (Test-Path -LiteralPath $HwidJournal); seed = (Get-HwidctlSeed) }
         procctl = @{ present = (Test-Path -LiteralPath $ProcCtl); journal = $procInfo.exists; records = $procInfo.records; error = $procInfo.error }
         mac = @{ journal = (Test-Path -LiteralPath $MacJournal); entries = @(Get-MacEntries).Count; seed = (Get-MacSeed); permanent_differs = $permInfo.differing; adapters = $permInfo.total; permanent_residual = 'hardware_ndis_miniport_cache' }
@@ -1780,7 +2063,7 @@ function Get-NewIdentityPlan([string]$SeedIn) {
     $ap = @(Get-SpoofAdapterNames | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
     $L.Add('plan_5=mac-spoof apply on adapters=' + $(if ($ap.Count) { $ap -join ',' } else { '(none present)' }))
     $L.Add('plan_6=EDID override (monitor identity, block 0) + Enum\DISPLAY value/orphan-key scrub seed=' + $useSeed + ' (active PnP key path/kernel ID residual)')
-    if (Test-Path -LiteralPath $DiskLoader) { $L.Add('plan_7=after restart: OemCfgLoader load (BYOVD runtime disk filter, Phase 2)') }
+    if (Test-Path -LiteralPath $DiskLoader) { $L.Add('plan_7=after restart: OemCfgPhase2Load auto-loads OemCfgLoader (BYOVD runtime disk filter + storage cache sync, Phase 2); manual load-driver remains available') }
     $L.Add('reboot_required=True')
     return ($L -join [Environment]::NewLine)
 }
@@ -1832,6 +2115,16 @@ function Start-Restart([switch]$Gui) {
 # ---------------------------------------------------------------------------
 if ($Mode -eq 'load-driver') {
     try { Write-Output (Invoke-LoadDiskDriver -seedText $Seed) }
+    catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+    exit 0
+}
+if ($Mode -eq 'auto-load-driver') {
+    try { Write-Output (Invoke-AutoLoadPhase2) }
+    catch { Write-Output 'action=autoload result=failed attempt=1 max_attempts=1 seed_present=False seed_valid=False seed_match=False loader_present=False driver_loaded=False already_loaded=False rc=1 reason=exception' }
+    exit 0
+}
+if ($Mode -eq 'phase2-task') {
+    try { Write-Output (Invoke-Phase2TaskSync) }
     catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
     exit 0
 }

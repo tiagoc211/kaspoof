@@ -248,8 +248,8 @@ def test_locale_and_dynamic_esp_mount_contract() -> None:
 def test_release_version_and_notes_4520() -> None:
     build = _read("lab/final/build-release.ps1")
     verify = _read("lab/final/verify-reproducible-build.ps1")
-    assert "[string]$Version = '4.5.21'" in build
-    assert "[string]$Version = '4.5.21'" in verify
+    assert "[string]$Version = '4.5.22'" in build
+    assert "[string]$Version = '4.5.22'" in verify
     assert "V4.5.20:" in build
     roadmap = _read("docs/v2-roadmap.md")
     release = _read("docs/release-steps.md")

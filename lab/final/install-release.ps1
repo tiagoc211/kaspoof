@@ -12,7 +12,9 @@
 #      C:\ProgramData\OemCfg (cfgctl.exe, procctl.exe, UEFI app, loader with embedded payload)
 #   2. cleans up a legacy V2 OemCfgFilter driver registration/cert if present
 #   3. creates the normal-app shortcut to kaspoof.exe
-# Then run:  C:\OemCfgLab\kaspoof.exe  ->  New identity -> Apply -> Restart -> Load disk driver (Phase 2)
+# Then run:  C:\OemCfgLab\kaspoof.exe  ->  New identity -> Apply -> Restart
+# After restart OemCfgPhase2Load auto-loads the x64 disk filter (Phase 2);
+# manual Load disk driver remains available (v4.5.22).
 param(
     [string]$Source = $PSScriptRoot,
     [string]$Repo = 'C:\OemCfgLab',
@@ -177,6 +179,18 @@ foreach ($store in @('Cert:\LocalMachine\My', 'Cert:\LocalMachine\Root', 'Cert:\
 Say ("legacy_filter_removed=" + $legacy + " legacy_certs_removed=" + $legacyCerts)
 if ($legacy) { Say 'legacy_filter_note=restart after applying a new identity (or run Restore originals if replacing an active V2 identity)' }
 
+# 2b) sync the early Phase 2 autoload task with the installed state: keeps/creates
+# it only for an active staged identity on x64 with OemCfgLoader.exe; removes a
+# stale task on inactive/restored/ARM64 installs (v4.5.22). Never loads here.
+try {
+    $kasScript = Join-Path $Repo 'lab\final\kaspoof.ps1'
+    if (Test-Path -LiteralPath $kasScript) {
+        $p2Out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $kasScript -Mode phase2-task 2>&1 | Out-String
+        $p2Tail = (($p2Out -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -Last 1)
+        Say ('phase2_autoload: ' + $(if ($p2Tail) { $p2Tail.Trim() } else { 'unknown' }))
+    }
+} catch { Say ('phase2_autoload_error=' + $_.Exception.Message) }
+
 # 3) normal-app shortcut (double-click kaspoof.exe or Start Menu shortcut)
 $appExe = Join-Path $Repo 'kaspoof.exe'
 if (Test-Path -LiteralPath $appExe) {
@@ -203,6 +217,6 @@ if (Test-Path -LiteralPath $appExe) {
     Say 'app_exe_missing=True'
 }
 Say 'next: open kaspoof.exe -> New identity -> Apply -> Restart now'
-Say '      after restart: click Load disk driver (Phase 2), or run:'
+Say '      after restart: Phase 2 disk filter auto-loads at boot/logon (OemCfgPhase2Load); manual fallback:'
 Say '      powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode load-driver'
 Say 'install_done=True'
