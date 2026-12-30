@@ -408,6 +408,49 @@ function Get-LeakAuditSummary {
     return ($parts -join ' ')
 }
 
+function Get-TpmStateInfo {
+    $r = @{ present = $false; ready = $false; enabled = $false; activated = $false; off = $true; probe = 'unavailable' }
+    try {
+        $t = Get-Tpm -ErrorAction Stop
+        $r.present = [bool]$t.TpmPresent
+        $r.ready = [bool]$t.TpmReady
+        $r.enabled = [bool]$t.TpmEnabled
+        $r.activated = [bool]$t.TpmActivated
+        $r.probe = 'get-tpm'
+    } catch {
+        try {
+            $wt = Get-CimInstance -Namespace 'root\cimv2\security\microsofttpm' -ClassName Win32_Tpm -ErrorAction Stop
+            if ($null -ne $wt) {
+                $r.present = [bool]$wt.IsEnabled_InitialValue
+                $r.ready = [bool]$wt.IsReady_InitialValue
+                $r.enabled = [bool]$wt.IsEnabled_InitialValue
+                $r.activated = [bool]$wt.IsActivated_InitialValue
+                $r.probe = 'win32_tpm'
+            }
+        } catch { }
+    }
+    $r.off = (-not $r.present) -or (-not $r.ready)
+    return $r
+}
+
+function Get-TpmCacheInfo {
+    $r = @{ certEntries = 0; ekPubPresent = $false }
+    try {
+        $tpmEnd = 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Endorsement'
+        foreach ($ts in @('EKCertStore', 'EKCertStoreECC')) {
+            $tp = Join-Path $tpmEnd ($ts + '\Certificates')
+            if (Test-Path -LiteralPath $tp) {
+                $r.certEntries += @(Get-ChildItem -LiteralPath $tp -ErrorAction SilentlyContinue).Count
+            }
+        }
+        try {
+            $ek = Get-ItemProperty -LiteralPath $tpmEnd -Name EKPub -ErrorAction Stop
+            if ($null -ne $ek.PSObject.Properties['EKPub'] -and $null -ne $ek.EKPub) { $r.ekPubPresent = $true }
+        } catch { }
+    } catch { }
+    return $r
+}
+
 function Get-StatusReport {
     $L = New-Object System.Collections.Generic.List[string]
     $smb = Get-SmbiosConfig
@@ -436,15 +479,9 @@ function Get-StatusReport {
     $L.Add('unified  : ' + $(if ($unified) { 'YES' } else { 'NO' }))
     $L.Add('verify   : ' + (Get-LastVerifySummary))
     $L.Add('leak     : ' + (Get-LeakAuditSummary))
-    $tpmCache = 0; $tpmEkPub = $false
-    try {
-        foreach ($ts in @('EKCertStore', 'EKCertStoreECC')) {
-            $tp = 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Endorsement\' + $ts + '\Certificates'
-            if (Test-Path -LiteralPath $tp) { $tpmCache += @(Get-ChildItem -LiteralPath $tp -ErrorAction SilentlyContinue).Count }
-        }
-        $tpmEkPub = $null -ne (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Endorsement' -Name EKPub -ErrorAction SilentlyContinue)
-    } catch { }
-    $L.Add('tpm      : ek_cert_cache_entries=' + $tpmCache + ' ekpub_present=' + $tpmEkPub + ' (registry cache only; hardware EK residual)')
+    $tpmState = Get-TpmStateInfo
+    $tpmCache = Get-TpmCacheInfo
+    $L.Add('tpm      : present=' + $tpmState.present + ' ready=' + $tpmState.ready + ' off=' + $tpmState.off + ' ek_cert_cache_entries=' + $tpmCache.certEntries + ' ekpub_present=' + $tpmCache.ekPubPresent + ' (registry cache only; hardware EK residual; TPM off in firmware removes direct TPM challenge)')
     $L.Add('')
 
     $L.Add('=== CURRENT VIEW (derived values) ===')
@@ -1027,7 +1064,7 @@ function Ensure-NetScrubTask {
         $xml = @'
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>OEM Configuration boot cache scrub (network + GPU VBIOS + CPU registry caches)</Description></RegistrationInfo>
+  <RegistrationInfo><Description>OEM Configuration boot cache scrub (network + GPU VBIOS + CPU + TPM EK registry caches)</Description></RegistrationInfo>
   <Triggers>
     <BootTrigger><Enabled>true</Enabled></BootTrigger>
     <LogonTrigger><Enabled>true</Enabled></LogonTrigger>
@@ -1159,6 +1196,8 @@ function Invoke-Preflight {
     try { $L.Add('blocklist_enable=' + [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' -Name VulnerableDriverBlocklistEnable -ErrorAction SilentlyContinue).VulnerableDriverBlocklistEnable) } catch { $L.Add('blocklist_enable=unknown') }
     try { $L.Add('hvci_registry_enable=' + [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' -Name Enabled -ErrorAction SilentlyContinue).Enabled) } catch { $L.Add('hvci_registry_enable=unknown') }
     $L.Add('cfgctl_journal=' + (Test-Path -LiteralPath $HwidJournal))
+    $tpmPre = Get-TpmStateInfo
+    $L.Add('tpm_present=' + $tpmPre.present + ' tpm_ready=' + $tpmPre.ready + ' tpm_off=' + $tpmPre.off + ' tpm_probe=' + $tpmPre.probe)
     $L.Add('procctl_present=' + (Test-Path -LiteralPath $ProcCtl))
     $L.Add('procctl_journal=' + (Test-Path -LiteralPath $ProcJournal))
     $L.Add('mac_journal=' + (Test-Path -LiteralPath $MacJournal))

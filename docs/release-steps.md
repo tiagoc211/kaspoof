@@ -32,7 +32,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.18 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.19 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -47,6 +47,13 @@ V3 BYOVD prerequisites (x64):
 - BitLocker OFF or suspended
 - Administrator rights
 - x64 only: installer auto-sets VulnerableDriverBlocklistEnable=0, HVCI/VBS off (pending restart) and Defender exclusions; Secure Boot still must be disabled in BIOS
+- **TPM (recommended OFF)**: disable TPM in BIOS/UEFI firmware for the
+  complete TPM identity mitigation (`Get-Tpm`/WMI reports absent/not ready;
+  apply/scrub-net/restore still exit 0, no TPM service/device required, and
+  stale `Endorsement\EKCertStore`/`EKCertStoreECC`/`EKPub` registry caches are
+  still scrubbed). If TPM stays enabled in firmware, registry EK caches are
+  scrubbed and re-scrubbed after boot, but direct TPM/TBS/TPM2 quote/credential
+  or EK challenges still answer from hardware (documented residual).
 
 1. Run `kaspoof-Setup-<version>.exe` as administrator.
    - Copies files to `C:\OemCfgLab` + `C:\ProgramData\OemCfg` including the
@@ -68,16 +75,17 @@ V3 BYOVD prerequisites (x64):
    - `kaspoof -Mode status` → `unified : YES`
    - `kaspoof -Mode verify` → `SUMMARY pass=N fail=0` (includes disk raw
      serial/model/firmware/UniqueId, `netprof.*`, `monitor.*`, DHCP cache).
-     The combined V4.5.17 release includes all 17 `4.5.x` surfaces documented
+     The combined V4.5.19 release includes all 19 `4.5.x` surfaces documented
      in `docs/v2-roadmap.md`: disk PnP value surfaces (`diskpnp`), NTFS backup
      VBR serial, MountedDevices volume-GUID aliases, extended raw GPT/MBR
      patching, extra storage properties/controller scrubs, permanent-MAC
      residual reporting, NIC/Wi-Fi/Bluetooth/USB class scrub, MAC/serial copy
      and DUID scrubs, GPU PCI/VBIOS registry values, monitor `Enum\DISPLAY`
-     scrub, TPM EK cache scrub, SMBIOS/OEM ID + cached OEM/UUID scrub, CPU
-     cosmetic registry caches, SMBIOS Type 17 memory identity and UEFI quiet
-     staging. `PNPDeviceID`/Enum instance key paths, hardware TPM/ACPI/CPUID/
-     SPD and direct GPU vendor queries remain documented residuals.
+     scrub, TPM EK cache scrub + boot-time re-scrub/TPM-off handling,
+     SMBIOS/OEM ID + cached OEM/UUID scrub, CPU cosmetic registry caches, SMBIOS
+     Type 17 memory identity and UEFI quiet staging. `PNPDeviceID`/Enum
+     instance key paths, hardware TPM/ACPI/CPUID/SPD and direct GPU vendor
+     queries remain documented residuals.
      `Get-PhysicalDisk.UniqueId` is synced in 4.5.1 by patching
      `\Device\spaceport` drive-info replies plus a storage-provider cache
      refresh (`smphost` restart only on mismatch); check `OemCfgLoader stats`
@@ -142,6 +150,10 @@ hardware must report `fail=0`.
 - [ ] Combined V4.5.18 Windows x64/arm64 build with `build-release.ps1 -Version 4.5.18`, `verify-reproducible-build.ps1` double-build check and real LAPTOP lifecycle validation (pending; requires a Windows build host). `consistency-check.ps1` adds cached `ChassisSerialNumber`/`ChassisAssetTag` checks against WMI (not yet run on hardware for 4.5.18).
 - [x] Combined V4.5.17 Windows x64 + arm64 build with `build-release.ps1 -Version 4.5.17` and `verify-reproducible-build.ps1` double-build match on the Windows ARM64 VM: x64 cfgctl selftest 143 checks, procctl selftest, `oemcfg-x64.efi` 39424 B, `OemCfgFilter.sys` 42496 B, `OemCfgLoader.exe` 303104 B; arm64 cfgctl selftest 143 checks, `oemcfg-arm64.efi` 44032 B; `verify-reproducible-build.ps1` reported `reproducible=True` for both x64 and arm64.
 - [x] Combined V4.5.17 real x64 hardware validation on LAPTOP (Windows 26H2 26300.10251, DSE ON, Secure Boot OFF): ORIGINAL verify 100/0 → `new-identity` (134 cfg records, MACs, EDID, SMBIOS Type 1/2/17, NTFS VBR+backup, MountedDevices, TPM caches) → reboot → `load-driver` (trace_piddb/hash/unloaded/wdfilter cleaned, spaceport_attached=1, spaceport_patched=5, `storage_cache=refreshed physicaldisk_uniqueid=synced`) → `STATE: SPOOF ACTIVE`, verify/consistency `pass=94 fail=0`, `Get-Disk.UniqueId` == `Get-PhysicalDisk.UniqueId` for both disks, monitor HardwareID re-scrubbed automatically by the boot task and matched EDID → `restore` → reboot → ORIGINAL verify/consistency `pass=100 fail=0`, loader not loaded, task/journals/overrides gone, netcfg journal no longer left behind.
+- [ ] Combined V4.5.19 Windows x64 + arm64 build with `build-release.ps1 -Version 4.5.19` and `verify-reproducible-build.ps1 -Version 4.5.19` double-build match; confirm cfgctl selftest includes new TPM marker/journal checks and all existing checks pass.
+- [ ] Combined V4.5.19 TPM-on validation: apply (journal marker `tpm-layer active`; EK leaf certs and `EKPub` scrubbed, originals journaled) → reboot → `OemCfgNetScrub` runs `cfgctl scrub-net --quiet` and re-scrubs Windows-repopulated `EKPub`/certs → consistency-check reports `INFO tpm.present/tpm.ready`, `INFO tpm.ek_cert_cache_entries=0`, `ekpub_present=False`, `tpm.layer_active=True`, `PASS tpm.ek_cert_cache_cleared` / `tpm.ekpub_cache_cleared` → second `scrub-net` idempotent (all `tpm_*_removed=0`, rc=0) → `restore` + reboot brings apply-time original caches back.
+- [ ] V4.5.19 TPM-off validation (firmware TPM disabled/absent test machine or VM with TPM removed): `consistency-check` reports `tpm.off=True`/`tpm.present=False`/`tpm.ready=False`; seed stale `Endorsement` EK cert/`EKPub` caches → apply/scrub-net/restore exit 0 without TPM service/device; apply or scrub-net removes stale caches (consistency shows `ek_cert_cache_entries=0`, `ekpub_present=False`, stale clear even with TPM off); restore returns originals; `--skip-tpm` apply leaves caches intact and journal marker `tpm.layerActive=False` so boot scrub does not touch them. Direct TPM/TBS/TPM2 challenge cannot succeed when firmware TPM is truly off; if TPM is left enabled, it remains a documented residual.
+- [x] V4.5.19 host-side tests: `python3 -m pytest -q tests/test_driver_vectors.py tests/test_uefi_vectors.py tests/test_uefi_smbios.py` and full `PYTHONPATH=src python3 -m pytest -q` pass, including TPM source-contract checks (journal marker/`--skip-tpm`, scrub-net re-scrub call, consistency fields, TPM-off documentation/version 4.5.19).
 - [x] Per-surface hardware validation checklist for 4.5.17 on LAPTOP (surfaces absent/placeholder on this unit are marked):
   - [x] 4.5.1 spaceport `UniqueId` sync: printable `eui.`/`naa.`/bare UniqueId tokens use the same `"uid"` transform as `StorageDeviceUniqueIdProperty`; raw NAA field at spaceport record `+0xAA` (8/16 bytes for NAA type 2/5/6) uses `"uid-id"`; `load-driver` reached `physicaldisk_uniqueid=synced`, both disks match, verify 94/0 (residual non-NAA/EUI provider formats).
   - [x] 4.5.2 disk PnP `Enum\SCSI` value surfaces changed (`enumScsi` digest) and restored; instance key path/`PNPDeviceID` remains documented residual.
@@ -201,9 +213,29 @@ Remaining residuals:
   hardware/vendor-driver backed (4.5.10/4.5.11/4.5.12 cover persisted registry
   copies only).
 - TPM hardware EK/EKPub/EK certificate, NV EK cert, AIK/SRK, measured boot/PCRs
-  and root/intermediate stores remain hardware-backed; 4.5.13 only scrubs
-  Windows registry caches and Windows may repopulate them (`--skip-tpm` opts
-  out).
+  and root/intermediate stores remain hardware-backed; 4.5.13 scrubs Windows
+  registry caches, 4.5.19 re-scrubs repopulated registry caches after boot via
+  `scrub-net`/`OemCfgNetScrub` and handles TPM-off/absent cleanly (stale
+  `Endorsement` caches still removed; `--skip-tpm` opts out and is honored by
+  the boot scrub). If TPM remains enabled in firmware, direct TPM/TBS/TPM2
+  quote/credential or EK challenges still prove the hardware identity; user-mode
+  cannot change/disable/clear the TPM safely without risking
+  BitLocker/Windows Hello/boot, so disabling TPM in BIOS/UEFI firmware is the
+  reliable complete mitigation for that evidence. TPM Admin `SRKPub`,
+  `WindowsAIKPub`, `PlatformQuoteKeys`, `IntermediateCACertStore`, owner/auth
+  and PCR logs remain untouched; Windows may repopulate caches between task
+  ticks.
+- TPM mitigation assessment (4.5.19): registry EK cache scrub + boot re-scrub is
+  the only safe user-mode mitigation implemented. Stopping/disabling the TPM
+  service or PnP device is not safe (BitLocker/Windows Hello/attestation/boot
+  recovery risk) and is not a reliable barrier to direct TPM calls; clearing the
+  TPM or changing ownership/auth/AIK/SRK is destructive and does not make the
+  hardware EK prove a different identity; hiding PnP/registry visibility is
+  cosmetic because direct TPM/TBS/TPM2/NCrypt PCP queries bypass it; a pre-boot
+  UEFI app cannot portably and safely disable/re-provision the TPM (vendor-
+  specific, boot-risk) and is not implemented. Disabling TPM in BIOS/UEFI
+  firmware is the reliable complete mitigation for direct TPM key/attestation
+  challenges, and 4.5.19 supports that TPM-off mode cleanly.
 - CPUID, `Win32_Processor.ProcessorId`, vendor/family/model/stepping,
   cores/threads/clock/cache, actual microcode revision and `PROCESSOR_*`
   environment remain hardware; 4.5.15 derives only cosmetic

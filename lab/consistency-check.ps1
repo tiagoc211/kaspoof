@@ -577,18 +577,93 @@ try {
     Write-Output ("netprof.check.error=" + $_.Exception.Message)
 }
 
-# ---------- TPM EK registry cache info (not pass/fail; hardware EK is residual) ----------
+# ---------- TPM state / EK registry cache diagnostics (booleans/counts/hashes only) ----------
+# Hardware EK/TPM2 identity remains residual. Registry EK caches are scrubbed
+# by CfgCtl apply and re-scrubbed after boot by scrub-net; when the TPM layer is
+# active (journal marker), stale caches are a FAIL even if TPM is disabled.
 try {
     $tpmEnd = 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Endorsement'
-    $tpmEkEntries = 0
+    $tpmPresent = $false; $tpmReady = $false; $tpmEnabled = $false; $tpmActivated = $false
+    $tpmProbe = 'unavailable'
+    try {
+        $t = Get-Tpm -ErrorAction Stop
+        $tpmPresent = [bool]$t.TpmPresent
+        $tpmReady = [bool]$t.TpmReady
+        $tpmEnabled = [bool]$t.TpmEnabled
+        $tpmActivated = [bool]$t.TpmActivated
+        $tpmProbe = 'get-tpm'
+    } catch {
+        try {
+            $wt = Get-CimInstance -Namespace 'root\cimv2\security\microsofttpm' -ClassName Win32_Tpm -ErrorAction Stop
+            if ($null -ne $wt) {
+                $tpmPresent = [bool]$wt.IsEnabled_InitialValue
+                $tpmReady = [bool]$wt.IsReady_InitialValue
+                $tpmEnabled = [bool]$wt.IsEnabled_InitialValue
+                $tpmActivated = [bool]$wt.IsActivated_InitialValue
+                $tpmProbe = 'win32_tpm'
+            }
+        } catch { $tpmProbe = 'unavailable' }
+    }
+    $tpmServiceState = 'absent'
+    try {
+        $tpmSvc = Get-Service -Name TPM -ErrorAction SilentlyContinue
+        if ($null -ne $tpmSvc) { $tpmServiceState = [string]$tpmSvc.Status }
+    } catch { }
+    $tpmOff = (-not $tpmPresent) -or (-not $tpmReady)
+    $ekStoreCount = 0; $ekStoreEccCount = 0
     foreach ($ts in @('EKCertStore', 'EKCertStoreECC')) {
         $tp = Join-Path $tpmEnd ($ts + '\Certificates')
         if (Test-Path -LiteralPath $tp) {
-            $tpmEkEntries += @(Get-ChildItem -LiteralPath $tp -ErrorAction SilentlyContinue).Count
+            $n = @(Get-ChildItem -LiteralPath $tp -ErrorAction SilentlyContinue).Count
+            if ($ts -eq 'EKCertStore') { $ekStoreCount = $n } else { $ekStoreEccCount = $n }
         }
     }
-    $tpmEkPub = $null -ne (Get-ItemProperty -LiteralPath $tpmEnd -Name EKPub -ErrorAction SilentlyContinue)
-    Write-Output ('INFO tpm.ek_cert_cache_entries=' + $tpmEkEntries + ' ekpub_present=' + $tpmEkPub + ' hardware_ek=residual')
+    $ekCertEntries = $ekStoreCount + $ekStoreEccCount
+    $ekPubPresent = $false
+    $ekPubSha8 = 'absent'
+    try {
+        $ekItem = Get-ItemProperty -LiteralPath $tpmEnd -ErrorAction Stop
+        $ekProp = $ekItem.PSObject.Properties['EKPub']
+        if ($null -ne $ekProp -and $null -ne $ekProp.Value) {
+            $ekPubPresent = $true
+            if ($ekProp.Value -is [byte[]]) {
+                $ekSha = [System.Security.Cryptography.SHA256]::Create()
+                try {
+                    $ekH = $ekSha.ComputeHash($ekProp.Value)
+                    $ekPubSha8 = ([BitConverter]::ToString($ekH) -replace '-', '').Substring(0, 8).ToLower() + '/len' + $ekProp.Value.Length
+                } finally { $ekSha.Dispose() }
+            }
+        }
+    } catch { }
+    $tpmLayerKnown = $false; $tpmLayerActive = $false
+    $tpmCfgCtl = 'C:\ProgramData\OemCfg\cfgctl.exe'
+    $tpmJournal = 'C:\ProgramData\OemCfg\cfg-journal.dat'
+    if ((Test-Path -LiteralPath $tpmJournal) -and (Test-Path -LiteralPath $tpmCfgCtl)) {
+        try {
+            $prevEapTpm = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try { $sjTpmOut = (& $tpmCfgCtl status --json 2>$null | Out-String) }
+            finally { $ErrorActionPreference = $prevEapTpm }
+            $sjTpm = $sjTpmOut | ConvertFrom-Json
+            if ($null -ne $sjTpm -and $null -ne $sjTpm.tpm) {
+                $tpmLayerKnown = [bool]$sjTpm.tpm.layerKnown
+                $tpmLayerActive = [bool]$sjTpm.tpm.layerActive
+            }
+        } catch { }
+    }
+    $staleTpmCache = (($ekCertEntries -gt 0) -or $ekPubPresent)
+    Write-Output ('INFO tpm.present=' + $tpmPresent + ' tpm.ready=' + $tpmReady + ' tpm.enabled=' + $tpmEnabled + ' tpm.activated=' + $tpmActivated + ' tpm.off=' + $tpmOff + ' service=' + $tpmServiceState + ' probe=' + $tpmProbe)
+    Write-Output ('INFO tpm.ek_cert_cache_entries=' + $ekCertEntries + ' ek_cert_store=' + $ekStoreCount + ' ek_cert_store_ecc=' + $ekStoreEccCount + ' ekpub_present=' + $ekPubPresent + ' ekpub_sha=' + $ekPubSha8 + ' stale_ek_cache=' + $staleTpmCache)
+    Write-Output ('INFO tpm.layer_active=' + $tpmLayerActive + ' layer_known=' + $tpmLayerKnown + ' (registry cache only; hardware EK/TPM2 challenge residual)')
+    if ($tpmLayerActive) {
+        Check 'tpm.ek_cert_cache_cleared' ($ekCertEntries -eq 0) $true
+        Check 'tpm.ek_cert_store_cleared' ($ekStoreCount -eq 0) $true
+        Check 'tpm.ek_cert_store_ecc_cleared' ($ekStoreEccCount -eq 0) $true
+        Check 'tpm.ekpub_cache_cleared' (-not $ekPubPresent) $true
+    }
+    if ($tpmOff) {
+        Write-Output ('INFO tpm.off_state=1 stale_ek_cache_clear=' + ((-not $staleTpmCache)) + ' note=firmware_tpm_absent_or_disabled_registry_caches_supported')
+    }
 } catch {
     Write-Output ('INFO tpm.inspect_error=' + $_.Exception.Message)
 }

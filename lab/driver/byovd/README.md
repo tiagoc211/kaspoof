@@ -69,6 +69,18 @@ Requirements:
 The filter is two-phase: apply + reboot stages SMBIOS/user-mode layers and the
 disk filter is loaded on demand after each boot (`kaspoof -Mode load-driver`).
 
+TPM residual and TPM-off deployment (v4.5.19): CfgCtl still only scrubs the
+Windows registry EK identity caches (`Endorsement\EKCertStore`/`EKCertStoreECC`
+leaf certificates and `EKPub`) journaledly and issues no TPM/TBS commands.
+`scrub-net` (run by `OemCfgNetScrub` at boot/logon and every minute) now
+re-scrubs those caches after Windows repopulates them, honoring the journal
+`--skip-tpm` marker and working cleanly when TPM is absent/disabled while
+still cleaning stale Endorsement state. If TPM remains enabled in firmware, a
+direct TPM2 quote/credential challenge to the hardware EK/TPM key can still
+answer; disabling TPM in BIOS/UEFI firmware is the reliable way to remove that
+evidence, and the user-mode layers support that mode cleanly. No clear/disable/
+ownership/AIK/SRK/BitLocker/Windows Hello or PCR state is touched.
+
 UEFI SMBIOS loader footprint (v4.5.17–v4.5.18): the firmware entry uses the
 generic description `Windows Boot Manager`; `stage-uefi.ps1` migrates legacy
 `OEM Configuration Table Loader` entries and removes leftover staging files so
