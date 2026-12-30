@@ -61,8 +61,51 @@ if ($sb) {
 }
 if ((Test-Path -LiteralPath (Join-Path $Pd 'cfg-journal.dat')) -or (Test-Path -LiteralPath (Join-Path $Repo 'kaspoof.ps1'))) { Say 'existing_install=True (files updated in place; journals/seed are kept)' }
 
+# Security environment baseline (v4.5.20): save original registry values and
+# Defender exclusion existence once (never overwrite) so kaspoof restore/
+# uninstall can put them back exactly.
+$SecurityBaseline = Join-Path $Pd 'security-baseline.json'
+function Get-InstallRegOriginal([string]$Path, [string]$Name) {
+    $keyExisted = Test-Path -LiteralPath $Path
+    $existed = $false; $val = $null
+    if ($keyExisted) {
+        try {
+            $p = Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop
+            $existed = $null -ne $p.PSObject.Properties[$Name]
+            if ($existed) { $val = $p.$Name }
+        } catch { }
+    }
+    return [ordered]@{ path = $Path; name = $Name; key_existed = [bool]$keyExisted; existed = [bool]$existed; value = $val }
+}
+function Save-InstallSecurityBaseline {
+    if (Test-Path -LiteralPath $SecurityBaseline) { Say 'security_baseline_preexisting=True (kept)'; return }
+    if (-not (Test-Path -LiteralPath $Pd)) { New-Item -ItemType Directory -Force -Path $Pd | Out-Null }
+    $excl = @(); $curExcl = @()
+    try { $curExcl = @((Get-MpPreference -ErrorAction Stop).ExclusionPath) } catch { $curExcl = @() }
+    foreach ($p in @($Repo, $Pd)) {
+        $pre = @($curExcl | Where-Object { $_ -and ($_.ToString().TrimEnd('\') -ieq $p.TrimEnd('\')) }).Count -gt 0
+        $excl += [ordered]@{ path = $p; preexisted = [bool]$pre }
+    }
+    $obj = [ordered]@{
+        format = 'oemcfg-security-baseline-v1'
+        createdUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        values = @(
+            (Get-InstallRegOriginal 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' 'VulnerableDriverBlocklistEnable'),
+            (Get-InstallRegOriginal 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Enabled'),
+            (Get-InstallRegOriginal 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Locked'),
+            (Get-InstallRegOriginal 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard' 'EnableVirtualizationBasedSecurity')
+        )
+        exclusions = @($excl)
+    }
+    $tmp = $SecurityBaseline + '.tmp'
+    [IO.File]::WriteAllText($tmp, ($obj | ConvertTo-Json -Depth 6), [Text.Encoding]::UTF8)
+    Move-Item -LiteralPath $tmp -Destination $SecurityBaseline -Force
+    Say 'security_baseline_created=True'
+}
+
 # 0a) x64 BYOVD prerequisites: configure automatically (takes effect after restart)
 if ($arch -eq 'x64') {
+    try { Save-InstallSecurityBaseline } catch { Say ('security_baseline_save_failed=' + $_.Exception.Message) }
     try {
         $ciKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config'
         if (-not (Test-Path -LiteralPath $ciKey)) { New-Item -Path $ciKey -Force | Out-Null }

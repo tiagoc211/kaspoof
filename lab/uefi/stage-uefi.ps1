@@ -17,21 +17,38 @@
 # diagnostic report.txt; production uses this).
 param(
     [string]$Mode = 'probe',
-    [string]$Seed = 'phase3-lab07-vm',
+    [string]$Seed = '',
     [string]$Fields = '',
     [string]$Chain = '',
     [switch]$NoReport
 )
 $ErrorActionPreference = 'Stop'
+# Shared seed contract (v4.5.20): 1..63 printable ASCII characters, no
+# control/newline/NUL. Patch mode requires a seed; probe/restore may omit it.
+if ($Seed -ne '') {
+    if ($Seed -notmatch '\A[\x20-\x7E]{1,63}\z') {
+        throw 'invalid -Seed: must be 1-63 printable ASCII characters (no control/newline/NUL)'
+    }
+}
+if ($Mode -eq 'patch' -and -not $Seed) {
+    throw 'invalid -Seed: mode=patch requires a seed (1-63 printable ASCII characters)'
+}
 $uefiDir = 'C:\ProgramData\OemCfg\uefi'
 $desc = 'Windows Boot Manager'
 $legacyDesc = 'OEM Configuration Table Loader'
 $entryPath = '\EFI\OemCfg\oemcfg.efi'
-$espDir = 'S:\EFI\OemCfg'
 $keepFiles = @('oemcfg.efi', 'config.txt')
 
-& mountvol S: /s
-if ($LASTEXITCODE -ne 0) { throw "mountvol /s failed: $LASTEXITCODE" }
+# Choose a free temporary drive letter instead of assuming S: is unused.
+$espLetter = $null
+foreach ($l in @('S','T','R','Q','P','O','N','M','L','K','J','I','H','G','F','E')) {
+    if (Test-Path -LiteralPath ($l + ':\')) { continue }
+    & mountvol.exe ($l + ':') /s *> $null
+    if ($LASTEXITCODE -eq 0) { $espLetter = $l; break }
+}
+if (-not $espLetter) { throw 'mountvol /s failed: no free temporary drive letter' }
+$espRoot = ($espLetter + ':\')
+$espDir = Join-Path $espRoot 'EFI\OemCfg'
 try {
     New-Item -ItemType Directory -Force -Path $espDir | Out-Null
     # Clean up leftover diagnostic/staging files from earlier boots/versions.
@@ -39,8 +56,9 @@ try {
         Where-Object { $keepFiles -notcontains $_.Name } |
         Remove-Item -Force -ErrorAction SilentlyContinue
     Copy-Item (Join-Path $uefiDir 'oemcfg.efi') (Join-Path $espDir 'oemcfg.efi') -Force
-    Remove-Item 'S:\startup.nsh' -ErrorAction SilentlyContinue
-    $cfg = "mode=$Mode`r`nseed=$Seed`r`n"
+    Remove-Item (Join-Path $espRoot 'startup.nsh') -ErrorAction SilentlyContinue
+    $cfg = "mode=$Mode`r`n"
+    if ($Seed -ne '') { $cfg += "seed=$Seed`r`n" }
     if ($Fields -ne '') { $cfg += "fields=$Fields`r`n" }
     if ($Chain -eq 'skip') { $cfg += "chain=skip`r`n" }
     if ($NoReport) { $cfg += "report=0`r`n" } else { $cfg += "report=1`r`n" }
@@ -48,11 +66,77 @@ try {
     Get-ChildItem $espDir | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Output
     Write-Output ("config: " + $cfg.Trim() -replace "`r`n", ' | ')
 } finally {
-    & mountvol S: /d
+    & mountvol.exe ($espLetter + ':') /d *> $null
+}
+
+function ConvertTo-BcdFields([string[]]$Lines) {
+    $fields = New-Object System.Collections.ArrayList
+    foreach ($line in @($Lines)) {
+        $t = [string]$line
+        if ($t.Trim().Length -eq 0) { continue }
+        if ($t -match '^[\s\-=]+$') { continue }
+        if ($t -match '^\s+(.+?)\s*$' -and $fields.Count -gt 0) {
+            $cont = $Matches[1].Trim()
+            $vals = @($cont -split '\s+' | Where-Object { $_ })
+            $fields[$fields.Count - 1].values += $vals
+            $fields[$fields.Count - 1].raw += ' ' + $cont
+            continue
+        }
+        if ($t -match '^\s*(\S+)\s*(.*?)\s*$') {
+            $label = $Matches[1]
+            $rest = $Matches[2].Trim()
+            $vals = @()
+            if ($rest) { $vals = @($rest -split '\s+' | Where-Object { $_ }) }
+            [void]$fields.Add(@{ label = $label; raw = $t.Trim(); values = $vals })
+        }
+    }
+    return @($fields.ToArray())
+}
+function Get-BcdGuidValues($field) {
+    $rx = '\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}'
+    return @([regex]::Matches([string]$field.raw, $rx) | ForEach-Object { $_.Value })
+}
+function Split-BcdBlocks([string[]]$Lines) {
+    $blocks = New-Object System.Collections.ArrayList
+    $cur = New-Object System.Collections.ArrayList
+    foreach ($line in @($Lines)) {
+        $t = [string]$line
+        if ($t.Trim().Length -eq 0) {
+            if ($cur.Count -gt 0) { [void]$blocks.Add(@($cur.ToArray())); $cur.Clear() }
+            continue
+        }
+        [void]$cur.Add($t)
+    }
+    if ($cur.Count -gt 0) { [void]$blocks.Add(@($cur.ToArray())) }
+    return @($blocks.ToArray())
+}
+function Get-FwMgrState([string[]]$Lines) {
+    $res = @{ order = @(); bootSeq = $null }
+    $inOrder = $false
+    foreach ($line in @($Lines)) {
+        $t = [string]$line
+        if ($t -match '^\s*displayorder\s+(\{[^}]+\})') { $inOrder = $true; $res.order += $Matches[1]; continue }
+        if ($inOrder -and $t -match '^\s+(\{[^}]+\})\s*$') { $res.order += $Matches[1]; continue }
+        if ($t -match '^\s*\S') { $inOrder = $false }
+        if ($t -match '^\s*only\s+(\{[^}]+\})') { $res.bootSeq = $Matches[1] }
+        if ($t -match '^\s*bootsequence\s+(\{[^}]+\})') { $res.bootSeq = $Matches[1]; $inOrder = $false }
+    }
+    if ($res.order.Count -eq 0 -or -not $res.bootSeq) {
+        $guidFields = @()
+        foreach ($f in @(ConvertTo-BcdFields $Lines)) {
+            if ([string]$f.raw -match '\{fwbootmgr\}') { continue }
+            $gv = @(Get-BcdGuidValues $f)
+            if ($gv.Count -gt 0) { $guidFields += @{ guids = $gv } }
+        }
+        if ($res.order.Count -eq 0 -and $guidFields.Count -gt 0) { $res.order = @($guidFields[0].guids) }
+        if (-not $res.bootSeq -and $guidFields.Count -ge 2) { $res.bootSeq = $guidFields[$guidFields.Count - 1].guids[0] }
+    }
+    return $res
 }
 
 # Reuse an existing entry (matched by our path or the legacy description), else
-# copy {bootmgr} with the generic description.
+# copy {bootmgr} with the generic description. English labels are parsed
+# first; brace-GUID / EFI-path fallbacks keep localized output working.
 $fw = @(& bcdedit.exe /enum firmware)
 $entries = @(); $cur = $null
 foreach ($line in $fw) {
@@ -67,6 +151,19 @@ foreach ($line in $fw) {
     if ($t -match '^\s*path\s+(.+?)\s*$') { $cur.path = $Matches[1].Trim(); continue }
 }
 if ($cur) { $entries += $cur }
+if ($entries.Count -eq 0) {
+    foreach ($blk in @(Split-BcdBlocks $fw)) {
+        $id = ''; $path = ''; $descVal = ''
+        foreach ($f in @(ConvertTo-BcdFields $blk)) {
+            $gv = @(Get-BcdGuidValues $f)
+            if (-not $id -and $gv.Count -eq 1 -and $f.label -notmatch '^(displayorder|bootsequence|inherit|default|resumeobject|toolsdisplayorder)$') { $id = $gv[0] }
+            if (-not $path -and ([string]$f.raw -match '(\\EFI\\[^\s]+\.efi)')) { $path = $Matches[1] }
+            if (-not $descVal -and ([string]$f.raw -match [regex]::Escape($legacyDesc))) { $descVal = $legacyDesc }
+            elseif (-not $descVal -and ([string]$f.raw -match [regex]::Escape($desc))) { $descVal = $desc }
+        }
+        if ($id) { $entries += @{ id = $id; desc = $descVal; path = $path } }
+    }
+}
 $existing = @($entries | Where-Object { $_.path -ieq $entryPath }) | Select-Object -First 1
 if (-not $existing) { $existing = @($entries | Where-Object { $_.desc -ieq $legacyDesc }) | Select-Object -First 1 }
 $id = $null
@@ -95,8 +192,6 @@ if (-not $id) {
     $id = $Matches[1]
     & bcdedit.exe /set $id path $entryPath | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'bcdedit /set path failed' }
-    # /copy /d already set the generic description; no separate description
-    # write is needed (and some firmware rejects it).
 }
 Write-Output "entry: $id"
 & bcdedit.exe /enum $id
@@ -111,24 +206,12 @@ Write-Output "entry: $id"
 # from bcdedit /enum '{fwbootmgr}' before treating the write as failed.
 & bcdedit.exe /set '{fwbootmgr}' displayorder $id /addfirst 2>&1 | Out-Null
 $fwMgr = @(& bcdedit.exe /enum '{fwbootmgr}' 2>&1)
-$order = @(); $bootSeq = $null; $inOrder = $false
-foreach ($line in $fwMgr) {
-    $t = [string]$line
-    if ($t -match '^\s*displayorder\s+(\{[^}]+\})') { $inOrder = $true; $order += $Matches[1]; continue }
-    if ($inOrder -and $t -match '^\s+(\{[^}]+\})\s*$') { $order += $Matches[1]; continue }
-    if ($t -match '^\s*\S') { $inOrder = $false }
-    if ($t -match '^\s*only\s+(\{[^}]+\})') { $bootSeq = $Matches[1] }
-    if ($t -match '^\s*bootsequence\s+(\{[^}]+\})') { $bootSeq = $Matches[1]; $inOrder = $false }
-}
-if ($order.Count -eq 0 -or $order[0] -ine $id) { throw 'bcdedit displayorder /addfirst failed' }
+$state = Get-FwMgrState $fwMgr
+if ($state.order.Count -eq 0 -or $state.order[0] -ine $id) { throw 'bcdedit displayorder /addfirst failed' }
 & bcdedit.exe /set '{fwbootmgr}' bootsequence $id 2>&1 | Out-Null
 $fwMgr2 = @(& bcdedit.exe /enum '{fwbootmgr}' 2>&1)
-$bootSeq = $null
-foreach ($line in $fwMgr2) {
-    $t = [string]$line
-    if ($t -match '^\s*bootsequence\s+(\{[^}]+\})') { $bootSeq = $Matches[1] }
-}
-if ($bootSeq -ine $id) { throw 'bcdedit bootsequence failed' }
+$state2 = Get-FwMgrState $fwMgr2
+if ($state2.bootSeq -ine $id) { throw 'bcdedit bootsequence failed' }
 $fwMgr2
 Write-Output '--- firmware entries referencing our ESP path ---'
 & bcdedit.exe /enum firmware 2>&1 | Select-String -Pattern 'OemCfg|OEM Configuration' -Context 2,2

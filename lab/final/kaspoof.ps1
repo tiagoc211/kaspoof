@@ -58,6 +58,7 @@ $ProcJournal = 'C:\ProgramData\OemCfg\procctl-journal.dat'
 $ProcCtl = 'C:\ProgramData\OemCfg\procctl.exe'
 $EdidScript = Join-Path $Repo 'lab\edid-override.ps1'
 $SavedSmbios = 'C:\ProgramData\OemCfg\config.original.txt'
+$SecurityBaseline = 'C:\ProgramData\OemCfg\security-baseline.json'
 $UefiEntryPath = '\EFI\OemCfg\oemcfg.efi'
 $LegacyUefiEntryDesc = 'OEM Configuration Table Loader'
 
@@ -66,39 +67,68 @@ function Test-Admin {
         [Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Test-ValidSeed([string]$s) {
+    if ($null -eq $s) { return $false }
+    if ($s.Length -lt 1 -or $s.Length -gt 63) { return $false }
+    return ($s -match '\A[\x20-\x7E]{1,63}\z')
+}
+
+function Get-FreeEspDriveLetter {
+    foreach ($l in @('S','T','R','Q','P','O','N','M','L','K','J','I','H','G','F','E')) {
+        if (-not (Test-Path -LiteralPath ($l + ':\'))) { return $l }
+    }
+    return ''
+}
+
+function Mount-Esp {
+    # Choose a free temporary drive letter instead of assuming S: is unused.
+    foreach ($l in @('S','T','R','Q','P','O','N','M','L','K','J','I','H','G','F','E')) {
+        if (Test-Path -LiteralPath ($l + ':\')) { continue }
+        & mountvol.exe ($l + ':') /s *> $null
+        if ($LASTEXITCODE -eq 0) { return $l }
+    }
+    return ''
+}
+
+function Dismount-Esp([string]$letter) {
+    if ($letter) { & mountvol.exe ($letter + ':') /d *> $null }
+}
+
 function Get-SmbiosConfig {
     # returns hashtable @{mode=...; seed=...; raw=@(...)} or $null
     $res = @{ mode = ''; seed = ''; raw = @() }
     $ok = $false
-    $mounted = $false
+    $letter = Mount-Esp
+    if (-not $letter) { return $null }
     try {
-        & mountvol.exe S: /s *> $null
-        if ($LASTEXITCODE -eq 0) {
-            $mounted = $true
-            if (Test-Path -LiteralPath 'S:\EFI\OemCfg\config.txt') {
-                $lines = @(Get-Content -LiteralPath 'S:\EFI\OemCfg\config.txt')
-                $res.raw = $lines
-                foreach ($l in $lines) {
-                    if ($l -match '^mode=(.*)$') { $res.mode = $Matches[1].Trim() }
-                    if ($l -match '^seed=(.*)$') { $res.seed = $Matches[1].Trim() }
-                }
-                $ok = $true
+        $cfg = ($letter + ':\EFI\OemCfg\config.txt')
+        if (Test-Path -LiteralPath $cfg) {
+            $lines = @(Get-Content -LiteralPath $cfg)
+            $res.raw = $lines
+            foreach ($l in $lines) {
+                if ($l -match '^mode=(.*)$') { $res.mode = $Matches[1].Trim() }
+                if ($l -match '^seed=(.*)$') { $res.seed = $Matches[1].Trim() }
             }
+            if ($res.seed -and -not (Test-ValidSeed $res.seed)) { $res.seed = '' }
+            $ok = $true
         }
     } catch { } finally {
-        if ($mounted) { & mountvol.exe S: /d *> $null }
+        Dismount-Esp $letter
     }
     if ($ok) { return $res } else { return $null }
 }
 
 function Set-SmbiosConfig([string]$newMode, [string]$newSeed) {
-    $lines = @("mode=$newMode", "seed=$newSeed", "report=0")
-    $mounted = $false
+    if ($newSeed -and -not (Test-ValidSeed $newSeed)) {
+        throw 'invalid seed: must be 1-63 printable ASCII characters (no control/newline/NUL)'
+    }
+    $lines = @("mode=$newMode")
+    if ($newSeed) { $lines += "seed=$newSeed" }
+    $lines += 'report=0'
+    $letter = Mount-Esp
+    if (-not $letter) { throw 'mountvol /s failed (no free drive letter)' }
     try {
-        & mountvol.exe S: /s *> $null
-        if ($LASTEXITCODE -ne 0) { throw 'mountvol S: /s failed' }
-        $mounted = $true
-        $dir = 'S:\EFI\OemCfg'
+        $dir = ($letter + ':\EFI\OemCfg')
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
         # keep a one-time backup of the pre-spoof config (probe/default) for reference
         if (-not (Test-Path -LiteralPath $SavedSmbios)) {
@@ -107,7 +137,7 @@ function Set-SmbiosConfig([string]$newMode, [string]$newSeed) {
         }
         Set-Content -LiteralPath (Join-Path $dir 'config.txt') -Value $lines -Encoding ASCII
     } finally {
-        if ($mounted) { & mountvol.exe S: /d *> $null }
+        Dismount-Esp $letter
     }
 }
 
@@ -260,8 +290,105 @@ function Add-ProcCtlRestoreLog([System.Collections.Generic.List[string]]$Log) {
 function Get-DiskSeed {
     try { return [string](Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile' -Name LastProfileUpdate -ErrorAction Stop).LastProfileUpdate } catch { return '' }
 }
+function Get-RegOriginalState([string]$Path, [string]$Name) {
+    $keyExisted = Test-Path -LiteralPath $Path
+    $existed = $false
+    $val = $null
+    if ($keyExisted) {
+        try {
+            $p = Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop
+            $existed = $null -ne $p.PSObject.Properties[$Name]
+            if ($existed) { $val = $p.$Name }
+        } catch { }
+    }
+    return [ordered]@{ path = $Path; name = $Name; key_existed = [bool]$keyExisted; existed = [bool]$existed; value = $val }
+}
+
+function Save-SecurityBaseline([System.Collections.Generic.List[string]]$Log) {
+    if (Test-Path -LiteralPath $SecurityBaseline) {
+        if ($Log) { $Log.Add('[env] security baseline already present (kept)') }
+        return $false
+    }
+    $dir = Split-Path -Parent $SecurityBaseline
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    $excl = @()
+    $curExcl = @()
+    try { $curExcl = @((Get-MpPreference -ErrorAction Stop).ExclusionPath) } catch { $curExcl = @() }
+    foreach ($p in @($Repo, 'C:\ProgramData\OemCfg')) {
+        $pre = @($curExcl | Where-Object { $_ -and ($_.ToString().TrimEnd('\') -ieq $p.TrimEnd('\')) }).Count -gt 0
+        $excl += [ordered]@{ path = $p; preexisted = [bool]$pre }
+    }
+    $obj = [ordered]@{
+        format = 'oemcfg-security-baseline-v1'
+        createdUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        values = @(
+            (Get-RegOriginalState 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' 'VulnerableDriverBlocklistEnable'),
+            (Get-RegOriginalState 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Enabled'),
+            (Get-RegOriginalState 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Locked'),
+            (Get-RegOriginalState 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard' 'EnableVirtualizationBasedSecurity')
+        )
+        exclusions = @($excl)
+    }
+    $tmp = $SecurityBaseline + '.tmp'
+    [IO.File]::WriteAllText($tmp, ($obj | ConvertTo-Json -Depth 6), [Text.Encoding]::UTF8)
+    Move-Item -LiteralPath $tmp -Destination $SecurityBaseline -Force
+    if ($Log) { $Log.Add('[env] security baseline saved') }
+    return $true
+}
+
+function Restore-ByovdEnvironment([System.Collections.Generic.List[string]]$Log) {
+    if (-not (Test-Path -LiteralPath $SecurityBaseline)) {
+        if ($Log) { $Log.Add('[env] security baseline absent; registry/exclusions left unchanged') }
+        return
+    }
+    try { $b = Get-Content -LiteralPath $SecurityBaseline -Raw -ErrorAction Stop | ConvertFrom-Json }
+    catch {
+        if ($Log) { $Log.Add('[env] security baseline unreadable; registry/exclusions left unchanged') }
+        return
+    }
+    if (-not $b -or $b.format -ne 'oemcfg-security-baseline-v1') {
+        if ($Log) { $Log.Add('[env] security baseline wrong format; left unchanged') }
+        return
+    }
+    $valRestored = 0; $valFailed = 0
+    foreach ($v in @($b.values)) {
+        if ($null -eq $v) { continue }
+        try {
+            $path = [string]$v.path
+            $name = [string]$v.name
+            if ([bool]$v.existed) {
+                if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force | Out-Null }
+                Set-ItemProperty -LiteralPath $path -Name $name -Value ([int]$v.value) -Type DWord -ErrorAction Stop
+            } else {
+                if (Test-Path -LiteralPath $path) {
+                    Remove-ItemProperty -LiteralPath $path -Name $name -ErrorAction SilentlyContinue
+                }
+            }
+            $valRestored++
+        } catch { $valFailed++ }
+    }
+    $excRemoved = 0; $excKept = 0; $excFailed = 0
+    foreach ($e in @($b.exclusions)) {
+        if ($null -eq $e) { continue }
+        if ([bool]$e.preexisted) { $excKept++; continue }
+        try {
+            Remove-MpPreference -ExclusionPath ([string]$e.path) -ErrorAction Stop
+            $excRemoved++
+        } catch { $excFailed++ }
+    }
+    if ($valFailed -eq 0 -and $excFailed -eq 0) {
+        Remove-Item -LiteralPath $SecurityBaseline -Force -ErrorAction SilentlyContinue
+    }
+    if ($Log) {
+        $Log.Add('[env] restored registry=' + ($valFailed -eq 0) + ' values_restored=' + $valRestored + ' values_failed=' + $valFailed +
+                 ' exclusions_removed=' + $excRemoved + ' exclusions_kept_preexisting=' + $excKept +
+                 ' exclusions_failed=' + $excFailed + ' baseline_removed=' + (-not (Test-Path -LiteralPath $SecurityBaseline)))
+    }
+}
+
 function Set-ByovdEnvironment([System.Collections.Generic.List[string]]$Log) {
     if (-not (Test-Path -LiteralPath $DiskLoader)) { return }
+    $null = Save-SecurityBaseline $Log
     try {
         $ciKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config'
         if (-not (Test-Path -LiteralPath $ciKey)) { New-Item -Path $ciKey -Force | Out-Null }
@@ -363,6 +490,9 @@ function Invoke-LoadDiskDriver([string]$seedText) {
     if (-not $seedText) { $seedText = Get-CurrentSeed }
     if (-not $seedText) { $seedText = Get-DiskSeed }
     if (-not $seedText) { throw 'no active seed found (apply a new identity first)' }
+    if (-not (Test-ValidSeed $seedText)) {
+        throw 'invalid seed: must be 1-63 printable ASCII characters (no control/newline/NUL)'
+    }
     $r = Invoke-DiskLoader @('load', $seedText)
     if ($r.rc -ne 0) { throw ('disk driver load failed (rc=' + $r.rc + '): ' + $r.out) }
     $cacheLine = Invoke-RefreshStorageCache
@@ -451,6 +581,30 @@ function Get-TpmCacheInfo {
     return $r
 }
 
+function Test-MacLayerExpected {
+    if (Test-Path -LiteralPath $MacJournal) { return $true }
+    if (-not (Test-Path -LiteralPath $MacSpoof)) { return $false }
+    try { return (@(Get-PhysicalAdapterNames).Count -gt 0) } catch { return $false }
+}
+
+function Test-EdidLayerExpected {
+    if (Test-Path -LiteralPath $EdidJournal) { return $true }
+    if (-not (Test-Path -LiteralPath $EdidScript)) { return $false }
+    try {
+        $root = 'HKLM:\SYSTEM\CurrentControlSet\Enum\DISPLAY'
+        foreach ($m in @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+            foreach ($inst in @(Get-ChildItem -LiteralPath $m.PSPath -ErrorAction SilentlyContinue)) {
+                $dp = Join-Path $inst.PSPath 'Device Parameters'
+                try {
+                    $e = (Get-ItemProperty -LiteralPath $dp -Name EDID -ErrorAction Stop).EDID
+                    if ($e -and $e.Length -ge 128) { return $true }
+                } catch { }
+            }
+        }
+    } catch { }
+    return $false
+}
+
 function Get-StatusReport {
     $L = New-Object System.Collections.Generic.List[string]
     $smb = Get-SmbiosConfig
@@ -464,19 +618,35 @@ function Get-StatusReport {
     $diskInfo = Get-DiskDriverInfo
     $diskExpected = $diskInfo.loader
     $ctlJournal = Test-Path -LiteralPath $HwidJournal
+    $macExpected = Test-MacLayerExpected
+    $edidExpected = Test-EdidLayerExpected
     $seedList = @(@($smbSeed, $ctlSeed, $macSeed, $edidSeed) | Where-Object { $_ -ne '' })
-    if ($diskInfo.loaded -and $diskInfo.seed) { $seedList += $diskInfo.seed }
+    if ($diskInfo.loaded -and $diskInfo.seed) { $seedList += [string]$diskInfo.seed }
     $seeds = @($seedList)
-    $unified = ($seeds.Count -ge 2) -and (@($seeds | Sort-Object -Unique).Count -eq 1)
+    $seedConsistent = ($seeds.Count -ge 2) -and (@($seeds | Sort-Object -Unique).Count -eq 1)
+    $coreMissing = @()
+    if (-not $smbSeed) { $coreMissing += 'smbios' }
+    if (-not $ctlJournal -or -not $ctlSeed) { $coreMissing += 'cfgctl' }
+    if ($macExpected -and (-not $macSeed -or $macEntries.Count -lt 1)) { $coreMissing += 'mac' }
+    if ($edidExpected -and -not $edidSeed) { $coreMissing += 'edid' }
+    if ($diskInfo.loaded -and -not $diskInfo.seed) { $coreMissing += 'disk_seed' }
+    $unified = $seedConsistent -and ($coreMissing.Count -eq 0)
+    $missing = @($coreMissing)
+    if ($diskExpected -and -not $diskInfo.loaded) { $missing += 'disk_phase2' }
+    if ($missing.Count -eq 0 -and -not $unified) { $missing += 'seed_mismatch' }
+    $anyActive = ($seeds.Count -gt 0) -or $ctlJournal -or (Test-Path -LiteralPath $MacJournal) -or
+                 (Test-Path -LiteralPath $EdidJournal) -or $diskInfo.loaded -or ($smb -and $smb.mode -eq 'patch')
+    $missingReport = if ($anyActive) { @($missing) } else { @() }
 
     $L.Add('=== SEED ===')
     $L.Add('smbios   : mode=' + $smbMode + ' seed=' + $(if ($smbSeed) { $smbSeed } else { '<none>' }))
     $L.Add('diskdrv  : loaded=' + $diskInfo.loaded + ' loader=' + $diskInfo.loader + ' payload=' + $diskInfo.payload + ' seed=' + $(if ($diskInfo.seed) { $diskInfo.seed } else { '<none>' }))
     $L.Add('cfgctl  : journal=' + $(if ($ctlJournal) { 'present' } else { 'absent' }) + ' seed=' + $(if ($ctlSeed) { $ctlSeed } else { '<none>' }))
     $L.Add('proc    : journal=' + $(if ($procInfo.exists) { 'present' } else { 'absent' }) + ' patches=' + $(if ($procInfo.exists) { [string]$procInfo.records } else { '0' }) + $(if ($procInfo.error) { ' error=' + $procInfo.error } else { '' }))
-    $L.Add('mac      : journal=' + $(if (Test-Path -LiteralPath $MacJournal) { 'present' } else { 'absent' }) + ' entries=' + $macEntries.Count + ' seed=' + $(if ($macSeed) { $macSeed } else { '<none>' }))
-    $L.Add('edid     : journal=' + $(if (Test-Path -LiteralPath $EdidJournal) { 'present' } else { 'absent' }) + ' seed=' + $(if ($edidSeed) { $edidSeed } else { '<none>' }))
+    $L.Add('mac      : expected=' + $macExpected + ' journal=' + $(if (Test-Path -LiteralPath $MacJournal) { 'present' } else { 'absent' }) + ' entries=' + $macEntries.Count + ' seed=' + $(if ($macSeed) { $macSeed } else { '<none>' }))
+    $L.Add('edid     : expected=' + $edidExpected + ' journal=' + $(if (Test-Path -LiteralPath $EdidJournal) { 'present' } else { 'absent' }) + ' seed=' + $(if ($edidSeed) { $edidSeed } else { '<none>' }))
     $L.Add('unified  : ' + $(if ($unified) { 'YES' } else { 'NO' }))
+    $L.Add('missing  : ' + $(if ($missingReport.Count -gt 0) { ($missingReport -join ',') } else { 'none' }))
     $L.Add('verify   : ' + (Get-LastVerifySummary))
     $L.Add('leak     : ' + (Get-LeakAuditSummary))
     $tpmState = Get-TpmStateInfo
@@ -512,9 +682,9 @@ function Get-StatusReport {
     } catch { }
     if ($diskInfo.loaded -and -not $diskInfo.seed) { $L.Add(''); $L.Add('STATE: RESTART REQUIRED (runtime disk filter still attached until restart)') }
     elseif ($unified -and $diskExpected -and -not $diskInfo.loaded) { $L.Add(''); $L.Add('STATE: PHASE 2 PENDING (run Load disk driver to activate disk identity)') }
-    elseif ($unified) { $L.Add(''); $L.Add('STATE: SPOOF ACTIVE (all layer seeds match)') }
-    elseif ($seeds.Count -eq 0) { $L.Add(''); $L.Add('STATE: ORIGINAL (no layer spoofer active)') }
-    else { $L.Add(''); $L.Add('STATE: PARTIAL / PENDING SEED (restart required or layers out of sync)') }
+    elseif ($unified) { $L.Add(''); $L.Add('STATE: SPOOF ACTIVE (all required layers active and seeds match)') }
+    elseif (-not $anyActive) { $L.Add(''); $L.Add('STATE: ORIGINAL (no layer spoofer active)') }
+    else { $L.Add(''); $L.Add('STATE: PARTIAL / PENDING SEED (missing=' + $(if ($missingReport.Count -gt 0) { $missingReport -join ',' } else { 'none' }) + '; restart required or layers out of sync)') }
     return ($L -join [Environment]::NewLine)
 }
 
@@ -531,6 +701,9 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
         $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
         $rng.GetBytes($bytes); $rng.Dispose()
         $newSeed = 'master-' + (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
+    }
+    if (-not (Test-ValidSeed $newSeed)) {
+        throw 'invalid seed: must be 1-63 printable ASCII characters (no control/newline/NUL)'
     }
     $log.Add('New master seed: ' + $newSeed)
 
@@ -550,13 +723,36 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
 
     # 2) stage boot-time layers for the next boot
     $stageUefi = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
-    if (Test-Path -LiteralPath $stageUefi) {
-        # stage-uefi writes the ESP config and re-arms the one-shot firmware boot entry
-        $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stageUefi -Mode 'patch' -Seed $newSeed -NoReport 2>&1 | Out-String
-        $log.Add('[smbios] staged via stage-uefi (rc=' + $LASTEXITCODE + ') ESP config mode=patch seed=' + $newSeed + ' (active after restart)')
-    } else {
-        Set-SmbiosConfig -newMode 'patch' -newSeed $newSeed
-        $log.Add('[smbios] ESP config mode=patch seed=' + $newSeed + ' (active after restart)')
+    try {
+        if (Test-Path -LiteralPath $stageUefi) {
+            # stage-uefi writes the ESP config and re-arms the one-shot firmware boot entry
+            $prevEapS = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stageUefi -Mode 'patch' -Seed $newSeed -NoReport 2>&1 | Out-String
+                $stageRc = $LASTEXITCODE
+            } finally { $ErrorActionPreference = $prevEapS }
+            if ($stageRc -ne 0) {
+                throw ('stage-uefi failed rc=' + $stageRc + ' ' + (($r -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' '))
+            }
+            $cfgNow = Get-SmbiosConfig
+            if (-not $cfgNow -or $cfgNow.mode -ne 'patch' -or [string]$cfgNow.seed -ne $newSeed) {
+                throw 'stage-uefi did not produce ESP config mode=patch with the requested seed'
+            }
+            $log.Add('[smbios] staged via stage-uefi (rc=' + $stageRc + ') ESP config mode=patch verified (active after restart)')
+        } else {
+            Set-SmbiosConfig -newMode 'patch' -newSeed $newSeed
+            $cfgNow = Get-SmbiosConfig
+            if (-not $cfgNow -or $cfgNow.mode -ne 'patch' -or [string]$cfgNow.seed -ne $newSeed) {
+                throw 'ESP config verification failed after Set-SmbiosConfig'
+            }
+            $log.Add('[smbios] ESP config mode=patch verified (active after restart)')
+        }
+    } catch {
+        $stageErr = $_.Exception.Message
+        $rb = Invoke-RestoreOriginals -NoRebootFlag
+        $rbTail = (($rb -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' | '
+        throw ("smbios stage failed (staged layers rolled back to originals): " + $stageErr + " | rollback: " + $rbTail)
     }
 
     # 3) apply live user-mode layers with the new seed
@@ -575,6 +771,10 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     }
     $tail = ($r -split "`r?`n" | Where-Object { $_ -match 'journal:|apply ok|already exists|error|^tpm:' } | Select-Object -Last 3) -join ' | '
     $log.Add('[cfgctl apply] rc=' + $rc + ' ' + $tail)
+    if ($rc -eq 0 -and -not (Test-Path -LiteralPath $HwidJournal)) {
+        $rc = 1
+        $r += "`njournal missing after apply"
+    }
     if ($rc -ne 0) {
         # cfgctl rolls its own journal back; now undo the boot-time layers we
         # staged earlier in this function so the machine is left in ORIGINAL.
@@ -604,6 +804,9 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
                     $tailMac = (($r -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' ')
                     throw ('mac-spoof apply failed rc=' + $macRc + ' ' + $tailMac)
                 }
+                if ($r -match 'registry_set=False' -or $r -match 'class_key_found=False') {
+                    throw 'mac-spoof apply did not set NetworkAddress on all selected adapters'
+                }
                 if ($r -match 'permanent_differs=True') {
                     $log.Add('[mac-spoof apply] residual: NDIS PermanentAddress remains hardware-backed on at least one adapter')
                 }
@@ -619,6 +822,9 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
                 if ($edidRc -ne 0) {
                     $tailEdid = (($r -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' ')
                     throw ('edid apply failed rc=' + $edidRc + ' ' + $tailEdid)
+                }
+                if ($r -match 'monitors=[1-9]' -and $r -notmatch 'override_written=True' -and $r -notmatch 'apply_skipped=True') {
+                    throw 'edid apply did not write override/journal'
                 }
             }
         } finally {
@@ -666,10 +872,12 @@ function Invoke-Uninstall([switch]$NoRebootFlag) {
         $log.Add('[uninstall] fw_order_reset=' + $b1 + ' bootsequence_cleared=' + $b2 + ' entry_removed=' + $b3)
     } catch { $log.Add('[uninstall] fw_cleanup_error=' + $_.Exception.Message) }
     try {
-        & mountvol.exe S: /s *> $null
-        if ($LASTEXITCODE -eq 0) {
-            if (Test-Path -LiteralPath 'S:\EFI\OemCfg') { Remove-Item -LiteralPath 'S:\EFI\OemCfg' -Recurse -Force -ErrorAction SilentlyContinue }
-            & mountvol.exe S: /d *> $null
+        $espLetter = Mount-Esp
+        if ($espLetter) {
+            try {
+                $espDirPath = ($espLetter + ':\EFI\OemCfg')
+                if (Test-Path -LiteralPath $espDirPath) { Remove-Item -LiteralPath $espDirPath -Recurse -Force -ErrorAction SilentlyContinue }
+            } finally { Dismount-Esp $espLetter }
             $log.Add('[uninstall] esp_removed=True')
         }
     } catch { $log.Add('[uninstall] esp_cleanup_error=' + $_.Exception.Message) }
@@ -752,20 +960,20 @@ function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
         $log.Add('[edid revert] ' + ((($r -split "`r?`n") | Where-Object { $_ -match '^(reverted:|journal_removed|pnp_)' } | ForEach-Object { $_.Trim() }) -join ' | '))
     }
     try {
-        $cfg = Get-SmbiosConfig
-        $seed = if ($cfg -and $cfg.seed) { $cfg.seed } else { 'restored' }
         $stageUefi = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
         if (Test-Path -LiteralPath $stageUefi) {
-            $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stageUefi -Mode 'probe' -Seed $seed -NoReport 2>&1 | Out-String
-            $log.Add('[smbios] staged via stage-uefi mode=probe (rc=' + $LASTEXITCODE + ') (UEFI app stops patching -> original SMBIOS after restart)')
+            $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stageUefi -Mode 'probe' -NoReport 2>&1 | Out-String
+            $log.Add('[smbios] staged via stage-uefi mode=probe no-seed (rc=' + $LASTEXITCODE + ') (UEFI app stops patching -> original SMBIOS after restart; seed removed from ESP config)')
         } else {
-            Set-SmbiosConfig -newMode 'probe' -newSeed $seed
-            $log.Add('[smbios] ESP config mode=probe (UEFI app stops patching -> original SMBIOS after restart)')
+            Set-SmbiosConfig -newMode 'probe' -newSeed ''
+            $log.Add('[smbios] ESP config mode=probe no-seed (UEFI app stops patching -> original SMBIOS after restart; seed removed from ESP config)')
         }
     } catch { $log.Add('[smbios] ESP update failed: ' + $_.Exception.Message) }
+    Remove-Item -LiteralPath $SavedSmbios -Force -ErrorAction SilentlyContinue
     $du = Invoke-UnloadDiskDriver -RemoveService
-    if ($du.out -notmatch 'loader_missing') { $log.Add('[oemcfgfilter] service removed; runtime filter stays attached until restart') }
+    if ($du.out -notmatch 'loader_missing') { $log.Add('[oemcfgfilter] service removed; runtime filter stays attached until restart (seed registry value removed)') }
     if (Remove-LegacyDiskFilter) { $log.Add('[legacy-filter] removed=True') }
+    Restore-ByovdEnvironment $log
     Clear-Artifacts
     if (-not $NoRebootFlag) {
         $log.Add('')
@@ -818,7 +1026,8 @@ function Clear-DeepTraces {
         $vout = & vssadmin.exe delete shadows /all /quiet 2>&1 | Out-String
         $vrc = $LASTEXITCODE
         $lout = & vssadmin.exe list shadows 2>&1 | Out-String
-        $vleft = @($lout -split "`r?`n" | Where-Object { $_ -match 'Shadow Copy ID:' }).Count
+        $guidRx = '\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}'
+        $vleft = @($lout -split "`r?`n" | Where-Object { $_ -match 'Shadow Copy ID:' -or ($_ -match $guidRx -and $_ -notmatch 'Volume') }).Count
         $done.Add('vss_shadows delete_rc=' + $vrc + ' remaining=' + $vleft + ' purged=' + ($vleft -eq 0))
     }
     if ($PurgeUsn) {
@@ -1008,16 +1217,17 @@ function Clear-DeepTraces {
     $done.Add('uefi_out_cleared=' + $uo)
     $uefiDiag = 0
     try {
-        & mountvol.exe S: /s *> $null
-        if ($LASTEXITCODE -eq 0) {
-            foreach ($f in @('report.txt', 'raw-before.bin', 'raw-after.bin', 'chainload-failed.txt')) {
-                $p = Join-Path 'S:\EFI\OemCfg' $f
-                if (Test-Path -LiteralPath $p) {
-                    Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
-                    if (-not (Test-Path -LiteralPath $p)) { $uefiDiag++ }
+        $espLetter = Mount-Esp
+        if ($espLetter) {
+            try {
+                foreach ($f in @('report.txt', 'raw-before.bin', 'raw-after.bin', 'chainload-failed.txt')) {
+                    $p = Join-Path ($espLetter + ':\EFI\OemCfg') $f
+                    if (Test-Path -LiteralPath $p) {
+                        Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+                        if (-not (Test-Path -LiteralPath $p)) { $uefiDiag++ }
+                    }
                 }
-            }
-            & mountvol.exe S: /d *> $null
+            } finally { Dismount-Esp $espLetter }
         }
     } catch { }
     $done.Add('uefi_diag_removed=' + $uefiDiag)
@@ -1120,11 +1330,57 @@ function Remove-NetScrubTask {
     }
 }
 
+function ConvertTo-BcdFields([string[]]$Lines) {
+    $fields = New-Object System.Collections.ArrayList
+    foreach ($line in @($Lines)) {
+        $t = [string]$line
+        if ($t.Trim().Length -eq 0) { continue }
+        if ($t -match '^[\s\-=]+$') { continue }
+        if ($t -match '^\s+(.+?)\s*$' -and $fields.Count -gt 0) {
+            $cont = $Matches[1].Trim()
+            $vals = @($cont -split '\s+' | Where-Object { $_ })
+            $fields[$fields.Count - 1].values += $vals
+            $fields[$fields.Count - 1].raw += ' ' + $cont
+            continue
+        }
+        if ($t -match '^\s*(\S+)\s*(.*?)\s*$') {
+            $label = $Matches[1]
+            $rest = $Matches[2].Trim()
+            $vals = @()
+            if ($rest) { $vals = @($rest -split '\s+' | Where-Object { $_ }) }
+            [void]$fields.Add(@{ label = $label; raw = $t.Trim(); values = $vals })
+        }
+    }
+    return @($fields.ToArray())
+}
+
+function Get-BcdGuidValues($field) {
+    $rx = '\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}'
+    return @([regex]::Matches([string]$field.raw, $rx) | ForEach-Object { $_.Value })
+}
+
+function Split-BcdBlocks([string[]]$Lines) {
+    $blocks = New-Object System.Collections.ArrayList
+    $cur = New-Object System.Collections.ArrayList
+    foreach ($line in @($Lines)) {
+        $t = [string]$line
+        if ($t.Trim().Length -eq 0) {
+            if ($cur.Count -gt 0) { [void]$blocks.Add(@($cur.ToArray())); $cur.Clear() }
+            continue
+        }
+        [void]$cur.Add($t)
+    }
+    if ($cur.Count -gt 0) { [void]$blocks.Add(@($cur.ToArray())) }
+    return @($blocks.ToArray())
+}
+
 function Get-FwBootState {
     $r = @{ entryId = ''; entryPath = ''; order = @(); oursInOrder = $false; oursFirst = $false; ok = $false }
     try {
         $fw = @(& bcdedit.exe /enum firmware 2>$null)
-        # bcdedit prints identifier, device, path, description in that order; collect one entry at a time
+        # bcdedit prints identifier, device, path, description; parse English
+        # labels first, then fall back to brace-GUID / EFI-path patterns for
+        # localized output.
         $entries = @(); $cur = $null
         foreach ($line in $fw) {
             $t = [string]$line
@@ -1138,6 +1394,19 @@ function Get-FwBootState {
             if ($t -match '^\s*path\s+(.+?)\s*$') { $cur.path = $Matches[1].Trim(); continue }
         }
         if ($cur) { $entries += $cur }
+        if ($entries.Count -eq 0) {
+            foreach ($blk in @(Split-BcdBlocks $fw)) {
+                $bFields = @(ConvertTo-BcdFields $blk)
+                $id = ''; $path = ''; $desc = ''
+                foreach ($f in $bFields) {
+                    $guids = @(Get-BcdGuidValues $f)
+                    if (-not $id -and $guids.Count -eq 1 -and $f.label -notmatch '^(displayorder|bootsequence|inherit|default|resumeobject|toolsdisplayorder)$') { $id = $guids[0] }
+                    if (-not $path -and ([string]$f.raw -match '(\\EFI\\[^\s]+\.efi)')) { $path = $Matches[1] }
+                    if (-not $desc -and ([string]$f.raw -match [regex]::Escape($LegacyUefiEntryDesc))) { $desc = $LegacyUefiEntryDesc }
+                }
+                if ($id) { $entries += @{ id = $id; desc = $desc; path = $path } }
+            }
+        }
         $ours = @($entries | Where-Object { $_.path -ieq $UefiEntryPath }) | Select-Object -First 1
         if (-not $ours) { $ours = @($entries | Where-Object { $_.desc -ieq $LegacyUefiEntryDesc }) | Select-Object -First 1 }
         if ($ours) { $r.entryId = $ours.id; $r.entryPath = $ours.path }
@@ -1150,6 +1419,25 @@ function Get-FwBootState {
                 if ($t -match '^\s+(\{[0-9a-fA-F\-]+\})') { $r.order += $Matches[1] }
                 elseif ($t -match '^\s*$') { continue } else { $collect = $false }
             }
+        }
+        # Locale-resilient fallback for displayorder/bootsequence fields.
+        $fwFields = @(ConvertTo-BcdFields $ord)
+        $guidFields = @()
+        foreach ($f in $fwFields) {
+            if ([string]$f.raw -match '\{fwbootmgr\}') { continue }
+            $gv = @(Get-BcdGuidValues $f)
+            if ($gv.Count -gt 0) { $guidFields += @{ guids = $gv; raw = [string]$f.raw } }
+        }
+        if ($r.order.Count -eq 0 -and $guidFields.Count -gt 0) {
+            $r.order = @($guidFields[0].guids)
+        }
+        $bootSeq = $null
+        foreach ($line in $ord) {
+            $t = [string]$line
+            if ($t -match '^\s*bootsequence\s+(\{[^}]+\})') { $bootSeq = $Matches[1]; break }
+        }
+        if (-not $bootSeq -and $guidFields.Count -ge 2) {
+            $bootSeq = $guidFields[$guidFields.Count - 1].guids[0]
         }
         if ($r.entryId) {
             $r.oursInOrder = ($r.order -contains $r.entryId)
@@ -1184,12 +1472,14 @@ function Invoke-Preflight {
         $L.Add('testsigning=' + $tsv)
     } catch { $L.Add('testsigning=unknown') }
     $seeds = @()
-    if ($smb -and $smb.seed -and $smb.mode -eq 'patch') { $seeds += [string]$smb.seed }
-    $cs = Get-HwidctlSeed; if ($cs) { $seeds += $cs }
-    $mu = Get-MacSeed; if ($mu) { $seeds += $mu }
-    $es = Get-EdidSeed; if ($es) { $seeds += $es }
+    $preMissing = @()
+    if ($smb -and $smb.seed -and $smb.mode -eq 'patch') { $seeds += [string]$smb.seed } else { $preMissing += 'smbios' }
+    $cs = Get-HwidctlSeed; if ($cs) { $seeds += $cs } else { $preMissing += 'cfgctl' }
+    $mu = Get-MacSeed; if ($mu) { $seeds += $mu } elseif (Test-MacLayerExpected) { $preMissing += 'mac' }
+    $es = Get-EdidSeed; if ($es) { $seeds += $es } elseif (Test-EdidLayerExpected) { $preMissing += 'edid' }
     $uniq = @($seeds | Sort-Object -Unique)
-    $L.Add('seed_layers=' + $seeds.Count + ' distinct=' + $uniq.Count + ' unified=' + (($seeds.Count -ge 2) -and ($uniq.Count -eq 1)))
+    $preUnified = ($preMissing.Count -eq 0) -and ($seeds.Count -ge 2) -and ($uniq.Count -eq 1)
+    $L.Add('seed_layers=' + $seeds.Count + ' distinct=' + $uniq.Count + ' unified=' + $preUnified + ' missing=' + $(if ($preMissing.Count -gt 0) { $preMissing -join ',' } else { 'none' }))
     $di = Get-DiskDriverInfo
     $L.Add('disk_loader=' + $di.loader + ' disk_payload_embedded=' + $di.payload)
     $L.Add('disk_driver_loaded=' + $di.loaded)
@@ -1330,12 +1620,17 @@ function Invoke-RestoreSeed([string]$InPath, [switch]$NoRebootFlag) {
     $obj = (Unprotect-SeedText $lines[1].Trim()) | ConvertFrom-Json
     $seed = [string]$obj.seed
     if (-not $seed) { throw 'seed backup has no seed value' }
+    if (-not (Test-ValidSeed $seed)) {
+        throw 'seed backup has an invalid seed (expected 1-63 printable ASCII characters)'
+    }
     return (Invoke-NewIdentity -newSeed $seed -NoRebootFlag:$NoRebootFlag)
 }
 function Get-StatusJson {
     $text = Get-StatusReport
     $smb = Get-SmbiosConfig
     $state = (($text -split "`r?`n" | Where-Object { $_ -match '^STATE:' } | Select-Object -First 1) + '')
+    $missingLine = (($text -split "`r?`n" | Where-Object { $_ -match '^missing  : ' } | Select-Object -First 1) + '')
+    $missing = ($missingLine -replace '^missing\s*:\s*', '').Trim()
     $procInfo = Get-ProcCtlInfo
     $permInfo = Get-NetPermanentResidualInfo
     $obj = [ordered]@{
@@ -1344,6 +1639,7 @@ function Get-StatusJson {
         seed = (Get-CurrentSeed)
         unified = [bool]($text -match 'unified  : YES')
         state = $state.Trim()
+        missing = $missing
         smbios = @{ mode = $(if ($smb) { $smb.mode } else { '' }); seed = $(if ($smb) { [string]$smb.seed } else { '' }) }
         disk = @{ loaded = (Get-DiskDriverInfo).loaded; seed = (Get-DiskSeed); loader_present = (Test-Path -LiteralPath $DiskLoader) }
         cfgctl = @{ journal = (Test-Path -LiteralPath $HwidJournal); seed = (Get-HwidctlSeed) }

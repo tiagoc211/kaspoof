@@ -227,6 +227,16 @@ static void copy_span(char *dst, u32 cap, const char *src, u32 len) {
     while (i < len && i + 1 < cap) { dst[i] = src[i]; ++i; }
     dst[i] = 0;
 }
+/* Shared seed contract (v4.5.20): non-empty printable ASCII (0x20..0x7E),
+ * no control/newline/NUL, 1..63 characters (matches driver/CfgCtl/loader). */
+static int seed_text_valid(const char *s, u32 n) {
+    if (n == 0 || n > 63) return 0;
+    for (u32 i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c > 0x7E) return 0;
+    }
+    return 1;
+}
 static u16 rd16(const u8 *p) { return (u16)((u16)p[0] | ((u16)p[1] << 8)); }
 static u32 rd32(const u8 *p) {
     return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
@@ -947,7 +957,7 @@ static u32 parse_uint(const char *s, u32 len) {
 
 static void load_config(char *mode, u32 modecap, char *seed, u32 seedcap) {
     s_copy(mode, modecap, "probe");
-    s_copy(seed, seedcap, "default");
+    if (seedcap) seed[0] = 0;
     g_cfg_found = 0;
     g_fields = 0xFF;
     g_chain = 1;
@@ -967,7 +977,12 @@ static void load_config(char *mode, u32 modecap, char *seed, u32 seedcap) {
         if (s >= e || g_cfg[s] == '#') continue;
         u32 len = e - s;
         if (len > 5 && mem_cmp(g_cfg + s, "mode=", 5) == 0) copy_span(mode, modecap, (const char *)(g_cfg + s + 5), len - 5);
-        else if (len > 5 && mem_cmp(g_cfg + s, "seed=", 5) == 0) copy_span(seed, seedcap, (const char *)(g_cfg + s + 5), len - 5);
+        else if (len > 5 && mem_cmp(g_cfg + s, "seed=", 5) == 0) {
+            const char *sv = (const char *)(g_cfg + s + 5);
+            u32 sl = len - 5;
+            if (seed_text_valid(sv, sl)) copy_span(seed, seedcap, sv, sl);
+            else if (seedcap) seed[0] = 0;
+        }
         else if (len > 7 && mem_cmp(g_cfg + s, "fields=", 7) == 0) g_fields = parse_uint((const char *)(g_cfg + s + 7), len - 7);
         else if (len > 6 && mem_cmp(g_cfg + s, "chain=", 6) == 0 && len - 6 == 4 && mem_cmp(g_cfg + s + 6, "skip", 4) == 0) g_chain = 0;
         else if (len > 7 && mem_cmp(g_cfg + s, "report=", 7) == 0) g_report = (parse_uint((const char *)(g_cfg + s + 7), len - 7) != 0) ? 1 : 0;
@@ -1333,10 +1348,11 @@ EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
     if (st != 0) return st;
 
     char mode[16];
-    char seed[112];
+    char seed[64];
     load_config(mode, sizeof(mode), seed, sizeof(seed));
     int is_patch = s_eq(mode, "patch") ? 1 : 0;
     int is_copy = s_eq(mode, "copy") ? 1 : 0;
+    int seed_ok = seed_text_valid(seed, s_len(seed));
     // Remove stale diagnostic files from earlier boots/staging versions before
     // doing anything else; only opt-in diagnostics are recreated below.
     remove_diag_files();
@@ -1345,7 +1361,7 @@ EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
     r_s("fields=0x"); r_hex((u64)g_fields, 2); r_s("\r\n");
     r_s("chain="); r_s(g_chain ? "windows" : "skip"); r_s(" report="); r_dec((u64)g_report);
     r_s(" rawdump="); r_dec((u64)g_rawdump); r_s("\r\n");
-    r_s("config_file="); r_s(g_cfg_found ? "found" : "missing (defaults used)"); r_s("\r\n");
+    r_s("config_file="); r_s(g_cfg_found ? "found" : "missing (defaults used)"); r_s(" seed_valid="); r_s(seed_ok ? "1" : "0"); r_s("\r\n");
     r_s("sha256_selftest="); r_s(sha256_selftest() ? "ok" : "FAILED"); r_s("\r\n");
 
     // Locate SMBIOS configuration tables.
@@ -1386,7 +1402,11 @@ EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
         in_size = src.max_size;
     }
     int fail = 0;
-    if (!have3 && !have2) {
+    if ((is_patch || is_copy) && !seed_ok) {
+        r_s("error: patch/copy requires a valid seed (1-63 printable ASCII chars)\r\n");
+        fail = 1;
+    }
+    if (!fail && !have3 && !have2) {
         r_s("error: no usable SMBIOS configuration table\r\n");
         fail = 1;
     }

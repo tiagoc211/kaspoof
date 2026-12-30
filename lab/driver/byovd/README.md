@@ -6,7 +6,7 @@ Ethernet diagnostics driver `iqvw64e.sys` and the runtime filter
 `iqvw64e.sys` to a temporary file with a random name, registers it under a
 random service name, uses its kernel read/write primitives to manually map the
 filter into executable kernel pool (PE relocations/imports, `IoCreateDriver`,
-seeded from `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\LastProfileUpdate`), then overwrites/deletes the
+seeded from `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\LastProfileUpdate`; `load <seed>` requires a valid 1–63 printable-ASCII seed and the filter fails closed when the registry seed is missing/invalid), then overwrites/deletes the
 temporary driver file, removes the random service key and unloads the
 vulnerable driver. While its kernel primitives are available the loader also
 cleans the vulnerable driver's traces: `PiDDBCacheTable` entry, CI
@@ -84,6 +84,19 @@ on LAPTOP with TPM on (4.5.19): active `verify`/consistency 98/0, TPM caches
 0/absent and `EKPub` absent after boot re-scrub, idempotent second `scrub-net`,
 restore returned apply-time EK certs/EKPub and ORIGINAL 100/0; firmware TPM-off
 validation remains pending.
+
+V4.5.20 hardening: `StorageAdapterSerialNumberProperty` is 57 (53 is
+topology and left untouched) and NVMe protocol-specific parsing accepts only
+`ProtocolTypeNvme=3` (ATA=2 untouched). All storage identifier surfaces use
+one canonical byte derivation (`uid-id` with top-nibble preservation) and
+printable `eui.`/`naa.`/bare hex tokens decode/re-encode through the same
+bytes, so `StorageDeviceIdProperty`/`StorageDeviceUniqueIdProperty`, VPD 0x83,
+spaceport raw/printable and NVMe NGUID/EUI64 agree; vendor strings share the
+`vendor` domain. The driver and loader no longer fall back to a default seed;
+a missing/invalid seed means no derived storage values. CfgCtl volume journal
+records also store the volume GUID path and restore refuses to write if the
+drive letter now maps to a different volume (legacy no-GUID journals keep the
+drive-letter fallback).
 
 UEFI SMBIOS loader footprint (v4.5.17–v4.5.18): the firmware entry uses the
 generic description `Windows Boot Manager`; `stage-uefi.ps1` migrates legacy

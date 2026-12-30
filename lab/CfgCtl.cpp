@@ -672,6 +672,16 @@ std::wstring RandomSeed() {
     return Utf8ToWide(HexEncode(raw));
 }
 
+// Shared seed contract (v4.5.20): non-empty printable ASCII (0x20..0x7E,
+// no control/newline/NUL), 1..63 characters. Mirrors driver/UEFI/loader.
+bool IsValidSeedText(const std::wstring& seed) {
+    if (seed.empty() || seed.size() > 63) return false;
+    for (wchar_t c : seed) {
+        if (c < 0x20 || c > 0x7E) return false;
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Registry helpers (HKLM 64-bit view)
 // ---------------------------------------------------------------------------
@@ -1110,6 +1120,25 @@ void TreeSetString(RegTree& tree, const std::wstring& name, const std::wstring& 
 // ---------------------------------------------------------------------------
 
 std::wstring VolumeDevicePath(const std::wstring& drive) { return L"\\\\.\\" + drive; }
+
+// Stable volume identity (volume GUID path) used to ensure a journaled drive
+// letter still maps to the same volume before any VBR restore write.
+std::wstring QueryVolumeGuid(const std::wstring& drive) {
+    if (drive.size() != 2 || drive[1] != L':') {
+        throw AppError("invalid drive letter for volume identity", 1);
+    }
+    const std::wstring root = drive + L"\\";
+    wchar_t buf[512] = {};
+    if (!GetVolumeNameForVolumeMountPointW(root.c_str(), buf,
+                                           static_cast<DWORD>(std::size(buf)))) {
+        throw AppError(WideToUtf8(Win32ErrorText(L"query volume GUID for " + drive, GetLastError())));
+    }
+    return std::wstring(buf);
+}
+
+bool VolumeGuidMatches(const std::wstring& recorded, const std::wstring& current) {
+    return !recorded.empty() && !current.empty() && _wcsicmp(recorded.c_str(), current.c_str()) == 0;
+}
 
 void CheckNtfsBootSector(const Bytes& sector, const std::wstring& drive) {
     if (sector.size() != kSectorSize) throw AppError("short volume sector read", 1);
@@ -1599,6 +1628,7 @@ struct JournalRec {
                      //                   arp: gateway IP
     std::wstring c;  // reg: type|ABSENT  volume/backup: length  arp: spoof MAC
     Bytes data;      // reg: old bytes    volume/backup: old serial bytes
+    std::wstring d;  // volume/backup: stable volume GUID path recorded at apply (v4.5.20)
 };
 
 struct JournalFile {
@@ -1720,7 +1750,11 @@ std::string JournalEncode(const std::wstring& seed, const std::vector<JournalRec
         body += "\t" + CheckedField(rec.a);
         body += "\t" + CheckedField(rec.b);
         body += "\t" + CheckedField(rec.c);
-        body += "\t" + HexEncode(rec.data) + "\n";
+        body += "\t" + HexEncode(rec.data);
+        if ((rec.kind == RecKind::Volume || rec.kind == RecKind::VolumeBackup) && !rec.d.empty()) {
+            body += "\t" + CheckedField(rec.d);
+        }
+        body += "\n";
     }
     std::string v2 = "# cfgctl journal v2\n";
     v2 += "# seed " + HexEncode(StringToBytes(seedUtf8)) + "\n";
@@ -1784,7 +1818,7 @@ JournalFile JournalDecodeV1(const std::string& text) {
             continue;
         }
         std::vector<std::string> f = SplitTabs(line);
-        if (f.size() != 5) throw AppError("journal record does not have 5 fields", 1);
+        if (f.size() != 5 && f.size() != 6) throw AppError("journal record does not have 5 fields", 1);
         JournalRec rec;
         if (f[0] == "reg") {
             rec.kind = RecKind::Reg;
@@ -1804,6 +1838,12 @@ JournalFile JournalDecodeV1(const std::string& text) {
             rec.b = Utf8ToWide(f[2]);
             rec.c = Utf8ToWide(f[3]);
             rec.data = HexDecode(f[4]);
+            if (f.size() == 6) {
+                if (rec.kind != RecKind::Volume && rec.kind != RecKind::VolumeBackup) {
+                    throw AppError("journal record has an unexpected extra field", 1);
+                }
+                rec.d = Utf8ToWide(f[5]);
+            }
         } catch (const AppError&) {
             throw;
         } catch (const std::exception&) {
@@ -1968,6 +2008,7 @@ struct RegChange {
 struct VolumeChange {
     bool enabled = false;
     std::wstring drive = L"C:";
+    std::wstring volumeGuid;
     Bytes oldSector;
     Bytes oldSerial;
     Bytes oldBackupSerial;
@@ -2984,10 +3025,10 @@ bool IsSmbiosPlaceholder(const std::string& s) {
         "System Product Name", "Base Board Serial Number", "Baseboard Serial Number",
         "Baseboard Asset Tag", "Base Board Asset Tag",
         "Chassis Serial Number", "Chassis Serial", "Chassis Asset Tag",
-        "Asset Tag", "Asset Tag Number", "No Asset Tag",
-        "Serial Number", "Part Number",
-        "0123456789", "123456789", "00000000", "XXXXXXXX", "OEM", "O.E.M.",
-        "Notebook", "x.x", "0"
+        "System Asset Tag", "Asset Tag", "Asset Tag Number", "Asset-1234567890",
+        "No Asset Tag", "OEM Asset Tag", "Not Applicable", "Not Present",
+        "Not Known", "Serial Number", "Part Number", "0123456789", "123456789",
+        "00000000", "XXXXXXXX", "OEM", "O.E.M.", "Notebook", "x.x", "0"
     };
     for (const char* p : kPh) {
         if (SmbiosEqualsFold(s, p)) return true;
@@ -5146,6 +5187,7 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
             VolumeChange vc;
             vc.enabled = true;
             vc.drive = drive;
+            vc.volumeGuid = QueryVolumeGuid(drive);
             NtfsBootGeometry geo{};
             vc.oldSector = ReadVolumeGeometrySector(drive, &geo);
             CheckNtfsBootSector(vc.oldSector, drive);
@@ -5240,6 +5282,7 @@ std::vector<JournalRec> PlanToRecords(const Plan& plan) {
         rec.b = std::to_wstring(kSerialOffset);
         rec.c = std::to_wstring(kSerialLen);
         rec.data = volume.oldSerial;
+        rec.d = volume.volumeGuid;
         recs.push_back(std::move(rec));
         JournalRec backupRec;
         backupRec.kind = RecKind::VolumeBackup;
@@ -5247,6 +5290,7 @@ std::vector<JournalRec> PlanToRecords(const Plan& plan) {
         backupRec.b = std::to_wstring(volume.backupSectorOffset);
         backupRec.c = std::to_wstring(kSerialLen);
         backupRec.data = volume.oldBackupSerial;
+        backupRec.d = volume.volumeGuid;
         recs.push_back(std::move(backupRec));
     }
     if (plan.arp.enabled) {
@@ -5295,6 +5339,10 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                     else Print(L"restore keytree: HKLM\\" + rec.a + L" = ok (original tree restored)");
                 }
             } else if (rec.kind == RecKind::Volume) {
+                if (!rec.d.empty() && !VolumeGuidMatches(rec.d, QueryVolumeGuid(rec.a))) {
+                    throw AppError(WideToUtf8(L"volume identity mismatch for " + rec.a +
+                                              L" (drive letter now maps to a different volume; refusing restore write)"));
+                }
                 uint64_t offset = ParseUint64(rec.b);
                 uint64_t length = ParseUint64(rec.c);
                 if (offset > kSectorSize || length != rec.data.size() || offset + length > kSectorSize) {
@@ -5307,6 +5355,10 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                 }
                 Print(L"restore volume: " + rec.a + detail);
             } else if (rec.kind == RecKind::VolumeBackup) {
+                if (!rec.d.empty() && !VolumeGuidMatches(rec.d, QueryVolumeGuid(rec.a))) {
+                    throw AppError(WideToUtf8(L"volume identity mismatch for " + rec.a +
+                                              L" (drive letter now maps to a different volume; refusing restore write)"));
+                }
                 uint64_t sectorOffset = ParseUint64(rec.b);
                 uint64_t length = ParseUint64(rec.c);
                 if (sectorOffset < kSectorSize || length != kSerialLen || length != rec.data.size()) {
@@ -5356,6 +5408,9 @@ int CmdApply(const ApplyOptions& options) {
     if (options.skipRegistry && options.skipVolume && options.skipGpu && options.skipDiskPnp &&
         options.skipStorageCtrl && options.skipNicPnp && options.skipArp && options.skipNetProf && options.skipTpm) {
         throw AppError("all layers skipped; nothing to do", 2);
+    }
+    if (options.seedGiven && !IsValidSeedText(options.seed)) {
+        throw AppError("invalid seed: must be 1-63 printable ASCII characters (no control/newline/NUL)", 2);
     }
     const std::wstring seed = options.seedGiven ? options.seed : RandomSeed();
     Plan plan = BuildPlan(options, seed);
@@ -5437,6 +5492,11 @@ int CmdApply(const ApplyOptions& options) {
         }
         for (const VolumeChange& volume : plan.volumes) {
             if (!volume.enabled) continue;
+            if (!volume.volumeGuid.empty() &&
+                !VolumeGuidMatches(volume.volumeGuid, QueryVolumeGuid(volume.drive))) {
+                throw AppError(WideToUtf8(L"volume identity changed before apply for " + volume.drive +
+                                          L" (refusing VBR write)"));
+            }
             PatchVolumeSerial(volume.drive, volume.bytesPerSector, volume.backupSectorOffset,
                               volume.newSerial);
             Print(L"volume: " + volume.drive + L" VBR + backup boot-sector serial -> 0x" +
@@ -5810,6 +5870,9 @@ int CmdScrubNet(bool quiet) {
         // Legacy V2 fallback: filter service stored the master seed.
         RegValue sv = RegQueryValue(L"SYSTEM\\CurrentControlSet\\Services\\OemCfgFilter\\Parameters", L"Seed");
         if (sv.exists && sv.type == REG_SZ) seed = RegStringFromBytes(sv.data);
+    }
+    if (!seed.empty() && !IsValidSeedText(seed)) {
+        throw AppError("journal seed is invalid (expected 1-63 printable ASCII characters)", 1);
     }
     if (seed.empty()) {
         if (!quiet && tpmLayerActive) {
@@ -6825,6 +6888,22 @@ int CmdSelftest() {
               "tpm legacy journal inference inactive");
     }
 
+    // v4.5.20 placeholder parity (UEFI is_placeholder identical list) and seed contract.
+    for (const char* ph : {"System Asset Tag", "Asset-1234567890", "OEM Asset Tag",
+                           "Not Applicable", "Not Present", "Not Known"}) {
+        check(IsSmbiosPlaceholder(ph), "smbios placeholder parity extra");
+    }
+    check(IsSmbiosPlaceholder("asset-1234567890") && IsSmbiosPlaceholder("not present"),
+          "smbios placeholder parity case-insensitive");
+    check(!IsSmbiosPlaceholder("UNIQUE-ASSET-42"), "smbios placeholder parity real asset");
+    check(IsValidSeedText(L"phase3-lab07-vm") && IsValidSeedText(L"master-a224fdb72c0f9719") &&
+              IsValidSeedText(std::wstring(63, L'a')),
+          "seed validation valid 15/23/63");
+    check(!IsValidSeedText(L"") && !IsValidSeedText(std::wstring(64, L'a')) &&
+              !IsValidSeedText(L"bad\nseed") && !IsValidSeedText(L"bad seed\t") &&
+              !IsValidSeedText(L"bad\u00e9seed"),
+          "seed validation rejects empty/long/control/non-ascii");
+
     // Journal encode/decode round trip, including binary data with NULs.
     std::vector<JournalRec> recs;
     JournalRec reg;
@@ -6840,6 +6919,7 @@ int CmdSelftest() {
     vol.b = L"72";
     vol.c = L"8";
     vol.data = Bytes{1, 2, 3, 4, 5, 6, 7, 8};
+    vol.d = L"\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\";
     recs.push_back(vol);
     JournalRec volBackup;
     volBackup.kind = RecKind::VolumeBackup;
@@ -6847,6 +6927,7 @@ int CmdSelftest() {
     volBackup.b = L"511488";
     volBackup.c = L"8";
     volBackup.data = Bytes{9, 10, 11, 12, 13, 14, 15, 16};
+    volBackup.d = vol.d;
     recs.push_back(volBackup);
     JournalRec arp;
     arp.kind = RecKind::Arp;
@@ -6868,11 +6949,18 @@ int CmdSelftest() {
           "journal v3 opaque");
     const JournalFile decoded = JournalDecode(encoded);
     check(decoded.seed == journalSeed && decoded.recs.size() == recs.size(), "journal roundtrip header");
+    check(VolumeGuidMatches(decoded.recs[1].d, vol.d) &&
+              VolumeGuidMatches(L"\\\\?\\Volume{ABCDEF01-2222-3333-4444-555555555555}\\",
+                                L"\\\\?\\volume{abcdef01-2222-3333-4444-555555555555}\\") &&
+              !VolumeGuidMatches(vol.d, L"\\\\?\\Volume{99999999-2222-3333-4444-555555555555}\\") &&
+              !VolumeGuidMatches(L"", vol.d),
+          "journal volume identity validation");
     bool recordsEqual = true;
     for (size_t i = 0; i < recs.size(); ++i) {
         const JournalRec& x = recs[i];
         const JournalRec& y = decoded.recs[i];
-        if (x.kind != y.kind || x.a != y.a || x.b != y.b || x.c != y.c || x.data != y.data) {
+        if (x.kind != y.kind || x.a != y.a || x.b != y.b || x.c != y.c || x.data != y.data ||
+            x.d != y.d) {
             recordsEqual = false;
         }
     }

@@ -32,7 +32,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.19 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.20 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -75,7 +75,7 @@ V3 BYOVD prerequisites (x64):
    - `kaspoof -Mode status` → `unified : YES`
    - `kaspoof -Mode verify` → `SUMMARY pass=N fail=0` (includes disk raw
      serial/model/firmware/UniqueId, `netprof.*`, `monitor.*`, DHCP cache).
-     The combined V4.5.19 release includes all 19 `4.5.x` surfaces documented
+     The combined V4.5.20 release includes all 20 `4.5.x` surfaces documented
      in `docs/v2-roadmap.md`: disk PnP value surfaces (`diskpnp`), NTFS backup
      VBR serial, MountedDevices volume-GUID aliases, extended raw GPT/MBR
      patching, extra storage properties/controller scrubs, permanent-MAC
@@ -156,6 +156,8 @@ hardware must report `fail=0`.
   - Restore: exit 0, task/journals removed, ESP `mode=probe`/`report=0`; apply-time TPM originals restored (`EKCertStore=1`, `EKCertStoreECC=1`, `EKPub` present len 283). Reboot → `STATE: ORIGINAL`, loader not loaded, `verify`/consistency-check `pass=100 fail=0`, chassis serial returned to original placeholder, hostname reverted.
 - [ ] V4.5.19 TPM-off validation (firmware TPM disabled/absent test machine or VM with TPM removed): `consistency-check` reports `tpm.off=True`/`tpm.present=False`/`tpm.ready=False`; seed stale `Endorsement` EK cert/`EKPub` caches → apply/scrub-net/restore exit 0 without TPM service/device; apply or scrub-net removes stale caches (consistency shows `ek_cert_cache_entries=0`, `ekpub_present=False`, stale clear even with TPM off); restore returns originals; `--skip-tpm` apply leaves caches intact and journal marker `tpm.layerActive=False` so boot scrub does not touch them. Direct TPM/TBS/TPM2 challenge cannot succeed when firmware TPM is truly off; if TPM is left enabled, it remains a documented residual. Pending on the LAPTOP when firmware TPM Device/State are disabled (user plans to disable TPM next session).
 - [x] V4.5.19 host-side tests: `python3 -m pytest -q tests/test_driver_vectors.py tests/test_uefi_vectors.py tests/test_uefi_smbios.py` and full `PYTHONPATH=src python3 -m pytest -q` pass, including TPM source-contract checks (journal marker/`--skip-tpm`, scrub-net re-scrub call, consistency fields, TPM-off documentation/version 4.5.19).
+- [x] V4.5.20 host-side tests: `python3 -m pytest -q tests/test_driver_vectors.py tests/test_uefi_vectors.py tests/test_uefi_smbios.py`, `python3 -m pytest -q tests/test_tpm_contract.py`, and full `PYTHONPATH=src python3 -m pytest -q` pass, covering storage property/protocol golden IDs, canonical cross-surface storage-id vectors, VPD 0x80 large-page padding, placeholder list parity, seed contract/rejection and fail-closed driver/UEFI behavior, plus source-contract checks for write-ahead EDID/netcfg journals, apply/status hardening, security baseline restore, locale/mount handling and volume-GUID restore validation. CfgCtl selftests updated in source.
+- [ ] V4.5.20 Windows x64/arm64 build + reproducibility + LAPTOP validation (parent after merge): rebuild with `build-release.ps1 -Version 4.5.20`, verify reproducible, validate driver storage property/protocol changes, canonical storage-id consistency (`Get-Disk.UniqueId == Get-PhysicalDisk.UniqueId`), placeholder/seed enforcement, transactional apply/restore, strict `unified`/STATE, security baseline restore, dynamic ESP mount/locale parsing, and volume-GUID mismatch protection. Residual: legacy volume journals without a GUID path still restore by drive letter; driver seed validation happens before first IOCTL patch only (no dynamic reseed); localized bcdedit fallback depends on brace-GUID/EFI-path patterns present in output.
 - [x] Per-surface hardware validation checklist for 4.5.17 on LAPTOP (surfaces absent/placeholder on this unit are marked):
   - [x] 4.5.1 spaceport `UniqueId` sync: printable `eui.`/`naa.`/bare UniqueId tokens use the same `"uid"` transform as `StorageDeviceUniqueIdProperty`; raw NAA field at spaceport record `+0xAA` (8/16 bytes for NAA type 2/5/6) uses `"uid-id"`; `load-driver` reached `physicaldisk_uniqueid=synced`, both disks match, verify 94/0 (residual non-NAA/EUI provider formats).
   - [x] 4.5.2 disk PnP `Enum\SCSI` value surfaces changed (`enumScsi` digest) and restored; instance key path/`PNPDeviceID` remains documented residual.

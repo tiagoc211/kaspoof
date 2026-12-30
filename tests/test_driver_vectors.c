@@ -289,19 +289,28 @@ static void test_spaceport_uniqueid(void)
     static const char kOrigUpper[] = "5000CCA8E6F401C1";
     static const char kEuiLower[] = "eui.6479a78040004f2e";
     static const char kOther[] = "SCSI\\Disk&Ven_NVMe&Prod_Test";
-    char expUid[64];
     u8 derived[16];
 
     strcpy(g_Seed, "test-seed");
 
-    /* Get-Disk applies the printable "uid" transform to the whole UniqueId
-     * run (including eui./naa. prefix); spaceport's printable UniqueId must
-     * produce the identical token. */
+    /* Get-Disk / spaceport canonicalize printable UniqueId tokens by decoding
+     * the hex rendering to identifier bytes, applying "uid-id" (+ top-nibble
+     * preservation) and re-encoding with prefix/case kept. */
     {
         u8 buf[0x1000];
         ULONG changed, k;
-        OemCfgFilterFillDerived("uid", kEuiLower, 20, expUid, 20);
-        expUid[20] = 0;
+        char derivedTok[64];
+        u8 rawBytes[16], derivedBytes[16];
+        size_t rawLen = (strlen(kEuiLower) - 4) / 2;
+        hex_to_bytes(kEuiLower + 4, rawBytes, rawLen);
+        OemCfgFilterDeriveStorageIdBytes(rawBytes, (ULONG)rawLen, derivedBytes, (ULONG)rawLen);
+        strcpy(derivedTok, "eui.");
+        for (k = 0; k < (ULONG)rawLen; ++k) {
+            static const char lo[] = "0123456789abcdef";
+            derivedTok[4 + k * 2] = lo[derivedBytes[k] >> 4];
+            derivedTok[4 + k * 2 + 1] = lo[derivedBytes[k] & 0x0F];
+        }
+        derivedTok[4 + rawLen * 2] = 0;
         memset(buf, 0, sizeof(buf));
         memcpy(buf + 0x200, kOrigLower, 8);
         memcpy(buf + 0xCC0, kEuiLower, 20);
@@ -313,11 +322,12 @@ static void test_spaceport_uniqueid(void)
         strcpy((char *)buf + 0xD00, kOther);
         changed = OemCfgFilterPatchSpaceport(buf, sizeof(buf));
         CHECK(changed >= 2, "spaceport patch transforms ascii+utf16 uid runs");
-        CHECK(strcmp((char *)buf + 0xCC0, expUid) == 0,
-              "spaceport ascii matches StorageDeviceUniqueIdProperty uid derivation");
-        CHECK(buf[0xCC0] != 'e', "spaceport ascii prefix transformed with run");
+        CHECK(strcmp((char *)buf + 0xCC0, derivedTok) == 0,
+              "spaceport ascii matches canonical uid token derivation");
+        CHECK(strncmp((char *)buf + 0xCC0, "eui.", 4) == 0,
+              "spaceport ascii prefix preserved");
         for (k = 0; k < 20; ++k) {
-            CHECK(buf[0x400 + k * 2] == (u8)expUid[k] && buf[0x400 + k * 2 + 1] == 0,
+            CHECK(buf[0x400 + k * 2] == (u8)derivedTok[k] && buf[0x400 + k * 2 + 1] == 0,
                   "spaceport utf16 uid run transformed");
         }
         CHECK(memcmp(buf + 0x200, kOrigLower, 8) == 0,
@@ -326,17 +336,15 @@ static void test_spaceport_uniqueid(void)
               "spaceport leaves unrelated string unchanged");
     }
 
-    /* Bare 16-hex printable UniqueId (SATA form): whole run transformed. */
+    /* Bare 16-hex printable UniqueId (SATA form): canonical bare hex. */
     {
         u8 buf[0x100];
         memset(buf, 0, sizeof(buf));
         strcpy((char *)buf + 0x40, kOrigUpper);
-        OemCfgFilterFillDerived("uid", kOrigUpper, 16, expUid, 16);
-        expUid[16] = 0;
         CHECK(OemCfgFilterPatchSpaceport(buf, sizeof(buf)) >= 1,
               "spaceport bare hex printable transformed");
-        CHECK(strcmp((char *)buf + 0x40, expUid) == 0,
-              "spaceport bare hex matches uid derivation");
+        CHECK(strcmp((char *)buf + 0x40, "5D15C192D6167EC2") == 0,
+              "spaceport bare hex matches canonical bytes");
     }
 
     /* SATA raw binary NAA identifier at record +0xAA (0xCAA) when no printable
@@ -839,20 +847,312 @@ static void test_additional_storage_properties(void)
             CHECK(!any, "nvme namespace zero fields untouched");
         }
 
-        /* ProtocolSpecific wrapper chooses CNS=0 (namespace) vs CNS=1. */
+        /* ProtocolSpecific wrapper: WDK ProtocolTypeNvme = 3, ATA = 2.
+         * Only proto=3 NVMe Identify may be patched; proto=2 ATA-like data
+         * must be left byte-for-byte unchanged (no NVMe corruption). */
         {
             u8 desc[8 + 40 + 128];
+            u8 orig[8 + 40 + 128];
             memset(desc, 0, sizeof(desc));
-            desc[8 + 0] = 2;  /* ProtocolTypeNvme */
+            desc[8 + 0] = OEMCFG_PROTOCOL_NVME; /* 3 */
             desc[8 + 4] = 1;  /* NVMeDataTypeIdentify */
             desc[8 + 8] = 0;  /* CNS namespace */
             desc[8 + 16] = 40; /* ProtocolDataOffset */
             desc[8 + 20] = 128; /* ProtocolDataLength */
             memcpy(desc + 8 + 40, ns, 128);
+            memcpy(orig, desc, sizeof(desc));
             OemCfgFilterPatchProtocolSpecific(desc, sizeof(desc));
             CHECK(memcmp(desc + 8 + 40 + 104, nguidOrig, 16) != 0,
                   "protocol specific nvme namespace patched");
+            CHECK(memcmp(desc + 8 + 40 + 104, orig + 8 + 40 + 104, 16) != 0,
+                  "protocol specific nvme changed nguid");
+            CHECK(memcmp(desc + 8 + 40 + 120, orig + 8 + 40 + 120, 8) != 0,
+                  "protocol specific nvme changed eui64");
+
+            /* ATA protocol type (proto=2): an Identify-like payload (same
+             * layout bytes) must not be touched by the NVMe wrapper. */
+            memset(desc, 0, sizeof(desc));
+            desc[8 + 0] = OEMCFG_PROTOCOL_ATA; /* 2 */
+            desc[8 + 4] = 1;
+            desc[8 + 8] = 0;
+            desc[8 + 16] = 40;
+            desc[8 + 20] = 128;
+            memcpy(desc + 8 + 40, ns, 128);
+            memcpy(orig, desc, sizeof(desc));
+            OemCfgFilterPatchProtocolSpecific(desc, sizeof(desc));
+            CHECK(memcmp(desc, orig, sizeof(desc)) == 0,
+                  "protocol specific ata proto=2 untouched");
         }
+    }
+}
+
+static void test_storage_property_protocol_constants(void)
+{
+    /* Golden WDK ntddstor.h constants (Windows 10/11 SDK):
+     * StorageAdapterPhysicalTopologyProperty = 53,
+     * StorageAdapterSerialNumberProperty = 57,
+     * StorageFruIdProperty = 65,
+     * ProtocolTypeAta = 2, ProtocolTypeNvme = 3. */
+    CHECK(OEMCFG_PROP_TOPOLOGY == 53, "topology property id 53");
+    CHECK(OEMCFG_PROP_ADAPTER_SERIAL == 57, "adapter serial property id 57");
+    CHECK(OEMCFG_PROP_FRU_ID == 65, "fru property id 65");
+    CHECK(OEMCFG_PROP_ADAPTER_PROTO_EX == 67, "adapter proto ex 67");
+    CHECK(OEMCFG_PROP_DEVICE_PROTO_EX == 68, "device proto ex 68");
+    CHECK(OEMCFG_PROTOCOL_ATA == 2, "protocol ata 2");
+    CHECK(OEMCFG_PROTOCOL_NVME == 3, "protocol nvme 3");
+    CHECK(OemCfgFilterClassifyStandardProperty(OEMCFG_PROP_ADAPTER_SERIAL) ==
+              OEMCFG_PATCH_ADAPTER_SERIAL,
+          "property 57 classified as adapter serial");
+    CHECK(OemCfgFilterClassifyStandardProperty(OEMCFG_PROP_TOPOLOGY) == 0,
+          "property 53 topology not classified as adapter serial");
+    CHECK(OemCfgFilterClassifyStandardProperty(OEMCFG_PROP_FRU_ID) == OEMCFG_PATCH_FRU_ID,
+          "property 65 classified as fru");
+    CHECK(OemCfgFilterClassifyStandardProperty(OEMCFG_PROP_ADAPTER_PROTO) ==
+              OEMCFG_PATCH_PROTOCOL_SPEC,
+          "property 49 protocol-specific");
+    CHECK(OemCfgFilterClassifyStandardProperty(OEMCFG_PROP_DEVICE_PROTO) ==
+              OEMCFG_PATCH_PROTOCOL_SPEC,
+          "property 50 protocol-specific");
+    CHECK(OemCfgFilterClassifyStandardProperty(OEMCFG_PROP_ADAPTER_PROTO_EX) ==
+              OEMCFG_PATCH_PROTOCOL_SPEC,
+          "property 67 protocol-specific");
+    CHECK(OemCfgFilterClassifyStandardProperty(OEMCFG_PROP_DEVICE_PROTO_EX) ==
+              OEMCFG_PATCH_PROTOCOL_SPEC,
+          "property 68 protocol-specific");
+
+    /* Property 53 payload (topology: not a serial) is not an adapter-serial
+     * classification, while property 57 is. */
+    CHECK(OemCfgFilterClassifyStandardProperty(53) != OEMCFG_PATCH_ADAPTER_SERIAL,
+          "property 53 never adapter serial");
+}
+
+static void test_vpd80_large_page_padding(void)
+{
+    u8 buf[4 + 300 + 16];
+    u8 cdb[6] = { 0x12, 1, 0x80, 0, 0, 0 };
+    static const char kOrig[] = "S3Z9N0X12345";
+    static const char kExpected[] = "H7Q3X2U89069";
+    ULONG i;
+
+    strcpy(g_Seed, "test-seed");
+    memset(buf, 0, sizeof(buf));
+    memset(buf + 4 + 300, 0xCC, 16); /* guard bytes beyond pageLen */
+    buf[0] = 0; buf[1] = 0x80; buf[2] = 0x01; buf[3] = 0x2C; /* pageLen=300 */
+    memcpy(buf + 4, kOrig, sizeof(kOrig) - 1);
+    OemCfgFilterPatchScsiInquiry(buf, sizeof(buf), cdb, sizeof(cdb));
+    CHECK(memcmp(buf + 4, kExpected, sizeof(kOrig) - 1) == 0,
+          "vpd80 >256 serial prefix derived");
+    for (i = sizeof(kOrig) - 1; i < 300; ++i) {
+        CHECK(buf[4 + i] == (u8)' ', "vpd80 >256 deterministic space padding");
+        if (buf[4 + i] != (u8)' ') break;
+    }
+    for (i = 0; i < 16; ++i) {
+        CHECK(buf[4 + 300 + i] == 0xCC, "vpd80 guard bytes untouched");
+    }
+}
+
+static void test_seed_fail_closed(void)
+{
+    u8 desc[128];
+    u8 before[0x200];
+    u8 nvme[256];
+    u8 sp[0x200];
+    char longSeed[80];
+    PSTORAGE_DEVICE_DESCRIPTOR d = (PSTORAGE_DEVICE_DESCRIPTOR)desc;
+
+    memset(longSeed, 'a', 64);
+    longSeed[64] = 0;
+    strcpy(g_Seed, "test-seed");
+
+    /* Descriptor baseline under a valid seed. */
+    memset(desc, 0, sizeof(desc));
+    d->Version = 1;
+    d->Size = sizeof(STORAGE_DEVICE_DESCRIPTOR);
+    d->SerialNumberOffset = 40;
+    strcpy((char *)desc + 40, "S3Z9N0X12345");
+    OemCfgFilterPatchDescriptor(desc, sizeof(desc));
+    CHECK(strcmp((char *)desc + 40, "S3Z9N0X12345") != 0, "valid seed patches descriptor");
+
+    /* Missing/empty seed: fail closed, output unchanged. */
+    g_Seed[0] = 0;
+    memset(desc, 0, sizeof(desc));
+    d->Version = 1;
+    d->Size = sizeof(STORAGE_DEVICE_DESCRIPTOR);
+    d->SerialNumberOffset = 40;
+    strcpy((char *)desc + 40, "S3Z9N0X12345");
+    memcpy(before, desc, sizeof(desc));
+    OemCfgFilterPatchDescriptor(desc, sizeof(desc));
+    CHECK(memcmp(desc, before, sizeof(desc)) == 0, "empty seed fail-closed descriptor");
+
+    memset(nvme, ' ', sizeof(nvme));
+    memcpy(nvme + 4, "S3Z9N0X12345", 12);
+    memcpy(before, nvme, sizeof(nvme));
+    OemCfgFilterPatchNvmeIdentify(nvme, sizeof(nvme));
+    CHECK(memcmp(nvme, before, sizeof(nvme)) == 0, "empty seed fail-closed nvme");
+
+    memset(sp, 0, sizeof(sp));
+    strcpy((char *)sp + 0x40, "5000CCA8E6F401C1");
+    memcpy(before, sp, sizeof(sp));
+    CHECK(OemCfgFilterPatchSpaceport(sp, sizeof(sp)) == 0, "empty seed fail-closed spaceport");
+    CHECK(memcmp(sp, before, sizeof(sp)) == 0, "empty seed spaceport bytes unchanged");
+
+    /* Over-long / non-printable / control seeds are invalid. */
+    strcpy(g_Seed, longSeed);
+    CHECK(!OemCfgFilterSeedValid(), "64-char seed rejected");
+    strcpy(g_Seed, "line\nbreak");
+    CHECK(!OemCfgFilterSeedValid(), "newline seed rejected");
+    g_Seed[0] = (char)0x7F; g_Seed[1] = 0;
+    CHECK(!OemCfgFilterSeedValid(), "DEL seed rejected");
+    g_Seed[0] = (char)0xC3; g_Seed[1] = (char)0xA9; g_Seed[2] = 0;
+    CHECK(!OemCfgFilterSeedValid(), "non-ascii seed rejected");
+    /* Existing 23-char seeds remain valid. */
+    strcpy(g_Seed, "phase3-lab07-vm-1234567");
+    CHECK(OemCfgFilterSeedValid(), "23-char seed valid");
+    strcpy(longSeed, "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0");
+    longSeed[63] = 0;
+    strcpy(g_Seed, longSeed);
+    CHECK(OemCfgFilterSeedValid(), "63-char seed valid");
+    strcpy(g_Seed, "test-seed");
+}
+
+static void test_storage_id_canonical_consistency(void)
+{
+    /* Same logical identifier bytes across all storage paths must derive the
+     * same canonical bytes/hex. Golden values for seed "test-seed". */
+    static const u8 kRaw8[8] = { 0x50, 0x00, 0xCC, 0xA8, 0xE6, 0xF4, 0x01, 0xC1 };
+    static const u8 kDerived8[8] = {
+        0x5D, 0x15, 0xC1, 0x92, 0xD6, 0x16, 0x7E, 0xC2
+    };
+    static const u8 kRaw16[16] = {
+        0x64, 0x79, 0xA7, 0x80, 0x40, 0x00, 0x4F, 0x2E,
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88
+    };
+    static const u8 kDerived16[16] = {
+        0x69, 0xF2, 0xC4, 0xC7, 0x85, 0xA4, 0x7B, 0xC8,
+        0xDE, 0x98, 0x0E, 0xD2, 0x8C, 0x24, 0x37, 0x6F
+    };
+
+    strcpy(g_Seed, "test-seed");
+
+    /* 1) StorageDeviceIdProperty binary descriptor. */
+    {
+        u8 desc[12 + 16 + 8 + 8];
+        memset(desc, 0, sizeof(desc));
+        put_le32(desc + 0, 1); /* Version */
+        put_le32(desc + 4, (u32)sizeof(desc));
+        put_le32(desc + 8, 1); /* NumberOfIdentifiers */
+        put_le32(desc + 12 + 0, 1); /* codeSet binary */
+        put_le32(desc + 12 + 4, 3); /* type NAA */
+        desc[12 + 8] = 8; desc[12 + 9] = 0;
+        desc[12 + 10] = (u8)(16 + 8); desc[12 + 11] = 0;
+        memcpy(desc + 12 + 16, kRaw8, 8);
+        OemCfgFilterPatchDeviceIdDescriptor(desc, sizeof(desc));
+        CHECK(memcmp(desc + 12 + 16, kDerived8, 8) == 0,
+              "StorageDeviceIdProperty canonical bytes");
+    }
+
+    /* 2) SCSI VPD 0x83 binary descriptor. */
+    {
+        u8 page[64];
+        u8 cdb[6] = { 0x12, 1, 0x83, 0, 0, 0 };
+        memset(page, 0, sizeof(page));
+        page[1] = 0x83;
+        page[2] = 0; page[3] = 12; /* pageLen */
+        page[4] = 1; /* codeSet binary */
+        page[7] = 8; /* len */
+        memcpy(page + 8, kRaw8, 8);
+        OemCfgFilterPatchScsiInquiry(page, sizeof(page), cdb, sizeof(cdb));
+        CHECK(memcmp(page + 8, kDerived8, 8) == 0,
+              "VPD83 binary matches StorageDeviceIdProperty");
+    }
+
+    /* 3) Spaceport raw binary field. */
+    {
+        u8 sp[0x1000];
+        memset(sp, 0, sizeof(sp));
+        memcpy(sp + 0xCAA, kRaw8, 8);
+        CHECK(OemCfgFilterPatchSpaceport(sp, sizeof(sp)) >= 1, "spaceport raw patched");
+        CHECK(memcmp(sp + 0xCAA, kDerived8, 8) == 0,
+              "spaceport raw matches StorageDeviceIdProperty");
+    }
+
+    /* 4) NVMe Identify Namespace EUI64 (8 bytes) and NGUID (16 bytes) use
+     * the same canonical bytes domain. */
+    {
+        u8 ns[128];
+        memset(ns, 0, sizeof(ns));
+        memcpy(ns + 120, kRaw8, 8);
+        OemCfgFilterPatchNvmeIdentifyNamespace(ns, sizeof(ns));
+        CHECK(memcmp(ns + 120, kDerived8, 8) == 0,
+              "NVMe EUI64 matches canonical storage-id bytes");
+
+        memset(ns, 0, sizeof(ns));
+        memcpy(ns + 104, kRaw16, 16);
+        OemCfgFilterPatchNvmeIdentifyNamespace(ns, sizeof(ns));
+        CHECK(memcmp(ns + 104, kDerived16, 16) == 0,
+              "NVMe NGUID matches canonical storage-id bytes");
+    }
+
+    /* 5) Printable UniqueId tokens decode/re-encode to the same canonical
+     * bytes: bare 8-byte uppercase hex, eui.lower 16-byte, naa. uppercase. */
+    {
+        u8 buf[64];
+        memset(buf, 0, sizeof(buf));
+        strcpy((char *)buf, "5000CCA8E6F401C1");
+        OemCfgFilterPatchUniqueId(buf, 16);
+        CHECK(strcmp((char *)buf, "5D15C192D6167EC2") == 0,
+              "StorageDeviceUniqueIdProperty bare token canonical hex");
+
+        memset(buf, 0, sizeof(buf));
+        strcpy((char *)buf, "eui.6479a78040004f2e");
+        OemCfgFilterPatchUniqueId(buf, 20);
+        CHECK(strncmp((char *)buf, "eui.", 4) == 0, "eui prefix preserved");
+        CHECK(strlen((char *)buf) == 20 && strcmp((char *)buf + 4, "6734e194b25a7d7d") == 0,
+              "StorageDeviceUniqueIdProperty eui token canonical hex");
+    }
+
+    /* 6) Spaceport printable ASCII and UTF-16 produce the identical canonical
+     * token (same identifier as raw field above). */
+    {
+        u8 sp[0x1000];
+        ULONG k;
+        char exp[64];
+        memset(sp, 0, sizeof(sp));
+        strcpy((char *)sp + 0xCC0, "5000CCA8E6F401C1");
+        for (k = 0; k < 16; ++k) {
+            sp[0x400 + k * 2] = (u8)("5000CCA8E6F401C1"[k]);
+            sp[0x400 + k * 2 + 1] = 0;
+        }
+        strcpy(exp, "5D15C192D6167EC2");
+        CHECK(OemCfgFilterPatchSpaceport(sp, sizeof(sp)) >= 2, "spaceport printable patched");
+        CHECK(strcmp((char *)sp + 0xCC0, exp) == 0,
+              "spaceport ascii matches raw/canonical hex");
+        for (k = 0; k < 16; ++k) {
+            CHECK(sp[0x400 + k * 2] == (u8)exp[k] && sp[0x400 + k * 2 + 1] == 0,
+                  "spaceport utf16 matches canonical hex");
+        }
+    }
+
+    /* 7) Vendor string: StorageDeviceProperty VendorId and SCSI INQUIRY
+     * vendor share the same "vendor" domain/derivation. */
+    {
+        u8 desc[128];
+        PSTORAGE_DEVICE_DESCRIPTOR d = (PSTORAGE_DEVICE_DESCRIPTOR)desc;
+        u8 inq[64];
+        u8 cdb[6] = { 0x12, 0, 0, 0, 36, 0 };
+        memset(desc, 0, sizeof(desc));
+        d->Version = 1;
+        d->Size = sizeof(STORAGE_DEVICE_DESCRIPTOR);
+        d->VendorIdOffset = 40;
+        memcpy(desc + 40, "ACME1234", 8);
+        desc[48] = 0;
+        OemCfgFilterPatchDescriptor(desc, sizeof(desc));
+        memset(inq, ' ', sizeof(inq));
+        memcpy(inq + 8, "ACME1234", 8);
+        OemCfgFilterPatchScsiInquiry(inq, sizeof(inq), cdb, sizeof(cdb));
+        CHECK(memcmp(desc + 40, inq + 8, 8) == 0,
+              "descriptor vendor matches scsi inquiry vendor");
+        CHECK(memcmp(desc + 40, "ACME1234", 8) != 0, "vendor derived");
     }
 }
 
@@ -868,6 +1168,10 @@ int main(void)
     test_raw_read_mbr_only_and_validation();
     test_digest_policies_unchanged();
     test_additional_storage_properties();
+    test_storage_property_protocol_constants();
+    test_vpd80_large_page_padding();
+    test_seed_fail_closed();
+    test_storage_id_canonical_consistency();
     if (failures != 0) {
         fprintf(stderr, "%d vector check(s) failed\n", failures);
         return 1;

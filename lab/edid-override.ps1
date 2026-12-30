@@ -297,6 +297,48 @@ function Restore-PnpState($pnp) {
     return $res
 }
 
+function Get-MonitorKeyScrubPlan([string]$subkey, $pairs, $editedSet) {
+    $plan = New-Object System.Collections.ArrayList
+    if (-not $subkey) { return @() }
+    $root = [Microsoft.Win32.Registry]::LocalMachine
+    $k = $root.OpenSubKey($subkey, $false)
+    if (-not $k) { return @() }
+    try {
+        foreach ($n in @($k.GetValueNames())) {
+            $kind = $k.GetValueKind($n).ToString()
+            if (@('String', 'ExpandString', 'MultiString') -notcontains $kind) { continue }
+            $raw = Get-RegRawValue $k ([string]$n)
+            $didChange = $false
+            if ($kind -eq 'MultiString') {
+                $outArr = @()
+                foreach ($s in @($raw)) {
+                    $t = Convert-MonitorTokenText ([string]$s) $pairs
+                    if ($t -cne [string]$s) { $didChange = $true }
+                    $outArr += $t
+                }
+                $newVal = [string[]]$outArr
+            } else {
+                $s = [string]$raw
+                $t = Convert-MonitorTokenText $s $pairs
+                if ($t -cne $s) { $didChange = $true }
+                $newVal = $t
+            }
+            if (-not $didChange) { continue }
+            $id = ($subkey + '|' + $n).ToLower()
+            if ($editedSet.ContainsKey($id)) { continue }
+            $editedSet[$id] = $true
+            [void]$plan.Add([ordered]@{
+                subkey = $subkey
+                name = [string]$n
+                kind = $kind
+                original = (Encode-RegData $kind $raw)
+                newValue = $newVal
+            })
+        }
+    } finally { $k.Close() }
+    return @($plan.ToArray())
+}
+
 function Get-PresentMonitorIds {
     $r = @{ ok = $false; ids = @{} }
     try {
@@ -600,6 +642,14 @@ function Read-Journal {
     if ($lines.Count -lt 2 -or $lines[0].Trim() -ne 'OEMCFG-EDID-V1') { throw 'bad EDID journal' }
     return ((Unprotect-Journal $lines[1].Trim()) | ConvertFrom-Json)
 }
+function Save-EdidJournal($obj) {
+    $dir = Split-Path -Parent $Journal
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    $tmp = $Journal + '.tmp'
+    $text = @('OEMCFG-EDID-V1', (Protect-Journal ($obj | ConvertTo-Json -Depth 20 -Compress))) -join "`r`n"
+    [IO.File]::WriteAllText($tmp, $text + "`r`n", [Text.Encoding]::ASCII)
+    Move-Item -LiteralPath $tmp -Destination $Journal -Force
+}
 function Get-OverrideKeys($m) {
     $keys = @(@{ p = (Join-Path $m.EnumKey 'EDID_OVERRIDE'); n = 'EnumOverride'; l = 'EnumLen' }, @{ p = (Join-Path $m.DpKey 'EDID_OVERRIDE'); n = 'DpOverride'; l = 'DpLen' })
     if ($m.DriverKey) { $keys += @{ p = (Join-Path $m.DriverKey 'EDID_OVERRIDE'); n = 'DriverOverride'; l = 'DriverLen' } }
@@ -747,45 +797,33 @@ if ($Action -eq 'apply') {
         $mons = $activeMons
         if ($mons.Count -eq 0) { Write-Output 'monitors=0 present_match=False apply_skipped=True'; exit 0 }
     }
-    # originals: from the journal when it exists (re-apply with a new seed), else from the live EDID
+    # Phase 1 (no mutations): compute originals/derived blocks and the full
+    # write-ahead journal, including planned PnP value edits and orphan-key
+    # snapshots. Journal is persisted BEFORE the first registry mutation.
     $entries = @()
-    $pnpValueEdits = New-Object System.Collections.ArrayList
-    $pnpEditedSet = @{}
-    $pnpScrubCount = 0
+    $monPlans = @()
     foreach ($m in $mons) {
         $origFull = $null
-        if ($j) { foreach ($je in @($j.entries)) { if ($je.instPath -eq $m.InstPath) { $origFull = [Convert]::FromBase64String($je.origB64) } } }
+        if ($j) { foreach ($je in @($j.entries)) { if ($je.instPath -eq $m.InstPath) { $origFull = [Convert]::FromBase64String([string]$je.origB64) } } }
         if (-not $origFull) {
             $ov = Get-OverrideState $m
-            if ($ov.EnumOverride -or $ov.DpOverride -or $ov.DriverOverride) { throw 'override present without journal for a monitor' }
+            if ($ov.EnumOverride -or $ov.DpOverride -or $ov.DriverOverride) {
+                $idSha = (([BitConverter]::ToString((Get-Sha $m.InstPath)).Replace('-', '').ToLower()).Substring(0, 8))
+                Write-Output ("override_without_journal_recovered=True id_sha8=" + $idSha + " (using current EDID as baseline)")
+            }
             $origFull = $m.Edid
         }
+        if ($null -eq $origFull -or $origFull.Length -lt 128) { throw 'monitor EDID shorter than 128 bytes' }
         $origBlock = New-Object byte[] 128
         [Array]::Copy($origFull, 0, $origBlock, 0, 128)
         $der = New-DerivedBlock $origBlock $Seed
         $block = [byte[]]$der.block
         $chk = Test-DerivedBlock $origBlock $block
         if ($chk) { throw ('derived block invalid: ' + $chk) }
-        # full EDID: derived block 0 + original extension blocks
         $derFull = New-Object byte[] $origFull.Length
         [Array]::Copy($origFull, 0, $derFull, 0, $origFull.Length)
         [Array]::Copy($block, 0, $derFull, 0, 128)
-        foreach ($k in @($m.EnumKey, $m.DpKey, $m.DriverKey)) {
-            if (-not $k -or -not (Test-Path -LiteralPath $k)) { continue }
-            $ok = Join-Path $k 'EDID_OVERRIDE'
-            if (-not (Test-Path -LiteralPath $ok)) { New-Item -Path $ok -Force | Out-Null }
-            Set-ItemProperty -LiteralPath $ok -Name '0' -Value $block -Type Binary
-        }
-        Set-ItemProperty -LiteralPath $m.DpKey -Name 'EDID' -Value $derFull -Type Binary
-        # v4.5.12: scrub persisted monitor Enum\DISPLAY / monitor class strings
-        # that still carry the original hardware ID / EDID name / serial text.
-        $origNameDesc = Get-EdidTextDescriptor $origBlock 0xFC
-        $origSerialDesc = Get-EdidTextDescriptor $origBlock 0xFF
-        $pairs = Get-MonitorReplacementPairs $m.PnpId ([string]$der.name) $origNameDesc $origSerialDesc ([string]$der.name) ([string]$der.serialText)
-        foreach ($ks in @($m.EnumSubKey, $m.ModelSubKey, $m.DpSubKey, $m.DriverSubKey)) {
-            if (-not $ks) { continue }
-            $pnpScrubCount += (Scrub-MonitorKeyValues $ks $pairs $pnpValueEdits $pnpEditedSet)
-        }
+        $monPlans += [ordered]@{ m = $m; origBlock = $origBlock; origFull = $origFull; der = $der; block = $block; derFull = $derFull }
         $entries += [ordered]@{
             instPath = $m.InstPath
             origB64 = [Convert]::ToBase64String($origFull)
@@ -793,27 +831,64 @@ if ($Action -eq 'apply') {
             mfg = $der.mfg; product = ('0x{0:X4}' -f $der.product); week = $der.week; year = $der.year; name = $der.name
             nameDesc = $der.nameDesc; serialDesc = $der.serialDesc
         }
-        Write-Output ("applied: id_sha8=" + (([BitConverter]::ToString((Get-Sha $m.InstPath)).Replace('-', '').ToLower()).Substring(0, 8)) + " mfg=" + $der.mfg + " product=" + ('0x{0:X4}' -f $der.product) + " week=" + $der.week + " year=" + $der.year + " name=" + $der.name + " name_desc=" + $der.nameDesc + " serial_desc=" + $der.serialDesc + " block_valid=True")
+    }
+    $pnpValueEdits = New-Object System.Collections.ArrayList
+    $pnpEditedSet = @{}
+    $pnpPlan = @()
+    foreach ($mp in $monPlans) {
+        $m = $mp.m
+        $der = $mp.der
+        $origBlock = $mp.origBlock
+        $origNameDesc = Get-EdidTextDescriptor $origBlock 0xFC
+        $origSerialDesc = Get-EdidTextDescriptor $origBlock 0xFF
+        $pairs = Get-MonitorReplacementPairs $m.PnpId ([string]$der.name) $origNameDesc $origSerialDesc ([string]$der.name) ([string]$der.serialText)
+        foreach ($ks in @($m.EnumSubKey, $m.ModelSubKey, $m.DpSubKey, $m.DriverSubKey)) {
+            if (-not $ks) { continue }
+            foreach ($ch in @(Get-MonitorKeyScrubPlan $ks $pairs $pnpEditedSet)) {
+                if ($null -eq $ch) { continue }
+                $pnpPlan += $ch
+                [void]$pnpValueEdits.Add([ordered]@{ key = [string]$ch.subkey; name = [string]$ch.name; kind = [string]$ch.kind; data = [string]$ch.original })
+            }
+        }
     }
     $orphans = Get-OrphanMonitorKeys $present
-    $pnpDeleted = New-Object System.Collections.ArrayList
+    $pnpObj = [ordered]@{ valueEdits = @($pnpValueEdits.ToArray()); deletedKeys = @($orphans.entries) }
+    $obj = [ordered]@{ format = 'oemcfg-edid-journal-v2'; seed = $Seed; appliedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); entries = $entries; pnp = $pnpObj }
+    Save-EdidJournal $obj
+
+    # Phase 2: apply mutations; journal already covers every original needed
+    # for restore if any step crashes/partially applies.
+    foreach ($mp in $monPlans) {
+        $m = $mp.m
+        $der = $mp.der
+        $block = $mp.block
+        $derFull = $mp.derFull
+        foreach ($k in @($m.EnumKey, $m.DpKey, $m.DriverKey)) {
+            if (-not $k -or -not (Test-Path -LiteralPath $k)) { continue }
+            $ok = Join-Path $k 'EDID_OVERRIDE'
+            if (-not (Test-Path -LiteralPath $ok)) { New-Item -Path $ok -Force | Out-Null }
+            Set-ItemProperty -LiteralPath $ok -Name '0' -Value $block -Type Binary
+        }
+        Set-ItemProperty -LiteralPath $m.DpKey -Name 'EDID' -Value $derFull -Type Binary
+        Write-Output ("applied: id_sha8=" + (([BitConverter]::ToString((Get-Sha $m.InstPath)).Replace('-', '').ToLower()).Substring(0, 8)) + " mfg=" + $der.mfg + " product=" + ('0x{0:X4}' -f $der.product) + " week=" + $der.week + " year=" + $der.year + " name=" + $der.name + " name_desc=" + $der.nameDesc + " serial_desc=" + $der.serialDesc + " block_valid=True")
+    }
+    $pnpScrubCount = 0
+    foreach ($ch in @($pnpPlan)) {
+        if ($null -eq $ch) { continue }
+        Set-RegValueRaw ([string]$ch.subkey) ([string]$ch.name) ([string]$ch.kind) $ch.newValue
+        $pnpScrubCount++
+    }
     $pnpDeleteFailed = 0
+    $pnpDeletedCount = 0
     foreach ($oe in @($orphans.entries)) {
         if ($null -eq $oe) { continue }
         $kp = [string]$oe.key
         try {
             Delete-RegKeyTree $kp
-            [void]$pnpDeleted.Add([ordered]@{ key = $kp; tree = $oe.tree })
+            $pnpDeletedCount++
         } catch { $pnpDeleteFailed++ }
     }
-    Write-Output ("pnp_scrub: value_edits=" + $pnpScrubCount + " journaled_values=" + $pnpValueEdits.Count + " orphan_keys_deleted=" + $pnpDeleted.Count + " orphan_delete_failed=" + $pnpDeleteFailed + " orphan_scan_skipped=" + [bool]$orphans.skipped + " active_keypath_rewritten=False kernel_pnp_residual=True")
-    $pnpObj = [ordered]@{ valueEdits = @($pnpValueEdits.ToArray()); deletedKeys = @($pnpDeleted.ToArray()) }
-    $obj = [ordered]@{ format = 'oemcfg-edid-journal-v2'; seed = $Seed; appliedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); entries = $entries; pnp = $pnpObj }
-    $dir = Split-Path -Parent $Journal
-    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-    $tmp = $Journal + '.tmp'
-    Set-Content -LiteralPath $tmp -Value @('OEMCFG-EDID-V1', (Protect-Journal ($obj | ConvertTo-Json -Depth 20 -Compress))) -Encoding ASCII
-    Move-Item -LiteralPath $tmp -Destination $Journal -Force
+    Write-Output ("pnp_scrub: value_edits=" + $pnpScrubCount + " journaled_values=" + $pnpValueEdits.Count + " orphan_keys_deleted=" + $pnpDeletedCount + " orphan_delete_failed=" + $pnpDeleteFailed + " orphan_scan_skipped=" + [bool]$orphans.skipped + " active_keypath_rewritten=False kernel_pnp_residual=True")
     Write-Output ("override_written=True entries=" + $entries.Count + " reboot_required=True")
     exit 0
 }
