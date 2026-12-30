@@ -69,11 +69,11 @@ static void build_identity_table(void) {
     static const char *const s2[] = { "HP", "BoardProd", "A.1", "BOARD123", "BASSET99" };
     add_struct(2, 0x200, t2, sizeof(t2), s2, 5);
 
-    /* Type 3: serial at 0x06, asset tag at 0x07, OEM-defined at 0x0D. */
+    /* Type 3 Chassis: 0x05 type byte, 0x06 version, 0x07 serial, 0x08 asset tag, OEM-defined at 0x0E. */
     u8 t3[0x15];
     mem_zero(t3, sizeof(t3));
-    t3[4] = 1; t3[5] = 2; t3[6] = 3; t3[7] = 4;
-    t3[0x0D] = 0x11; t3[0x0E] = 0x22; t3[0x0F] = 0x33; t3[0x10] = 0x44;
+    t3[4] = 1; t3[5] = 10; t3[6] = 2; t3[7] = 3; t3[8] = 4;
+    t3[0x0E] = 0x11; t3[0x0F] = 0x22; t3[0x10] = 0x33; t3[0x11] = 0x44;
     static const char *const s3[] = { "HP", "ChassisVer", "CHASS123", "CASSET77" };
     add_struct(3, 0x300, t3, sizeof(t3), s3, 4);
 
@@ -140,7 +140,7 @@ static void build_placeholder_table(void) {
 
     u8 t3[0x15];
     mem_zero(t3, sizeof(t3));
-    t3[4] = 1; t3[5] = 2; t3[6] = 3; t3[7] = 4;
+    t3[4] = 1; t3[5] = 10; t3[6] = 2; t3[7] = 3; t3[8] = 4;
     static const char *const s3[] = {
         "HP", "Ver", "Chassis Serial Number", "Asset Tag"
     };
@@ -190,10 +190,11 @@ static void test_identity_patches(void) {
     STRUC *t3 = find_type(3, 0);
     CHECK(t3 != 0, "type3 present");
     if (t3) {
-        CHECK(get_string(t3, 0x06, val, sizeof(val)) && strcmp(val, "HOKLP690") == 0,
-              "type3 serial at 0x06 derived");
-        CHECK(get_string(t3, 0x07, val, sizeof(val)) && strcmp(val, "BFZJYX01") == 0,
-              "type3 asset at 0x07 derived");
+        CHECK(get_string(t3, 0x07, val, sizeof(val)) && strcmp(val, "HOKLP690") == 0,
+              "type3 serial at 0x07 derived");
+        CHECK(get_string(t3, 0x08, val, sizeof(val)) && strcmp(val, "BFZJYX01") == 0,
+              "type3 asset at 0x08 derived");
+        CHECK(rd32(t3->fmt + 0x0E) != 0x44332211u, "type3 OEM field derived");
     }
 
     STRUC *t4 = find_type(4, 0);
@@ -267,9 +268,9 @@ static void test_placeholders_kept(void) {
     STRUC *t3 = find_type(3, 0);
     CHECK(t3 != 0, "placeholder type3 present");
     if (t3) {
-        CHECK(get_string(t3, 0x06, val, sizeof(val)) && strcmp(val, "Chassis Serial Number") == 0,
+        CHECK(get_string(t3, 0x07, val, sizeof(val)) && strcmp(val, "Chassis Serial Number") == 0,
               "chassis serial placeholder kept");
-        CHECK(get_string(t3, 0x07, val, sizeof(val)) && strcmp(val, "Asset Tag") == 0,
+        CHECK(get_string(t3, 0x08, val, sizeof(val)) && strcmp(val, "Asset Tag") == 0,
               "chassis asset placeholder kept");
     }
     STRUC *t2 = find_type(2, 0);
@@ -294,7 +295,7 @@ static void test_flags_and_determinism(void) {
     apply_patches("test-seed", &applied, &skipped);
     STRUC *t3 = find_type(3, 0);
     char val[64];
-    CHECK(t3 && get_string(t3, 0x06, val, sizeof(val)) && strcmp(val, "CHASS123") == 0,
+    CHECK(t3 && get_string(t3, 0x07, val, sizeof(val)) && strcmp(val, "CHASS123") == 0,
           "masked-off type3 left original");
     /* Same seed produces same first derived value; different seed changes it. */
     char a[64], b[64];

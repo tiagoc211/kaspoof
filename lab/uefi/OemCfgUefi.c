@@ -1142,32 +1142,34 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
             }
         } else if (type == 3) {
             if (g_fields & 4) {
-                // SMBIOS Type 3: 0x06 Serial Number, 0x07 Asset Tag Number.
-                if ((u32)s->fmt[1] > 0x06) {
-                    if (get_string(s, 0x06, orig, sizeof(orig)) && !is_placeholder(orig)) {
+                // SMBIOS Type 3 Chassis: 0x05 Type (byte), 0x06 Version string,
+                // 0x07 Serial Number string, 0x08 Asset Tag Number string,
+                // 0x0E OEM-defined DWORD (SMBIOS 2.7+).
+                if ((u32)s->fmt[1] > 0x07) {
+                    if (get_string(s, 0x07, orig, sizeof(orig)) && !is_placeholder(orig)) {
                         derive_pattern(seed, "chassis-serial", orig, val);
-                        set_string_logged(s, 0x06, val, "chassis-serial", applied);
+                        set_string_logged(s, 0x07, val, "chassis-serial", applied);
                     } else {
                         r_s("patch type=3 handle=0x"); r_hex(s->handle, 4);
                         r_s(" chassis-serial: placeholder/empty original kept\r\n");
                         *skipped += 1;
                     }
                 }
-                if ((u32)s->fmt[1] > 0x07) {
-                    if (get_string(s, 0x07, orig, sizeof(orig)) && !is_placeholder(orig)) {
+                if ((u32)s->fmt[1] > 0x08) {
+                    if (get_string(s, 0x08, orig, sizeof(orig)) && !is_placeholder(orig)) {
                         derive_pattern(seed, "chassis-asset", orig, val);
-                        set_string_logged(s, 0x07, val, "chassis-asset", applied);
+                        set_string_logged(s, 0x08, val, "chassis-asset", applied);
                     } else {
                         r_s("patch type=3 handle=0x"); r_hex(s->handle, 4);
                         r_s(" chassis-asset: placeholder/empty original kept\r\n");
                         *skipped += 1;
                     }
                 }
-                if ((u32)s->fmt[1] >= 0x11) {
+                if ((u32)s->fmt[1] >= 0x12) {
                     u8 oem[4];
                     int set = 0;
                     for (int k = 0; k < 4; ++k) {
-                        oem[k] = s->fmt[0x0D + k];
+                        oem[k] = s->fmt[0x0E + k];
                         if (oem[k] != 0x00 && oem[k] != 0xFF) set = 1;
                     }
                     if (set) {
@@ -1178,7 +1180,7 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                         r_s("patch type=3 handle=0x"); r_hex(s->handle, 4);
                         r_s(" chassis-oem: "); r_hex(rd32(oem), 8);
                         r_s(" -> "); r_hex(rd32(derived), 8); r_s("\r\n");
-                        mem_copy(s->fmt + 0x0D, derived, 4);
+                        mem_copy(s->fmt + 0x0E, derived, 4);
                         *applied += 1;
                     } else {
                         r_s("patch type=3 handle=0x"); r_hex(s->handle, 4);

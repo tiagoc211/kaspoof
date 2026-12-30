@@ -918,14 +918,6 @@ static void OemCfgFilterPatchUniqueId(PVOID Buffer, ULONG Length)
  * too. The reply is a METHOD_BUFFERED SystemBuffer copy, so this only edits
  * the caller's output data and cannot corrupt kernel structures. */
 
-typedef struct _OEMCFG_SP_ID {
-    ULONG Len;
-    u8 Orig[16];
-    u8 Derived[16];
-} OEMCFG_SP_ID;
-
-#define OEMCFG_SP_ID_MAX 16
-
 static int OemCfgFilterHexVal(char c)
 {
     if (c >= '0' && c <= '9') return c - '0';
@@ -934,6 +926,7 @@ static int OemCfgFilterHexVal(char c)
     return -1;
 }
 
+#ifdef OEMCFG_HOST_TEST
 static char OemCfgFilterUpperHex(u8 v)
 {
     static const char kUpper[] = "0123456789ABCDEF";
@@ -945,232 +938,94 @@ static char OemCfgFilterLowerHex(u8 v)
     static const char kLower[] = "0123456789abcdef";
     return kLower[v & 15];
 }
+#endif
 
-static int OemCfgFilterIsAlnum(char c)
-{
-    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-}
-
-static int OemCfgFilterBytesEqual(const u8 *a, const u8 *b, ULONG len)
-{
-    ULONG i;
-    for (i = 0; i < len; ++i) {
-        if (a[i] != b[i]) return 0;
-    }
-    return 1;
-}
-
-static void OemCfgFilterSpaceportAddId(OEMCFG_SP_ID *map, ULONG *count,
-                                       const u8 *orig, ULONG len)
-{
-    ULONG i;
-    if (len != 8 && len != 16) return;
-    for (i = 0; i < *count; ++i) {
-        if (map[i].Len == len && OemCfgFilterBytesEqual(map[i].Orig, orig, len)) return;
-    }
-    if (*count >= OEMCFG_SP_ID_MAX) return;
-    map[*count].Len = len;
-    RtlCopyMemory(map[*count].Orig, orig, len);
-    OemCfgFilterFillBytes("uid-id", (const char *)orig, len, map[*count].Derived, len);
-    map[*count].Derived[0] = (u8)((orig[0] & 0xF0) | (map[*count].Derived[0] & 0x0F));
-    (*count)++;
-}
-
-static const OEMCFG_SP_ID *OemCfgFilterSpaceportLookup(const OEMCFG_SP_ID *map, ULONG count,
-                                                       const u8 *orig, ULONG len)
-{
-    ULONG i;
-    for (i = 0; i < count; ++i) {
-        if (map[i].Len == len && OemCfgFilterBytesEqual(map[i].Orig, orig, len)) return &map[i];
-    }
-    return NULL;
-}
-
-static void OemCfgFilterSpaceportDecodeHex(const u8 *src, ULONG n, u8 *out)
-{
-    ULONG k;
-    for (k = 0; k < n / 2; ++k) {
-        out[k] = (u8)((OemCfgFilterHexVal((char)src[k * 2]) << 4) |
-                      OemCfgFilterHexVal((char)src[k * 2 + 1]));
-    }
-}
-
-static int OemCfgFilterSpaceportCaseUpper(const u8 *src, ULONG n)
-{
-    ULONG k;
-    int upper = 0, lower = 0;
-
-    for (k = 0; k < n; ++k) {
-        char c = (char)src[k];
-        if (c >= 'A' && c <= 'F') upper = 1;
-        else if (c >= 'a' && c <= 'f') lower = 1;
-    }
-    if (upper) return 1;
-    if (lower) return 0;
-    return -1;
-}
-
-static int OemCfgFilterHasPrefixCI(const u8 *p, const char *prefix)
+static int OemCfgFilterSpaceportPrefixCI(const char *s, const char *prefix)
 {
     ULONG i;
     for (i = 0; prefix[i] != 0; ++i) {
-        char c = (char)p[i];
-        char want = prefix[i];
+        char c = s[i];
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-        if (c != want) return 0;
+        if (c != prefix[i]) return 0;
     }
     return 1;
 }
 
-static void OemCfgFilterSpaceportCollectAscii(const u8 *buf, ULONG len,
-                                              OEMCFG_SP_ID *map, ULONG *count)
+/* True when the whole string is a UniqueId-style token: eui./naa. plus 16
+ * or 32 hex digits (accounting for the storage property's ASCII rendering),
+ * or optionally a bare 16/32-hex token. */
+static int OemCfgFilterSpaceportIsUidToken(const char *s, ULONG n, int allowBare)
 {
-    ULONG i = 0;
+    ULONG body = 0, hlen = n, i;
 
-    while (i < len) {
-        ULONG start, n;
-        if (OemCfgFilterHexVal((char)buf[i]) < 0 ||
-            (i > 0 && OemCfgFilterIsAlnum((char)buf[i - 1]))) {
-            i++;
-            continue;
-        }
-        start = i;
-        while (i < len && OemCfgFilterHexVal((char)buf[i]) >= 0) i++;
-        n = i - start;
-        if ((n == 16 || n == 32) && (i == len || !OemCfgFilterIsAlnum((char)buf[i]))) {
-            u8 orig[16];
-            OemCfgFilterSpaceportDecodeHex(buf + start, n, orig);
-            OemCfgFilterSpaceportAddId(map, count, orig, n / 2);
+    if (n == 20 || n == 36) {
+        if (OemCfgFilterSpaceportPrefixCI(s, "eui.") ||
+            OemCfgFilterSpaceportPrefixCI(s, "naa.")) {
+            body = 4;
+            hlen = n - 4;
         }
     }
-}
-
-static void OemCfgFilterSpaceportCollectUtf16(const u8 *buf, ULONG len,
-                                              OEMCFG_SP_ID *map, ULONG *count)
-{
-    ULONG i = 0;
-
-    while (i + 1 < len) {
-        if (buf[i] >= 0x20 && buf[i] < 0x7F && buf[i + 1] == 0) {
-            ULONG runStart = i;
-            char tmp[128];
-            ULONG n = 0;
-            while (i + 1 < len && buf[i] >= 0x20 && buf[i] < 0x7F && buf[i + 1] == 0 && n < 127) {
-                tmp[n++] = (char)buf[i];
-                i += 2;
-            }
-            if (n >= 4) {
-                ULONG p;
-                for (p = 0; p + 4 < n; ++p) {
-                    ULONG body, hlen;
-                    if (!OemCfgFilterHasPrefixCI((const u8 *)tmp + p, "eui.") &&
-                        !OemCfgFilterHasPrefixCI((const u8 *)tmp + p, "naa.")) continue;
-                    body = p + 4;
-                    hlen = 0;
-                    while (body + hlen < n && OemCfgFilterHexVal(tmp[body + hlen]) >= 0) hlen++;
-                    if ((hlen == 16 || hlen == 32) &&
-                        (body + hlen == n || !OemCfgFilterIsAlnum(tmp[body + hlen]))) {
-                        u8 orig[16];
-                        OemCfgFilterSpaceportDecodeHex((const u8 *)tmp + body, hlen, orig);
-                        OemCfgFilterSpaceportAddId(map, count, orig, hlen / 2);
-                    }
-                }
-            }
-            if (i == runStart) i += 2;
-        } else {
-            i++;
-        }
+    if (body == 0 && !allowBare) return 0;
+    if (hlen != 16 && hlen != 32) return 0;
+    for (i = body; i < n; ++i) {
+        if (OemCfgFilterHexVal(s[i]) < 0) return 0;
     }
+    return 1;
 }
 
-static ULONG OemCfgFilterSpaceportPatchAscii(u8 *buf, ULONG len,
-                                             const OEMCFG_SP_ID *map, ULONG count)
+/* StorageDeviceUniqueIdProperty / Get-Disk render a printable UniqueId run and
+ * apply OemCfgFilterPatchUniqueId's ASCII "uid" transform over the whole run
+ * (including any eui./naa. prefix). Spaceport replies carry that same printable
+ * UniqueId; use the identical transform so Get-PhysicalDisk.UniqueId matches. */
+static ULONG OemCfgFilterSpaceportPatchAscii(u8 *buf, ULONG len, ULONG *tokens)
 {
     ULONG i = 0, changed = 0;
 
     while (i < len) {
-        ULONG start, n;
-        if (OemCfgFilterHexVal((char)buf[i]) < 0 ||
-            (i > 0 && OemCfgFilterIsAlnum((char)buf[i - 1]))) {
-            i++;
-            continue;
-        }
-        start = i;
-        while (i < len && OemCfgFilterHexVal((char)buf[i]) >= 0) i++;
-        n = i - start;
-        if ((n == 16 || n == 32) && (i == len || !OemCfgFilterIsAlnum((char)buf[i]))) {
-            u8 orig[16];
-            const OEMCFG_SP_ID *m;
-            int upper;
-            ULONG k;
-
-            OemCfgFilterSpaceportDecodeHex(buf + start, n, orig);
-            m = OemCfgFilterSpaceportLookup(map, count, orig, n / 2);
-            if (m == NULL) continue;
-            upper = OemCfgFilterSpaceportCaseUpper(buf + start, n);
-            if (upper < 0) {
-                if (start >= 4 && buf[start - 1] == '.' &&
-                    OemCfgFilterHasPrefixCI(buf + start - 4, "eui.")) {
-                    upper = 0;
-                } else {
-                    upper = 1;
+        if (buf[i] >= 0x20 && buf[i] <= 0x7E) {
+            ULONG start = i, n;
+            char out[64];
+            while (i < len && buf[i] >= 0x20 && buf[i] <= 0x7E) i++;
+            n = i - start;
+            if (n >= 16 && n <= 48 &&
+                OemCfgFilterSpaceportIsUidToken((const char *)buf + start, n, 1)) {
+                (*tokens)++;
+                OemCfgFilterFillDerived("uid", (const char *)buf + start, n, out, n);
+                if (memcmp(buf + start, out, n) != 0) {
+                    RtlCopyMemory(buf + start, out, n);
+                    changed++;
                 }
             }
-            for (k = 0; k < n; ++k) {
-                u8 byte = m->Derived[k / 2];
-                u8 nib = (k % 2 == 0) ? (u8)(byte >> 4) : (u8)(byte & 0x0F);
-                buf[start + k] = (u8)(upper ? OemCfgFilterUpperHex(nib) : OemCfgFilterLowerHex(nib));
-            }
-            changed++;
+        } else {
+            i++;
         }
     }
     return changed;
 }
 
-static ULONG OemCfgFilterSpaceportPatchUtf16(u8 *buf, ULONG len,
-                                             const OEMCFG_SP_ID *map, ULONG count)
+static ULONG OemCfgFilterSpaceportPatchUtf16(u8 *buf, ULONG len, ULONG *tokens)
 {
     ULONG i = 0, changed = 0;
 
     while (i + 1 < len) {
         if (buf[i] >= 0x20 && buf[i] < 0x7F && buf[i + 1] == 0) {
-            ULONG runStart = i;
-            char tmp[128];
-            ULONG n = 0;
-            while (i + 1 < len && buf[i] >= 0x20 && buf[i] < 0x7F && buf[i + 1] == 0 && n < 127) {
+            ULONG runStart = i, n = 0, k;
+            char tmp[128], out[128];
+            while (i + 1 < len && buf[i] >= 0x20 && buf[i] < 0x7F && buf[i + 1] == 0 &&
+                   n < 127) {
                 tmp[n++] = (char)buf[i];
                 i += 2;
             }
-            if (n >= 4) {
-                ULONG p;
-                for (p = 0; p + 4 < n; ++p) {
-                    ULONG body, hlen;
-                    u8 orig[16];
-                    const OEMCFG_SP_ID *m;
-                    int upper;
-                    ULONG k;
-
-                    if (!OemCfgFilterHasPrefixCI((const u8 *)tmp + p, "eui.") &&
-                        !OemCfgFilterHasPrefixCI((const u8 *)tmp + p, "naa.")) continue;
-                    body = p + 4;
-                    hlen = 0;
-                    while (body + hlen < n && OemCfgFilterHexVal(tmp[body + hlen]) >= 0) hlen++;
-                    if ((hlen != 16 && hlen != 32) ||
-                        (body + hlen != n && OemCfgFilterIsAlnum(tmp[body + hlen]))) continue;
-                    OemCfgFilterSpaceportDecodeHex((const u8 *)tmp + body, hlen, orig);
-                    m = OemCfgFilterSpaceportLookup(map, count, orig, hlen / 2);
-                    if (m == NULL) continue;
-                    upper = OemCfgFilterSpaceportCaseUpper((const u8 *)tmp + body, hlen);
-                    if (upper < 0) {
-                        upper = OemCfgFilterHasPrefixCI((const u8 *)tmp + p, "eui.") ? 0 : 1;
+            if (n >= 16 && n <= 48 &&
+                OemCfgFilterSpaceportIsUidToken(tmp, n, 0)) {
+                (*tokens)++;
+                OemCfgFilterFillDerived("uid", tmp, n, out, n);
+                for (k = 0; k < n; ++k) {
+                    if (buf[runStart + k * 2] != (u8)out[k]) {
+                        buf[runStart + k * 2] = (u8)out[k];
+                        changed++;
                     }
-                    for (k = 0; k < hlen; ++k) {
-                        u8 byte = m->Derived[k / 2];
-                        u8 nib = (k % 2 == 0) ? (u8)(byte >> 4) : (u8)(byte & 0x0F);
-                        buf[runStart + (body + k) * 2] =
-                            (u8)(upper ? OemCfgFilterUpperHex(nib) : OemCfgFilterLowerHex(nib));
-                    }
-                    changed++;
+                    buf[runStart + k * 2 + 1] = 0;
                 }
             }
             if (i == runStart) i += 2;
@@ -1181,53 +1036,50 @@ static ULONG OemCfgFilterSpaceportPatchUtf16(u8 *buf, ULONG len,
     return changed;
 }
 
-static int OemCfgFilterInPrintableRun(const u8 *buf, ULONG len, ULONG pos)
+/* Raw binary NAA/EUI identifier in the spaceport drive record (at 0xCAA):
+ * SATA/SAS drives expose the 8-byte identifier here and Windows formats it as
+ * uppercase hex for Get-PhysicalDisk.UniqueId. NVMe drives carry a printable
+ * eui./naa. token elsewhere in the record (handled above). Derive 8 bytes for
+ * NAA type 2/5 and 16 bytes for NAA type 6 with the same uid-id rule. */
+static ULONG OemCfgFilterSpaceportPatchRawField(u8 *buf, ULONG len)
 {
-    ULONG start = pos, end = pos;
-    while (start > 0 && buf[start - 1] >= 0x20 && buf[start - 1] <= 0x7E) start--;
-    while (end < len && buf[end] >= 0x20 && buf[end] <= 0x7E) end++;
-    return (end - start) >= 4;
-}
+    const ULONG off = 0xCAA;
+    u8 *p;
+    u8 hi;
+    ULONG n, i;
+    int nonzero = 0;
+    u8 derived[16];
 
-static ULONG OemCfgFilterSpaceportPatchRaw(u8 *buf, ULONG len,
-                                           const OEMCFG_SP_ID *map, ULONG count)
-{
-    ULONG i = 0, changed = 0;
-
-    while (i < len) {
-        ULONG m;
-        int matched = 0;
-        for (m = 0; m < count; ++m) {
-            ULONG l = map[m].Len;
-            if (l <= len - i && OemCfgFilterBytesEqual(buf + i, map[m].Orig, l)) {
-                if (!OemCfgFilterInPrintableRun(buf, len, i)) {
-                    RtlCopyMemory(buf + i, map[m].Derived, l);
-                    changed++;
-                }
-                i += l;
-                matched = 1;
-                break;
-            }
+    if (len < off + 8) return 0;
+    p = buf + off;
+    hi = (u8)(p[0] >> 4);
+    if (hi == 6) n = 16;
+    else if (hi == 2 || hi == 5) n = 8;
+    else return 0;
+    if (len < off + n) return 0;
+    for (i = 0; i < n; ++i) {
+        if (p[i] != 0) {
+            nonzero = 1;
+            break;
         }
-        if (!matched) i++;
     }
-    return changed;
+    if (!nonzero) return 0;
+    OemCfgFilterFillBytes("uid-id", (const char *)p, n, derived, n);
+    derived[0] = (u8)((p[0] & 0xF0) | (derived[0] & 0x0F));
+    if (memcmp(p, derived, n) == 0) return 0;
+    RtlCopyMemory(p, derived, n);
+    return 1;
 }
 
 static ULONG OemCfgFilterPatchSpaceport(PVOID Buffer, ULONG Length)
 {
     u8 *buf = (u8 *)Buffer;
-    OEMCFG_SP_ID map[OEMCFG_SP_ID_MAX];
-    ULONG count = 0, changed = 0;
+    ULONG tokens = 0, changed = 0;
 
     if (buf == NULL || Length == 0) return 0;
-    RtlZeroMemory(map, sizeof(map));
-    OemCfgFilterSpaceportCollectAscii(buf, Length, map, &count);
-    OemCfgFilterSpaceportCollectUtf16(buf, Length, map, &count);
-    if (count == 0) return 0;
-    changed += OemCfgFilterSpaceportPatchAscii(buf, Length, map, count);
-    changed += OemCfgFilterSpaceportPatchUtf16(buf, Length, map, count);
-    changed += OemCfgFilterSpaceportPatchRaw(buf, Length, map, count);
+    changed += OemCfgFilterSpaceportPatchAscii(buf, Length, &tokens);
+    changed += OemCfgFilterSpaceportPatchUtf16(buf, Length, &tokens);
+    if (tokens == 0) changed += OemCfgFilterSpaceportPatchRawField(buf, Length);
     return changed;
 }
 

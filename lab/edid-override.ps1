@@ -50,7 +50,7 @@
 # Actions: status | apply -Seed <s> | revert
 [CmdletBinding()]
 param(
-    [ValidateSet('status', 'apply', 'revert', 'preview')]
+    [ValidateSet('status', 'apply', 'revert', 'preview', 'reapply')]
     [string]$Action = 'status',
     [string]$Seed = '',
     [string]$Journal = 'C:\ProgramData\OemCfg\edid-journal.dat',
@@ -211,7 +211,8 @@ function Set-RegValueRaw([string]$subkey, [string]$name, [string]$kind, $val) {
 
 function Read-RegTree([string]$subkey) {
     $root = [Microsoft.Win32.Registry]::LocalMachine
-    $k = $root.OpenSubKey($subkey, $false)
+    $k = $null
+    try { $k = $root.OpenSubKey($subkey, $false) } catch { return $null }
     if (-not $k) { return $null }
     try {
         $vals = New-Object System.Collections.ArrayList
@@ -613,6 +614,40 @@ function Get-OverrideState($m) {
         } catch { }
     }
     return $r
+}
+
+# ---------------------------------------------------------------------------
+if ($Action -eq 'reapply') {
+    # Boot-time PnP value re-scrub: PnP may rewrite Enum/DISPLAY string values
+    # (e.g. HardwareID) back to hardware originals after the initial apply.
+    # Use the existing journal (seed + original EDID) to re-apply only the
+    # value scrub; do not rewrite EDID/overrides or the journal.
+    $j = $null
+    try { $j = Read-Journal } catch { Write-Output 'reapply=journal_error'; exit 0 }
+    if (-not $j -or -not $j.seed) { Write-Output 'reapply=no_journal'; exit 0 }
+    $mons = @(Get-Monitors)
+    $edits = New-Object System.Collections.ArrayList
+    $editedSet = @{}
+    $scrubbed = 0
+    foreach ($je in @($j.entries)) {
+        if ($null -eq $je -or -not $je.origB64) { continue }
+        $m = @($mons | Where-Object { $_.InstPath -eq $je.instPath }) | Select-Object -First 1
+        if (-not $m) { continue }
+        $origFull = [Convert]::FromBase64String([string]$je.origB64)
+        if ($origFull.Length -lt 128) { continue }
+        $origBlock = New-Object byte[] 128
+        [Array]::Copy($origFull, 0, $origBlock, 0, 128)
+        $der = New-DerivedBlock $origBlock ([string]$j.seed)
+        $origNameDesc = Get-EdidTextDescriptor $origBlock 0xFC
+        $origSerialDesc = Get-EdidTextDescriptor $origBlock 0xFF
+        $pairs = Get-MonitorReplacementPairs $m.PnpId ([string]$der.name) $origNameDesc $origSerialDesc ([string]$der.name) ([string]$der.serialText)
+        foreach ($ks in @($m.EnumSubKey, $m.ModelSubKey, $m.DpSubKey, $m.DriverSubKey)) {
+            if (-not $ks) { continue }
+            $scrubbed += (Scrub-MonitorKeyValues $ks $pairs $edits $editedSet)
+        }
+    }
+    Write-Output ("reapply=done scrub_edits=" + $scrubbed)
+    exit 0
 }
 
 # ---------------------------------------------------------------------------

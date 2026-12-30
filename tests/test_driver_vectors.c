@@ -287,82 +287,92 @@ static void test_spaceport_uniqueid(void)
 {
     static const char kOrigLower[] = "6479a78040004f2e";
     static const char kOrigUpper[] = "5000CCA8E6F401C1";
+    static const char kEuiLower[] = "eui.6479a78040004f2e";
     static const char kOther[] = "SCSI\\Disk&Ven_NVMe&Prod_Test";
-    u8 orig[8], derived[8];
-    char expLower[17];
+    char expUid[64];
+    u8 derived[16];
 
     strcpy(g_Seed, "test-seed");
 
-    /* Reference bytes exactly as StorageDeviceIdProperty / Get-Disk derives. */
-    {
-        u8 idbuf[64];
-        memset(idbuf, 0, sizeof(idbuf));
-        *(ULONG *)(idbuf + 0) = 1;
-        *(ULONG *)(idbuf + 4) = sizeof(idbuf);
-        *(ULONG *)(idbuf + 8) = 1;
-        *(ULONG *)(idbuf + 12) = 1;   /* binary code set */
-        *(ULONG *)(idbuf + 16) = 3;   /* NAA */
-        *(USHORT *)(idbuf + 20) = 8;
-        *(USHORT *)(idbuf + 22) = 24;
-        hex_to_bytes(kOrigLower, orig, 8);
-        memcpy(idbuf + 28, orig, 8);
-        OemCfgFilterPatchIdentifierList(idbuf, sizeof(idbuf), 0);
-        memcpy(derived, idbuf + 28, 8);
-        CHECK(derived[0] == (u8)((orig[0] & 0xF0) | (derived[0] & 0x0F)),
-              "identifier list preserves top nibble");
-    }
-    bytes_to_hex(derived, 8, 0, expLower);
-
-    /* Spaceport GET_DRIVE_INFO: ASCII eui.<hex>, raw binary copy, UTF-16 copy. */
+    /* Get-Disk applies the printable "uid" transform to the whole UniqueId
+     * run (including eui./naa. prefix); spaceport's printable UniqueId must
+     * produce the identical token. */
     {
         u8 buf[0x1000];
         ULONG changed, k;
+        OemCfgFilterFillDerived("uid", kEuiLower, 20, expUid, 20);
+        expUid[20] = 0;
         memset(buf, 0, sizeof(buf));
-        memcpy(buf + 0x100, orig, 8);
-        memcpy(buf + 0xCC0, "eui.", 4);
-        memcpy(buf + 0xCC4, kOrigLower, 16);
+        memcpy(buf + 0x200, kOrigLower, 8);
+        memcpy(buf + 0xCC0, kEuiLower, 20);
         buf[0xCD4] = 0;
-        for (k = 0; k < 4; ++k) {
-            buf[0x400 + k * 2] = (u8)"eui."[k];
+        for (k = 0; k < 20; ++k) {
+            buf[0x400 + k * 2] = (u8)kEuiLower[k];
             buf[0x400 + k * 2 + 1] = 0;
-        }
-        for (k = 0; k < 16; ++k) {
-            buf[0x400 + (4 + k) * 2] = (u8)kOrigLower[k];
-            buf[0x400 + (4 + k) * 2 + 1] = 0;
         }
         strcpy((char *)buf + 0xD00, kOther);
         changed = OemCfgFilterPatchSpaceport(buf, sizeof(buf));
-        CHECK(changed >= 3, "spaceport patch replaces string+utf16+raw");
-        CHECK(memcmp(buf + 0xCC0, "eui.", 4) == 0, "spaceport preserves eui prefix");
-        CHECK(strcmp((char *)buf + 0xCC4, expLower) == 0,
-              "spaceport eui matches StorageDeviceIdProperty derivation");
-        CHECK(memcmp(buf + 0x100, derived, 8) == 0,
-              "spaceport raw binary copy derived");
-        for (k = 0; k < 16; ++k) {
-            CHECK(buf[0x400 + (4 + k) * 2] == (u8)expLower[k] &&
-                  buf[0x400 + (4 + k) * 2 + 1] == 0,
-                  "spaceport utf16 eui derived");
+        CHECK(changed >= 2, "spaceport patch transforms ascii+utf16 uid runs");
+        CHECK(strcmp((char *)buf + 0xCC0, expUid) == 0,
+              "spaceport ascii matches StorageDeviceUniqueIdProperty uid derivation");
+        CHECK(buf[0xCC0] != 'e', "spaceport ascii prefix transformed with run");
+        for (k = 0; k < 20; ++k) {
+            CHECK(buf[0x400 + k * 2] == (u8)expUid[k] && buf[0x400 + k * 2 + 1] == 0,
+                  "spaceport utf16 uid run transformed");
         }
+        CHECK(memcmp(buf + 0x200, kOrigLower, 8) == 0,
+              "spaceport raw copy untouched when printable uid present");
         CHECK(strcmp((char *)buf + 0xD00, kOther) == 0,
               "spaceport leaves unrelated string unchanged");
     }
 
-    /* Bare uppercase NAA identifier (SATA HDD UniqueId form). */
+    /* Bare 16-hex printable UniqueId (SATA form): whole run transformed. */
     {
-        u8 buf[0x200];
-        u8 naaDerived[8];
-        char expNaaUpper[17];
-        hex_to_bytes(kOrigUpper, orig, 8);
-        OemCfgFilterFillBytes("uid-id", (const char *)orig, 8, naaDerived, 8);
-        naaDerived[0] = (u8)((orig[0] & 0xF0) | (naaDerived[0] & 0x0F));
-        bytes_to_hex(naaDerived, 8, 1, expNaaUpper);
+        u8 buf[0x100];
         memset(buf, 0, sizeof(buf));
-        strcpy((char *)buf + 0x80, kOrigUpper);
+        strcpy((char *)buf + 0x40, kOrigUpper);
+        OemCfgFilterFillDerived("uid", kOrigUpper, 16, expUid, 16);
+        expUid[16] = 0;
         CHECK(OemCfgFilterPatchSpaceport(buf, sizeof(buf)) >= 1,
-              "spaceport patch bare hex");
-        CHECK(strcmp((char *)buf + 0x80, expNaaUpper) == 0,
-              "spaceport bare hex matches uppercase derivation");
-        CHECK(expNaaUpper[0] == kOrigUpper[0], "naa top nibble preserved");
+              "spaceport bare hex printable transformed");
+        CHECK(strcmp((char *)buf + 0x40, expUid) == 0,
+              "spaceport bare hex matches uid derivation");
+    }
+
+    /* SATA raw binary NAA identifier at record +0xAA (0xCAA) when no printable
+     * UniqueId run is present: 8 bytes for NAA type 5. */
+    {
+        u8 buf[0x1000];
+        u8 orig[8];
+        u8 want[8];
+        memset(buf, 0, sizeof(buf));
+        hex_to_bytes(kOrigUpper, orig, 8);
+        memcpy(buf + 0xCAA, orig, 8);
+        OemCfgFilterFillBytes("uid-id", (const char *)orig, 8, want, 8);
+        want[0] = (u8)((orig[0] & 0xF0) | (want[0] & 0x0F));
+        CHECK(OemCfgFilterPatchSpaceport(buf, sizeof(buf)) >= 1,
+              "spaceport raw field 8-byte NAA patched");
+        CHECK(memcmp(buf + 0xCAA, want, 8) == 0,
+              "spaceport raw field matches uid-id derivation");
+        CHECK((buf[0xCAA] >> 4) == 5, "spaceport raw field preserves NAA type");
+    }
+
+    /* NAA type 6 raw identifier: 16 bytes derived. */
+    {
+        u8 buf[0x1000];
+        u8 orig[16];
+        size_t i;
+        memset(buf, 0, sizeof(buf));
+        orig[0] = 0x61;
+        for (i = 1; i < sizeof(orig); ++i) orig[i] = (u8)(i * 7 + 3);
+        memcpy(buf + 0xCAA, orig, 16);
+        OemCfgFilterFillBytes("uid-id", (const char *)orig, 16, derived, 16);
+        derived[0] = (u8)((orig[0] & 0xF0) | (derived[0] & 0x0F));
+        CHECK(OemCfgFilterPatchSpaceport(buf, sizeof(buf)) >= 1,
+              "spaceport raw field 16-byte NAA patched");
+        CHECK(memcmp(buf + 0xCAA, derived, 16) == 0,
+              "spaceport raw 16-byte matches uid-id derivation");
+        CHECK((buf[0xCAA] >> 4) == 6, "spaceport raw 16-byte preserves NAA type");
     }
 
     /* Malformed/short buffers are left alone and null/empty is safe. */

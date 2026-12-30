@@ -77,8 +77,14 @@ if ($existing) {
         if ($LASTEXITCODE -ne 0) { throw 'bcdedit /set path failed' }
     }
     if ($existing.desc -ine $desc) {
-        & bcdedit.exe /set $id description $desc | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'bcdedit /set description failed' }
+        # Best-effort: some firmware/bcdedit builds reject updating the
+        # description of an existing firmware entry ("device does not exist")
+        # even though path/displayorder updates work. Keep the legacy
+        # description rather than failing staging/restore.
+        $descOut = (& bcdedit.exe /set $id description $desc 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0) {
+            Write-Output 'description_update=skipped (bcdedit firmware description update unavailable; keeping existing entry description)'
+        }
     }
 }
 if (-not $id) {
@@ -89,8 +95,8 @@ if (-not $id) {
     $id = $Matches[1]
     & bcdedit.exe /set $id path $entryPath | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'bcdedit /set path failed' }
-    & bcdedit.exe /set $id description $desc | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'bcdedit /set description failed' }
+    # /copy /d already set the generic description; no separate description
+    # write is needed (and some firmware rejects it).
 }
 Write-Output "entry: $id"
 & bcdedit.exe /enum $id
@@ -98,10 +104,31 @@ Write-Output "entry: $id"
 # (the app patches SMBIOS and chainloads Windows each time; without this a
 # one-shot bootsequence only covers one boot and later boots see the real
 # SMBIOS again). bootsequence additionally forces the immediate next boot.
-& bcdedit.exe /set '{fwbootmgr}' displayorder $id /addfirst
-if ($LASTEXITCODE -ne 0) { throw 'bcdedit displayorder /addfirst failed' }
-& bcdedit.exe /set '{fwbootmgr}' bootsequence $id
-if ($LASTEXITCODE -ne 0) { throw 'bcdedit bootsequence failed' }
-& bcdedit.exe /enum '{fwbootmgr}'
+#
+# Some firmware expose an unrelated invalid entry that makes bcdedit print
+# "A device that does not exist was specified" and return exit code 1 even
+# though the displayorder/bootsequence write succeeded. Verify actual state
+# from bcdedit /enum '{fwbootmgr}' before treating the write as failed.
+& bcdedit.exe /set '{fwbootmgr}' displayorder $id /addfirst 2>&1 | Out-Null
+$fwMgr = @(& bcdedit.exe /enum '{fwbootmgr}' 2>&1)
+$order = @(); $bootSeq = $null; $inOrder = $false
+foreach ($line in $fwMgr) {
+    $t = [string]$line
+    if ($t -match '^\s*displayorder\s+(\{[^}]+\})') { $inOrder = $true; $order += $Matches[1]; continue }
+    if ($inOrder -and $t -match '^\s+(\{[^}]+\})\s*$') { $order += $Matches[1]; continue }
+    if ($t -match '^\s*\S') { $inOrder = $false }
+    if ($t -match '^\s*only\s+(\{[^}]+\})') { $bootSeq = $Matches[1] }
+    if ($t -match '^\s*bootsequence\s+(\{[^}]+\})') { $bootSeq = $Matches[1]; $inOrder = $false }
+}
+if ($order.Count -eq 0 -or $order[0] -ine $id) { throw 'bcdedit displayorder /addfirst failed' }
+& bcdedit.exe /set '{fwbootmgr}' bootsequence $id 2>&1 | Out-Null
+$fwMgr2 = @(& bcdedit.exe /enum '{fwbootmgr}' 2>&1)
+$bootSeq = $null
+foreach ($line in $fwMgr2) {
+    $t = [string]$line
+    if ($t -match '^\s*bootsequence\s+(\{[^}]+\})') { $bootSeq = $Matches[1] }
+}
+if ($bootSeq -ine $id) { throw 'bcdedit bootsequence failed' }
+$fwMgr2
 Write-Output '--- firmware entries referencing our ESP path ---'
-& bcdedit.exe /enum firmware | Select-String -Pattern 'OemCfg|OEM Configuration' -Context 2,2
+& bcdedit.exe /enum firmware 2>&1 | Select-String -Pattern 'OemCfg|OEM Configuration' -Context 2,2

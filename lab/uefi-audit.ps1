@@ -181,11 +181,11 @@ public static class UefiAudit
                 string asset = slen > 0x08 ? Str(b, s, e, b[p + 0x08]) : "";
                 sb.Append("T2{serial=" + Sha8(Str(b, s, e, b[p + 0x07])) + ",asset=" + Sha8(asset) + "} ");
             }
-            else if (type == 3 && slen >= 0x08)
+            else if (type == 3 && slen >= 0x09)
             {
-                string asset = slen > 0x07 ? Str(b, s, e, b[p + 0x07]) : "";
-                string oem = slen >= 0x11 ? BitConverter.ToString(b, p + 0x0D, 4) : "";
-                sb.Append("T3{serial=" + Sha8(Str(b, s, e, b[p + 0x06])) + ",asset=" + Sha8(asset) + ",oem=" + Sha8(oem) + "} ");
+                string asset = slen > 0x08 ? Str(b, s, e, b[p + 0x08]) : "";
+                string oem = slen >= 0x12 ? BitConverter.ToString(b, p + 0x0E, 4) : "";
+                sb.Append("T3{serial=" + Sha8(Str(b, s, e, b[p + 0x07])) + ",asset=" + Sha8(asset) + ",oem=" + Sha8(oem) + "} ");
             }
             else if (type == 4 && slen >= 0x1A)
             {

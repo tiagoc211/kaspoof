@@ -109,8 +109,12 @@ function Save-Journal($entries) {
     $dir = Split-Path -Parent $Journal
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
     $arr = @($entries)
+    if ($arr.Count -eq 0) {
+        if (Test-Path -LiteralPath $Journal) { Remove-Item -LiteralPath $Journal -Force -ErrorAction SilentlyContinue }
+        return
+    }
     $seed = ''
-    if ($arr.Count -gt 0 -and $arr[0].seed) { $seed = [string]$arr[0].seed }
+    if ($arr[0].seed) { $seed = [string]$arr[0].seed }
     # Serialize as a JSON array even when only one adapter is journaled
     # (Windows PowerShell 5.1 ConvertTo-Json unrolls single-element arrays).
     $items = @($arr | ForEach-Object { $_ | ConvertTo-Json -Depth 5 -Compress })
@@ -220,7 +224,7 @@ function Get-NicScrubRoots($a, $ck) {
         $key = $r.ToLower()
         if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; $out.Add($r) }
     }
-    return @($out)
+    return $out
 }
 
 function Invoke-MacRegistryScrub($roots, [string]$orig12, [string]$spoof12, $priorScrubs) {
@@ -239,7 +243,7 @@ function Invoke-MacRegistryScrub($roots, [string]$orig12, [string]$spoof12, $pri
     $updated = 0
     # Re-apply previously journaled copies first: on a new seed they still hold
     # the previous derived MAC, so the scan below would not match the original.
-    foreach ($sc in @($list)) {
+    foreach ($sc in $list) {
         $sp = [string]$sc.path
         $sn = [string]$sc.name
         if (-not $sp -or -not $sn) { continue }
@@ -320,7 +324,7 @@ function Invoke-MacRegistryScrub($roots, [string]$orig12, [string]$spoof12, $pri
             }
         }
     }
-    return [pscustomobject]@{ Scrubs = @($list); Updated = $updated }
+    return [pscustomobject]@{ Scrubs = $list.ToArray(); Updated = $updated }
 }
 
 function Restore-MacRegistryScrubs($scrubs) {

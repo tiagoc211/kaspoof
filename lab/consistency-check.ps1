@@ -99,8 +99,9 @@ public static class HwCheck
         return new string[] { "", "", "", "", "" };
     }
 
-    // Returns chassis: manufacturer, version, serial, asset tag (SMBIOS offsets
-    // 0x06 serial / 0x07 asset tag).
+    // Returns chassis: manufacturer, version, serial, asset tag (SMBIOS Type 3
+    // offsets: 0x04 manufacturer, 0x05 type byte, 0x06 version, 0x07 serial,
+    // 0x08 asset tag).
     public static string[] SmbiosChassis()
     {
         uint size = GetSystemFirmwareTable(0x52534D42, 0, null, 0);
@@ -116,11 +117,11 @@ public static class HwCheck
             int s = p + slen, e = s;
             while (e + 1 < end && !(b[e] == 0 && b[e + 1] == 0)) e++;
             if (e + 1 >= end) break;
-            if (type == 3 && slen >= 7)
+            if (type == 3 && slen >= 8)
             {
-                string asset = slen > 7 ? Str(b, s, e, b[p + 7]) : "";
-                return new string[] { Str(b, s, e, b[p + 4]), Str(b, s, e, b[p + 5]),
-                    Str(b, s, e, b[p + 6]), asset };
+                string asset = slen > 8 ? Str(b, s, e, b[p + 8]) : "";
+                return new string[] { Str(b, s, e, b[p + 4]), Str(b, s, e, b[p + 6]),
+                    Str(b, s, e, b[p + 7]), asset };
             }
             p = e + 2;
         }

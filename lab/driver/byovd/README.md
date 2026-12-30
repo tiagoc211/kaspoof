@@ -37,11 +37,14 @@ unchanged so GPT CRCs stay consistent. V4.5.6 also derives printable ASCII
 storage-adapter serial (wide), ASCII FRU IDs, NVMe namespace NGUID/EUI64
 (`CNS=0`) and Ex protocol-specific replies; topology/health properties and
 binary/checksummed FRUs are preserved. In v4.5.1 the filter
-also attaches above `\Device\spaceport` and derives cached identifier tokens in
-`IOCTL_SPACEPORT_GET_DRIVE_INFO` (0xE70408) / `GET_DRIVES` (0xE70404) replies
-with the same `uid-id` derivation as `StorageDeviceIdProperty`, so
-`Get-PhysicalDisk.UniqueId` matches `Get-Disk.UniqueId`; `load-driver` refreshes
-the storage provider cache and restarts `smphost` only on mismatch.
+also attaches above `\Device\spaceport` and patches
+`IOCTL_SPACEPORT_GET_DRIVE_INFO` (0xE70408) / `GET_DRIVES` (0xE70404) replies:
+printable `eui.`/`naa.`/bare UniqueId runs use the same `"uid"` transform as
+`StorageDeviceUniqueIdProperty` (matching `Get-Disk.UniqueId`), and the raw NAA
+field at record `+0xAA` (8 bytes for NAA type 2/5, 16 for type 6) uses
+`"uid-id"` when no printable token is present. `load-driver` refreshes the
+storage provider cache and restarts `smphost` only on mismatch. Validated on
+LAPTOP: `physicaldisk_uniqueid=synced`, both disks match, verify 94/0.
 
 Requirements:
 - x64 Windows, administrator, Secure Boot OFF (unsigned UEFI SMBIOS loader),

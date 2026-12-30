@@ -545,30 +545,52 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
         $rbTail = (($rb -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' | '
         throw ("cfgctl apply failed (staged layers rolled back to originals): " + (($r -split "`r?`n" | Select-Object -Last 2) -join ' ') + ' | rollback: ' + $rbTail)
     }
-    $scrubTask = Ensure-NetScrubTask
-    $log.Add('[net-scrub] task registered=' + $scrubTask)
-    if ($scrubTask) { $null = & $Hwidctl scrub-net --quiet 2>&1 | Out-String }
+    try {
+        $scrubTask = Ensure-NetScrubTask
+        $log.Add('[net-scrub] task registered=' + $scrubTask)
+        if ($scrubTask) { $null = & $Hwidctl scrub-net --quiet 2>&1 | Out-String }
 
-    # 4) MACs (no adapter restart here: the Restart activates them, avoids dropping the network mid-apply)
-    # Auto-detect physical adapters unless -Adapters was supplied. NOTE:
-    # -Adapter must be one comma-joined token for powershell.exe -File;
-    # mac-spoof re-derives from its journaled originals (never from a spoofed MAC).
-    $spoofAdapters = @(Get-SpoofAdapterNames)
-    if ($spoofAdapters.Count -gt 0) {
-        $adapterArg = ($spoofAdapters -join ',')
-        $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action apply -Seed $newSeed -Adapter $adapterArg -NoRestart 2>&1 | Out-String
-        $log.Add('[mac-spoof apply] ' + (($r -split "`r?`n" | Where-Object { $_ -match '^adapter=' } | ForEach-Object { $_.Trim() }) -join ' | '))
-        if ($r -match 'permanent_differs=True') {
-            $log.Add('[mac-spoof apply] residual: NDIS PermanentAddress remains hardware-backed on at least one adapter')
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            # 4) MACs (no adapter restart here: the Restart activates them, avoids dropping the network mid-apply)
+            # Auto-detect physical adapters unless -Adapters was supplied. NOTE:
+            # -Adapter must be one comma-joined token for powershell.exe -File;
+            # mac-spoof re-derives from its journaled originals (never from a spoofed MAC).
+            $spoofAdapters = @(Get-SpoofAdapterNames)
+            if ($spoofAdapters.Count -gt 0) {
+                $adapterArg = ($spoofAdapters -join ',')
+                $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action apply -Seed $newSeed -Adapter $adapterArg -NoRestart 2>&1 | Out-String
+                $macRc = $LASTEXITCODE
+                $log.Add('[mac-spoof apply] ' + (($r -split "`r?`n" | Where-Object { $_ -match '^adapter=' } | ForEach-Object { $_.Trim() }) -join ' | '))
+                if ($macRc -ne 0) {
+                    $tailMac = (($r -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' ')
+                    throw ('mac-spoof apply failed rc=' + $macRc + ' ' + $tailMac)
+                }
+                if ($r -match 'permanent_differs=True') {
+                    $log.Add('[mac-spoof apply] residual: NDIS PermanentAddress remains hardware-backed on at least one adapter')
+                }
+            } else {
+                $log.Add('[mac-spoof apply] no physical adapters found; skipped')
+            }
+
+            # 4b) monitor EDID override (block 0 identity fields; timing descriptors untouched)
+            if (Test-Path -LiteralPath $EdidScript) {
+                $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action apply -Seed $newSeed -Journal $EdidJournal 2>&1 | Out-String
+                $edidRc = $LASTEXITCODE
+                $log.Add('[edid] ' + ((($r -split "`r?`n") | Where-Object { $_ -match '^(applied:|monitors=|override_written|pnp_)' } | ForEach-Object { $_.Trim() }) -join ' | '))
+                if ($edidRc -ne 0) {
+                    $tailEdid = (($r -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' ')
+                    throw ('edid apply failed rc=' + $edidRc + ' ' + $tailEdid)
+                }
+            }
+        } finally {
+            $ErrorActionPreference = $prevEap
         }
-    } else {
-        $log.Add('[mac-spoof apply] no physical adapters found; skipped')
-    }
-
-    # 4b) monitor EDID override (block 0 identity fields; timing descriptors untouched)
-    if (Test-Path -LiteralPath $EdidScript) {
-        $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action apply -Seed $newSeed -Journal $EdidJournal 2>&1 | Out-String
-        $log.Add('[edid] ' + ((($r -split "`r?`n") | Where-Object { $_ -match '^(applied:|monitors=|override_written|pnp_)' } | ForEach-Object { $_.Trim() }) -join ' | '))
+    } catch {
+        $rb = Invoke-RestoreOriginals -NoRebootFlag
+        $rbTail = (($rb -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' | '
+        throw ("post-apply layer failed (staged layers rolled back to originals): " + $_.Exception.Message + " | rollback: " + $rbTail)
     }
 
     # 5) state check
@@ -1029,10 +1051,15 @@ function Ensure-NetScrubTask {
     <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
     <Priority>7</Priority>
   </Settings>
-  <Actions Context="Author"><Exec><Command>__CFGCTL__</Command><Arguments>scrub-net --quiet</Arguments></Exec></Actions>
+  <Actions Context="Author">
+    <Exec><Command>__CFGCTL__</Command><Arguments>scrub-net --quiet</Arguments></Exec>
+    <Exec><Command>__POWERSHELL__</Command><Arguments>-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "__EDID_SCRIPT__" -Action reapply -Journal "C:\ProgramData\OemCfg\edid-journal.dat"</Arguments></Exec>
+  </Actions>
 </Task>
 '@
-        $xml = $xml.Replace('__SUBSCRIPTION__', $sub).Replace('__CFGCTL__', $Hwidctl)
+        $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $edidScript = Join-Path $Repo 'lab\edid-override.ps1'
+        $xml = $xml.Replace('__SUBSCRIPTION__', $sub).Replace('__CFGCTL__', $Hwidctl).Replace('__POWERSHELL__', $psExe).Replace('__EDID_SCRIPT__', $edidScript)
         Set-Content -LiteralPath $tmp -Value $xml -Encoding Unicode
         $out = & schtasks.exe /Create /TN $name /XML $tmp /F 2>&1 | Out-String
         $rc = $LASTEXITCODE
