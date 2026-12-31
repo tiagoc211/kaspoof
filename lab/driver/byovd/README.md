@@ -230,6 +230,41 @@ matches the firmware original and the field is non-empty/non-placeholder
 Host UEFI/CfgCtl selftest vectors cover every new field; Windows x64/arm64
 build and LAPTOP validation are pending.
 
+V4.5.27 GPU registry catalog realism/consistency + monitor audit: CfgCtl no
+longer invents arbitrary decoy PCI IDs for `Enum\PCI` display `HardwareID`/
+`CompatibleIDs` and display-class `MatchingDeviceId`. It derives a
+deterministic identity from a small curated catalog of real GPU PCI IDs
+(NVIDIA/AMD/Intel, discrete/integrated entries with matching canonical model
+names). Policy: a known original PCI vendor VEN is authoritative and preserved;
+otherwise vendor/type are inferred from `Mfg`/`DeviceDesc`. Candidate tiers
+prefer same vendor+type, then same vendor, then same type, then any catalog
+entry; the start index is SHA-256 of seed + original PCI tuple + preferences,
+the original effective identity is skipped, and a different model name is
+preferred. Malformed/absent PCI identities are a safe no-op; unknown/empty/
+placeholder GPUs deterministically fall back to a catalog entry. Enum
+`DeviceDesc`/`Mfg` and class `DriverDesc`/`ProviderName`/`HardwareInformation.
+AdapterString`/`ChipType`/`VideoProcessor` align to the same selected catalog
+model/vendor per matching original VEN/DEV (multiple GPUs keep distinct class
+entries), so registry PCI copies and display strings describe one coherent real
+GPU. Every change is journaled/restored, and `scrub-net` replays GPU
+PCI/display/VBIOS values from journal originals idempotently. VBIOS
+`BiosString`/`VideoBiosVersion`/`VideoBiosDate` retain the existing
+format-preserving token/date transform via shared `BuildDerivedVbiosData`
+(no-digit/empty values remain no-ops; no catalog override is invented where no
+entry exists). Monitor audit: EDID block-0 rewrite now replaces all `0xFC`/
+`0xFF` text descriptors (duplicates included); string/multi-string registry
+value copies in active `Enum\DISPLAY` model/instance/Device Parameters and
+monitor class keys are scrubbed from the same derived EDID identity, while
+binary blobs/Properties, EDID extension blocks, other descriptor tags and the
+active PnP key path/kernel `PNPDeviceID` stay untouched/documented residuals.
+`consistency-check.ps1` reports GPU/monitor values as hashes/counts/booleans
+only (no raw IDs) and checks class/Enum PCI agreement. Residuals: direct PCI
+config space, DXGI, NVAPI/NVML/NV-SMI VBIOS/UUID/board serial, driver
+version/date, GPU/monitor active PnP key paths and live kernel `PNPDeviceID`
+remain hardware/vendor-driver backed and require kernel graphics/vendor driver
+or hypervisor. Host-side tests pass; Windows x64/arm64 build and LAPTOP
+validation remain pending.
+
 UEFI SMBIOS loader footprint (v4.5.17–v4.5.18): the firmware entry uses the
 generic description `Windows Boot Manager`; `stage-uefi.ps1` migrates legacy
 `OEM Configuration Table Loader` entries and removes leftover staging files so

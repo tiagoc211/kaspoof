@@ -91,7 +91,7 @@
   `GET_DRIVES` replies and `load-driver` refreshes the provider cache
   (validated on LAPTOP; non-NAA/EUI provider formats remain residual).
 
-## V4.5 identity surface expansion (4.5.1–4.5.26)
+## V4.5 identity surface expansion (4.5.1–4.5.27)
 
 Each point was implemented on an isolated branch/worktree as `4.5.N` against
 the `4.5.0` baseline and then merged in order into the combined `4.5.17`
@@ -573,6 +573,44 @@ validated in the same combined cycle (see below).
   pending (see `docs/release-steps.md`); residuals: CPUID/Processor Family
   enum, ACPI/MSDM, SPD SMBus, vendor kernel caches and non-primary SMBIOS
   structure caches outside Windows registry views.
+- [x] **4.5.27 — GPU catalog realism/consistency + monitor registry audit**:
+  CfgCtl replaces arbitrary decoy `VEN_/DEV_/SUBSYS_/REV_` values with a
+  deterministic choice from a curated catalog of real GPU PCI identities
+  (NVIDIA/AMD/Intel, discrete/integrated entries with matching canonical model
+  names). Policy: a known original PCI vendor (`10DE`/`1002`/`8086`) is
+  authoritative and its vendor VEN is preserved; otherwise the original
+  vendor/type is inferred from `Mfg`/`DeviceDesc`. Candidate tiers prefer
+  same vendor+type, then same vendor, then same type, then any catalog entry;
+  selection starts at a SHA-256-derived index over seed + original PCI tuple +
+  preferences, excludes the original effective identity, and prefers a
+  different model name. Malformed/absent PCI identities are a safe no-op;
+  unknown/empty/placeholder GPUs deterministically fall back to a catalog
+  entry. Enum `DeviceDesc`/`Mfg` and display-class `DriverDesc`/
+  `ProviderName`/`AdapterString`/`ChipType`/`VideoProcessor` align to the same
+  catalog model/vendor per matching original VEN/DEV (multi-GPU class keys no
+  longer share one canonical model), so `HardwareID`/`CompatibleIDs`/
+  `MatchingDeviceId` and display strings describe one coherent real GPU; all
+  changes are journaled/restored. VBIOS `BiosString`/`VideoBiosVersion`/
+  `VideoBiosDate` keep the existing format-preserving token/date derivation
+  (shared `BuildDerivedVbiosData` for apply and scrub, including no-digit/
+  empty no-op behavior), and `scrub-net` replays GPU PCI/display/VBIOS values
+  from journal originals idempotently. Monitor audit: EDID block-0 rewrite now
+  replaces every `0xFC`/`0xFF` text descriptor (duplicate descriptors cannot
+  retain originals); string/multi-string registry copies in active
+  `Enum\DISPLAY` model/instance/Device Parameters and monitor class keys are
+  scrubbed from the same derived identity, while binary blobs/Properties,
+  extension blocks, other descriptor tags and the active PnP key path/kernel
+  `PNPDeviceID` remain untouched/documented residuals. `consistency-check.ps1`
+  reports GPU/monitor values as hashes/counts/booleans only (no raw IDs) and
+  checks class/Enum PCI agreement. Host-side tests/vectors cover catalog
+  validity, known-vendor preservation, deterministic/seed behavior,
+  placeholder/unknown/empty handling, surface consistency, journal/restore
+  parity and VBIOS plan/scrub parity. Residuals: direct PCI config space, DXGI,
+  NVAPI/NVML/NV-SMI VBIOS/UUID/board serial, driver version/date, active PnP
+  key paths/kernel `PNPDeviceID`, monitor EDID extension blocks/binary copies
+  and active monitor key path remain hardware/vendor-driver backed (needs
+  kernel graphics/vendor driver or hypervisor). Windows build/LAPTOP validation
+  pending.
 
 ## V3 BYOVD architecture (3.2.x, x64)
 
@@ -822,11 +860,12 @@ validated in the same combined cycle (see below).
   spoofing needs hypervisor/firmware support)
 - [ ] GPU PCI ID / `PNPDeviceID` / VBIOS / driver version/date / GPU UUID / board
   serial — 4.5.10 derived registry PCI ID copies (`HardwareID`/`CompatibleIDs`/
-  `MatchingDeviceId` as decoys) and 4.5.11 derived registry VBIOS strings
-  (`BiosString`/`VideoBiosVersion`/`VideoBiosDate` + volatile cache); direct
-  NVAPI/NVML/NV-SMI queries, PCI config space, kernel `PNPDeviceID`/`Enum\PCI`
-  path, GPU UUID/board serial and driver version/date remain hardware/vendor
-  backed.
+  `MatchingDeviceId` as decoys), 4.5.11 derived registry VBIOS strings
+  (`BiosString`/`VideoBiosVersion`/`VideoBiosDate` + volatile cache), and
+  4.5.27 selects coherent real-GPU catalog identities with matching registry
+  display strings/VBIOS and idempotent scrub; direct PCI config space, DXGI,
+  NVAPI/NVML/NV-SMI queries, kernel `PNPDeviceID`/`Enum\PCI` path, GPU
+  UUID/board serial and driver version/date remain hardware/vendor backed.
 - [ ] Bluetooth radio `BD_ADDR` / firmware-only MACs (4.5.8 scrubs only
   network-class/Enum display, vendor and HardwareID registry copies; radio
   address and standalone Bluetooth/USB PnP paths/config IDs remain

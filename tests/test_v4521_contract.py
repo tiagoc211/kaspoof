@@ -194,8 +194,8 @@ def test_stats_structs_match_between_driver_and_loader() -> None:
 def test_v4521_version_docs_and_release_notes() -> None:
     build = _read("lab/final/build-release.ps1")
     verify = _read("lab/final/verify-reproducible-build.ps1")
-    assert "[string]$Version = '4.5.26'" in build
-    assert "[string]$Version = '4.5.26'" in verify
+    assert "[string]$Version = '4.5.27'" in build
+    assert "[string]$Version = '4.5.27'" in verify
     assert "V4.5.21:" in build
     roadmap = _read("docs/v2-roadmap.md")
     release = _read("docs/release-steps.md")

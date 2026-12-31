@@ -12,13 +12,13 @@ def _read(rel: str) -> str:
 def test_v4525_version_defaults_and_docs() -> None:
     build = _read("lab/final/build-release.ps1")
     verify = _read("lab/final/verify-reproducible-build.ps1")
-    assert "[string]$Version = '4.5.26'" in build
-    assert "[string]$Version = '4.5.26'" in verify
+    assert "[string]$Version = '4.5.27'" in build
+    assert "[string]$Version = '4.5.27'" in verify
     assert "V4.5.25:" in build
     roadmap = _read("docs/v2-roadmap.md")
     release = _read("docs/release-steps.md")
     readme = _read("lab/driver/byovd/README.md")
-    assert "4.5.1–4.5.26" in roadmap
+    assert "4.5.1–4.5.27" in roadmap
     assert "4.5.25 — per-disk realistic storage firmware revision" in roadmap
     assert "V4.5.25 host-side tests" in release
     assert "V4.5.25 Windows x64/arm64 build + LAPTOP validation" in release

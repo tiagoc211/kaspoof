@@ -11,12 +11,15 @@
 //             name (ComputerName / ActiveComputerName / Tcpip Hostname + NV
 //             Hostname -> DESKTOP-XXXXXXX; full effect after reboot)
 //   gpu       display-class PnP device instances (Enum\PCI\* with ClassGUID
-//             {4d36e968-...}): DeviceDesc and Mfg align with the resolved INF
-//             name/vendor; registry PCI identity copies (Enum HardwareID/
-//             CompatibleIDs and display-class MatchingDeviceId) get seed-derived
-//             VEN/DEV/SUBSYS/REV. The instance key path (kernel PNPDeviceID),
-//             Driver/Service/ClassGUID binding, DriverVersion/DriverDate and
-//             VideoProcessor stay unchanged so driver enumeration keeps working.
+//             {4d36e968-...}): registry PCI identity copies (Enum HardwareID/
+//             CompatibleIDs and display-class MatchingDeviceId) get a
+//             deterministic identity from a curated catalog of real GPU PCI
+//             IDs (known vendor VEN preserved; vendor/type matched where
+//             possible), and DeviceDesc/Mfg + display-class DriverDesc/
+//             ProviderName/AdapterString/ChipType/VideoProcessor align to the
+//             selected catalog model/vendor. The instance key path (kernel
+//             PNPDeviceID), Driver/Service/ClassGUID binding, DriverVersion/
+//             DriverDate stay unchanged so driver enumeration keeps working.
 //   diskpnp   DiskDrive-class PnP device instances (Enum\SCSI\* with ClassGUID
 //             {4d36e967-...}): FriendlyName -> disk "product" field token
 //             (same derivation as OemCfgFilter's StorageDeviceProperty ProductId
@@ -93,7 +96,7 @@
 //   scrub-net [--quiet]   (boot-time cache/copy scrubber: DHCP gateway MAC/
 //                          suffix, NDI NetworkAddress default, DUID, stale
 //                          NetworkList signature gateway MAC/DNS suffix, NIC
-//                          PnP repair, GPU VBIOS, CPU and TPM EK registry caches)
+//                          PnP repair, GPU registry/VBIOS, CPU and TPM EK caches)
 //   selftest
 //   version | help
 //
@@ -2630,52 +2633,152 @@ std::string DerivedStorageControllerValue(const std::string& seed, const std::st
     return DerivedStoragePattern(seed, "adapter-serial", orig);
 }
 
-// Display identity has to stay consistent with the PCI device ID (VEN/DEV in
-// the instance path), which user-mode code cannot change: a GPU name that
-// disagrees with its PCI ID (e.g. "GTX 1070" on a 10DE:1C20 = GTX 1060) is an
-// obvious spoofing tell. The canonical name is therefore the real model name
-// from the resolved INF DeviceDesc (the text after the last ';'), used to
-// align Enum DeviceDesc, class DriverDesc and HardwareInformation.* (the source
-// of Win32_VideoController VideoProcessor). Empty/unresolved -> fallback token.
-std::string DerivedGpuName(const std::string& seed, const std::string& origDesc) {
+// Display identity is kept consistent with the decoy PCI identity selected
+// from the curated real-GPU catalog below (v4.5.27). The original INF
+// DeviceDesc still supplies the vendor/type hint and the fallback model name
+// when no catalog entry applies (invalid/missing PCI identity). The canonical
+// model is the text after the last ';' in the INF DeviceDesc; the catalog
+// entry's canonical model/vendor is then used for Enum DeviceDesc/Mfg and the
+// display-class DriverDesc/AdapterString/ChipType/VideoProcessor copies.
+std::string TrimAsciiWhitespace(const std::string& text) {
+    size_t a = text.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return std::string();
+    size_t b = text.find_last_not_of(" \t\r\n");
+    return text.substr(a, b - a + 1);
+}
+
+std::string GpuOrigDisplayName(const std::string& origDesc) {
     std::string name = origDesc;
     size_t semi = name.rfind(';');
     if (semi != std::string::npos) name = name.substr(semi + 1);
-    size_t a = name.find_first_not_of(" \t");
-    if (a != std::string::npos) {
-        size_t b = name.find_last_not_of(" \t");
-        name = name.substr(a, b - a + 1);
-    } else {
-        name.clear();
-    }
-    if (name.empty() || name[0] == '@') return CrockfordToken(seed, "gpu-desc:" + origDesc);
+    name = TrimAsciiWhitespace(name);
+    if (name.empty() || name[0] == '@') return std::string();
     return name;
 }
 
-std::string DerivedGpuMfg(const std::string& seed, const std::string& origMfg, const std::string& origDesc) {
+bool IsGpuPlaceholderText(const std::string& text) {
+    const std::string t = TrimAsciiWhitespace(text);
+    if (t.empty() || t[0] == '@') return true;
+    static const char* const kPlaceholders[] = {
+        "microsoft basic", "microsoft remote", "unknown", "placeholder",
+        "default", "to be filled", "generic", "oem", "not available"};
+    for (const char* p : kPlaceholders) {
+        if (ContainsFold(t, p)) return true;
+    }
+    return false;
+}
+
+std::string DerivedGpuName(const std::string& seed, const std::string& origDesc) {
+    const std::string name = GpuOrigDisplayName(origDesc);
+    if (name.empty()) return CrockfordToken(seed, "gpu-desc:" + origDesc);
+    return name;
+}
+
+const char* KnownGpuVendorForText(const std::string& origMfg, const std::string& origDesc) {
     const std::string both = origMfg + " " + origDesc;
     if (ContainsFold(both, "nvidia")) return "NVIDIA";
     if (ContainsFold(both, "amd") || ContainsFold(both, "advanced micro") || ContainsFold(both, "radeon")) return "AMD";
     if (ContainsFold(both, "intel")) return "Intel";
+    return nullptr;
+}
+
+const char* KnownGpuVendorForVen(const std::string& ven) {
+    if (ven == "10DE") return "NVIDIA";
+    if (ven == "1002") return "AMD";
+    if (ven == "8086") return "Intel";
+    return nullptr;
+}
+
+const char* ClassifyGpuType(const std::string& origMfg, const std::string& origDesc) {
+    const std::string both = origMfg + " " + origDesc;
+    if (ContainsFold(both, "geforce") || ContainsFold(both, "gtx") ||
+        ContainsFold(both, "rtx") || ContainsFold(both, "quadro") ||
+        ContainsFold(both, "titan") || ContainsFold(both, "radeon rx") ||
+        ContainsFold(both, "radeon pro") || ContainsFold(both, "arc(") ||
+        ContainsFold(both, "arc ")) {
+        return "discrete";
+    }
+    if (ContainsFold(both, "uhd") || ContainsFold(both, "iris") ||
+        ContainsFold(both, "hd graphics") || ContainsFold(both, "radeon(tm) graphics") ||
+        ContainsFold(both, "radeon graphics") || ContainsFold(both, "vega") ||
+        ContainsFold(both, "integrated") || ContainsFold(both, "apu") ||
+        ContainsFold(both, "780m") || ContainsFold(both, "mobility radeon")) {
+        return "integrated";
+    }
+    if (ContainsFold(both, "intel")) return "integrated";
+    return nullptr;
+}
+
+std::string DerivedGpuMfg(const std::string& seed, const std::string& origMfg, const std::string& origDesc) {
+    if (const char* known = KnownGpuVendorForText(origMfg, origDesc)) return known;
     (void)seed;
     // Unknown vendor: keep the original provider string (consistency guard).
     std::string m = origMfg;
     size_t semi = m.rfind(';');
     if (semi != std::string::npos) m = m.substr(semi + 1);
-    size_t a = m.find_first_not_of(" \t");
-    if (a == std::string::npos) return origMfg;
-    size_t b = m.find_last_not_of(" \t");
-    return m.substr(a, b - a + 1);
+    m = TrimAsciiWhitespace(m);
+    if (m.empty()) return origMfg;
+    return m;
 }
+
+bool AsciiEqualsFold(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = static_cast<char>(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = static_cast<char>(y - 'A' + 'a');
+        if (x != y) return false;
+    }
+    return true;
+}
+
+// Curated catalog of real GPU PCI identities (v4.5.27). Decoy VEN/DEV/SUBSYS/
+// REV copies are chosen from this fixed list, preferring the original GPU's
+// real vendor (known VEN 10DE/1002/8086 preserved; otherwise vendor inferred
+// from Mfg/DeviceDesc) and type (discrete/integrated from DeviceDesc/Mfg),
+// never selecting the original identity or (when possible) the original model
+// name. Entries have complete real-format 4/4/8/2 hex fields; the model string
+// matches the real GPU family so all persisted display strings agree with the
+// derived PCI identity. Unknown/empty values fall back deterministically to
+// the any-catalog tier; malformed/absent PCI identities are left untouched.
+struct GpuCatalogEntry {
+    const char* vendor;
+    const char* type;
+    const char* model;
+    const char* ven;
+    const char* dev;
+    const char* subsys;
+    const char* rev;
+};
+
+const GpuCatalogEntry kGpuCatalog[] = {
+    {"NVIDIA", "discrete", "NVIDIA GeForce GTX 1050 Ti", "10DE", "1C82", "1C8210DE", "A1"},
+    {"NVIDIA", "discrete", "NVIDIA GeForce GTX 1060", "10DE", "1C03", "1C0310DE", "A1"},
+    {"NVIDIA", "discrete", "NVIDIA GeForce GTX 1070", "10DE", "1B81", "1B8110DE", "A1"},
+    {"NVIDIA", "discrete", "NVIDIA GeForce RTX 2060", "10DE", "1F08", "1F0810DE", "A1"},
+    {"NVIDIA", "discrete", "NVIDIA GeForce RTX 3060", "10DE", "2504", "250410DE", "A1"},
+    {"NVIDIA", "discrete", "NVIDIA GeForce RTX 4070", "10DE", "2786", "278610DE", "A1"},
+    {"AMD", "discrete", "AMD Radeon RX 5700 XT", "1002", "731F", "731F1002", "C1"},
+    {"AMD", "discrete", "AMD Radeon RX 6700 XT", "1002", "73DF", "73DF1002", "C3"},
+    {"AMD", "discrete", "AMD Radeon RX 7900 XTX", "1002", "744C", "744C1002", "C8"},
+    {"AMD", "integrated", "AMD Radeon(TM) Graphics", "1002", "1638", "16381002", "C9"},
+    {"AMD", "integrated", "AMD Radeon 780M", "1002", "15BF", "15BF1002", "C1"},
+    {"Intel", "integrated", "Intel(R) UHD Graphics 620", "8086", "5917", "59178086", "07"},
+    {"Intel", "integrated", "Intel(R) UHD Graphics 630", "8086", "3E9B", "3E9B8086", "02"},
+    {"Intel", "integrated", "Intel(R) Iris(R) Xe Graphics", "8086", "46A6", "46A68086", "0C"},
+    {"Intel", "discrete", "Intel(R) Arc(TM) A770 Graphics", "8086", "56A0", "56A08086", "08"}
+};
 
 // Registry PCI identity copies (Enum\PCI HardwareID/CompatibleIDs and the
 // display-class MatchingDeviceId) are user-mode decoys: the real GPU identity
 // is kernel/PnP-enumerated from PCI config space (the Enum\PCI key path that
 // forms PNPDeviceID), so only these informational copies can be rewritten.
-// Values are format-valid VEN/DEV/SUBSYS/REV tokens derived deterministically
-// from the seed + original ID. The instance key path, Driver/Service binding,
-// ClassGUID, Parent and bus-reported device properties are intentionally
-// untouched so GPU driver enumeration/boot binding keeps working.
+// Values are format-valid VEN/DEV/SUBSYS/REV identities chosen deterministically
+// from the curated real-GPU catalog (v4.5.27; see SelectGpuCatalogEntry) with a
+// legacy hash fallback only when no catalog entry can differ. The instance key
+// path, Driver/Service binding, ClassGUID, Parent and bus-reported device
+// properties are intentionally untouched so GPU driver enumeration/boot binding
+// keeps working.
 struct GpuPciId {
     bool valid = false;
     bool hasSubsys = false;
@@ -2778,9 +2881,125 @@ std::string DerivePciHexField(const std::string& seed, const std::string& origKe
     throw AppError("could not derive a valid GPU PCI identifier", 1);
 }
 
-GpuPciId DeriveGpuPciIdentity(const std::string& seed, const GpuPciId& orig) {
+GpuPciId GpuPciIdFromCatalog(const GpuCatalogEntry& entry, const GpuPciId& orig) {
     GpuPciId out;
-    if (!orig.valid) return out;
+    out.valid = true;
+    out.hasSubsys = orig.hasSubsys;
+    out.hasRev = orig.hasRev;
+    out.ven = entry.ven;
+    out.dev = entry.dev;
+    out.subsys = entry.subsys;
+    out.rev = entry.rev;
+    return out;
+}
+
+bool GpuPciIdentityInCatalog(const GpuPciId& id) {
+    if (!id.valid) return false;
+    for (const GpuCatalogEntry& entry : kGpuCatalog) {
+        if (id.ven == entry.ven && id.dev == entry.dev &&
+            id.subsys == entry.subsys && id.rev == entry.rev) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool GpuPciIdentityDiffersEffective(const GpuPciId& orig, const GpuPciId& cand) {
+    if (orig.ven != cand.ven || orig.dev != cand.dev) return true;
+    if (orig.hasSubsys && orig.subsys != cand.subsys) return true;
+    if (orig.hasRev && orig.rev != cand.rev) return true;
+    return false;
+}
+
+// Deterministic catalog selection policy (v4.5.27):
+//  1. Known original PCI vendor VEN (10DE/1002/8086) is authoritative and
+//     preserved; otherwise vendor is inferred from Mfg/DeviceDesc.
+//  2. Type preference (discrete/integrated) inferred from Mfg/DeviceDesc.
+//  3. Candidate tiers: vendor+type, vendor, type (when vendor unknown),
+//     any catalog entry. Within a tier, selection starts at a SHA-256-derived
+//     index over seed + original PCI tuple + preferences and walks cyclically,
+//     skipping the original effective identity and preferring a different
+//     model name. Fallback to any-catalog keeps unknown/placeholder GPUs safe;
+//     a malformed/missing original PCI identity yields no selection.
+const GpuCatalogEntry* SelectGpuCatalogEntry(const std::string& seed, const GpuPciId& orig,
+                                             const std::string& origMfg,
+                                             const std::string& origDesc) {
+    if (!orig.valid) return nullptr;
+    const char* vendorPref = KnownGpuVendorForVen(orig.ven);
+    if (vendorPref == nullptr) vendorPref = KnownGpuVendorForText(origMfg, origDesc);
+    const char* typePref = ClassifyGpuType(origMfg, origDesc);
+    const std::string vendorKey = vendorPref ? std::string(vendorPref) : std::string("-");
+    const std::string typeKey = typePref ? std::string(typePref) : std::string("-");
+    const std::string origKey = orig.ven + ":" + orig.dev + ":" + orig.subsys + ":" + orig.rev;
+    const Hash32 h = Sha256("hwidlab/gpu-pci/v2/select:" + seed + ":" + origKey + ":" +
+                            vendorKey + ":" + typeKey);
+    const uint32_t hashIndex = (static_cast<uint32_t>(h[28]) << 24) |
+                               (static_cast<uint32_t>(h[29]) << 16) |
+                               (static_cast<uint32_t>(h[30]) << 8) |
+                               static_cast<uint32_t>(h[31]);
+    const std::string origModel = GpuOrigDisplayName(origDesc);
+    const bool haveOrigModel = !origModel.empty() && !IsGpuPlaceholderText(origModel);
+
+    auto collect = [&](bool requireVendor, bool requireType) {
+        std::vector<const GpuCatalogEntry*> out;
+        for (const GpuCatalogEntry& entry : kGpuCatalog) {
+            if (requireVendor && vendorPref &&
+                !AsciiEqualsFold(entry.vendor, vendorKey)) {
+                continue;
+            }
+            if (requireType && typePref &&
+                !AsciiEqualsFold(entry.type, typeKey)) {
+                continue;
+            }
+            out.push_back(&entry);
+        }
+        return out;
+    };
+    std::vector<std::vector<const GpuCatalogEntry*>> tiers;
+    auto addTier = [&](bool requireVendor, bool requireType) {
+        std::vector<const GpuCatalogEntry*> list = collect(requireVendor, requireType);
+        if (!list.empty()) tiers.push_back(std::move(list));
+    };
+    if (vendorPref && typePref) {
+        addTier(true, true);
+        addTier(true, false);
+        addTier(false, true);
+    } else if (vendorPref) {
+        addTier(true, false);
+    } else if (typePref) {
+        addTier(false, true);
+    }
+    addTier(false, false);
+
+    for (const auto& tier : tiers) {
+        if (tier.empty()) continue;
+        const size_t start = static_cast<size_t>(hashIndex % tier.size());
+        for (int pass = 0; pass < 2; ++pass) {
+            for (size_t offset = 0; offset < tier.size(); ++offset) {
+                const GpuCatalogEntry* entry = tier[(start + offset) % tier.size()];
+                const GpuPciId cand = GpuPciIdFromCatalog(*entry, orig);
+                if (!GpuPciIdentityDiffersEffective(orig, cand)) continue;
+                if (pass == 0 && haveOrigModel &&
+                    AsciiEqualsFold(origModel, std::string(entry->model))) {
+                    continue;
+                }
+                return entry;
+            }
+        }
+    }
+    return nullptr;
+}
+
+GpuPciId DeriveGpuPciIdentity(const std::string& seed, const GpuPciId& orig,
+                              const std::string& origMfg = std::string(),
+                              const std::string& origDesc = std::string()) {
+    if (!orig.valid) return GpuPciId();
+    if (const GpuCatalogEntry* entry = SelectGpuCatalogEntry(seed, orig, origMfg, origDesc)) {
+        return GpuPciIdFromCatalog(*entry, orig);
+    }
+    // Defensive fallback only when the catalog cannot yield a different real
+    // identity (e.g. an exhaustive single-entry catalog matching the input).
+    GpuPciId out;
     const std::string origKey = orig.ven + ":" + orig.dev + ":" + orig.subsys + ":" + orig.rev;
     out.valid = true;
     out.hasSubsys = orig.hasSubsys;
@@ -2790,6 +3009,35 @@ GpuPciId DeriveGpuPciIdentity(const std::string& seed, const GpuPciId& orig) {
     out.subsys = DerivePciHexField(seed, origKey, "subsys", 4, true, orig.subsys);
     out.rev = DerivePciHexField(seed, origKey, "rev", 1, false, orig.rev);
     return out;
+}
+
+struct GpuDisplaySelection {
+    bool valid = false;
+    const GpuCatalogEntry* entry = nullptr;
+    GpuPciId orig;
+    GpuPciId derived;
+    std::string model;
+    std::string vendor;
+};
+
+GpuDisplaySelection SelectGpuDisplay(const std::string& seed, const GpuPciId& orig,
+                                     const std::string& origMfg,
+                                     const std::string& origDesc) {
+    GpuDisplaySelection sel;
+    sel.orig = orig;
+    if (!orig.valid) return sel;
+    sel.entry = SelectGpuCatalogEntry(seed, orig, origMfg, origDesc);
+    if (sel.entry != nullptr) {
+        sel.derived = GpuPciIdFromCatalog(*sel.entry, orig);
+        sel.model = sel.entry->model;
+        sel.vendor = sel.entry->vendor;
+    } else {
+        sel.derived = DeriveGpuPciIdentity(seed, orig, origMfg, origDesc);
+        sel.model = DerivedGpuName(seed, origDesc);
+        sel.vendor = DerivedGpuMfg(seed, origMfg, origDesc);
+    }
+    sel.valid = sel.derived.valid;
+    return sel;
 }
 
 std::wstring StyleHexWide(const std::string& upperHex, bool lower) {
@@ -3080,6 +3328,55 @@ std::string DeriveGpuVbiosTextValue(const std::string& seed, const std::wstring&
                                     const std::string& original) {
     if (_wcsicmp(valueName.c_str(), L"VideoBiosDate") == 0) return DeriveGpuBiosDate(seed, original);
     return DeriveGpuBiosVersion(seed, original);
+}
+
+// Shared VBIOS derivation for apply planning and boot scrub replay. Preserves
+// the original registry representation (REG_MULTI_SZ, REG_SZ/EXPAND_SZ or
+// binary UTF-16 REG_BINARY), returns false when the value is absent/empty/
+// unsupported or unchanged (e.g. no-digit version token). Existing VBIOS
+// behavior is unchanged by the v4.5.27 GPU catalog: it applies to every GPU
+// and is preserved when no catalog entry supplies the identity.
+bool BuildDerivedVbiosData(const std::string& seedUtf8, const std::wstring& name,
+                           const RegValue& original, DWORD& outType, Bytes& outData) {
+    if (original.type == REG_MULTI_SZ) {
+        const std::vector<std::wstring> items = ParseMultiSzBytes(original.data);
+        if (items.empty()) return false;
+        std::vector<std::wstring> derived;
+        derived.reserve(items.size());
+        bool changed = false;
+        for (const std::wstring& item : items) {
+            const std::string orig = WideToUtf8(item);
+            const std::string repl = DeriveGpuVbiosTextValue(seedUtf8, name, orig);
+            std::wstring w = Utf8ToWide(repl);
+            if (w != item) changed = true;
+            derived.push_back(std::move(w));
+        }
+        if (!changed) return false;
+        outType = REG_MULTI_SZ;
+        outData = MultiSzToBytes(derived);
+        return outData != original.data;
+    }
+    if (original.type == REG_SZ || original.type == REG_EXPAND_SZ || original.type == REG_BINARY) {
+        std::wstring text;
+        if (!DecodeRegText(original, text) || text.empty()) return false;
+        const std::string orig = WideToUtf8(text);
+        const std::string repl = DeriveGpuVbiosTextValue(seedUtf8, name, orig);
+        if (repl == orig) return false;
+        outType = original.type;
+        if (original.type == REG_BINARY) {
+            outData = WStringToBytes(Utf8ToWide(repl));
+            const bool hadNul = original.data.size() >= 2 && original.data[original.data.size() - 1] == 0 &&
+                                original.data[original.data.size() - 2] == 0;
+            if (hadNul) {
+                outData.push_back(0);
+                outData.push_back(0);
+            }
+        } else {
+            outData = RegStringBytes(Utf8ToWide(repl));
+        }
+        return outData != original.data;
+    }
+    return false;
 }
 
 // Synthetic SMBIOS identity layer: Windows reads the BIOS-derived catalog via
@@ -3722,11 +4019,11 @@ bool AddRegTypedPlan(Plan& plan, const std::wstring& subkey, const std::wstring&
 }
 
 // Rewrite only the informational PCI identity copies of a display device
-// (Enum HardwareID/CompatibleIDs and class MatchingDeviceId). Keeps the
-// instance key path (PNPDeviceID), Driver/Service/ClassGUID/Parent values and
-// REG_MULTI_SZ entry order/type untouched so PnP/driver binding still works.
-void AddGpuInstancePciPlan(Plan& plan, const std::wstring& instKey, const std::wstring& devIdKey,
-                           const std::string& seedUtf8) {
+// (Enum HardwareID/CompatibleIDs and class MatchingDeviceId) to the selected
+// catalog identity. Keeps the instance key path (PNPDeviceID), Driver/Service/
+// ClassGUID/Parent values and REG_MULTI_SZ entry order/type untouched so
+// PnP/driver binding still works.
+GpuPciId ReadGpuOrigPciIdentity(const std::wstring& instKey, const std::wstring& devIdKey) {
     GpuPciId orig = ParseGpuPciIdentity(devIdKey);
     if (!orig.valid) {
         RegValue hw = RegQueryValue(instKey, L"HardwareID");
@@ -3741,66 +4038,138 @@ void AddGpuInstancePciPlan(Plan& plan, const std::wstring& instKey, const std::w
             }
         }
     }
-    if (!orig.valid) return;
-    const GpuPciId derived = DeriveGpuPciIdentity(seedUtf8, orig);
-    if (!derived.valid) return;
+    return orig;
+}
+
+bool BuildDerivedPciMulti(const RegValue& original, const GpuDisplaySelection& sel,
+                          Bytes& outData) {
+    if (!sel.valid || !sel.derived.valid || original.type != REG_MULTI_SZ) return false;
+    std::vector<std::wstring> items;
+    try {
+        items = RegMultiStringFromBytes(original.data);
+    } catch (const std::exception&) {
+        return false;
+    }
+    bool changed = false;
+    for (std::wstring& item : items) {
+        std::wstring repl = RewritePciIdentityText(item, sel.orig, sel.derived);
+        if (repl != item) {
+            item = std::move(repl);
+            changed = true;
+        }
+    }
+    if (!changed) return false;
+    outData = RegMultiStringBytes(items);
+    return outData != original.data;
+}
+
+void AddGpuInstancePciPlan(Plan& plan, const std::wstring& instKey,
+                           const GpuDisplaySelection& sel) {
+    if (!sel.valid || !sel.derived.valid) return;
     for (const wchar_t* valueName : {L"HardwareID", L"CompatibleIDs"}) {
         RegValue v = RegQueryValue(instKey, valueName);
         if (!v.exists || v.type != REG_MULTI_SZ) continue;
-        std::vector<std::wstring> items;
-        try {
-            items = RegMultiStringFromBytes(v.data);
-        } catch (const std::exception&) {
-            continue;
-        }
-        bool changed = false;
-        for (std::wstring& item : items) {
-            std::wstring repl = RewritePciIdentityText(item, orig, derived);
-            if (repl != item) {
-                item = std::move(repl);
-                changed = true;
-            }
-        }
-        if (changed) AddRegTypedPlan(plan, instKey, valueName, REG_MULTI_SZ, RegMultiStringBytes(items));
+        Bytes newData;
+        if (!BuildDerivedPciMulti(v, sel, newData)) continue;
+        RegChange change;
+        change.subkey = instKey;
+        change.name = valueName;
+        change.old = std::move(v);
+        change.type = REG_MULTI_SZ;
+        change.newData = std::move(newData);
+        plan.regs.push_back(std::move(change));
     }
 }
 
-void AddGpuClassPciPlan(Plan& plan, const std::wstring& clsKey, const std::string& seedUtf8) {
+bool AddRegStringLikePlan(Plan& plan, const std::wstring& subkey, const std::wstring& name,
+                          const std::wstring& newText);
+
+// Plan class-key PCI MatchingDeviceId and display strings from the catalog
+// selection matched by original PCI VEN/DEV (so every class key agrees with
+// its Enum HardwareID/CompatibleIDs; multiple GPUs keep distinct entries).
+void AddGpuClassPlan(Plan& plan, const std::wstring& clsKey, const std::string& seedUtf8,
+                     const std::map<std::string, GpuDisplaySelection>& byVenDev,
+                     const std::string& fallbackModel) {
     RegValue md = RegQueryValue(clsKey, L"MatchingDeviceId");
-    if (!md.exists || md.type != REG_SZ) return;
-    const std::wstring text = RegStringFromBytes(md.data);
-    const GpuPciId orig = ParseGpuPciIdentity(text);
-    if (!orig.valid) return;
-    const GpuPciId derived = DeriveGpuPciIdentity(seedUtf8, orig);
-    if (!derived.valid) return;
-    const std::wstring repl = RewritePciIdentityText(text, orig, derived);
-    if (repl != text) AddRegTypedPlan(plan, clsKey, L"MatchingDeviceId", REG_SZ, RegStringBytes(repl));
+    GpuPciId orig;
+    if (md.exists && md.type == REG_SZ) orig = ParseGpuPciIdentity(RegStringFromBytes(md.data));
+    GpuDisplaySelection sel;
+    if (orig.valid) {
+        auto it = byVenDev.find(orig.ven + ":" + orig.dev);
+        if (it != byVenDev.end() && it->second.entry != nullptr) {
+            sel = it->second;
+            sel.orig = orig;
+            sel.derived = GpuPciIdFromCatalog(*sel.entry, orig);
+            sel.valid = sel.derived.valid;
+        } else {
+            std::wstring descText, mfgText;
+            RegValue dv = RegQueryValue(clsKey, L"DriverDesc");
+            RegValue pv = RegQueryValue(clsKey, L"ProviderName");
+            const std::string origDesc = DecodeRegText(dv, descText) ? WideToUtf8(descText) : std::string();
+            const std::string origMfg = DecodeRegText(pv, mfgText) ? WideToUtf8(mfgText) : std::string();
+            sel = SelectGpuDisplay(seedUtf8, orig, origMfg, origDesc);
+        }
+        if (sel.valid && md.exists && md.type == REG_SZ) {
+            const std::wstring text = RegStringFromBytes(md.data);
+            const std::wstring repl = RewritePciIdentityText(text, sel.orig, sel.derived);
+            if (repl != text) AddRegTypedPlan(plan, clsKey, L"MatchingDeviceId", REG_SZ, RegStringBytes(repl));
+        }
+    }
+    const std::string model = sel.valid ? sel.model : fallbackModel;
+    if (!model.empty()) {
+        for (const wchar_t* vn : {L"DriverDesc", L"HardwareInformation.AdapterString",
+                                  L"HardwareInformation.ChipType", L"VideoProcessor"}) {
+            RegValue v = RegQueryValue(clsKey, vn);
+            std::wstring curText;
+            if (!DecodeRegText(v, curText)) continue;
+            const std::string cur = WideToUtf8(curText);
+            if (!cur.empty() && cur != model)
+                AddRegStringLikePlan(plan, clsKey, vn, Utf8ToWide(model));
+        }
+    }
+    if (sel.valid && !sel.vendor.empty()) {
+        RegValue v = RegQueryValue(clsKey, L"ProviderName");
+        std::wstring curText;
+        if (DecodeRegText(v, curText)) {
+            const std::string cur = WideToUtf8(curText);
+            if (!cur.empty() && cur != sel.vendor)
+                AddRegStringLikePlan(plan, clsKey, L"ProviderName", Utf8ToWide(sel.vendor));
+        }
+    }
+}
+
+// Preserve REG_SZ/REG_EXPAND_SZ or binary UTF-16 (REG_BINARY) representation.
+bool EncodeStringLikeBytes(const RegValue& original, const std::wstring& newText,
+                           DWORD& outType, Bytes& outData) {
+    if (original.type == REG_SZ || original.type == REG_EXPAND_SZ) {
+        outType = original.type;
+        outData = RegStringBytes(newText);
+        return true;
+    }
+    if (original.type == REG_BINARY && BytesLookLikeUtf16String(original.data)) {
+        outType = REG_BINARY;
+        outData = WStringToBytes(newText);
+        const bool hadNul = original.data.size() >= 2 && original.data[original.data.size() - 1] == 0 &&
+                            original.data[original.data.size() - 2] == 0;
+        if (hadNul) {
+            outData.push_back(0);
+            outData.push_back(0);
+        }
+        return true;
+    }
+    return false;
 }
 
 // Plans a string update for an existing value, preserving REG_SZ/REG_EXPAND_SZ
 // or binary UTF-16 (REG_BINARY) representation. Missing/unsupported values are
-// left alone (used for optional GPU VBIOS fields).
+// left alone (used for optional GPU display/VBIOS fields).
 bool AddRegStringLikePlan(Plan& plan, const std::wstring& subkey, const std::wstring& name,
                           const std::wstring& newText) {
     RegValue old = RegQueryValue(subkey, name);
     if (!old.exists) return false;
     DWORD newType = REG_NONE;
     Bytes newData;
-    if (old.type == REG_SZ || old.type == REG_EXPAND_SZ) {
-        newType = old.type;
-        newData = RegStringBytes(newText);
-    } else if (old.type == REG_BINARY && BytesLookLikeUtf16String(old.data)) {
-        newType = REG_BINARY;
-        newData = WStringToBytes(newText);
-        const bool hadNul = old.data.size() >= 2 && old.data[old.data.size() - 1] == 0 &&
-                            old.data[old.data.size() - 2] == 0;
-        if (hadNul) {
-            newData.push_back(0);
-            newData.push_back(0);
-        }
-    } else {
-        return false;
-    }
+    if (!EncodeStringLikeBytes(old, newText, newType, newData)) return false;
     if (newType == old.type && newData == old.data) return false;
     RegChange change;
     change.subkey = subkey;
@@ -3812,44 +4181,24 @@ bool AddRegStringLikePlan(Plan& plan, const std::wstring& subkey, const std::wst
     return true;
 }
 
-bool AddRegMultiSzPlan(Plan& plan, const std::wstring& subkey, const std::wstring& name,
-                       const std::string& seedUtf8) {
+// Shared apply planning for GPU VBIOS strings/dates (same derivation as
+// ScrubGpuRegistry/VBIOS scrub). Journals original type/bytes for exact restore.
+bool AddRegGpuVbiosPlan(Plan& plan, const std::wstring& subkey, const std::wstring& name,
+                        const std::string& seedUtf8) {
     RegValue old = RegQueryValue(subkey, name);
     if (!old.exists) return false;
-    if (old.type == REG_MULTI_SZ) {
-        const std::vector<std::wstring> items = ParseMultiSzBytes(old.data);
-        if (items.empty()) return false;
-        std::vector<std::wstring> derived;
-        derived.reserve(items.size());
-        bool changed = false;
-        for (const std::wstring& item : items) {
-            const std::string orig = WideToUtf8(item);
-            const std::string repl = DeriveGpuVbiosTextValue(seedUtf8, name, orig);
-            std::wstring w = Utf8ToWide(repl);
-            if (w != item) changed = true;
-            derived.push_back(std::move(w));
-        }
-        if (!changed) return false;
-        Bytes newData = MultiSzToBytes(derived);
-        if (newData == old.data) return false;
-        RegChange change;
-        change.subkey = subkey;
-        change.name = name;
-        change.type = REG_MULTI_SZ;
-        change.newData = std::move(newData);
-        change.old = std::move(old);
-        plan.regs.push_back(std::move(change));
-        return true;
-    }
-    if (old.type == REG_SZ || old.type == REG_EXPAND_SZ || old.type == REG_BINARY) {
-        std::wstring text;
-        if (!DecodeRegText(old, text) || text.empty()) return false;
-        const std::string orig = WideToUtf8(text);
-        const std::string repl = DeriveGpuVbiosTextValue(seedUtf8, name, orig);
-        if (repl == orig) return false;
-        return AddRegStringLikePlan(plan, subkey, name, Utf8ToWide(repl));
-    }
-    return false;
+    DWORD wantType = REG_NONE;
+    Bytes wantData;
+    if (!BuildDerivedVbiosData(seedUtf8, name, old, wantType, wantData)) return false;
+    if (old.type == wantType && old.data == wantData) return false;
+    RegChange change;
+    change.subkey = subkey;
+    change.name = name;
+    change.type = wantType;
+    change.newData = std::move(wantData);
+    change.old = std::move(old);
+    plan.regs.push_back(std::move(change));
+    return true;
 }
 
 const wchar_t* const kNetworkListKey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList";
@@ -5197,6 +5546,7 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
     }
 
     if (!options.skipGpu) {
+        std::map<std::string, GpuDisplaySelection> gpuByVenDev;
         std::string canonicalGpu;
         for (const std::wstring& dev : RegEnumSubkeys(kEnumPciKey)) {
             const std::wstring devKey = kEnumPciKey + L"\\" + dev;
@@ -5210,78 +5560,47 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 std::wstring descText, mfgText;
                 const std::string origDesc = DecodeRegText(desc, descText) ? WideToUtf8(descText) : std::string();
                 const std::string origMfg = DecodeRegText(mfg, mfgText) ? WideToUtf8(mfgText) : std::string();
-                const std::string name = DerivedGpuName(seedUtf8, origDesc);
-                const std::string vendor = DerivedGpuMfg(seedUtf8, origMfg, origDesc);
-                if (canonicalGpu.empty() && !origDesc.empty() && name != CrockfordToken(seedUtf8, "gpu-desc:" + origDesc))
+                const GpuPciId orig = ReadGpuOrigPciIdentity(instKey, dev);
+                GpuDisplaySelection sel;
+                if (orig.valid) {
+                    sel = SelectGpuDisplay(seedUtf8, orig, origMfg, origDesc);
+                    if (sel.valid) {
+                        gpuByVenDev[sel.orig.ven + ":" + sel.orig.dev] = sel;
+                        AddGpuInstancePciPlan(plan, instKey, sel);
+                    }
+                }
+                const std::string name = sel.valid ? sel.model : DerivedGpuName(seedUtf8, origDesc);
+                const std::string vendor = sel.valid ? sel.vendor : DerivedGpuMfg(seedUtf8, origMfg, origDesc);
+                if (canonicalGpu.empty() && !origDesc.empty() &&
+                    name != CrockfordToken(seedUtf8, "gpu-desc:" + origDesc))
                     canonicalGpu = name;
                 if (!origDesc.empty() && name != origDesc)
                     AddRegStringLikePlan(plan, instKey, L"DeviceDesc", Utf8ToWide(name));
                 if (!origMfg.empty() && vendor != origMfg)
                     AddRegStringLikePlan(plan, instKey, L"Mfg", Utf8ToWide(vendor));
-                AddGpuInstancePciPlan(plan, instKey, dev, seedUtf8);
             }
         }
-        // Align the display class key's driver strings with the canonical
-        // model name (Win32_VideoController VideoProcessor = ChipType/AdapterString)
-        // and derive the MatchingDeviceId PCI identity copy, plus VBIOS strings/dates.
-        {
-            const std::wstring classRoot = std::wstring(L"SYSTEM\\CurrentControlSet\\Control\\Class\\") + kDisplayClassGuid;
-            for (const std::wstring& sub : RegEnumSubkeys(classRoot)) {
-                if (sub.empty() || sub[0] < L'0' || sub[0] > L'9') continue; // skip Configuration/Properties
-                const std::wstring clsKey = classRoot + L"\\" + sub;
-                AddGpuClassPciPlan(plan, clsKey, seedUtf8);
-                if (!canonicalGpu.empty()) {
-                    for (const wchar_t* vn : {L"DriverDesc", L"HardwareInformation.AdapterString", L"HardwareInformation.ChipType", L"VideoProcessor"}) {
-                        RegValue v = RegQueryValue(clsKey, vn);
-                        std::wstring curText;
-                        if (!DecodeRegText(v, curText)) continue;
-                        const std::string cur = WideToUtf8(curText);
-                        if (!cur.empty() && cur != canonicalGpu)
-                            AddRegStringLikePlan(plan, clsKey, vn, Utf8ToWide(canonicalGpu));
-                    }
-                }
-                if (!RegKeyWritable(clsKey)) continue;
-                {
-                    RegValue bios = RegQueryValue(clsKey, L"HardwareInformation.BiosString");
-                    std::wstring biosText;
-                    if (DecodeRegText(bios, biosText) && !biosText.empty()) {
-                        const std::string orig = WideToUtf8(biosText);
-                        const std::string repl = DeriveGpuBiosVersion(seedUtf8, orig);
-                        if (repl != orig)
-                            AddRegStringLikePlan(plan, clsKey, L"HardwareInformation.BiosString", Utf8ToWide(repl));
-                    }
-                }
-                {
-                    RegValue vbv = RegQueryValue(clsKey, L"VideoBiosVersion");
-                    if (vbv.exists) AddRegMultiSzPlan(plan, clsKey, L"VideoBiosVersion", seedUtf8);
-                }
-                {
-                    RegValue vbd = RegQueryValue(clsKey, L"VideoBiosDate");
-                    std::wstring dateText;
-                    if (DecodeRegText(vbd, dateText) && !dateText.empty()) {
-                        const std::string orig = WideToUtf8(dateText);
-                        const std::string repl = DeriveGpuBiosDate(seedUtf8, orig);
-                        if (repl != orig)
-                            AddRegStringLikePlan(plan, clsKey, L"VideoBiosDate", Utf8ToWide(repl));
-                    }
-                }
+        // Align each display-class key's driver strings with its catalog model
+        // (Win32_VideoController VideoProcessor = ChipType/AdapterString) and
+        // derive the MatchingDeviceId PCI identity copy, plus VBIOS strings/dates.
+        const std::wstring classRoot = std::wstring(L"SYSTEM\\CurrentControlSet\\Control\\Class\\") + kDisplayClassGuid;
+        for (const std::wstring& sub : RegEnumSubkeys(classRoot)) {
+            if (sub.empty() || sub[0] < L'0' || sub[0] > L'9') continue; // skip Configuration/Properties
+            const std::wstring clsKey = classRoot + L"\\" + sub;
+            AddGpuClassPlan(plan, clsKey, seedUtf8, gpuByVenDev, canonicalGpu);
+            if (!RegKeyWritable(clsKey)) continue;
+            for (const wchar_t* vn : {L"HardwareInformation.BiosString",
+                                      L"VideoBiosVersion", L"VideoBiosDate"}) {
+                AddRegGpuVbiosPlan(plan, clsKey, vn, seedUtf8);
             }
         }
         const std::wstring hwSys = L"HARDWARE\\DESCRIPTION\\System";
         if (RegKeyWritable(hwSys)) {
-            RegValue hwVer = RegQueryValue(hwSys, L"VideoBiosVersion");
-            if (hwVer.exists) AddRegMultiSzPlan(plan, hwSys, L"VideoBiosVersion", seedUtf8);
-            RegValue hwDate = RegQueryValue(hwSys, L"VideoBiosDate");
-            std::wstring dateText;
-            if (DecodeRegText(hwDate, dateText) && !dateText.empty()) {
-                const std::string orig = WideToUtf8(dateText);
-                const std::string repl = DeriveGpuBiosDate(seedUtf8, orig);
-                if (repl != orig)
-                    AddRegStringLikePlan(plan, hwSys, L"VideoBiosDate", Utf8ToWide(repl));
+            for (const wchar_t* vn : {L"VideoBiosVersion", L"VideoBiosDate"}) {
+                AddRegGpuVbiosPlan(plan, hwSys, vn, seedUtf8);
             }
         }
     }
-
 
     if (!options.skipRegistry && !options.skipStorageCtrl) {
         AddStorageControllerPlan(plan, seedUtf8);
@@ -5859,49 +6178,6 @@ bool FindJournalRegOriginal(const std::vector<JournalRec>& recs, const std::wstr
     return false;
 }
 
-bool BuildDerivedVbiosData(const std::string& seedUtf8, const std::wstring& name,
-                           const RegValue& original, DWORD& outType, Bytes& outData) {
-    if (original.type == REG_MULTI_SZ) {
-        const std::vector<std::wstring> items = ParseMultiSzBytes(original.data);
-        if (items.empty()) return false;
-        std::vector<std::wstring> derived;
-        derived.reserve(items.size());
-        bool changed = false;
-        for (const std::wstring& item : items) {
-            const std::string orig = WideToUtf8(item);
-            const std::string repl = DeriveGpuVbiosTextValue(seedUtf8, name, orig);
-            std::wstring w = Utf8ToWide(repl);
-            if (w != item) changed = true;
-            derived.push_back(std::move(w));
-        }
-        if (!changed) return false;
-        outType = REG_MULTI_SZ;
-        outData = MultiSzToBytes(derived);
-        return true;
-    }
-    if (original.type == REG_SZ || original.type == REG_EXPAND_SZ || original.type == REG_BINARY) {
-        std::wstring text;
-        if (!DecodeRegText(original, text) || text.empty()) return false;
-        const std::string orig = WideToUtf8(text);
-        const std::string repl = DeriveGpuVbiosTextValue(seedUtf8, name, orig);
-        if (repl == orig) return false;
-        outType = original.type;
-        if (original.type == REG_BINARY) {
-            outData = WStringToBytes(Utf8ToWide(repl));
-            const bool hadNul = original.data.size() >= 2 && original.data[original.data.size() - 1] == 0 &&
-                                original.data[original.data.size() - 2] == 0;
-            if (hadNul) {
-                outData.push_back(0);
-                outData.push_back(0);
-            }
-        } else {
-            outData = RegStringBytes(Utf8ToWide(repl));
-        }
-        return true;
-    }
-    return false;
-}
-
 int ScrubGpuVbiosRegistry(const std::string& seedUtf8, const std::vector<JournalRec>& recs) {
     int updated = 0;
     auto scrubValue = [&](const std::wstring& subkey, const std::wstring& name) {
@@ -5936,6 +6212,183 @@ int ScrubGpuVbiosRegistry(const std::string& seedUtf8, const std::vector<Journal
         scrubValue(hwSys, vn);
     }
     return updated;
+}
+
+// Idempotent boot scrub for persisted GPU registry surfaces (v4.5.27): replays
+// the catalog-derived PCI identity/display strings for display Enum instances
+// and display-class keys from journal originals, then the existing VBIOS
+// string/date derivation. Only writes when current materialized registry values
+// differ (PnP re-enumeration/reset after boot); never touches the instance key
+// path/PNPDeviceID, Driver/Service/ClassGUID or absent values. Unknown or
+// malformed original identities are skipped safely.
+int ScrubGpuRegistry(const std::string& seedUtf8, const std::vector<JournalRec>& recs,
+                     int& vbiosUpdated) {
+    int updated = 0;
+    auto sameName = [](const std::wstring& valueName, const wchar_t* want) {
+        return _wcsicmp(valueName.c_str(), want) == 0;
+    };
+    auto applyValue = [&](const std::wstring& subkey, const std::wstring& name,
+                          DWORD wantType, const Bytes& wantData) {
+        try {
+            RegValue current = RegQueryValue(subkey, name);
+            if (!current.exists) return;
+            if (current.type == wantType && current.data == wantData) return;
+            RegSetValueData(subkey, name, wantType, wantData);
+            ++updated;
+        } catch (const std::exception&) {
+            // Volatile/optional GPU values: leave untouched if not writable.
+        }
+    };
+    auto readJournalOrCurrentText = [&](const std::wstring& key, const std::wstring& name,
+                                        std::string& out) {
+        RegValue v;
+        std::wstring text;
+        if (FindJournalRegOriginal(recs, key, name, v) && DecodeRegText(v, text)) {
+            out = WideToUtf8(text);
+            return;
+        }
+        RegValue cur = RegQueryValue(key, name);
+        if (DecodeRegText(cur, text)) out = WideToUtf8(text);
+    };
+
+    std::map<std::string, GpuDisplaySelection> byVenDev;
+    const std::wstring enumPrefix = kEnumPciKey + L"\\";
+    const std::wstring classPrefix =
+        std::wstring(L"SYSTEM\\CurrentControlSet\\Control\\Class\\") + kDisplayClassGuid + L"\\";
+    std::map<std::wstring, std::wstring> enumKeys;
+    std::map<std::wstring, std::wstring> classKeys;
+    for (const JournalRec& rec : recs) {
+        if (rec.kind != RecKind::Reg) continue;
+        if (rec.a.compare(0, enumPrefix.size(), enumPrefix) == 0) {
+            if (sameName(rec.b, L"HardwareID") || sameName(rec.b, L"CompatibleIDs") ||
+                sameName(rec.b, L"DeviceDesc") || sameName(rec.b, L"Mfg")) {
+                enumKeys.emplace(LowerAscii(rec.a), rec.a);
+            }
+        } else if (rec.a.compare(0, classPrefix.size(), classPrefix) == 0) {
+            if (sameName(rec.b, L"MatchingDeviceId") || sameName(rec.b, L"DriverDesc") ||
+                sameName(rec.b, L"HardwareInformation.AdapterString") ||
+                sameName(rec.b, L"HardwareInformation.ChipType") ||
+                sameName(rec.b, L"VideoProcessor") || sameName(rec.b, L"ProviderName")) {
+                classKeys.emplace(LowerAscii(rec.a), rec.a);
+            }
+        }
+    }
+
+    // Pass 1: display Enum instances (PCI info/display strings).
+    for (const auto& kv : enumKeys) {
+        const std::wstring key = kv.second;
+        try {
+            RegValue cls = RegQueryValue(key, L"ClassGUID");
+            if (!cls.exists || cls.type != REG_SZ ||
+                _wcsicmp(RegStringFromBytes(cls.data).c_str(), kDisplayClassGuid.c_str()) != 0) {
+                continue;
+            }
+            std::wstring devName;
+            if (key.size() > enumPrefix.size()) {
+                const std::wstring rest = key.substr(enumPrefix.size());
+                const size_t slash = rest.find(L'\\');
+                devName = (slash == std::wstring::npos) ? rest : rest.substr(0, slash);
+            }
+            GpuPciId orig = ParseGpuPciIdentity(devName);
+            if (!orig.valid) {
+                RegValue origHw;
+                if (FindJournalRegOriginal(recs, key, L"HardwareID", origHw) &&
+                    origHw.type == REG_MULTI_SZ) {
+                    try {
+                        for (const std::wstring& item : RegMultiStringFromBytes(origHw.data)) {
+                            orig = ParseGpuPciIdentity(item);
+                            if (orig.valid) break;
+                        }
+                    } catch (const std::exception&) {
+                        orig = GpuPciId();
+                    }
+                }
+            }
+            if (!orig.valid) continue;
+            std::string origDesc, origMfg;
+            readJournalOrCurrentText(key, L"DeviceDesc", origDesc);
+            readJournalOrCurrentText(key, L"Mfg", origMfg);
+            const GpuDisplaySelection sel = SelectGpuDisplay(seedUtf8, orig, origMfg, origDesc);
+            if (!sel.valid) continue;
+            byVenDev[sel.orig.ven + ":" + sel.orig.dev] = sel;
+            for (const wchar_t* vn : {L"HardwareID", L"CompatibleIDs"}) {
+                RegValue origVal;
+                if (!FindJournalRegOriginal(recs, key, vn, origVal)) continue;
+                Bytes want;
+                if (!BuildDerivedPciMulti(origVal, sel, want)) continue;
+                applyValue(key, vn, REG_MULTI_SZ, want);
+            }
+            const struct {
+                const wchar_t* name;
+                const std::string* value;
+            } stringFields[] = {{L"DeviceDesc", &sel.model}, {L"Mfg", &sel.vendor}};
+            for (const auto& f : stringFields) {
+                if (f.value->empty()) continue;
+                RegValue origVal;
+                if (!FindJournalRegOriginal(recs, key, f.name, origVal)) continue;
+                DWORD wantType = REG_NONE;
+                Bytes want;
+                if (!EncodeStringLikeBytes(origVal, Utf8ToWide(*f.value), wantType, want)) continue;
+                applyValue(key, f.name, wantType, want);
+            }
+        } catch (const std::exception&) {
+        }
+    }
+
+    // Pass 2: display-class keys (MatchingDeviceId/display strings).
+    for (const auto& kv : classKeys) {
+        const std::wstring key = kv.second;
+        try {
+            RegValue origMd;
+            const bool haveMd = FindJournalRegOriginal(recs, key, L"MatchingDeviceId", origMd);
+            GpuPciId orig;
+            if (haveMd && origMd.type == REG_SZ) orig = ParseGpuPciIdentity(RegStringFromBytes(origMd.data));
+            GpuDisplaySelection sel;
+            if (orig.valid) {
+                auto it = byVenDev.find(orig.ven + ":" + orig.dev);
+                if (it != byVenDev.end() && it->second.entry != nullptr) {
+                    sel = it->second;
+                    sel.orig = orig;
+                    sel.derived = GpuPciIdFromCatalog(*sel.entry, orig);
+                    sel.valid = sel.derived.valid;
+                } else {
+                    std::string origDesc, origMfg;
+                    readJournalOrCurrentText(key, L"DriverDesc", origDesc);
+                    readJournalOrCurrentText(key, L"ProviderName", origMfg);
+                    sel = SelectGpuDisplay(seedUtf8, orig, origMfg, origDesc);
+                }
+            }
+            if (haveMd && orig.valid && sel.valid && origMd.type == REG_SZ) {
+                const std::wstring text = RegStringFromBytes(origMd.data);
+                const std::wstring repl = RewritePciIdentityText(text, sel.orig, sel.derived);
+                if (repl != text) applyValue(key, L"MatchingDeviceId", REG_SZ, RegStringBytes(repl));
+            }
+            if (sel.valid) {
+                const struct {
+                    const wchar_t* name;
+                    const std::string* value;
+                } fields[] = {
+                    {L"DriverDesc", &sel.model},
+                    {L"HardwareInformation.AdapterString", &sel.model},
+                    {L"HardwareInformation.ChipType", &sel.model},
+                    {L"VideoProcessor", &sel.model},
+                    {L"ProviderName", &sel.vendor}};
+                for (const auto& f : fields) {
+                    if (f.value->empty()) continue;
+                    RegValue origVal;
+                    if (!FindJournalRegOriginal(recs, key, f.name, origVal)) continue;
+                    DWORD wantType = REG_NONE;
+                    Bytes want;
+                    if (!EncodeStringLikeBytes(origVal, Utf8ToWide(*f.value), wantType, want)) continue;
+                    applyValue(key, f.name, wantType, want);
+                }
+            }
+        } catch (const std::exception&) {
+        }
+    }
+
+    vbiosUpdated = ScrubGpuVbiosRegistry(seedUtf8, recs);
+    return updated + vbiosUpdated;
 }
 
 
@@ -6366,7 +6819,10 @@ int CmdScrubNet(bool quiet) {
             }
         }
     }
-    const int gpuUpdated = journalRecs.empty() ? 0 : ScrubGpuVbiosRegistry(seedUtf8, journalRecs);
+    int gpuVbiosUpdated = 0;
+    const int gpuUpdated = journalRecs.empty()
+                               ? 0
+                               : ScrubGpuRegistry(seedUtf8, journalRecs, gpuVbiosUpdated);
     if (!quiet) {
         Print(L"scrub-net: interfaces=" + std::to_wstring(interfaces) +
               L" gateway_mac_updated=" + std::to_wstring(gwUpdated) +
@@ -6376,7 +6832,8 @@ int CmdScrubNet(bool quiet) {
               L" duid_updated=" + std::to_wstring(duidUpdated) +
               L" sig_gw_updated=" + std::to_wstring(sigGwUpdated) +
               L" sig_suffix_updated=" + std::to_wstring(sigSuffixUpdated) +
-              L" gpu_vbios_updated=" + std::to_wstring(gpuUpdated) +
+              L" gpu_registry_updated=" + std::to_wstring(gpuUpdated - gpuVbiosUpdated) +
+              L" gpu_vbios_updated=" + std::to_wstring(gpuVbiosUpdated) +
               L" cpu_updated=" + std::to_wstring(cpuUpdated) +
               L" cpu_skipped=" + std::to_wstring(cpuSkipped) +
               L" tpm_layer_active=" + std::wstring(tpmLayerActive ? L"true" : L"false") +
@@ -6998,6 +7455,35 @@ int CmdSelftest() {
         check(gpuDate4.size() == 10 && gpuDate4[2] == '/' && gpuDate4[5] == '/' &&
                   gpuDate4 != "10/07/2021" && gpuDate4 != DeriveGpuBiosDate("seed-b", "10/07/2021"),
               "gpu vbios 4-digit date derived");
+        // Apply-plan and boot-scrub VBIOS derivation share BuildDerivedVbiosData
+        // so journaled originals replay to identical bytes/types.
+        RegValue vbOrig;
+        DWORD vbType = REG_NONE;
+        Bytes vbData;
+        vbOrig.exists = true;
+        vbOrig.type = REG_SZ;
+        vbOrig.data = RegStringBytes(L"Version 86.06.3C.00.1B");
+        check(BuildDerivedVbiosData("seed-a", L"HardwareInformation.BiosString", vbOrig, vbType, vbData) &&
+                  vbType == REG_SZ && WideToUtf8(RegStringFromBytes(vbData)) == gpuVer,
+              "gpu vbios plan/scrub parity biosstring");
+        vbOrig.type = REG_MULTI_SZ;
+        vbOrig.data = MultiSzToBytes({L"86.06.3C.00.1B", L"secondary"});
+        check(BuildDerivedVbiosData("seed-a", L"VideoBiosVersion", vbOrig, vbType, vbData) &&
+                  vbType == REG_MULTI_SZ,
+              "gpu vbios plan/scrub parity multisz");
+        const std::vector<std::wstring> vbParsed = ParseMultiSzBytes(vbData);
+        check(vbParsed.size() == 2 &&
+                  WideToUtf8(vbParsed[0]) == DeriveGpuBiosVersion("seed-a", "86.06.3C.00.1B") &&
+                  vbParsed[1] == L"secondary",
+              "gpu vbios multisz derived cross-view");
+        vbOrig.type = REG_SZ;
+        vbOrig.data = RegStringBytes(L"03/26/09");
+        check(BuildDerivedVbiosData("seed-a", L"VideoBiosDate", vbOrig, vbType, vbData) &&
+                  WideToUtf8(RegStringFromBytes(vbData)) == gpuDate,
+              "gpu vbios plan/scrub parity date");
+        vbOrig.data = RegStringBytes(L"AMDGPU-WDDM");
+        check(!BuildDerivedVbiosData("seed-a", L"HardwareInformation.BiosString", vbOrig, vbType, vbData),
+              "gpu vbios no-digit unchanged preserved");
         const std::vector<std::wstring> multiItems = {L"Version 86.06.3C.00.1B", L"secondary"};
         check(ParseMultiSzBytes(MultiSzToBytes(multiItems)) == multiItems,
               "multisz bytes roundtrip");
@@ -7124,40 +7610,167 @@ int CmdSelftest() {
               "storage controller identifier value names");
     }
 
-    // GPU PCI identity registry-copy derivation and token rewriting.
+    // Curated GPU catalog, real-ID selection and consistency (v4.5.27).
     {
+        const size_t catalogCount = sizeof(kGpuCatalog) / sizeof(kGpuCatalog[0]);
+        check(catalogCount >= 12, "gpu catalog entries");
+        auto hexFieldValid = [](const std::string& s, size_t n) {
+            if (s.size() != n) return false;
+            for (char c : s) {
+                if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) return false;
+            }
+            return true;
+        };
+        bool catalogValid = true;
+        bool hasNv = false, hasAmd = false, hasIntel = false;
+        bool hasAmdIntegrated = false, hasIntelIntegrated = false, hasIntelDiscrete = false;
+        for (const GpuCatalogEntry& e : kGpuCatalog) {
+            const std::string ven(e.ven), dev(e.dev), subsys(e.subsys), rev(e.rev);
+            if (!hexFieldValid(ven, 4) || !hexFieldValid(dev, 4) ||
+                !hexFieldValid(subsys, 8) || !hexFieldValid(rev, 2) ||
+                !PciIdFieldValid(ven, 2) || !PciIdFieldValid(dev, 2) ||
+                !PciIdFieldValid(subsys, 4) || !e.vendor || !e.type || !e.model ||
+                !*e.vendor || !*e.type || !*e.model) {
+                catalogValid = false;
+            }
+            if (AsciiEqualsFold(e.vendor, "NVIDIA") && AsciiEqualsFold(e.type, "discrete")) hasNv = true;
+            if (AsciiEqualsFold(e.vendor, "AMD")) {
+                hasAmd = true;
+                if (AsciiEqualsFold(e.type, "integrated")) hasAmdIntegrated = true;
+            }
+            if (AsciiEqualsFold(e.vendor, "Intel")) {
+                hasIntel = true;
+                if (AsciiEqualsFold(e.type, "integrated")) hasIntelIntegrated = true;
+                if (AsciiEqualsFold(e.type, "discrete")) hasIntelDiscrete = true;
+            }
+        }
+        check(catalogValid, "gpu catalog format valid");
+        check(hasNv && hasAmd && hasIntel && hasAmdIntegrated && hasIntelIntegrated && hasIntelDiscrete,
+              "gpu catalog vendor/type coverage");
+
         const std::wstring pciText = L"PCI\\VEN_10DE&DEV_1C20&SUBSYS_84DB103C&REV_A1";
         const GpuPciId orig = ParseGpuPciIdentity(pciText);
         check(orig.valid && orig.hasSubsys && orig.hasRev && orig.ven == "10DE" &&
                   orig.dev == "1C20" && orig.subsys == "84DB103C" && orig.rev == "A1",
               "gpu pci parse");
+        const std::string origDesc = "NVIDIA GeForce GTX 1060";
+        const std::string origMfg = "NVIDIA";
+        const GpuDisplaySelection gpuSel1 = SelectGpuDisplay("seed-a", orig, origMfg, origDesc);
+        const GpuDisplaySelection gpuSel2 = SelectGpuDisplay("seed-a", orig, origMfg, origDesc);
+        const GpuDisplaySelection gpuSel3 = SelectGpuDisplay("seed-b", orig, origMfg, origDesc);
+        check(gpuSel1.valid && gpuSel1.entry != nullptr && gpuSel1.derived.valid,
+              "gpu catalog selection known");
+        check(GpuPciIdentityInCatalog(gpuSel1.derived), "gpu catalog identity member");
+        check(gpuSel1.derived.ven == orig.ven, "gpu catalog preserves known vendor ven");
+        check(GpuPciIdentityDiffersEffective(orig, gpuSel1.derived) &&
+                  gpuSel1.derived.dev != orig.dev && gpuSel1.derived.subsys != orig.subsys,
+              "gpu catalog identity differs from original");
+        check(PciIdFieldValid(gpuSel1.derived.ven, 2) && PciIdFieldValid(gpuSel1.derived.dev, 2) &&
+                  PciIdFieldValid(gpuSel1.derived.subsys, 4) &&
+                  hexFieldValid(gpuSel1.derived.ven, 4) && hexFieldValid(gpuSel1.derived.dev, 4) &&
+                  hexFieldValid(gpuSel1.derived.subsys, 8) && hexFieldValid(gpuSel1.derived.rev, 2),
+              "gpu catalog derived format valid");
+        check(gpuSel1.derived.ven == gpuSel2.derived.ven && gpuSel1.derived.dev == gpuSel2.derived.dev &&
+                  gpuSel1.derived.subsys == gpuSel2.derived.subsys && gpuSel1.derived.rev == gpuSel2.derived.rev &&
+                  gpuSel1.model == gpuSel2.model && gpuSel1.vendor == gpuSel2.vendor,
+              "gpu catalog deterministic same seed");
+        check(gpuSel1.derived.dev != gpuSel3.derived.dev && gpuSel1.model != gpuSel3.model,
+              "gpu catalog seed separated");
+        check(gpuSel1.model == gpuSel1.entry->model && gpuSel1.vendor == gpuSel1.entry->vendor &&
+                  gpuSel1.model != origDesc && !gpuSel1.model.empty(),
+              "gpu catalog display matches identity and differs original");
+        check(gpuSel1.vendor == "NVIDIA", "gpu catalog vendor consistent");
+        const std::string lowerModel = gpuSel1.model;
+        check(AsciiEqualsFold(lowerModel, gpuSel1.entry->model), "gpu catalog model exact");
+        // Two-argument compatibility API still returns a catalog identity.
         const GpuPciId gd1 = DeriveGpuPciIdentity("seed-a", orig);
         const GpuPciId gd2 = DeriveGpuPciIdentity("seed-a", orig);
         const GpuPciId gd3 = DeriveGpuPciIdentity("seed-b", orig);
-        check(gd1.valid && gd1.ven.size() == 4 && gd1.dev.size() == 4 && gd1.subsys.size() == 8 &&
-                  gd1.rev.size() == 2,
-              "gpu pci derive format");
-        check(gd1.ven != orig.ven && gd1.dev != orig.dev && gd1.subsys != orig.subsys &&
-                  gd1.rev != orig.rev,
-              "gpu pci derive differs");
-        check(PciIdFieldValid(gd1.ven, 2) && PciIdFieldValid(gd1.dev, 2) &&
-                  PciIdFieldValid(gd1.subsys, 4),
-              "gpu pci derive valid ids");
-        check(gd1.ven == gd2.ven && gd1.dev == gd2.dev && gd1.subsys == gd2.subsys && gd1.rev == gd2.rev,
+        check(gd1.valid && GpuPciIdentityInCatalog(gd1) && gd1.ven == orig.ven &&
+                  GpuPciIdentityDiffersEffective(orig, gd1),
+              "gpu pci derive catalog");
+        check(gd1.ven == gd2.ven && gd1.dev == gd2.dev && gd1.subsys == gd2.subsys &&
+                  gd1.rev == gd2.rev,
               "gpu pci deterministic");
-        check(gd1.ven != gd3.ven && gd1.dev != gd3.dev && gd1.subsys != gd3.subsys && gd1.rev != gd3.rev,
+        check(gd1.dev != gd3.dev && gd1.subsys != gd3.subsys,
               "gpu pci seed separated");
-        const std::wstring expected = L"PCI\\VEN_" + AsciiToWide(gd1.ven) + L"&DEV_" +
-                                      AsciiToWide(gd1.dev) + L"&SUBSYS_" + AsciiToWide(gd1.subsys) +
-                                      L"&REV_" + AsciiToWide(gd1.rev);
-        check(RewritePciIdentityText(pciText, orig, gd1) == expected, "gpu pci token rewrite");
-        check(RewritePciIdentityText(L"PCI\\CC_030000", orig, gd1) == L"PCI\\CC_030000",
-              "gpu pci class-only id unchanged");
-        check(RewritePciIdentityText(L"pci\\ven_10de&dev_1c20", orig, gd1) ==
-                  L"pci\\ven_" + StyleHexWide(gd1.ven, true) + L"&dev_" +
-                      StyleHexWide(gd1.dev, true),
-              "gpu pci lower-case preserve");
+        // Unknown vendor + placeholder description: deterministic catalog fallback.
+        const GpuPciId virt = ParseGpuPciIdentity(L"PCI\\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01");
+        const GpuDisplaySelection sp = SelectGpuDisplay("seed-a", virt, "Microsoft", "Microsoft Basic Display Adapter");
+        const GpuDisplaySelection sp2 = SelectGpuDisplay("seed-a", virt, "Microsoft", "Microsoft Basic Display Adapter");
+        check(virt.valid && sp.valid && sp.entry != nullptr &&
+                  GpuPciIdentityInCatalog(sp.derived) &&
+                  GpuPciIdentityDiffersEffective(virt, sp.derived) &&
+                  sp.derived.ven == sp2.derived.ven && sp.derived.dev == sp2.derived.dev &&
+                  sp.model == sp2.model && !sp.model.empty() &&
+                  WideToUtf8(RegStringFromBytes(RegStringBytes(Utf8ToWide(sp.model)))) == sp.model,
+              "gpu catalog placeholder unknown safe");
+        check(PciIdFieldValid(sp.derived.ven, 2) && PciIdFieldValid(sp.derived.dev, 2) &&
+                  PciIdFieldValid(sp.derived.subsys, 4),
+              "gpu catalog placeholder format valid");
+        const GpuDisplaySelection unk = SelectGpuDisplay("seed-a", virt, "", "");
+        check(unk.valid && unk.entry != nullptr && GpuPciIdentityInCatalog(unk.derived),
+              "gpu catalog unknown empty desc fallback");
+        GpuPciId badId;
+        const GpuDisplaySelection badSel = SelectGpuDisplay("seed-a", badId, "", "");
+        check(!badSel.valid && !DeriveGpuPciIdentity("seed-a", badId).valid,
+              "gpu catalog malformed empty no-op");
         check(!ParseGpuPciIdentity(L"PCI\\CC_030000").valid, "gpu pci parse rejects no-ven");
+
+        // Surface consistency: Enum HWID/CompatibleIDs/class MatchingDeviceId
+        // all rewrite to the same catalog VEN/DEV/SUBSYS/REV.
+        const std::wstring expected = L"PCI\\VEN_" + AsciiToWide(gpuSel1.derived.ven) + L"&DEV_" +
+                                      AsciiToWide(gpuSel1.derived.dev) + L"&SUBSYS_" +
+                                      AsciiToWide(gpuSel1.derived.subsys) + L"&REV_" +
+                                      AsciiToWide(gpuSel1.derived.rev);
+        check(RewritePciIdentityText(pciText, orig, gpuSel1.derived) == expected,
+              "gpu pci token rewrite");
+        check(RewritePciIdentityText(L"PCI\\VEN_10DE&DEV_1C20", orig, gpuSel1.derived) ==
+                  L"PCI\\VEN_" + AsciiToWide(gpuSel1.derived.ven) + L"&DEV_" +
+                      AsciiToWide(gpuSel1.derived.dev),
+              "gpu pci class id matches enum identity");
+        check(RewritePciIdentityText(L"PCI\\CC_030000", orig, gpuSel1.derived) == L"PCI\\CC_030000",
+              "gpu pci class-only id unchanged");
+        check(RewritePciIdentityText(L"pci\\ven_10de&dev_1c20", orig, gpuSel1.derived) ==
+                  L"pci\\ven_" + StyleHexWide(gpuSel1.derived.ven, true) + L"&dev_" +
+                      StyleHexWide(gpuSel1.derived.dev, true),
+              "gpu pci lower-case preserve");
+        RegValue origHw;
+        origHw.exists = true;
+        origHw.type = REG_MULTI_SZ;
+        origHw.data = RegMultiStringBytes(std::vector<std::wstring>{pciText, L"PCI\\CC_030000"});
+        Bytes wantHw;
+        check(BuildDerivedPciMulti(origHw, gpuSel1, wantHw) && wantHw != origHw.data,
+              "gpu pci multi derived");
+        const std::vector<std::wstring> derivedHw = RegMultiStringFromBytes(wantHw);
+        check(derivedHw.size() == 2 && derivedHw[0] == expected && derivedHw[1] == L"PCI\\CC_030000",
+              "gpu pci multi consistent class-only kept");
+        // Journal/restore parity: plan record keeps exact original bytes.
+        Plan gpuPlan;
+        RegChange hwChange;
+        hwChange.subkey = L"SYSTEM\\CurrentControlSet\\Enum\\PCI\\VEN_10DE&DEV_1C20";
+        hwChange.name = L"HardwareID";
+        hwChange.old = origHw;
+        hwChange.type = REG_MULTI_SZ;
+        hwChange.newData = wantHw;
+        gpuPlan.regs.push_back(hwChange);
+        const std::vector<JournalRec> gpuRecs = PlanToRecords(gpuPlan);
+        check(gpuRecs.size() == 1 && gpuRecs[0].kind == RecKind::Reg &&
+                  gpuRecs[0].a == hwChange.subkey && gpuRecs[0].b == L"HardwareID" &&
+                  gpuRecs[0].c == L"7" && gpuRecs[0].data == origHw.data &&
+                  hwChange.newData != hwChange.old.data,
+              "gpu pci journal restore parity");
+        RegValue binStr;
+        binStr.exists = true;
+        binStr.type = REG_BINARY;
+        binStr.data = WStringToBytes(L"orig");
+        binStr.data.push_back(0);
+        binStr.data.push_back(0);
+        DWORD encType = REG_NONE;
+        Bytes encData;
+        check(EncodeStringLikeBytes(binStr, Utf8ToWide(gpuSel1.model), encType, encData) &&
+                  encType == REG_BINARY && RegStringFromBytes(encData) == Utf8ToWide(gpuSel1.model),
+              "gpu string-like binary utf16 preserved");
         const std::vector<std::wstring> msItems = {L"PCI\\VEN_10DE&DEV_1C20", L"PCI\\CC_030000"};
         check(RegMultiStringFromBytes(RegMultiStringBytes(msItems)) == msItems,
               "reg multi-sz roundtrip");
@@ -7441,7 +8054,7 @@ int CmdSelftest() {
     expectThrow([&] { ApplySectorPatch(sector, 510, replacement); }, "sector patch bounds");
 
     Print(L"PASS: " + std::to_wstring(passed) +
-          L" checks (hex, utf8, uuid, derive, smbios, serial, mac, gpu pci, tpm, journal, registry strings, decimal, ntfs geometry, sector patch)");
+          L" checks (hex, utf8, uuid, derive, smbios, serial, mac, gpu catalog/vbios, tpm, journal, registry strings, decimal, ntfs geometry, sector patch)");
     return 0;
 }
 
@@ -7452,10 +8065,10 @@ void PrintHelp() {
     Print(L"  CfgCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-storagectrl] [--skip-nicpnp] [--skip-arp] [--skip-netprof] [--skip-tpm]");
     Print(L"      Journal original values, then set MachineGuid, hardware profile GUID(s),");
     Print(L"      SQMClient MachineId, NetworkList profile/signature GUIDs/names/dates/");
-    Print(L"      gateway MAC/DNS suffix, display consistency (DeviceDesc/Mfg/DriverDesc/ChipType),");
+    Print(L"      gateway MAC/DNS suffix, display consistency (catalog model/vendor for DeviceDesc/Mfg/DriverDesc/ChipType),");
     Print(L"      CPU ProcessorNameString/microcode registry caches (when present),");
-    Print(L"      display registry PCI identity copies (Enum HardwareID/CompatibleIDs and");
-    Print(L"      class MatchingDeviceId VEN/DEV/SUBSYS/REV; kernel PNPDeviceID stays),");
+    Print(L"      display registry PCI identity copies from a curated real-GPU catalog (Enum");
+    Print(L"      HardwareID/CompatibleIDs and class MatchingDeviceId VEN/DEV/SUBSYS/REV; kernel PNPDeviceID stays),");
     Print(L"      GPU VBIOS registry strings/dates,");
     Print(L"      network adapter class/Enum PnP display/vendor/ID strings (DriverDesc/ProviderName/");
     Print(L"      ComponentId/MatchingDeviceId/DeviceDesc/FriendlyName/Mfg/HardwareID/CompatibleIDs),");

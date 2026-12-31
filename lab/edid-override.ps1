@@ -46,6 +46,13 @@
 #     place and reported as residual. PnP re-enumeration may also rewrite the
 #     scrubbed string values; rerun apply/repair after hardware changes.
 #     Device Parameters\EDID/EDID_OVERRIDE remain handled by the existing flow.
+#   * v4.5.27 audit: only safe string kinds (String/ExpandString/MultiString)
+#     in active Enum\DISPLAY model/instance/Device Parameters and the monitor
+#     class key are scrubbed from the same derived block-0 identity; all 0xFC
+#     and 0xFF text descriptors in block 0 are replaced. Binary blobs (other
+#     than EDID/EDID_OVERRIDE), Properties, EDID extension blocks (128+),
+#     other descriptor tags and the active PnP key path/kernel PNPDeviceID
+#     remain untouched/documented residuals.
 #
 # Actions: status | apply -Seed <s> | revert
 [CmdletBinding()]
@@ -600,8 +607,10 @@ function New-DerivedBlock([byte[]]$orig, [string]$seed) {
     $free = @()
     foreach ($s in $slots) {
         if (-not $s.IsData) { continue }
-        if ($s.Tag -eq 0xFC -and -not $nameDone) { [Array]::Copy($nameDesc, 0, $b, $s.Off, 18); $nameDone = $true; continue }
-        if ($s.Tag -eq 0xFF -and -not $serDone) { [Array]::Copy($serDesc, 0, $b, $s.Off, 18); $serDone = $true; continue }
+        # v4.5.27: scrub every 0xFC/0xFF text descriptor in block 0 (not only
+        # the first) so duplicate name/serial descriptors cannot retain originals.
+        if ($s.Tag -eq 0xFC) { [Array]::Copy($nameDesc, 0, $b, $s.Off, 18); $nameDone = $true; continue }
+        if ($s.Tag -eq 0xFF) { [Array]::Copy($serDesc, 0, $b, $s.Off, 18); $serDone = $true; continue }
         if ($s.Tag -eq 0x00 -or $s.Tag -eq 0x02 -or $s.Tag -eq 0x10) { $free += $s.Off }
     }
     if (-not $nameDone -and $free.Count -gt 0) { $off = $free[0]; [Array]::Copy($nameDesc, 0, $b, $off, 18); $nameDone = $true; $free = @($free | Where-Object { $_ -ne $off }) }
