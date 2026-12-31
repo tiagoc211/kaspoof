@@ -80,3 +80,7 @@ Large raw artifacts are **not committed** (the repo ignores `runs/`):
   laptop; the machine was left with `AsIO3.sys`/`Asusgio3` installed and the
   persistent identifier changes listed in
   [SYNC-LOADER-FINDINGS.md](SYNC-LOADER-FINDINGS.md) §5.7/§10.
+- **Shared baseline requirements:** the test laptop already had Secure Boot
+  **OFF** and TPM **absent/off**, and a Sync user reports running it with Secure
+  Boot off and TPM off as a Sync requirement. Treat Secure Boot-off / TPM-off as
+  common ground with kaspoof, not a Sync-vs-kaspoof difference.
