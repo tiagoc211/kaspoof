@@ -198,6 +198,37 @@ try {
 Check 'legacy_filter_service_absent' ((-not $legacySvc) -and (-not $upperLegacy)) ('service=' + $legacySvc + ' upper_filters=' + $upperLegacy)
 Check 'service_driver_names_neutral' ($svcMarker -eq 0) ('marker_entries=' + $svcMarker)
 
+# 4b) Network filter bindings: never attach an unknown filter to Tcp/Nsi/NetIo/network class.
+$netFilterHits = 0; $netFilterChecked = 0
+try {
+    $netClass = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-BFC1-08002BE10318}'
+    foreach ($ck in @(Get-ChildItem -LiteralPath $netClass -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' })) {
+        foreach ($fn in @('UpperFilters', 'LowerFilters')) {
+            try {
+                $vals = @((Get-ItemProperty -LiteralPath $ck.PSPath -Name $fn -ErrorAction Stop).$fn)
+                foreach ($v in $vals) {
+                    if (-not $v) { continue }
+                    $netFilterChecked++
+                    if ([string]$v -match $markerRx -or [string]$v -match '(?i)^(storflt|drvldr|fwcfg)$') { $netFilterHits++ }
+                }
+            } catch { }
+        }
+    }
+    foreach ($nk in @('HKLM:\SYSTEM\CurrentControlSet\Services\Nsi\Parameters', 'HKLM:\SYSTEM\CurrentControlSet\Services\NetIO\Parameters')) {
+        if (-not (Test-Path -LiteralPath $nk)) { continue }
+        try {
+            $np = Get-ItemProperty -LiteralPath $nk -ErrorAction Stop
+            foreach ($pr in $np.PSObject.Properties) {
+                if ([string]$pr.Name -match 'PS') { continue }
+                if (([string]$pr.Name + ' ' + [string]$pr.Value) -match $markerRx) { $netFilterHits++ }
+            }
+        } catch { }
+    }
+} catch { }
+Check 'network_filter_bindings_neutral' ($netFilterHits -eq 0) ('filters_checked=' + $netFilterChecked + ' unknown_hits=' + $netFilterHits)
+Add-Line 'INFO footprint.etw_registry_pacing=4ms_burst_softened_etw_still_visible'
+Add-Line 'INFO footprint.kernel_driver_load_telemetry=visible_residual (ETW/CI/vulnerable-driver list cannot be hidden from kernel anti-cheat)'
+
 # 5) Boot entries / NVRAM
 $bootMarker = 0; $bootLegacyPath = $false; $bootNewPath = $false
 try {

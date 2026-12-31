@@ -1097,6 +1097,8 @@ function Invoke-MacRegistryScrubApply($updates) {
         if (Test-RegValueSame $cur $u.newValue) { continue }
         try {
             New-ItemProperty -LiteralPath $sp -Name $sn -Value $u.newValue -PropertyType ([string]$u.kind) -Force -ErrorAction Stop | Out-Null
+            # pace registry mutations to soften ETW-visible burst detection (not a concealment guarantee)
+            Start-Sleep -Milliseconds 4
             $updated++
         } catch { }
     }
@@ -1119,6 +1121,7 @@ function Restore-MacRegistryScrubs($scrubs) {
         $kind = if ($sc.kind) { [string]$sc.kind } else { 'String' }
         try {
             New-ItemProperty -LiteralPath $sp -Name $sn -Value $val -PropertyType $kind -Force -ErrorAction Stop | Out-Null
+            Start-Sleep -Milliseconds 4
             $restored++
         } catch { }
     }

@@ -3863,6 +3863,36 @@ try {
     CheckFootprint 'footprint.legacy_filter_service_absent' (-not $fpLegacySvc) ('legacy_service_or_filter=' + $fpLegacySvc)
     CheckFootprint 'footprint.service_driver_names_neutral' ($fpSvcMarker -eq 0) ('marker_entries=' + $fpSvcMarker)
 
+    $fpNetFilters = 0; $fpNetChecked = 0
+    try {
+        $fpNetClass = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-BFC1-08002BE10318}'
+        foreach ($ck in @(Get-ChildItem -LiteralPath $fpNetClass -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' })) {
+            foreach ($fn in @('UpperFilters', 'LowerFilters')) {
+                try {
+                    $vals = @((Get-ItemProperty -LiteralPath $ck.PSPath -Name $fn -ErrorAction Stop).$fn)
+                    foreach ($v in $vals) {
+                        if (-not $v) { continue }
+                        $fpNetChecked++
+                        if ([string]$v -match $fpMarker -or [string]$v -match '(?i)^(storflt|drvldr|fwcfg)$') { $fpNetFilters++ }
+                    }
+                } catch { }
+            }
+        }
+        foreach ($nk in @('HKLM:\SYSTEM\CurrentControlSet\Services\Nsi\Parameters', 'HKLM:\SYSTEM\CurrentControlSet\Services\NetIO\Parameters')) {
+            if (-not (Test-Path -LiteralPath $nk)) { continue }
+            try {
+                $np = Get-ItemProperty -LiteralPath $nk -ErrorAction Stop
+                foreach ($pr in $np.PSObject.Properties) {
+                    if ([string]$pr.Name -match 'PS') { continue }
+                    if (([string]$pr.Name + ' ' + [string]$pr.Value) -match $fpMarker) { $fpNetFilters++ }
+                }
+            } catch { }
+        }
+    } catch { }
+    CheckFootprint 'footprint.network_filter_bindings_neutral' ($fpNetFilters -eq 0) ('filters_checked=' + $fpNetChecked + ' unknown_hits=' + $fpNetFilters)
+    Write-Output 'INFO footprint.etw_registry_pacing=4ms_burst_softened_etw_still_visible'
+    Write-Output 'INFO footprint.kernel_driver_load_telemetry=visible_residual'
+
     $fpBootMarker = 0; $fpBootLegacyPath = $false; $fpBootNew = $false
     try {
         $fpFw = @(& bcdedit.exe /enum firmware 2>$null) -join "`n"

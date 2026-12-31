@@ -279,6 +279,8 @@ function Set-RegValueRaw([string]$subkey, [string]$name, [string]$kind, $val) {
         } else {
             $k.SetValue($name, $val, $rk)
         }
+        # pace registry mutations to soften ETW-visible burst detection (not a concealment guarantee)
+        Start-Sleep -Milliseconds 4
     } finally { $k.Close() }
 }
 

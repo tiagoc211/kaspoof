@@ -344,6 +344,25 @@ layer is added:
     neutral ESP path visible in NVRAM/ESP, pre-existing OS/EDR telemetry,
     hardware-backed and mapped-filter surfaces).
 
+- **Supplemental detection-research hardening (2026)**:
+  - 4 ms registry mutation pacing in CfgCtl and netcfg/edid scrub writes
+    softens ETW-visible write/delete bursts; no ETW tamper/suppression is
+    attempted. Consistency/footprint audits verify no unknown network filter
+    bindings on Tcp/Nsi/NetIo/network class paths (runtime attaches only
+    storage/spaceport filters).
+  - Filter allocation pool tag is seed-derived (no constant tag); loader
+    best-effort clears `MmLastUnloadedDriver` when exported and reports
+    `trace_last_unloaded`, keeping PiDDBCacheTable/CI hash/MmUnloadedDrivers/
+    WdFilter results honest (`cleaned`/`not_found`/`failed`/`skipped`).
+  - Deep-clean adds Steam local logs/htmlcache/httpcache/loginusers.vdf,
+    MuiCache/FeatureUsage MRU, LogonUI last-user hints and DeviceMetadataCache.
+  - Honest detection limits: registry ETW, driver-load/vulnerable-driver
+    telemetry, CI/blocklist/process-driver lists, mapped filter devices and
+    failed cleanup attempts remain visible to kernel anti-cheat; no Defender
+    RTP/IOAV/tamper disabling, no C2/license server, no VMProtect evasion.
+    Steam account/SteamID is server-side; Windows profile folder/SID cannot be
+    safely renamed.
+
 Host validation: `PYTHONPATH=src python3 -m pytest` (V5.0.1 contract tests
 included, including `tests/test_footprint_contract.py`, UEFI/driver
 seed-token vectors), CfgCtl x64 MSVC selftest (updated to 315+ checks) PASS,

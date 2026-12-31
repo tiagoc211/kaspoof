@@ -889,6 +889,19 @@ static void OemCfgFilterReadSeed(VOID)
     }
 }
 
+/* Pool tag derived from the active seed (no fixed constant pool-tag tell).
+ * ExAllocatePool2 tag remains a 4-byte pool-header value that kernel anti-cheat
+ * can still inspect; this only removes the constant-tag footprint. */
+static ULONG OemCfgFilterPoolTag(void)
+{
+    ULONG h = 2166136261u;
+    const char *p;
+    for (p = g_Seed; *p; ++p) { h ^= (u8)*p; h *= 16777619u; }
+    h ^= 0x5A5A3C69u;
+    if (h == 0) h = 0x6D2F5A31u;
+    return h;
+}
+
 static void OemCfgFilterBuildCtlName(WCHAR *out, ULONG cap)
 {
     static const WCHAR kHex[] = L"0123456789abcdef";
@@ -5166,7 +5179,7 @@ static POEMCFG_PATCH_CTX OemCfgFilterPrepareBuffered(OEMCFG_PATCH_KIND kind, PVO
     POEMCFG_PATCH_CTX ctx;
 
     if (data == NULL || len == 0 || len > OEMCFG_PATCH_MAX) return NULL;
-    ctx = (POEMCFG_PATCH_CTX)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*ctx), 'kdiH');
+    ctx = (POEMCFG_PATCH_CTX)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*ctx), OemCfgFilterPoolTag());
     if (ctx == NULL) return NULL;
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Kind = kind;
@@ -5202,7 +5215,7 @@ static POEMCFG_PATCH_CTX OemCfgFilterPrepareDirect(OEMCFG_PATCH_KIND kind, PVOID
         IoFreeMdl(mdl);
         return NULL;
     }
-    ctx = (POEMCFG_PATCH_CTX)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*ctx), 'kdiH');
+    ctx = (POEMCFG_PATCH_CTX)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*ctx), OemCfgFilterPoolTag());
     if (ctx == NULL) {
         MmUnlockPages(mdl);
         IoFreeMdl(mdl);
@@ -5301,7 +5314,7 @@ static NTSTATUS OemCfgFilterPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp,
                 MmUnlockPages(ctx->Mdl);
                 IoFreeMdl(ctx->Mdl);
             }
-            ExFreePoolWithTag(ctx, 'kdiH');
+            ExFreePoolWithTag(ctx, OemCfgFilterPoolTag());
         }
     }
     if (Irp->PendingReturned) {

@@ -1323,6 +1323,22 @@ static const wchar_t* CleanUnloadedDriverTrace() {
     return L"cleaned";
 }
 
+// Best-effort MmLastUnloadedDriver cleanup. On images where the kernel exports
+// this data symbol (or a compatible alias) clear the cached last-unloaded
+// driver pointer; otherwise report skipped. This does not hide driver-load
+// ETW/CI telemetry (which remains visible to kernel anti-cheat).
+static const wchar_t* CleanLastUnloadedDriver() {
+    uint64_t ntBase = GetModuleBase(g_ntosName.c_str());
+    if (!ntBase) return L"failed";
+    uint64_t varAddr = GetKernelExport(ntBase, "MmLastUnloadedDriver");
+    if (!varAddr) return L"skipped";
+    uint64_t zero = 0;
+    if (!WriteKernel(varAddr, &zero, sizeof(zero))) return L"failed";
+    uint64_t verify = 1;
+    if (!ReadKernel(varAddr, &verify, sizeof(verify))) return L"failed";
+    return verify == 0 ? L"cleaned" : L"failed";
+}
+
 static const wchar_t* CleanWdFilterDriverList(const wchar_t* driverName) {
     uint64_t wdfSize = 0;
     uint64_t wdfBase = GetModuleInfo(g_wdFilterName.c_str(), &wdfSize);
@@ -1439,8 +1455,12 @@ static void CleanDriverTraces(const std::vector<uint8_t>& raw) {
     hash = CleanKernelHashBucket(g_vulnServiceName.c_str());
     unloaded = CleanUnloadedDriverTrace();
     wdf = CleanWdFilterDriverList(g_vulnServiceName.c_str());
+    const wchar_t* lastUnloaded = CleanLastUnloadedDriver();
     std::wstring fmt = WDec(kEncTraceFmt, sizeof(kEncTraceFmt));
     wprintf(fmt.c_str(), piddb, hash, unloaded, wdf);
+    // Supplemental: report MmLastUnloadedDriver cleanup result separately; failed
+    // cleanup attempts stay visible as failures (no fake success).
+    wprintf(L"trace_last_unloaded=%ls\n", lastUnloaded);
 }
 
 static bool MapFilterDriver(const std::vector<uint8_t>& raw, std::wstring* err, uint64_t* outBase) {

@@ -1131,8 +1131,21 @@ bool DecodeRegText(const RegValue& v, std::wstring& out) {
     return false;
 }
 
+// ETW-visible registry mutation burst mitigation: small pacing delay between
+// registry writes/deletes. This reduces burst rate against SMBIOS/ACPI/network/
+// class paths but does NOT hide registry telemetry from ETW/kernel anti-cheat.
+static void PaceRegistryMutation() {
+    static DWORD lastTick = 0;
+    DWORD now = GetTickCount();
+    if (lastTick != 0 && now >= lastTick && (now - lastTick) < 4) {
+        Sleep(4 - (now - lastTick));
+    }
+    lastTick = GetTickCount();
+}
+
 void RegSetValueData(const std::wstring& subkey, const std::wstring& name, DWORD type,
                      const Bytes& data, bool createMissing = false) {
+    PaceRegistryMutation();
     HKEY key = nullptr;
     LONG rc = OpenHklm(&key, subkey, KEY_SET_VALUE, createMissing);
     if (rc != ERROR_SUCCESS) {
@@ -1156,6 +1169,7 @@ bool IsRestoreSelfHealingKey(const std::wstring& subkey) {
 
 // Returns true when a value was deleted, false when it was already absent.
 bool RegDeleteValueIfExists(const std::wstring& subkey, const std::wstring& name) {
+    PaceRegistryMutation();
     HKEY key = nullptr;
     LONG rc = OpenHklm(&key, subkey, KEY_SET_VALUE);
     if (rc == ERROR_FILE_NOT_FOUND) return false;
@@ -1364,6 +1378,7 @@ void WriteRegTreeRecursive(const std::wstring& subkey, const RegTree& tree) {
         throw AppError(WideToUtf8(Win32ErrorText(L"create HKLM\\" + subkey, static_cast<DWORD>(rc))));
     }
     for (const RegTreeValue& v : tree.values) {
+        PaceRegistryMutation();
         rc = RegSetValueExW(key, v.name.c_str(), 0, v.type, v.data.empty() ? nullptr : v.data.data(),
                             static_cast<DWORD>(v.data.size()));
         if (rc != ERROR_SUCCESS) {
@@ -1383,6 +1398,7 @@ void DeleteRegKeyTree(const std::wstring& subkey) {
     std::wstring path;
     REGSAM view = 0;
     SplitRegistryRoot(subkey, root, path, view);
+    PaceRegistryMutation();
     LONG rc = RegDeleteTreeW(root, path.c_str());
     if (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND) return;
     if (rc != ERROR_SUCCESS) {

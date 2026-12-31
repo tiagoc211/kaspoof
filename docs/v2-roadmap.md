@@ -775,6 +775,33 @@ real-hardware E2E pending):
   Full V5 hardware E2E remains pending until the laptop is re-baselined/
   reimaged.
 
+**Supplemental detection-research hardening (2026):** anti-cheat telemetry
+flags ETW-visible registry write/delete bursts (SMBIOS/ACPI/network/Bluetooth/
+class paths), unknown filter devices on Tcp/Nsi/NetIo, driver-load telemetry,
+failed cleanup attempts, inconsistent PiDDBCacheTable/MmUnloadedDrivers/
+MmLastUnloadedDriver/pool-tag traces, and vulnerable-driver (`AsIO3`/`iqvw64e`)
+CI/blocklist/process-driver telemetry. V5.0.1 responds with:
+- 4 ms pacing around CfgCtl registry writes/deletes plus netcfg/edid scrub
+  writes to soften burst shape (telemetry still observes the writes).
+- filter patch-context pool tag derived from the active seed (removes fixed
+  constant tag) and loader best-effort `MmLastUnloadedDriver` clear when the
+  kernel exports it, with truthful `trace_last_unloaded` result; existing
+  PiDDBCacheTable/CI hash/MmUnloadedDrivers/WdFilter cleanup statuses remain
+  honest (`cleaned`/`not_found`/`failed`/`skipped`).
+- footprint/consistency audits verify no unknown network filter bindings on
+  network class `UpperFilters`/`LowerFilters` or `Nsi`/`NetIo` parameters (this
+  runtime never attaches a network filter; only storage/spaceport devices).
+- deep-clean additionally removes Steam local `logs`, `appcache/httpcache`,
+  `htmlcache` and `config/loginusers.vdf` (local account/SteamID cache; user
+  saves preserved), `MuiCache`/`FeatureUsage` MRU, LogonUI last-user hints and
+  DeviceMetadataCache entries.
+- Honest limits: this does not hide registry ETW, kernel driver-load telemetry,
+  vulnerable-driver CI/blocklist/process-driver telemetry, or mapped filter
+  devices from kernel anti-cheat; no ETW patch/tamper, no Defender RTP/IOAV/
+  tamper disable, no C2/license server and no VMProtect-style evasion is used.
+  Failed trace cleanups or a monitored `iqvw64e` load remain detectable by
+  design and are reported rather than concealed.
+
 **Footprint residuals (documented):** the `s2:` token is machine-local
 obfuscation, not a cryptographic secret — a privileged admin/EDR can still
 recover the active seed from process memory during apply/load (stdin avoids
@@ -790,6 +817,16 @@ PermanentAddress, live GPU/DXGI/NVAPI/NVML, firmware raw SMBIOS until reboot),
 the mapped kernel filter until reboot, and task/action paths visible to admins
 in Task Scheduler remain residuals. No fresh kernel driver image or service is
 left on disk; the loader's embedded payload is still a BYOVD requirement.
+Steam account/SteamID identity is server-side and cannot be changed; deep-clean
+only removes local Steam logs/config login-users caches. The Windows user
+profile folder name/SID and `C:\Users` path cannot be safely renamed; LogonUI
+last-user hints and MRU/Recent are cleaned best-effort. Kernel anti-cheat can
+still observe ETW registry operations, driver loads/vulnerable-driver telemetry,
+loaded filter devices, and any failed trace-cleanup attempt even with pacing
+and cleanup. `MmUnloadedDrivers`/`MmLastUnloadedDriver` cleanup is
+best-effort/build-dependent (only cleared when the expected export/pattern is
+present); pool tags/headers and driver-load list entries can still be
+correlated by a kernel monitor.
 
 ## V5.0 identity realism, activation and cross-layer coherence (5.0.0)
 

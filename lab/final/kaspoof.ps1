@@ -2098,7 +2098,9 @@ function Clear-DeepTraces {
         'Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist',
         'Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2',
         'Software\Microsoft\Windows\CurrentVersion\Search\RecentApps',
-        'Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store'
+        'Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store',
+        'Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache',
+        'Software\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\AppSwitched'
     )
     $hiveRoots = @('HKCU:')
     try {
@@ -2128,6 +2130,63 @@ function Clear-DeepTraces {
         }
     }
     $done.Add('mru_recent_registry_cleaned=' + $mruCleaned + ' failed=' + $mruFailed)
+    # LogonUI last-user hints (username footprint) best-effort; profile folder/SID
+    # itself cannot be safely renamed and remains a documented residual.
+    $logonCleaned = 0
+    $logonKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI'
+    if (Test-Path -LiteralPath $logonKey) {
+        foreach ($vn in @('LastLoggedOnUser', 'LastLoggedOnSAMUser', 'LastLoggedOnDisplayName', 'LastLoggedOnUserSID')) {
+            try {
+                if ($null -ne (Get-ItemProperty -LiteralPath $logonKey -Name $vn -ErrorAction SilentlyContinue)) {
+                    Remove-ItemProperty -LiteralPath $logonKey -Name $vn -Force -ErrorAction SilentlyContinue
+                    $logonCleaned++
+                }
+            } catch { }
+        }
+    }
+    $done.Add('logonui_user_hints_removed=' + $logonCleaned)
+    # Steam local footprint: logs, htmlcache and loginusers.vdf (account names /
+    # SteamIDs local cache). Account/SteamID server-side identity is not modifiable;
+    # userdata saves are intentionally preserved.
+    $steamRemoved = 0
+    $steamDirs = New-Object System.Collections.Generic.List[string]
+    foreach ($rk in @('HKCU:\Software\Valve\Steam', 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam')) {
+        foreach ($vn in @('SteamPath', 'InstallPath')) {
+            try {
+                $sv = [string](Get-ItemProperty -LiteralPath $rk -Name $vn -ErrorAction Stop).$vn
+                if ($sv) { $steamDirs.Add($sv) }
+            } catch { }
+        }
+    }
+    Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        foreach ($rel in @('AppData\Local\Steam', 'AppData\Roaming\Steam')) {
+            $sd = Join-Path $_.FullName $rel
+            if (Test-Path -LiteralPath $sd) { $steamDirs.Add($sd) }
+        }
+    }
+    foreach ($sd in @($steamDirs | Select-Object -Unique)) {
+        foreach ($sub in @('logs', 'appcache\httpcache', 'htmlcache')) {
+            $sp = Join-Path $sd $sub
+            if (Test-Path -LiteralPath $sp) {
+                Get-ChildItem -LiteralPath $sp -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                    Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue; $steamRemoved++
+                }
+            }
+        }
+        $lu = Join-Path $sd 'config\loginusers.vdf'
+        if (Test-Path -LiteralPath $lu) { Remove-Item -LiteralPath $lu -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath $lu)) { $steamRemoved++ } }
+    }
+    $done.Add('steam_local_history_removed=' + $steamRemoved)
+    # Stale device metadata cache entries (device history cache, rebuilt by Windows).
+    $dmcRemoved = 0
+    foreach ($dmc in @('C:\ProgramData\Microsoft\Windows\DeviceMetadataCache\dmrccache', 'C:\Windows\System32\DriverStore\FileRepository\DeviceMetadata')) {
+        if (Test-Path -LiteralPath $dmc) {
+            Get-ChildItem -LiteralPath $dmc -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue; $dmcRemoved++
+            }
+        }
+    }
+    $done.Add('device_metadata_cache_removed=' + $dmcRemoved)
     # Prefetch ReadyBoot traces and Windows Temp leftovers (ours + generic setup temp).
     $pfExtra = 0
     foreach ($pat in @('C:\Windows\Prefetch\ReadyBoot\*', 'C:\Windows\Prefetch\ReadyBoot\*.etl')) {

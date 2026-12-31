@@ -304,3 +304,72 @@ def test_docs_describe_footprint_layer_and_residuals() -> None:
     seg = notes[notes.index("V5.0.1:") : notes.index("V5.0.0:")].lower()
     for token in ("footprint", "seedv2", "s2:", "deep-clean", "mru", "recent", "prefetch", "wer", "event", "neutral"):
         assert token in seg, token
+
+
+def test_supplemental_detection_research_hardening() -> None:
+    # ETW-visible registry burst pacing in main mutation paths.
+    cfg = _read("lab/CfgCtl.cpp")
+    assert "PaceRegistryMutation" in cfg
+    assert "Sleep(4 - (now - lastTick))" in cfg
+    assert "ETW-visible registry mutation burst mitigation" in cfg
+    net = _read("lab/netcfg.ps1")
+    assert "Start-Sleep -Milliseconds 4" in net
+    edid = _read("lab/edid-override.ps1")
+    assert "Start-Sleep -Milliseconds 4" in edid
+    # No fixed pool tag; seed-derived tag in filter; loader trace consistency.
+    drv = _read("lab/driver/OemCfgFilter.c")
+    assert "OemCfgFilterPoolTag" in drv
+    assert "'kdiH'" not in drv
+    assert "OemCfgFilterPoolTag())" in drv
+    loader = _read("lab/driver/byovd/OemCfgLoader.cpp")
+    for token in (
+        "CleanLastUnloadedDriver",
+        "MmLastUnloadedDriver",
+        "trace_last_unloaded=",
+        "CleanPiDDBCache",
+        "CleanKernelHashBucket",
+        "CleanUnloadedDriverTrace",
+        "CleanWdFilterDriverList",
+        "driver-load\n// ETW/CI telemetry",
+    ):
+        assert token in loader, token
+    # No unknown network filter bindings checks in audit/consistency.
+    audit = _read("lab/footprint-audit.ps1")
+    assert "network_filter_bindings_neutral" in audit
+    assert "netFilterHits" in audit
+    assert "Services\\Nsi\\Parameters" in audit and "Services\\NetIO\\Parameters" in audit
+    assert "etw_registry_pacing" in audit
+    assert "kernel_driver_load_telemetry=visible_residual" in audit
+    cons = _read("lab/consistency-check.ps1")
+    assert "footprint.network_filter_bindings_neutral" in cons
+    assert "fpNetFilters" in cons
+    assert "footprint.etw_registry_pacing" in cons
+    assert "footprint.kernel_driver_load_telemetry=visible_residual" in cons
+    # Deep-clean supplemental local history/Steam/user hints/device cache.
+    kas = _read("lab/final/kaspoof.ps1")
+    block = kas[kas.index("function Clear-DeepTraces") : kas.index("function Ensure-NetScrubTask")]
+    for token in (
+        "loginusers.vdf",
+        "steam_local_history_removed=",
+        "AppData\\Local\\Steam",
+        "appcache\\httpcache",
+        "htmlcache",
+        "MuiCache",
+        "FeatureUsage\\AppSwitched",
+        "logonui_user_hints_removed=",
+        "LastLoggedOnUser",
+        "DeviceMetadataCache",
+        "device_metadata_cache_removed=",
+    ):
+        assert token in block, token
+    # Honest detection-limit docs include the supplemental findings.
+    for rel in ("docs/v2-roadmap.md", "docs/release-steps.md", "lab/driver/byovd/README.md"):
+        low = _read(rel).lower()
+        for token in ("etw", "driver-load", "mmunloadeddrivers", "mmlastunloadedDriver".lower(),
+                      "piddbcachetable", "pool", "steam", "iqvw64e", "nsi", "netio",
+                      "kernel anti-cheat", "no c2", "tamper"):
+            assert token in low, (rel, token)
+    notes = _read("lab/final/build-release.ps1")
+    seg = notes[notes.index("V5.0.1:") : notes.index("V5.0.0:")].lower()
+    for token in ("etw", "pacing", "mmlastunloadedDriver".lower(), "steam", "network filter", "driver-load"):
+        assert token in seg, token

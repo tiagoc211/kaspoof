@@ -232,6 +232,26 @@ and `fwcfg.dat` remain visible in NVRAM/ESP (unsigned UEFI boot app), pre-existi
 OS/EDR telemetry, hardware-backed identifiers and the mapped filter until
 reboot remain residual; the loader embeds BYOVD payload by design.
 
+Supplemental detection-research hardening (V5.0.1): registry mutations are
+paced (4 ms) in CfgCtl and netcfg/edid scrub loops to soften ETW-visible
+write/delete bursts; filter patch allocations use a seed-derived pool tag
+instead of a fixed tag; the loader best-effort clears `MmLastUnloadedDriver`
+when exported and prints truthful `trace_last_unloaded` status alongside the
+existing PiDDBCacheTable/CI hash/MmUnloadedDrivers/WdFilter results. Footprint
+and consistency audits check that no unknown filter binding is attached to
+network class UpperFilters/LowerFilters or Nsi/NetIo parameters. Deep-clean
+also removes Steam local logs/htmlcache/httpcache/loginusers.vdf, MuiCache/
+FeatureUsage MRU, LogonUI last-user hints and DeviceMetadataCache. Honest
+limits: ETW registry telemetry, driver-load/vulnerable-driver (`iqvw64e`)
+CI/blocklist/process-driver telemetry, mapped filter/device objects and any
+failed trace-cleanup attempt remain detectable by kernel anti-cheat; this code
+does not patch ETW, does not disable Defender RTP/IOAV/tamper, has no
+C2/license server and uses no VMProtect-style evasion. `MmLastUnloadedDriver`
+is only cleared when the expected export is present; `MmUnloadedDrivers`/
+pool/header correlation and driver-load list entries remain build/monitor
+dependent. Steam account/SteamID is server-side; user profile folder/SID and
+`C:\Users` path are not safely renameable.
+
 V4.5.20 hardening: `StorageAdapterSerialNumberProperty` is 57 (53 is
 topology and left untouched) and NVMe protocol-specific parsing accepts only
 `ProtocolTypeNvme=3` (ATA=2 untouched). All storage identifier surfaces use
