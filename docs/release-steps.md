@@ -208,6 +208,31 @@ hardware must report `fail=0`.
   exclusion for `C:\ProgramData\OemCfg` + `C:\OemCfgLab` on the test machine.
 - [x] `docs/v2-roadmap.md` residual list updated.
 
+## V5.0.1 hotfix release notes
+
+`lab/final/build-release.ps1` and `lab/final/verify-reproducible-build.ps1`
+now default to `5.0.1`. Two V5.0.0 regressions are fixed:
+
+- **Restore after deep-clean**: `SYSTEM\HardwareConfig\Current` is recreated
+  by `cfgctl restore` when deep-clean/trace purge removed it while the spoof
+  journal was active (`IsRestoreSelfHealingKey`), deep-clean skips deleting
+  `Current`/`LastConfig` while `cfg-journal.dat` exists, and restore native
+  calls run with `EAP=Continue` so a non-zero `cfgctl restore` rc is surfaced
+  with the journal kept instead of aborting on stderr. Validated on LAPTOP:
+  170 journal records undone, journal removed, `Current` recreated.
+- **Network apply**: the V5 review hardening left `$restartName` undefined in
+  the `netcfg.ps1` apply loop, so apply stopped after the first adapter with
+  `Get-NetAdapter -Name $null` `ParameterBindingValidationException` (including
+  the renamed/non-ASCII Bluetooth adapter on LAPTOP). The apply loop now sets
+  `$restartName = [string]$a.Name`; revert/apply identity handling is unchanged.
+
+Host validation: `PYTHONPATH=src python3 -m pytest` (V5.0.1 contract tests
+included), CfgCtl x64 MSVC selftest 315 checks PASS, driver normal/ASAN+UBSAN
+and UEFI/SMBIOS vectors pass, x64/arm64 builds and reproducibility checks are
+recorded in `runs/release-5.0.1/SHA256SUMS.txt`.
+Full V5 real-hardware E2E (including post-reboot SMBIOS/verify on LAPTOP)
+remains pending due to the Sync-contaminated laptop baseline.
+
 ## V5.0.0 release notes and validation status
 
 Version defaults in `lab/final/build-release.ps1` and

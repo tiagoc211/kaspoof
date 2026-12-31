@@ -911,6 +911,7 @@ if ($Action -eq 'apply') {
     foreach ($name in $adapterNames) {
         $a = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
         if (-not $a) { Out ("adapter=$name present=False"); continue }
+        $restartName = [string]$a.Name
         $wifiOnly = Test-WirelessAdapter $a
         $bluetooth = Test-BluetoothAdapter $a
         $virtual = Test-VirtualAdapter $a

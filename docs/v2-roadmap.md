@@ -1,5 +1,21 @@
 # kaspoof v2 roadmap
 
+## V5.0.1 hotfix (5.0.1)
+
+`5.0.1` fixes two V5.0.0 regressions and is the current build/verify default.
+- Restore recreates Windows' self-healing `HKLM\SYSTEM\HardwareConfig\Current`
+  key after deep-clean removed it while a spoof journal was active; deep-clean
+  skips deleting `Current`/`LastConfig` while `cfg-journal.dat` exists;
+  restore/mac/edid/smbios native calls use `EAP=Continue` and a non-zero
+  `cfgctl restore` rc is reported with the journal kept.
+- `netcfg.ps1` apply defines `$restartName = [string]$a.Name` in the apply loop
+  (review regression caused `Get-NetAdapter -Name $null`
+  `ParameterBindingValidationException` after the first adapter, including
+  renamed/non-ASCII adapter names); all selected adapters apply again.
+- Host tests/contracts updated for `5.0.1`; artifacts and hashes are in
+  `runs/release-5.0.1/SHA256SUMS.txt` (not pushed). Full V5 hardware E2E
+  remains pending until the laptop is re-baselined/reimaged.
+
 ## V5.0 identity realism, activation and cross-layer coherence (5.0.0)
 
 V5.0.0 is the post-4.5.27 release line. The build/verify scripts default to

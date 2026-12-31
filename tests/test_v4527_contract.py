@@ -164,8 +164,8 @@ def test_v4527_version_docs_release_notes_and_residuals() -> None:
     roadmap = _read("docs/v2-roadmap.md")
     release = _read("docs/release-steps.md")
     readme = _read("lab/driver/byovd/README.md")
-    assert "[string]$Version = '5.0.0'" in build
-    assert "[string]$Version = '5.0.0'" in verify
+    assert "[string]$Version = '5.0.1'" in build
+    assert "[string]$Version = '5.0.1'" in verify
     assert "V4.5.27:" in build
     assert "4.5.1–4.5.27" in roadmap
     assert "4.5.27 — GPU catalog realism/consistency" in roadmap

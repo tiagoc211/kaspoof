@@ -13,8 +13,8 @@ def _read(rel: str) -> str:
 def test_v500_version_defaults_and_release_notes() -> None:
     build = _read("lab/final/build-release.ps1")
     verify = _read("lab/final/verify-reproducible-build.ps1")
-    assert "[string]$Version = '5.0.0'" in build
-    assert "[string]$Version = '5.0.0'" in verify
+    assert "[string]$Version = '5.0.1'" in build
+    assert "[string]$Version = '5.0.1'" in verify
     assert "[string]$Version = '4.5.27'" not in build
     assert "[string]$Version = '4.5.27'" not in verify
     assert "V5.0.0:" in build

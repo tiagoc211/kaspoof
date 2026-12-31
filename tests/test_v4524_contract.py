@@ -339,8 +339,8 @@ def test_cfgctl_network_cache_and_duid_consistency() -> None:
 def test_v4524_version_and_docs() -> None:
     build = _read("lab/final/build-release.ps1")
     verify = _read("lab/final/verify-reproducible-build.ps1")
-    assert "[string]$Version = '5.0.0'" in build
-    assert "[string]$Version = '5.0.0'" in verify
+    assert "[string]$Version = '5.0.1'" in build
+    assert "[string]$Version = '5.0.1'" in verify
     assert "V4.5.24:" in build
     note = build[build.index("V4.5.24:") : build.index("V4.5.24:") + 900]
     for token in ("OUI", "fallback", "global-unicast", "netcfg", "CfgCtl", "DUID", "PermanentAddress"):

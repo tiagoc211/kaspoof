@@ -317,6 +317,17 @@ are not rewritten. Residual: the ESP path `\EFI\OemCfg\oemcfg.efi` stays
 visible in firmware NVRAM/`bcdedit /enum firmware` and `config.txt` holds
 mode/seed — unavoidable for an unsigned UEFI boot application.
 
+## V5.0.1 hotfix (5.0.1)
+
+V5.0.1 fixes two V5.0.0 regressions: restore recreates the self-healing
+`SYSTEM\HardwareConfig\Current` key after deep-clean and reports non-zero
+`cfgctl restore` instead of aborting on native stderr, and `netcfg.ps1` apply
+defines `$restartName = [string]$a.Name` in the apply loop (previously null,
+causing `Get-NetAdapter -Name $null` `ParameterBindingValidationException`
+after the first adapter, including renamed/non-ASCII adapter names). Artifacts
+are in `runs/release-5.0.1/SHA256SUMS.txt` (not pushed); host tests and
+x64/arm64 reproducibility pass, full real-hardware E2E remains pending.
+
 ## V5.0.0 identity realism, activation and cross-layer coherence
 
 Version defaults in `lab/final/build-release.ps1` and

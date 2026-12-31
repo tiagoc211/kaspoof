@@ -190,10 +190,10 @@ def test_cfgctl_mirrors_smbios_fields_caches_and_selftest_vectors() -> None:
 def test_reporting_docs_and_version_4526() -> None:
     build = _read("lab/final/build-release.ps1")
     verify = _read("lab/final/verify-reproducible-build.ps1")
-    assert "[string]$Version = '5.0.0'" in build
-    assert "[string]$Version = '5.0.0'" in verify
+    assert "[string]$Version = '5.0.1'" in build
+    assert "[string]$Version = '5.0.1'" in verify
     assert "V4.5.26:" in build
-    assert "5.0.0" in verify
+    assert "5.0.1" in verify
     roadmap = _read("docs/v2-roadmap.md")
     release = _read("docs/release-steps.md")
     readme = _read("lab/driver/byovd/README.md")

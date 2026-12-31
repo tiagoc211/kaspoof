@@ -54,8 +54,8 @@ def test_installer_consistency_and_build_remove_autoload() -> None:
     assert "OemCfgPhase2Load" not in cons
     build = _read("lab/final/build-release.ps1")
     verify = _read("lab/final/verify-reproducible-build.ps1")
-    assert "[string]$Version = '5.0.0'" in build
-    assert "[string]$Version = '5.0.0'" in verify
+    assert "[string]$Version = '5.0.1'" in build
+    assert "[string]$Version = '5.0.1'" in verify
     assert "V4.5.23:" in build
     assert "TWO-PHASE (x64 BYOVD; phase 2 manual once per boot):" in build
     assert "After restart run manual Load disk driver (Phase 2)" in build
