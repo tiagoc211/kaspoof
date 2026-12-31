@@ -866,15 +866,47 @@ try {
 }
 
 # ---------- NIC permanent address leak info (not pass/fail) ----------
-# Registry/NDI copies are scrubbed by netcfg, but NDIS miniport hardware info
-# (Get-NetAdapter.PermanentAddress / MSFT_NetAdapter*) remains the factory MAC.
-# Report only booleans/counts (never the original permanent MAC bytes).
+# Registry/NDI copies are scrubbed by netcfg (and re-applied by the boot task),
+# but NDIS miniport/IF-block cached hardware info
+# (Get-NetAdapter.PermanentAddress / MSFT_NetAdapter.PermanentAddress /
+# MIB_IF_ROW2.PermanentPhysicalAddress) remains the factory MAC. Report only
+# booleans/counts (never the original permanent MAC bytes).
 try {
-    $permDiff = 0
+    $permDiff = 0; $permPresent = 0; $permAdapters = 0; $permSpoofMatch = 0
+    $permCimChecked = 0; $permCimMatch = 0
+    $netClassRootPerm = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}'
+    $netClassByGuid = @{}
+    foreach ($ckp in @(Get-ChildItem -LiteralPath $netClassRootPerm -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' })) {
+        try {
+            $pp = Get-ItemProperty -LiteralPath $ckp.PSPath -ErrorAction Stop
+            if ($pp.NetCfgInstanceId) { $netClassByGuid[([string]$pp.NetCfgInstanceId).ToUpperInvariant()] = $pp }
+        } catch { }
+    }
+    $cimAdapterPerm = @{}
+    try {
+        foreach ($cna in @(Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName MSFT_NetAdapter -ErrorAction SilentlyContinue)) {
+            $gkey = ([string]$cna.InterfaceGuid).ToUpperInvariant()
+            if ($gkey) { $cimAdapterPerm[$gkey] = [string]$cna.PermanentAddress }
+        }
+    } catch { }
     foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Present' })) {
+        $permAdapters++
         $cur = ([string]$na.MacAddress -replace '[^0-9A-Fa-f]', '').ToUpper()
         $perm = ([string]$na.PermanentAddress -replace '[^0-9A-Fa-f]', '').ToUpper()
-        if ($perm.Length -eq 12 -and $perm -ne $cur) {
+        $permOk = ($perm.Length -eq 12)
+        if ($permOk) { $permPresent++ }
+        $gKey = ([string]$na.InterfaceGuid).ToUpperInvariant()
+        $naAddr = ''
+        if ($ckPerm = $netClassByGuid[$gKey]) { $naAddr = (([string]$ckPerm.NetworkAddress) -replace '[^0-9A-Fa-f]', '').ToUpper() }
+        $permMatchesSpoof = [bool]($permOk -and $naAddr.Length -eq 12 -and $perm -eq $naAddr)
+        if ($permMatchesSpoof) { $permSpoofMatch++ }
+        $cimPerm = ''
+        if ($cimAdapterPerm.ContainsKey($gKey)) {
+            $permCimChecked++
+            $cimPerm = ([string]$cimAdapterPerm[$gKey] -replace '[^0-9A-Fa-f]', '').ToUpper()
+            if ($permOk -and $cimPerm.Length -eq 12 -and $cimPerm -eq $perm) { $permCimMatch++ }
+        }
+        if ($permOk -and $perm -ne $cur) {
             $permDiff++
             $bits = Get-MacBits $cur
             $wifi = Test-WirelessNetAdapter $na
@@ -882,12 +914,19 @@ try {
             Write-Output ("INFO nic.permanent_differs=1 name=" + $na.Name + " wireless=" + $wifi +
                 " expected_class=" + $(if ($wifi) { 'laa_unicast' } else { 'global_unicast' }) +
                 " current_is_global_unicast=" + $bits.global + " current_is_laa_unicast=" + $bits.laa +
-                " mac_class_ok=" + $classOk + " source=ndis_miniport_cache residual=documented")
+                " mac_class_ok=" + $classOk + " permanent_matches_spoof=" + $permMatchesSpoof +
+                " permanent_matches_cim=" + [bool]($permCimChecked -gt 0 -and $cimPerm -eq $perm) +
+                " source=ndis_miniport_cache writable=false residual=documented")
         }
     }
     if ($permDiff -gt 0) {
-        Write-Output ("INFO nic.permanent_residual=" + $permDiff + " mitigation=registry_ndi_copies_scrubbed source=ndis_miniport_cache")
+        Write-Output ("INFO nic.permanent_residual=" + $permDiff +
+            " mitigation=registry_ndi_copies_scrubbed_and_boot_reapplied source=ndis_miniport_cache writable=false")
     }
+    Write-Output ("INFO nic.permanent_surfaces adapters=" + $permAdapters + " present=" + $permPresent +
+        " differs=" + $permDiff + " matches_spoof=" + $permSpoofMatch +
+        " cim_checked=" + $permCimChecked + " cim_matches=" + $permCimMatch +
+        " source=ndis_miniport_cache writable=false")
 } catch { }
 
 # ---------- CPU identity cache diagnostics (cosmetic; direct CPUID stays hardware) ----------

@@ -48,24 +48,43 @@
 # older builds. Hardware-backed PermanentAddress remains a documented residual.
 #
 # Registry copies (v4.5.7): besides NetworkAddress and the Ndi parameter
-# default, apply scans the adapter's class/Ndi tree, its Enum device key,
-# Control\Network, Tcpip/Tcpip6 interface keys and NetworkCards for exact
-# copies of the original MAC (bare/dash/colon text or 6-byte binary) and
-# rewrites them to the derived MAC. Each rewritten value is recorded in the
-# journal entry's "scrubs" list and restored by revert. This scrubs registry
-# copies only: Get-NetAdapter.PermanentAddress (NDIS miniport cached permanent
-# address / MSFT_NetAdapter* hardware info) is hardware-backed and remains an
-# explicitly reported residual; changing it needs a signed NDIS miniport/filter
-# driver, which this layer does not install.
+# default, apply scans the adapter's class/Ndi tree, its driver service key
+# (Services\<Service>), Enum device key, Control\Network, Tcpip/Tcpip6
+# interface keys and NetworkCards for copies of the original MAC (exact or
+# embedded bare/dash/colon text, or 6-byte binary) and rewrites them to the
+# derived MAC. Each rewritten value is recorded in the journal entry's
+# "scrubs" list and restored by revert.
+#
+# NDIS PermanentAddress evidence (v4.5.28, why this is a residual):
+#   * A miniport sets PermanentMacAddress/CurrentMacAddress via
+#     NdisMSetMiniportAttributes(NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES) at
+#     MiniportInitializeEx; NDIS caches both in its miniport/IF blocks.
+#   * NdisReadNetworkAddress() reads ONLY the class-key NetworkAddress keyword;
+#     drivers use it for CurrentMacAddress, while their permanent address stays
+#     the hardware/NVRAM value (Windows driver samples, ntddndis OIDs).
+#   * Get-NetAdapter/MSFT_NetAdapter.PermanentAddress (NetAdapterCim) and
+#     MIB_IF_ROW2.PermanentPhysicalAddress (GetIfTable2) read the cached NDIS
+#     permanent address, not a live OID_802_3_PERMANENT_ADDRESS query. The LWF
+#     OID experiment in LAB-29 saw zero address OID queries after boot and left
+#     PermanentAddress unchanged. Changing the cached value needs a signed
+#     NDIS miniport/IM driver, a WMI provider replacement, or unsafe
+#     version-specific kernel memory patching of NDIS internals (not done).
+#   * We therefore do NOT write a bogus registry PermanentAddress keyword and
+#     never claim Get-NetAdapter.PermanentAddress changed. We scrub every safe
+#     registry copy, reapply the journaled copy plan on boot, and report
+#     permanent_matches_spoof / permanent_residual booleans honestly.
 #
 # Actions:
-#   apply  - derive + set NetworkAddress for each -Adapter, scrub registry
-#            copies, journal, restart it (idempotent; re-derives from the
-#            journal's original MAC, never from an already-spoofed MAC)
-#   revert - delete NetworkAddress (and the parameter subkey we created),
-#            restore scrubbed registry copies, drop the journal entry, restart
-#   status - tokens only: key found, value/subkey presence, matches journal,
-#            permanent_differs residual boolean
+#   apply   - derive + set NetworkAddress for each -Adapter, scrub registry
+#             copies, journal, restart it (idempotent; re-derives from the
+#             journal's original MAC, never from an already-spoofed MAC)
+#   reapply - replay the journaled NetworkAddress/NDI/registry-copy scrub plan
+#             without restarting adapters (boot task; write-ahead for any new
+#             copy it finds; no-op without a journal)
+#   revert  - delete NetworkAddress (and the parameter subkey we created),
+#             restore scrubbed registry copies, drop the journal entry, restart
+#   status  - tokens only: key found, value/subkey presence, matches journal,
+#             permanent_differs / permanent_matches_spoof residual booleans
 #
 # Note: restarting the Wi-Fi adapter drops a T3/remote session carried over
 # Wi-Fi for a few seconds. Run apply/revert for Wi-Fi from a detached process
@@ -73,7 +92,7 @@
 # after the session reconnects.
 [CmdletBinding()]
 param(
-    [ValidateSet('apply', 'revert', 'status')]
+    [ValidateSet('apply', 'reapply', 'revert', 'status')]
     [string]$Action = 'status',
     [string]$Seed = 'phase4-net-laptop',
     [string[]]$Adapter = @('Wi-Fi 2', 'Ethernet 2'),
@@ -260,11 +279,16 @@ function Get-DerivedMac([string]$seed, [string]$orig12, [switch]$Wireless) {
 
 function Get-Mac12($a) { return (($a.MacAddress -replace '[^0-9A-Fa-f]', '').ToLower()) }
 
+function Get-PermanentMac12($a) {
+    if (-not $a) { return '' }
+    try { return (([string]$a.PermanentAddress) -replace '[^0-9A-Fa-f]', '').ToUpper() } catch { return '' }
+}
+
 function Get-PermanentDiffers($a) {
     if (-not $a) { return $false }
     try {
         $cur = (([string]$a.MacAddress) -replace '[^0-9A-Fa-f]', '').ToUpper()
-        $perm = (([string]$a.PermanentAddress) -replace '[^0-9A-Fa-f]', '').ToUpper()
+        $perm = Get-PermanentMac12 $a
         return ($perm.Length -eq 12 -and $cur.Length -eq 12 -and $perm -ne $cur)
     } catch { return $false }
 }
@@ -303,6 +327,35 @@ function Format-MacLike([string]$original, [string]$spoof12, [string]$style) {
     return $spoof
 }
 
+function Rewrite-MacTextValue([string]$value, [string]$orig12, [string]$spoof12) {
+    # Rewrite embedded MAC tokens in longer strings (e.g. "PermanentAddress=...")
+    # while preserving separators/case. Bare 12-hex tokens must not be part of
+    # a GUID, longer hex run, or dash-linked identifier. Returns $null if the
+    # string does not contain exactly the original MAC token.
+    if ($null -eq $value) { return $null }
+    $orig = $orig12.ToLowerInvariant()
+    $rx = [regex]'(?i)(?<![0-9a-f])(?:[0-9a-f]{2}([:-])(?:[0-9a-f]{2}\1){4}[0-9a-f]{2}(?!\1[0-9a-f]{2})|(?<![0-9a-f-])[0-9a-f]{12}(?![0-9a-f-]))(?![0-9a-f])'
+    $matches = $rx.Matches($value)
+    if ($matches.Count -eq 0) { return $null }
+    $sb = New-Object System.Text.StringBuilder
+    $pos = 0
+    $changed = $false
+    foreach ($m in $matches) {
+        $tok = [string]$m.Value
+        $norm = ($tok -replace '[:-]', '').ToLowerInvariant()
+        if ($norm -ne $orig) { continue }
+        $style = if ($tok -match ':') { 'colon' } elseif ($tok -match '-') { 'dash' } else { 'bare' }
+        $repl = Format-MacLike $tok $spoof12 $style
+        [void]$sb.Append($value.Substring($pos, $m.Index - $pos))
+        [void]$sb.Append($repl)
+        $pos = $m.Index + $m.Length
+        $changed = $true
+    }
+    if (-not $changed) { return $null }
+    [void]$sb.Append($value.Substring($pos))
+    return $sb.ToString()
+}
+
 function Convert-RegProviderPath([string]$name) {
     $prefix = 'HKEY_LOCAL_MACHINE\'
     if ($name -and $name.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -320,6 +373,10 @@ function Get-NicScrubRoots($a, $ck) {
     $roots.Add('HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\' + $guid)
     if ($ck -and $ck.Props -and $ck.Props.DeviceInstanceID) {
         $roots.Add('HKLM:\SYSTEM\CurrentControlSet\Enum\' + ([string]$ck.Props.DeviceInstanceID))
+    }
+    if ($ck -and $ck.Props -and $ck.Props.Service) {
+        $svc = [string]$ck.Props.Service
+        if ($svc) { $roots.Add('HKLM:\SYSTEM\CurrentControlSet\Services\' + $svc) }
     }
     $ncRoot = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkCards'
     foreach ($k in @(Get-ChildItem -LiteralPath $ncRoot -ErrorAction SilentlyContinue)) {
@@ -368,6 +425,10 @@ function Get-MacRegistryScrubPlan($roots, [string]$orig12, [string]$spoof12, $pr
             $origText = [string]$sc.original
             $style = Get-MacTextStyle $origText $orig12
             if ($style) { $newVal = Format-MacLike $origText $spoof12 $style }
+            else {
+                $rewritten = Rewrite-MacTextValue $origText $orig12 $spoof12
+                if ($null -ne $rewritten) { $newVal = $rewritten }
+            }
         }
         if ($null -eq $newVal) { continue }
         [void]$updates.Add([pscustomobject]@{ path = $sp; name = $sn; kind = $kind; newValue = $newVal })
@@ -403,6 +464,10 @@ function Get-MacRegistryScrubPlan($roots, [string]$orig12, [string]$spoof12, $pr
                     } else {
                         $style = Get-MacTextStyle ([string]$val) $orig12
                         if ($style) { $newVal = Format-MacLike ([string]$val) $spoof12 $style }
+                        else {
+                            $rewritten = Rewrite-MacTextValue ([string]$val) $orig12 $spoof12
+                            if ($null -ne $rewritten) { $newVal = $rewritten }
+                        }
                     }
                     if ($null -eq $newVal) { continue }
                     $storePath = Convert-RegProviderPath ([string]$key.Name)
@@ -430,6 +495,16 @@ function Get-MacRegistryScrubPlan($roots, [string]$orig12, [string]$spoof12, $pr
     return [pscustomobject]@{ Scrubs = $list.ToArray(); Updates = $updates.ToArray() }
 }
 
+function Test-RegValueSame($current, $want) {
+    if ($null -eq $current -or $null -eq $want) { return $false }
+    if ($want -is [byte[]]) {
+        if (-not ($current -is [byte[]]) -or $current.Length -ne $want.Length) { return $false }
+        for ($i = 0; $i -lt $want.Length; $i++) { if ([byte]$current[$i] -ne [byte]$want[$i]) { return $false } }
+        return $true
+    }
+    return ([string]$current -ceq [string]$want)
+}
+
 function Invoke-MacRegistryScrubApply($updates) {
     $updated = 0
     foreach ($u in @($updates)) {
@@ -437,6 +512,9 @@ function Invoke-MacRegistryScrubApply($updates) {
         $sp = [string]$u.path
         $sn = [string]$u.name
         if (-not $sp -or -not $sn) { continue }
+        $cur = $null
+        try { $cur = (Get-ItemProperty -LiteralPath $sp -Name $sn -ErrorAction Stop).$sn } catch { $cur = $null }
+        if (Test-RegValueSame $cur $u.newValue) { continue }
         try {
             New-ItemProperty -LiteralPath $sp -Name $sn -Value $u.newValue -PropertyType ([string]$u.kind) -Force -ErrorAction Stop | Out-Null
             $updated++
@@ -531,6 +609,10 @@ if ($Action -eq 'status') {
         $classOk = if ($wireless) { $laaUnicast } else { $globalUnicast }
         $scrubCount = 0
         if ($j -and ($j.PSObject.Properties.Name -contains 'scrubs')) { $scrubCount = @($j.scrubs).Count }
+        $perm = Get-PermanentMac12 $a
+        $permPresent = ($perm.Length -eq 12)
+        $permMatchesSpoof = [bool]($j -and $permPresent -and ($perm -eq ([string]$j.spoof).ToUpper()))
+        $permResidual = [bool]($j -and $permPresent -and -not $permMatchesSpoof)
         Out ("adapter=$name status=" + $a.Status + " class_key=" + $(if ($ck) { $ck.SubKey } else { 'none' }) +
              " wireless=$wireless mac_class=" + $(if ($wireless) { 'laa_unicast' } else { 'global_unicast' }) +
              " has_network_address_value=" + $hasVal + " param_key_present=" + $paramKey +
@@ -538,6 +620,7 @@ if ($Action -eq 'status') {
              " current_is_global_unicast=" + $globalUnicast + " current_is_laa_unicast=" + $laaUnicast +
              " mac_class_ok=" + $classOk + " journaled=" + [bool]$j +
              " journal_scrubs=$scrubCount permanent_differs=" + (Get-PermanentDiffers $a) +
+             " permanent_present=$permPresent permanent_matches_spoof=$permMatchesSpoof permanent_residual=$permResidual" +
              " current_equals_journal_spoof=" + [bool]($j -and ($j.spoof -eq $cur)))
     }
     exit 0
@@ -635,6 +718,9 @@ if ($Action -eq 'apply') {
         if ($restarted) { Start-Sleep -Seconds 3 }
         $a2 = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
         $after = if ($a2) { Get-Mac12 $a2 } else { '' }
+        $permAfter = Get-PermanentMac12 $a2
+        $permPresent = ($permAfter.Length -eq 12)
+        $permMatches = ($permPresent -and ($permAfter -eq $spoof.ToUpper()))
         Out ("adapter=$name spoof=$spoof wireless=$wireless mac_class=" + $(if ($wireless) { 'laa_unicast' } else { 'global_unicast' }) +
              " registry_set=True param_key_created=$madeParam registry_copies_updated=" +
              $updated + " restarted=$restarted " +
@@ -642,8 +728,85 @@ if ($Action -eq 'apply') {
              " mac_is_global_unicast=" + (Test-GlobalUnicastMac12 $after) +
              " mac_is_laa_unicast=" + (Test-LocallyAdministeredUnicastMac12 $after) +
              " permanent_differs=" + (Get-PermanentDiffers $a2) +
+             " permanent_present=$permPresent permanent_matches_spoof=$permMatches" +
+             " permanent_residual=" + ($permPresent -and -not $permMatches) +
              " status=" + $(if ($a2) { $a2.Status } else { 'missing' }) +
              " ipv4_count=" + $(if ($a2) { @(Get-NetIPAddress -InterfaceIndex $a2.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).Count } else { 0 }))
+    }
+    exit 0
+}
+
+if ($Action -eq 'reapply') {
+    # Boot/periodic replay of the journaled NetworkAddress/NDI/copy scrub plan.
+    # Does not restart adapters; every new scrub record is written to the
+    # journal BEFORE mutating the registry (write-ahead), and revert restores
+    # all recorded originals. No-op when no journal exist or adapter absent.
+    if ($entries.Count -eq 0) { Out 'reapply journal_entries=0'; exit 0 }
+    foreach ($j in @($entries)) {
+        if ($null -eq $j) { continue }
+        $name = [string]$j.name
+        $guid = [string]$j.guid
+        $orig = [string]$j.original
+        $spoof = [string]$j.spoof
+        if (-not $guid -or $orig -notmatch '^[0-9a-fA-F]{12}$' -or $spoof -notmatch '^[0-9a-fA-F]{12}$') {
+            Out ("adapter=$name reapply_skipped=True reason=bad_journal")
+            continue
+        }
+        $a = $null
+        try { $a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceGuid -eq $guid } | Select-Object -First 1 } catch { }
+        if (-not $a) { Out ("adapter=$name present=False reapply_skipped=True"); continue }
+        $ck = Find-ClassKey $a
+        if (-not $ck) { Out ("adapter=$name class_key_found=False reapply_skipped=True"); continue }
+        $priorScrubs = @()
+        if ($j.PSObject.Properties.Name -contains 'scrubs') { $priorScrubs = @($j.scrubs) }
+        $priorKeys = @{}
+        foreach ($s in $priorScrubs) {
+            if ($s -and $s.path -and $s.name) {
+                $priorKeys[([string]$s.path).ToLower() + '|' + ([string]$s.name).ToLower()] = $true
+            }
+        }
+        $scrubRoots = @(Get-NicScrubRoots $a $ck)
+        $scrubPlan = Get-MacRegistryScrubPlan $scrubRoots $orig $spoof $priorScrubs
+        $newScrubs = @()
+        foreach ($s in @($scrubPlan.Scrubs)) {
+            if ($null -eq $s -or -not $s.path -or -not $s.name) { continue }
+            $k = ([string]$s.path).ToLower() + '|' + ([string]$s.name).ToLower()
+            if (-not $priorKeys.ContainsKey($k)) { $priorKeys[$k] = $true; $newScrubs += $s }
+        }
+        $journalChanged = $false
+        if ($newScrubs.Count -gt 0) {
+            if ($j.PSObject.Properties.Name -contains 'scrubs') { $j.scrubs = @($priorScrubs + $newScrubs) }
+            else { $j | Add-Member -NotePropertyName scrubs -NotePropertyValue @($newScrubs) -Force }
+            $journalChanged = $true
+        }
+        $paramPath = Join-Path $ck.Path 'Ndi\Params\NetworkAddress'
+        $paramMissing = -not (Test-Path -LiteralPath $paramPath)
+        if ($paramMissing -and -not [bool]$j.createdParamKey) {
+            if ($j.PSObject.Properties.Name -contains 'createdParamKey') { $j.createdParamKey = $true }
+            else { $j | Add-Member -NotePropertyName createdParamKey -NotePropertyValue $true -Force }
+            $journalChanged = $true
+        }
+        if ($journalChanged) {
+            $entries = @($entries | ForEach-Object { if ($_.guid -eq $guid) { $j } else { $_ } })
+            Save-Journal $entries
+        }
+        $madeParam = Ensure-ParamKey $ck.Path $spoof
+        $naUpdated = $false
+        $curNA = ''
+        try { $curNA = [string](Get-ItemProperty -LiteralPath $ck.Path -Name 'NetworkAddress' -ErrorAction Stop).NetworkAddress } catch { }
+        if ($curNA.ToUpper() -ne $spoof.ToUpper()) {
+            New-ItemProperty -LiteralPath $ck.Path -Name 'NetworkAddress' -Value $spoof.ToUpper() -PropertyType String -Force | Out-Null
+            $naUpdated = $true
+        }
+        $updated = Invoke-MacRegistryScrubApply $scrubPlan.Updates
+        $a2 = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
+        if (-not $a2) { $a2 = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceGuid -eq $guid } | Select-Object -First 1 }
+        $perm = Get-PermanentMac12 $a2
+        $permPresent = ($perm.Length -eq 12)
+        $permMatches = ($permPresent -and ($perm -eq $spoof.ToUpper()))
+        Out ("adapter=$name reapply=True network_address_updated=$naUpdated param_key_created=$madeParam new_scrubs=" +
+             $newScrubs.Count + " registry_copies_updated=$updated permanent_present=$permPresent" +
+             " permanent_matches_spoof=$permMatches permanent_residual=" + ($permPresent -and -not $permMatches))
     }
     exit 0
 }
@@ -710,10 +873,13 @@ if ($Action -eq 'revert') {
         if ($restarted) { Start-Sleep -Seconds 3 }
         $a2 = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
         $after = if ($a2) { Get-Mac12 $a2 } else { '' }
+        $permAfter = Get-PermanentMac12 $a2
         Out ("adapter=$name removed_value=$removedValue removed_param_key=$removedParam restored_registry_copies=" +
              $restoredScrubs + " journal_present=" + [bool]$j + " restarted=$restarted " +
              "mac_is_global_unicast=" + (Test-GlobalUnicastMac12 $after) +
              " mac_is_laa_unicast=" + (Test-LocallyAdministeredUnicastMac12 $after) +
+             " permanent_present=" + ($permAfter.Length -eq 12) +
+             " permanent_matches_current=" + [bool]($after -and ($permAfter -eq $after.ToUpper())) +
              " status=" + $(if ($a2) { $a2.Status } else { 'missing' }))
     }
     exit 0

@@ -99,7 +99,8 @@
 // Commands:
 //   apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-storagectrl] [--skip-nicpnp] [--skip-arp] [--skip-netprof]
 //   restore
-//   status [--json]
+//   status [--json]       (also summarizes NDIS cached permanent MAC surfaces:
+//                          counts/booleans only; read-only residual)
 //   scrub-net [--quiet]   (boot-time cache/copy scrubber: DHCP gateway MAC/
 //                          suffix, NDI NetworkAddress default, DUID, stale
 //                          NetworkList signature gateway MAC/DNS suffix, NIC
@@ -682,6 +683,116 @@ Mac6 DeriveMacFromOriginal(const std::string& seed, const Mac6& orig) {
 // DHCP gateway cache so cached network signatures stay consistent.
 Mac6 DeriveMac(const std::string& seed) {
     return DeriveFallbackMac(seed, "gateway", nullptr);
+}
+
+// Adapter MAC used by netcfg.ps1: global-unicast derivation above, then the
+// LAA bit is set for Wi-Fi/Native 802.11 adapters (Windows ignores a global
+// NetworkAddress there). Ethernet stays globally administered.
+Mac6 DeriveAdapterMac(const std::string& seed, const Mac6& orig, bool wireless) {
+    Mac6 mac = DeriveMacFromOriginal(seed, orig);
+    if (wireless) mac[0] = static_cast<uint8_t>((mac[0] & 0xFE) | 2);
+    return mac;
+}
+
+// PermanentAddress / NDIS cached permanent MAC diagnostics (read-only).
+//
+// Evidence from the Windows NDIS/WMI path:
+//  * A miniport supplies PermanentMacAddress/CurrentMacAddress through
+//    NdisMSetMiniportAttributes(NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES) at
+//    MiniportInitializeEx; NDIS copies them into the cached NDIS IF/miniport
+//    blocks. NdisReadNetworkAddress only reads the class-key NetworkAddress
+//    override and drivers apply it to CurrentMacAddress, never to their
+//    permanent address.
+//  * Get-NetAdapter/MSFT_NetAdapter.PermanentAddress (NetAdapterCim) and
+//    MIB_IF_ROW2.PermanentPhysicalAddress (GetIfTable2) report the cached
+//    NDIS permanent address, not a live OID_802_3_PERMANENT_ADDRESS query.
+//    An NDIS LWF OID hook therefore cannot change it (LAB-29 saw zero address
+//    OIDs after boot); a signed miniport/filter/provider or unsafe kernel
+//    memory patching of NDIS internals would be required.
+// We never fake a registry PermanentAddress keyword or mutate NDIS blocks.
+// Instead status reports only counts/booleans so the residual is visible.
+struct PermanentMacPair {
+    bool hasPermanent = false;
+    bool wireless = false;
+    Mac6 current{};
+    Mac6 permanent{};
+};
+
+struct PermanentMacSummary {
+    size_t adapters = 0;
+    size_t withPermanent = 0;
+    size_t currentEqualsPermanent = 0;
+    size_t spoofMatchesCurrent = 0;
+    size_t spoofMatchesPermanent = 0;
+    size_t residual = 0;
+};
+
+bool IsWirelessInterfaceText(const std::string& raw) {
+    std::string t;
+    t.reserve(raw.size());
+    for (char c : raw) {
+        t.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c));
+    }
+    return t.find("wi-fi") != std::string::npos || t.find("wifi") != std::string::npos ||
+           t.find("wireless") != std::string::npos || t.find("wlan") != std::string::npos ||
+           t.find("802.11") != std::string::npos;
+}
+
+PermanentMacSummary SummarizePermanentMacs(const std::vector<PermanentMacPair>& rows,
+                                           const std::string& seed, bool computeSpoof) {
+    PermanentMacSummary s;
+    for (const PermanentMacPair& row : rows) {
+        ++s.adapters;
+        if (row.hasPermanent) {
+            ++s.withPermanent;
+            if (row.current == row.permanent) ++s.currentEqualsPermanent;
+        }
+        if (!computeSpoof || seed.empty()) continue;
+        const Mac6 orig = row.hasPermanent ? row.permanent : row.current;
+        const Mac6 spoof = DeriveAdapterMac(seed, orig, row.wireless);
+        const bool currentMatches = (spoof == row.current);
+        if (currentMatches) ++s.spoofMatchesCurrent;
+        if (row.hasPermanent && spoof == row.permanent) ++s.spoofMatchesPermanent;
+        if (row.hasPermanent && currentMatches && !(spoof == row.permanent)) ++s.residual;
+    }
+    return s;
+}
+
+bool QueryPermanentMacSummary(const std::string& seed, bool computeSpoof,
+                              PermanentMacSummary& out, std::wstring& error) {
+    out = PermanentMacSummary();
+    error.clear();
+    PMIB_IF_TABLE2 table = nullptr;
+    const DWORD rc = GetIfTable2(&table);
+    if (rc != NO_ERROR) {
+        error = Win32ErrorText(L"GetIfTable2", rc);
+        return false;
+    }
+    std::vector<PermanentMacPair> rows;
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+        const MIB_IF_ROW2& row = table->Table[i];
+        if (row.PhysicalAddressLength != 6) continue;
+        if (static_cast<ULONG>(row.Type) == 24) continue;  // IF_TYPE_SOFTWARE_LOOPBACK
+        bool anyCurrent = false;
+        for (size_t k = 0; k < 6; ++k) {
+            if (row.PhysicalAddress[k] != 0) anyCurrent = true;
+        }
+        if (!anyCurrent) continue;
+        PermanentMacPair p;
+        std::memcpy(p.current.data(), row.PhysicalAddress, 6);
+        for (size_t k = 0; k < 6; ++k) {
+            if (row.PermanentPhysicalAddress[k] != 0) p.hasPermanent = true;
+        }
+        std::memcpy(p.permanent.data(), row.PermanentPhysicalAddress, 6);
+        p.wireless = static_cast<ULONG>(row.MediaType) == 16 ||
+                     static_cast<ULONG>(row.PhysicalMediumType) == 9 ||
+                     IsWirelessInterfaceText(WideToUtf8(row.Alias)) ||
+                     IsWirelessInterfaceText(WideToUtf8(row.Description));
+        rows.push_back(p);
+    }
+    if (table != nullptr) FreeMibTable(table);
+    out = SummarizePermanentMacs(rows, seed, computeSpoof);
+    return true;
 }
 
 // 8-byte NTFS volume serial derived from seed, drive-specific domain
@@ -7315,6 +7426,12 @@ struct StatusSnapshot {
     std::wstring volumeErrorDetail;
     std::wstring netErrorDetail;
     std::wstring journalErrorDetail;
+
+    // Read-only NDIS cached permanent MAC summary (counts/booleans only; never
+    // prints raw MAC bytes). This surface is not writable in user mode.
+    bool permanentMacOk = false;
+    PermanentMacSummary permanentMac;
+    std::wstring permanentMacError;
 };
 
 std::wstring RegValueTextOrAbsent(const RegValue& v) {
@@ -7384,6 +7501,17 @@ StatusSnapshot CollectStatus() {
     } catch (const std::exception& exc) {
         s.netErrorDetail = Utf8ToWide(exc.what());
     }
+    try {
+        std::string seedUtf8;
+        if (!s.journalSeed.empty() && IsValidSeedText(s.journalSeed)) {
+            seedUtf8 = WideToUtf8(s.journalSeed);
+        }
+        s.permanentMacOk =
+            QueryPermanentMacSummary(seedUtf8, !seedUtf8.empty(), s.permanentMac, s.permanentMacError);
+    } catch (const std::exception& exc) {
+        s.permanentMacOk = false;
+        s.permanentMacError = Utf8ToWide(exc.what());
+    }
     return s;
 }
 
@@ -7443,6 +7571,23 @@ int CmdStatus(bool asJson) {
                 out += ", \"static\": " + std::string(s.neighborState == L"Permanent" ? "true" : "false");
             }
         }
+        out += "},\n";
+        out += "  \"permanentMac\": {";
+        if (!s.permanentMacOk) {
+            out += "\"error\": " + JsonQuote(s.permanentMacError);
+        } else {
+            out += "\"adapters\": " + std::to_string(s.permanentMac.adapters);
+            out += ", \"withPermanent\": " + std::to_string(s.permanentMac.withPermanent);
+            out += ", \"currentEqualsPermanent\": " +
+                   std::to_string(s.permanentMac.currentEqualsPermanent);
+            out += ", \"spoofMatchesCurrent\": " +
+                   std::to_string(s.permanentMac.spoofMatchesCurrent);
+            out += ", \"spoofMatchesPermanent\": " +
+                   std::to_string(s.permanentMac.spoofMatchesPermanent);
+            out += ", \"residual\": " + std::to_string(s.permanentMac.residual);
+            out += ", \"source\": \"ndis_ifblock_cached\"";
+            out += ", \"writable\": false";
+        }
         out += "}\n}\n";
         WriteAll(GetStdHandle(STD_OUTPUT_HANDLE), out);
         return 0;
@@ -7481,6 +7626,19 @@ int CmdStatus(bool asJson) {
     } else {
         Print(L"arp: ifIndex=" + std::to_wstring(s.ifIndex) + L" gateway=" + s.gateway + L" mac=" +
               s.neighborMac + L" state=" + s.neighborState);
+    }
+    if (!s.permanentMacOk) {
+        Print(L"permanentMac: ERROR " + s.permanentMacError);
+    } else {
+        Print(L"permanentMac: adapters=" + std::to_wstring(s.permanentMac.adapters) +
+              L" withPermanent=" + std::to_wstring(s.permanentMac.withPermanent) +
+              L" currentEqualsPermanent=" +
+              std::to_wstring(s.permanentMac.currentEqualsPermanent) +
+              L" spoofMatchesCurrent=" + std::to_wstring(s.permanentMac.spoofMatchesCurrent) +
+              L" spoofMatchesPermanent=" +
+              std::to_wstring(s.permanentMac.spoofMatchesPermanent) +
+              L" residual=" + std::to_wstring(s.permanentMac.residual) +
+              L" source=ndis_ifblock_cached writable=false");
     }
     return 0;
 }
@@ -7740,6 +7898,79 @@ int CmdSelftest() {
     check(ParseMac(L"02:00:00:00:00:99") == (Mac6{0x02, 0, 0, 0, 0, 0x99}), "mac colon separator");
     expectThrow([] { ParseMac(L"FE-B2-14-35-BF"); }, "mac short");
     expectThrow([] { ParseMac(L"FE-B2-14-35-BF-GG"); }, "mac bad digit");
+
+    // PermanentAddress / NDIS cached permanent MAC diagnostics (v4.5.28).
+    // The cached NDIS surface is read-only here; summary/classification vectors
+    // verify that the spoof/current/permanent relationship is reported honestly.
+    {
+        const Mac6 orig = ParseMac(L"00-1B-21-AA-BB-CC");
+        const Mac6 spoof = DeriveAdapterMac("seed-a", orig, false);
+        check(FormatMac(spoof) == L"00-1B-21-0B-DC-16", "nic adapter mac global vector");
+        const Mac6 wifiSpoof = DeriveAdapterMac("seed-a", orig, true);
+        check(FormatMac(wifiSpoof) == L"02-1B-21-0B-DC-16" &&
+                  (wifiSpoof[0] & 0x03) == 0x02,
+              "nic adapter mac wireless laa vector");
+
+        std::vector<PermanentMacPair> rows;
+        PermanentMacPair row;
+        row.hasPermanent = false;
+        row.current = orig;
+        rows.push_back(row);
+        PermanentMacSummary sum = SummarizePermanentMacs(rows, "seed-a", true);
+        check(sum.adapters == 1 && sum.withPermanent == 0 && sum.residual == 0,
+              "permanent mac summary absent permanent");
+
+        rows.clear();
+        row = PermanentMacPair();
+        row.hasPermanent = true;
+        row.current = orig;
+        row.permanent = orig;
+        rows.push_back(row);
+        sum = SummarizePermanentMacs(rows, "seed-a", true);
+        check(sum.adapters == 1 && sum.withPermanent == 1 && sum.currentEqualsPermanent == 1 &&
+                  sum.spoofMatchesCurrent == 0 && sum.spoofMatchesPermanent == 0 &&
+                  sum.residual == 0,
+              "permanent mac summary original state");
+
+        rows.clear();
+        row = PermanentMacPair();
+        row.hasPermanent = true;
+        row.current = spoof;
+        row.permanent = orig;
+        rows.push_back(row);
+        sum = SummarizePermanentMacs(rows, "seed-a", true);
+        check(sum.currentEqualsPermanent == 0 && sum.spoofMatchesCurrent == 1 &&
+                  sum.spoofMatchesPermanent == 0 && sum.residual == 1,
+              "permanent mac summary residual");
+
+        rows.clear();
+        row = PermanentMacPair();
+        row.hasPermanent = true;
+        row.current = spoof;
+        row.permanent = spoof;
+        rows.push_back(row);
+        sum = SummarizePermanentMacs(rows, "seed-a", true);
+        check(sum.currentEqualsPermanent == 1 && sum.spoofMatchesCurrent == 1 &&
+                  sum.spoofMatchesPermanent == 1 && sum.residual == 0,
+              "permanent mac summary matches spoof");
+
+        rows.clear();
+        row = PermanentMacPair();
+        row.hasPermanent = true;
+        row.wireless = true;
+        row.current = wifiSpoof;
+        row.permanent = orig;
+        rows.push_back(row);
+        sum = SummarizePermanentMacs(rows, "seed-a", true);
+        check(sum.spoofMatchesCurrent == 1 && sum.spoofMatchesPermanent == 0 &&
+                  sum.residual == 1,
+              "permanent mac summary wireless laa residual");
+
+        rows.clear();
+        sum = SummarizePermanentMacs(rows, "seed-a", false);
+        check(sum.adapters == 0 && sum.withPermanent == 0 && sum.residual == 0,
+              "permanent mac summary empty");
+    }
 
     // NIC PnP registry derivation helpers.
     {
@@ -8596,7 +8827,8 @@ void PrintHelp() {
     Print(L"  CfgCtl.exe restore");
     Print(L"      Undo values recorded in the journal (no-op when no journal exists).");
     Print(L"  CfgCtl.exe status [--json]");
-    Print(L"      Read-only report of current identifiers, journal and gateway neighbor.");
+    Print(L"      Read-only report of current identifiers, journal, gateway neighbor and");
+    Print(L"      NDIS cached PermanentAddress residual counts/booleans (never raw MACs).");
     Print(L"  CfgCtl.exe scrub-net [--quiet]");
     Print(L"      Idempotently align DHCP gateway MAC/DNS cache, NDI NetworkAddress default,");
     Print(L"      DHCPv6 DUID, stale NetworkList signature MAC/suffix, GPU VBIOS, CPU and");
