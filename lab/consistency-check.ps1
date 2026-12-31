@@ -139,6 +139,43 @@ public static class HwCheck
         return b;
     }
 
+    // RawSMBIOSData (8-byte header + structure table) header/structure sanity.
+    public static bool SmbiosBlobHeaderValid(byte[] b)
+    {
+        if (b == null || b.Length < 8) return false;
+        int tlen = BitConverter.ToInt32(b, 4);
+        return tlen >= 4 && 8 + tlen <= b.Length;
+    }
+
+    // Returns Type 1 serial and canonical UUID text from a RawSMBIOSData blob
+    // (e.g. mssmbios\Data\SMBiosData); empty strings when absent/malformed.
+    public static string[] SmbiosType1FromBlob(byte[] b)
+    {
+        string[] empty = new string[] { "", "" };
+        if (!SmbiosBlobHeaderValid(b)) return empty;
+        int end = 8 + BitConverter.ToInt32(b, 4);
+        int p = 8;
+        while (p + 4 <= end)
+        {
+            byte type = b[p], slen = b[p + 1];
+            if (slen < 4 || p + slen > end) break;
+            int s = p + slen, e = s;
+            while (e + 1 < end && !(b[e] == 0 && b[e + 1] == 0)) e++;
+            if (e + 1 >= end) break;
+            if (type == 1 && slen >= 0x19)
+            {
+                string serial = Str(b, s, e, b[p + 7]);
+                int u = p + 8;
+                string uuid = string.Format("{0:X2}{1:X2}{2:X2}{3:X2}-{4:X2}{5:X2}-{6:X2}{7:X2}-{8:X2}{9:X2}-{10:X2}{11:X2}{12:X2}{13:X2}{14:X2}{15:X2}",
+                    b[u + 3], b[u + 2], b[u + 1], b[u], b[u + 5], b[u + 4], b[u + 7], b[u + 6],
+                    b[u + 8], b[u + 9], b[u + 10], b[u + 11], b[u + 12], b[u + 13], b[u + 14], b[u + 15]);
+                return new string[] { serial, uuid };
+            }
+            p = e + 2;
+        }
+        return empty;
+    }
+
     // ACPI table summary: signatures/counts and MSDM presence/length only; never
     // returns table contents (MSDM contains the OEM product key).
     public static string AcpiInfo()
@@ -419,6 +456,7 @@ try {
         if (-not [string]::IsNullOrWhiteSpace([string]$breg.ChassisVersion)) { Check 'biosreg.ChassisVersion==chassis.version' ([string]$breg.ChassisVersion) ([string]$ch.Version) }
         if (-not [string]::IsNullOrWhiteSpace([string]$breg.ChassisSerialNumber)) { Check 'biosreg.ChassisSerialNumber==chassis.serialNumber' ([string]$breg.ChassisSerialNumber) ([string]$ch.SerialNumber) }
         if (-not [string]::IsNullOrWhiteSpace([string]$breg.ChassisAssetTag)) { Check 'biosreg.ChassisAssetTag==chassis.smbiosAssetTag' ([string]$breg.ChassisAssetTag) ([string]$ch.SMBIOSAssetTag) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$breg.SystemUUID)) { Check 'biosreg.SystemUUID==csp.uuid' (([string]$breg.SystemUUID).Trim().Trim('{','}').ToUpperInvariant()) (([string]$csp.UUID).Trim().Trim('{','}').ToUpperInvariant()) }
     }
 } catch { }
 
@@ -440,6 +478,8 @@ try {
         if (-not [string]::IsNullOrWhiteSpace([string]$si.ChassisVersion)) { Check 'sysinfo.ChassisVersion==chassis.version' ([string]$si.ChassisVersion) ([string]$ch.Version) }
         if (-not [string]::IsNullOrWhiteSpace([string]$si.ChassisSerialNumber)) { Check 'sysinfo.ChassisSerialNumber==chassis.serialNumber' ([string]$si.ChassisSerialNumber) ([string]$ch.SerialNumber) }
         if (-not [string]::IsNullOrWhiteSpace([string]$si.ChassisAssetTag)) { Check 'sysinfo.ChassisAssetTag==chassis.smbiosAssetTag' ([string]$si.ChassisAssetTag) ([string]$ch.SMBIOSAssetTag) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.SystemUUID)) { Check 'sysinfo.SystemUUID==csp.uuid' (([string]$si.SystemUUID).Trim().Trim('{','}').ToUpperInvariant()) (([string]$csp.UUID).Trim().Trim('{','}').ToUpperInvariant()) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.UUID)) { Check 'sysinfo.UUID==csp.uuid' (([string]$si.UUID).Trim().Trim('{','}').ToUpperInvariant()) (([string]$csp.UUID).Trim().Trim('{','}').ToUpperInvariant()) }
     }
     $hc = Get-ItemProperty 'HKLM:\SYSTEM\HardwareConfig\Current' -ErrorAction SilentlyContinue
     if ($null -ne $hc) {
@@ -457,18 +497,60 @@ try {
         if (-not [string]::IsNullOrWhiteSpace([string]$hc.ChassisVersion)) { Check 'hardwareconfig.ChassisVersion==chassis.version' ([string]$hc.ChassisVersion) ([string]$ch.Version) }
         if (-not [string]::IsNullOrWhiteSpace([string]$hc.ChassisSerialNumber)) { Check 'hardwareconfig.ChassisSerialNumber==chassis.serialNumber' ([string]$hc.ChassisSerialNumber) ([string]$ch.SerialNumber) }
         if (-not [string]::IsNullOrWhiteSpace([string]$hc.ChassisAssetTag)) { Check 'hardwareconfig.ChassisAssetTag==chassis.smbiosAssetTag' ([string]$hc.ChassisAssetTag) ([string]$ch.SMBIOSAssetTag) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemUUID)) { Check 'hardwareconfig.SystemUUID==csp.uuid' (([string]$hc.SystemUUID).Trim().Trim('{','}').ToUpperInvariant()) (([string]$csp.UUID).Trim().Trim('{','}').ToUpperInvariant()) }
     }
 } catch { }
 
-# ---------- ACPI / MSDM and mssmbios cache audit (INFO only) ----------
+# ---------- ACPI / MSDM and mssmbios cache audit (hash/boolean only) ----------
 try { Write-Output ("INFO acpi." + [HwCheck]::AcpiInfo()) } catch { }
 try {
     $rawSm = [HwCheck]::RawSmbios()
-    $msCache = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\mssmbios\Data' -Name 'SMBiosData' -ErrorAction Stop).SMBiosData
-    if ($rawSm -is [byte[]] -and $msCache -is [byte[]]) {
-        $sha = [System.Security.Cryptography.SHA256]::Create()
-        $same = (($rawSm.Length -eq $msCache.Length) -and ([Convert]::ToBase64String($sha.ComputeHash($rawSm)) -eq [Convert]::ToBase64String($sha.ComputeHash($msCache))))
-        Write-Output ('INFO smbios.cache_matches_raw=' + $same)
+    $msCache = $null
+    $msPresent = $false
+    try {
+        $msCache = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\mssmbios\Data' -Name 'SMBiosData' -ErrorAction Stop).SMBiosData
+        $msPresent = ($msCache -is [byte[]])
+    } catch { }
+    $rawPresent = ($rawSm -is [byte[]])
+    $rawSha = if ($rawPresent) { Sha8Bytes $rawSm } else { '-' }
+    $cacheSha = if ($msPresent) { Sha8Bytes $msCache } else { '-' }
+    $rawHdr = if ($rawPresent) { [bool][HwCheck]::SmbiosBlobHeaderValid($rawSm) } else { $false }
+    $cacheHdr = if ($msPresent) { [bool][HwCheck]::SmbiosBlobHeaderValid($msCache) } else { $false }
+    $same = [bool]($rawPresent -and $msPresent -and $rawHdr -and $cacheHdr -and ($rawSm.Length -eq $msCache.Length) -and ($rawSha -eq $cacheSha))
+    $rawT1 = @('', '')
+    $cacheT1 = @('', '')
+    if ($rawPresent -and $rawHdr) { $rawT1 = @([HwCheck]::SmbiosType1FromBlob($rawSm)) }
+    if ($msPresent -and $cacheHdr) { $cacheT1 = @([HwCheck]::SmbiosType1FromBlob($msCache)) }
+    $uuidMatch = [bool]($rawT1.Count -ge 2 -and $cacheT1.Count -ge 2 -and $rawT1[1] -and $cacheT1[1] -and ($rawT1[1] -ieq $cacheT1[1]))
+    $serialMatch = [bool]($rawT1.Count -ge 2 -and $cacheT1.Count -ge 2 -and $rawT1[0] -and $cacheT1[0] -and ($rawT1[0] -ceq $cacheT1[0]))
+    Write-Output ('INFO smbios.cache_present=' + $msPresent + ' raw_present=' + $rawPresent +
+        ' cache_len=' + $(if ($msPresent) { $msCache.Length } else { 0 }) +
+        ' raw_len=' + $(if ($rawPresent) { $rawSm.Length } else { 0 }) +
+        ' cache_sha8=' + $cacheSha + ' raw_sha8=' + $rawSha +
+        ' cache_header_valid=' + $cacheHdr + ' raw_header_valid=' + $rawHdr +
+        ' cache_matches_raw=' + $same)
+    Write-Output ('INFO smbios.cache_alignment=' + $same +
+        ' cache_uuid_matches_raw=' + $uuidMatch + ' cache_serial_matches_raw=' + $serialMatch +
+        ' raw_uuid_sha8=' + (Sha8 $rawT1[1]) + ' cache_uuid_sha8=' + (Sha8 $cacheT1[1]) +
+        ' raw_serial_sha8=' + (Sha8 $rawT1[0]) + ' cache_serial_sha8=' + (Sha8 $cacheT1[0]))
+    if ($msPresent) { Check 'smbios.cache.headerValid' ([bool]$cacheHdr) $true }
+    $regUuidCopies = @(
+        [pscustomobject]@{ Name = 'sysinfo.SystemUUID'; Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\SystemInformation'; Value = 'SystemUUID' },
+        [pscustomobject]@{ Name = 'sysinfo.UUID'; Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\SystemInformation'; Value = 'UUID' },
+        [pscustomobject]@{ Name = 'hardwareconfig.SystemUUID'; Path = 'HKLM:\SYSTEM\HardwareConfig\Current'; Value = 'SystemUUID' },
+        [pscustomobject]@{ Name = 'biosreg.SystemUUID'; Path = 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS'; Value = 'SystemUUID' })
+    foreach ($ru in $regUuidCopies) {
+        try {
+            $ruProps = Get-ItemProperty -LiteralPath $ru.Path -Name $ru.Value -ErrorAction Stop
+            $uv = [string]$ruProps.PSObject.Properties[$ru.Value].Value
+            if (-not [string]::IsNullOrWhiteSpace($uv)) {
+                $normUv = $uv.Trim().Trim('{','}').ToUpperInvariant()
+                $mRaw = [bool]($rawT1[1] -and ($normUv -ieq $rawT1[1].ToUpperInvariant()))
+                $mCache = [bool]($cacheT1[1] -and ($normUv -ieq $cacheT1[1].ToUpperInvariant()))
+                Write-Output ('INFO smbios.' + $ru.Name + ' sha8=' + (Sha8 $normUv) +
+                    ' matches_raw=' + $mRaw + ' matches_cache=' + $mCache)
+            }
+        } catch { }
     }
 } catch { }
 
@@ -670,7 +752,8 @@ if ($gpu) {
             $umdgOk = [HwCheck]::IsCanonicalUuidText($umdg, $true)
             Check 'gpu.userModeDriverGuid.shapeValid' ([bool]$umdgOk) $true
             Write-Output ("INFO gpu.user_mode_driver_guid_sha8=" + (Sha8 $umdg) +
-                " shape_valid=" + [bool]$umdgOk + " derived_v4=" + [HwCheck]::IsDerivedV4UuidText($umdg))
+                " shape_valid=" + [bool]$umdgOk + " derived_v4=" + [HwCheck]::IsDerivedV4UuidText($umdg) +
+                " state=" + $(if (Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat') { 'active' } else { 'original' }))
         }
     }
     # Reachable GPU UUID cache copies across the same roots as CfgCtl BuildPlan:
@@ -797,6 +880,7 @@ if ($gpu) {
             }
         }
     }
+    $gpuSpoofActive = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
     $script:gpuAllCopies = New-Object System.Collections.ArrayList
     $script:gpuUuidCanonical = $true
     $script:gpuUuidV4 = $true
@@ -838,21 +922,32 @@ if ($gpu) {
         $stHash = if ($sortedHashes.Count -gt 0) { Sha8 ($sortedHashes -join '|') } else { '-' }
         Write-Output ("INFO gpu.uuid_surface=" + $sn + " keys=" + $st.Keys + " values=" + $st.Values +
             " uuid_copies=" + $st.Uuids + " canonical=" + [bool]$st.Canonical +
-            " derived_v4=" + [bool]$st.V4 + " sha8=" + $stHash)
+            " derived_v4=" + [bool]$st.V4 + " state=" + $(if ($gpuSpoofActive) { 'active' } else { 'original' }) +
+            " sha8=" + $stHash)
     }
     $gpuUuidCopies = @($script:gpuAllCopies)
     $gpuUuidCanonical = [bool]$script:gpuUuidCanonical
     $gpuUuidV4 = [bool]$script:gpuUuidV4
     if ($gpuUuidCopies.Count -gt 0) {
         Check 'gpu.uuidCopiesCanonical' $gpuUuidCanonical $true
-        Check 'gpu.uuidCopiesDerivedV4' $gpuUuidV4 $true
+        if ($gpuSpoofActive) {
+            # Active spoof state: CfgCtl-derived GPU UUID caches must be RFC4122 v4.
+            Check 'gpu.uuidCopiesDerivedV4' $gpuUuidV4 $true
+        } else {
+            # ORIGINAL state: real hardware GPU UUIDs (e.g. GPU-<v1 UUID>) are
+            # not necessarily RFC4122 v4, so report INFO instead of false-FAIL.
+            Write-Output ("INFO gpu.uuidCopiesDerivedV4=INFO original_state=1 derived_v4=" +
+                $gpuUuidV4 + " journal_active=0 note=original_hardware_gpu_uuid_not_required_v4")
+        }
         $gpuUuidDistinct = @($gpuUuidCopies | Sort-Object -Unique)
         Write-Output ("INFO gpu.uuid_copies=" + $gpuUuidCopies.Count +
             " uuid_distinct=" + $gpuUuidDistinct.Count +
             " uuid_sha8=" + (Sha8 (($gpuUuidDistinct | Sort-Object) -join '|')) +
-            " canonical=" + $gpuUuidCanonical + " derived_v4=" + $gpuUuidV4)
+            " canonical=" + $gpuUuidCanonical + " derived_v4=" + $gpuUuidV4 +
+            " state=" + $(if ($gpuSpoofActive) { 'active' } else { 'original' }) +
+            " derived_v4_enforced=" + [bool]$gpuSpoofActive)
     } else {
-        Write-Output "INFO gpu.uuid_copies=0"
+        Write-Output ("INFO gpu.uuid_copies=0 state=" + $(if ($gpuSpoofActive) { 'active' } else { 'original' }))
     }
     $nvCachePresent = [int]$script:nvCachePresent
     $nvCacheHashes = @($script:nvCacheHashes)

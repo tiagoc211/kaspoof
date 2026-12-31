@@ -137,6 +137,52 @@ def test_cfgctl_mirrors_smbios_fields_caches_and_selftest_vectors() -> None:
     assert "if (orig.empty() || derived.empty() || orig == derived) return;" in src
     assert "if (WideToUtf8(RegStringFromBytes(v.data)) != orig) return;" in src
     assert "if (orig.empty() || IsSmbiosPlaceholder(orig)) return std::string();" in src
+    # v4.5.29 immediate SMBIOS cache patch + journal/scrub/selftest contract.
+    for token in (
+        "const wchar_t* const kMssmbiosDataKey =",
+        "const wchar_t* const kMssmbiosDataValue = L\"SMBiosData\";",
+        "bool ParseSmbiosRawBlob(",
+        "bool BuildDerivedSmbiosTable(",
+        "bool ChooseSmbiosCacheSource(",
+        "enum class SmbiosCacheScrubAction",
+        "SmbiosCacheScrubAction DecideSmbiosCacheScrub(",
+        "void AddSmbiosLiveCachePlan(",
+        "AddSmbiosOemCachePlan(plan, seedUtf8);\n        AddSmbiosLiveCachePlan(plan, seedUtf8);",
+        "AddRegBinaryPlan(plan, kMssmbiosDataKey, kMssmbiosDataValue, derived);",
+        "BuildDerivedSmbiosTable(seedUtf8, source, derived, &info)",
+        "raw_cache_mismatch",
+        "smbios cache: skipped (",
+        "smbios cache: live SMBiosData rewritten (",
+        "firmware raw table still original until UEFI reboot",
+        "SmbiosCacheScrubAction::AlreadyDerived",
+        "SmbiosCacheScrubAction::SkipUnrelated",
+        "smbios_cache_already_derived=",
+        "smbios_cache_skipped=",
+        "smbios table rewrite length and header preserved",
+        "smbios table rewrite type0 fields",
+        "smbios table rewrite type1 serial relation",
+        "smbios table rewrite type1 uuid MAC-coherent vector",
+        "smbios table rewrite type2 domains",
+        "smbios table rewrite type3 chassis serial and oem",
+        "smbios table rewrite type4 domains",
+        "smbios table rewrite type17 populated indexed domains",
+        "smbios table rewrite type17 empty slot preserved",
+        "smbios table rewrite type22 battery serial",
+        "smbios table rewrite type11 token scrub",
+        "smbios cache restore original exact",
+        "smbios cache journal original roundtrip",
+        "smbios cache scrub rewrite and idempotent",
+        "smbios cache scrub unrelated refresh preserved",
+        "smbios cache raw/cache mismatch skipped",
+        "smbios cache source raw aligned",
+        "smbios cache source cache fallback",
+        "smbios table malformed short no-op",
+        "smbios table unsupported length no-op",
+        "smbios table malformed string set no-op",
+        "smbios table malformed missing end no-op",
+        "smbios table unsupported structure no-op",
+    ):
+        assert token in src, token
 
 
 def test_reporting_docs_and_version_4526() -> None:
@@ -173,6 +219,19 @@ def test_reporting_docs_and_version_4526() -> None:
         "hardwareconfig.BIOSVersion==bios.smbiosBIOSVersion",
         "hardwareconfig.BaseBoardVersion==baseboard.version",
         "hardwareconfig.ChassisVersion==chassis.version",
+        "SmbiosBlobHeaderValid",
+        "SmbiosType1FromBlob",
+        "smbios.cache_present=",
+        "smbios.cache_alignment=",
+        "cache_uuid_matches_raw=",
+        "cache_serial_matches_raw=",
+        "cache_header_valid=",
+        "smbios.cache.headerValid",
+        "matches_raw=",
+        "matches_cache=",
+        "biosreg.SystemUUID==csp.uuid",
+        "sysinfo.SystemUUID==csp.uuid",
+        "hardwareconfig.SystemUUID==csp.uuid",
     ):
         assert token in cons, token
     # Architecture unchanged: no auto-load reintroduction, manual two-phase kept.

@@ -176,3 +176,32 @@ def test_uefi_smbios_type17_vectors(tmp_path: Path) -> None:
     assert build.returncode == 0, build.stdout + build.stderr
     run = subprocess.run([str(exe)], capture_output=True, text=True)
     assert run.returncode == 0, run.stdout + run.stderr
+
+
+def test_cfgctl_smbios_uuid_mirror_golden_vectors() -> None:
+    """CfgCtl mirrors the UEFI MAC-coherent UUID + serial relation vectors."""
+    cfg = (ROOT / "lab/CfgCtl.cpp").read_text(encoding="utf-8")
+    for token in (
+        "Uuid16 SmbiosUuidLeToStd(",
+        "void SmbiosUuidStdToLe(",
+        "Uuid16 DeriveSmbiosUuid(const std::string& seed, const std::string& domain,",
+        "const Uuid16& origStd)",
+        "DeriveMacFromOriginal(seed, origMac)",
+        "origStd[10], origStd[11], origStd[12],",
+        "std::string FormatSmbiosUuidCompact(",
+        "const Uuid16 macUuid1 = DeriveSmbiosUuid(\"test-seed\", \"system-uuid\", origUuid1);",
+        "AAAB674C-5F50-4900-92D3-001B2164A8DE",
+        "AAAB674C-5F50-4900-92D3-001018BE66B6",
+        "AAAB674C-5F50-4900-92D3-E4E74987FCCD",
+        "smbios uuid MAC-coherent golden vector 1",
+        "smbios uuid MAC-coherent golden vector LAA fallback",
+        "smbios uuid MAC-coherent golden vector target-shaped suffix",
+        "smbios table rewrite type1 uuid MAC-coherent vector",
+        "smbios table rewrite type1 serial relation",
+        "JCB41848",
+    ):
+        assert token in cfg, token
+    # Cached UUID registry copies use the original UUID's last 6 bytes.
+    assert "DeriveSmbiosUuid(seedUtf8, \"system-uuid\", id.uuidStd)" in cfg
+    assert "id.uuidStd = SmbiosUuidLeToStd(u);" in cfg
+    assert "id.hasUuidStd = true;" in cfg

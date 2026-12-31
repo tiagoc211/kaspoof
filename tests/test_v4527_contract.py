@@ -143,8 +143,22 @@ def test_gpu_vbios_plan_scrub_and_monitor_audit_contract() -> None:
         "monitor.count=",
         "kernel-enumerated-keypath",
         "direct_pci_dxgi_nvapi_nvml_driver_version",
+        # v4.5.29: derived_v4 only enforced while the spoof journal is active;
+        # ORIGINAL state reports INFO (hardware GPU UUIDs may be v1/other).
+        "$gpuSpoofActive = Test-Path -LiteralPath 'C:\\ProgramData\\OemCfg\\cfg-journal.dat'",
+        "if ($gpuSpoofActive) {",
+        "INFO gpu.uuidCopiesDerivedV4=INFO original_state=1",
+        "note=original_hardware_gpu_uuid_not_required_v4",
+        "derived_v4_enforced=",
+        "'active' } else { 'original' }",
     ):
         assert token in cons, token
+    # Active state still fails on non-v4 derived GPU UUIDs; original state does not.
+    gpu_block = cons[cons.index("$gpuSpoofActive = Test-Path"):cons.index("$derivedDiff =")]
+    assert "Check 'gpu.uuidCopiesDerivedV4' $gpuUuidV4 $true" in gpu_block
+    assert gpu_block.index("if ($gpuSpoofActive)") < gpu_block.index(
+        "Check 'gpu.uuidCopiesDerivedV4' $gpuUuidV4 $true"
+    )
 
 
 def test_v4527_version_docs_release_notes_and_residuals() -> None:

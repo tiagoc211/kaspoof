@@ -173,6 +173,13 @@ const wchar_t* const kJournalPath = L"C:\\ProgramData\\OemCfg\\cfg-journal.dat";
 const char* const kJournalMagic = "# cfgctl journal v1";
 const char* const kJournalMagicLegacy = "# hwidctl journal v1";  // pre-rename journals
 
+// mssmbios keeps a copy of the raw SMBIOS table (RawSMBIOSData: 8-byte header
+// followed by the SMBIOS structure table). CfgCtl rewrites the same fields the
+// UEFI loader derives so GetSystemFirmwareTable('RSMB')/WMI reflect them before
+// the next reboot; the original blob is journaled and restored exactly.
+const wchar_t* const kMssmbiosDataKey = L"SYSTEM\\CurrentControlSet\\Services\\mssmbios\\Data";
+const wchar_t* const kMssmbiosDataValue = L"SMBiosData";
+
 // The master seed domain that every identifier derives from.
 // Use a seed that looks like a real OEM's catalog code (e.g., "oemcfg") rather than
 // a versioned string like "hwidlab/hwidctl/v1/".
@@ -3516,6 +3523,8 @@ struct SmbiosIdentity {
     bool ok = false;
     bool hasType0 = false, hasType1 = false, hasType2 = false, hasType3 = false, hasType4 = false;
     std::string serial, uuid, sku, family, product, manufacturer, version;
+    Uuid16 uuidStd{};
+    bool hasUuidStd = false;
     std::string biosVendor, biosVersion, biosDate;
     std::string boardManufacturer, boardProduct, boardVersion, boardSerial, boardAsset;
     std::string chassisManufacturer, chassisVersion, chassisSerial, chassisAsset;
@@ -3703,25 +3712,427 @@ std::string DeriveSmbiosFamily(const std::string& seed, const std::string& domai
     return out;
 }
 
-Uuid16 DeriveSmbiosUuid(const std::string& seed, const std::string& domain) {
-    Hash32 h = Sha256("hwidlab/smbios/v1/" + domain + ":" + seed);
+Uuid16 SmbiosUuidLeToStd(const uint8_t* raw) {
+    Uuid16 v{};
+    v[0] = raw[3]; v[1] = raw[2]; v[2] = raw[1]; v[3] = raw[0];
+    v[4] = raw[5]; v[5] = raw[4];
+    v[6] = raw[7]; v[7] = raw[6];
+    for (size_t i = 8; i < 16; ++i) v[i] = raw[i];
+    return v;
+}
+
+void SmbiosUuidStdToLe(const Uuid16& v, uint8_t* raw) {
+    raw[0] = v[3]; raw[1] = v[2]; raw[2] = v[1]; raw[3] = v[0];
+    raw[4] = v[5]; raw[5] = v[4];
+    raw[6] = v[7]; raw[7] = v[6];
+    for (size_t i = 8; i < 16; ++i) raw[i] = v[i];
+}
+
+Hash32 DeriveSmbiosHash(const std::string& seed, const std::string& domain) {
+    return Sha256("hwidlab/smbios/v1/" + domain + ":" + seed);
+}
+
+std::string FormatSmbiosUuidCompact(const Uuid16& v, bool upper) {
+    const char* digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    std::string out;
+    out.reserve(32);
+    for (uint8_t b : v) {
+        out.push_back(digits[b >> 4]);
+        out.push_back(digits[b & 0x0F]);
+    }
+    return out;
+}
+
+// Mirrors lab/uefi/OemCfgUefi.c derive_uuid_le(): standard 16-byte UUID value
+// where the first 10 bytes come from the existing system-uuid hash with RFC
+// 4122 v4/variant bits and the last 6 bytes are the canonical netcfg v2
+// Ethernet/global MAC derivation from the ORIGINAL UUID's last 6 bytes (raw
+// SMBIOS Type 1 bytes 10..15, identical to standard bytes 10..15 after the
+// bytes_le field swaps). origStd is the ORIGINAL standard-order UUID value.
+Uuid16 DeriveSmbiosUuid(const std::string& seed, const std::string& domain,
+                        const Uuid16& origStd) {
+    Hash32 h = DeriveSmbiosHash(seed, domain);
     h[6] = static_cast<uint8_t>((h[6] & 0x0F) | 0x40);
     h[8] = static_cast<uint8_t>((h[8] & 0x3F) | 0x80);
+    Mac6 origMac{origStd[10], origStd[11], origStd[12],
+                 origStd[13], origStd[14], origStd[15]};
+    const Mac6 mac = DeriveMacFromOriginal(seed, origMac);
+    for (size_t i = 0; i < 6; ++i) h[10 + i] = mac[i];
     Uuid16 out{};
     std::copy(h.begin(), h.begin() + 16, out.begin());
     return out;
 }
 
-SmbiosIdentity ReadSmbiosIdentity() {
+struct SmbiosStringSpan {
+    size_t off = 0;  // absolute offset in the raw SMBIOS blob (incl. 8-byte header)
+    size_t len = 0;
+};
+
+struct SmbiosTableStruct {
+    uint8_t type = 0;
+    uint8_t fmtLen = 0;
+    size_t fmtOff = 0;  // absolute offset of formatted area in the blob
+    std::vector<SmbiosStringSpan> strings;
+};
+
+struct SmbiosTablePatchInfo {
+    bool changed = false;
+    int applied = 0;
+    int skipped = 0;
+    std::string reason;
+};
+
+// Parse RawSMBIOSData (8-byte header + SMBIOS structure table) with the same
+// limits/termination rules as OemCfgUefi.c parse_table(): <=192 structures,
+// <=24 strings per structure, strings <=255 bytes, Type 127 terminator.
+bool ParseSmbiosRawBlob(const Bytes& blob, std::vector<SmbiosTableStruct>& out,
+                        size_t& tableLen, std::string& reason) {
+    out.clear();
+    tableLen = 0;
+    if (blob.size() < 8) { reason = "smbios_blob_short"; return false; }
+    const uint32_t tlen = static_cast<uint32_t>(blob[4]) |
+                          (static_cast<uint32_t>(blob[5]) << 8) |
+                          (static_cast<uint32_t>(blob[6]) << 16) |
+                          (static_cast<uint32_t>(blob[7]) << 24);
+    if (tlen < 4 || static_cast<size_t>(tlen) > blob.size() - 8) {
+        reason = "smbios_length_invalid";
+        return false;
+    }
+    tableLen = tlen;
+    const uint8_t* t = blob.data() + 8;
+    const size_t n = tlen;
+    size_t p = 0;
+    bool sawEnd = false;
+    while (p < n) {
+        if (n - p < 4) { reason = "smbios_structure_truncated"; return false; }
+        const uint8_t type = t[p];
+        const uint8_t slen = t[p + 1];
+        if (slen < 4 || static_cast<size_t>(slen) > n - p) {
+            reason = "smbios_structure_length_invalid";
+            return false;
+        }
+        if (out.size() >= 192) { reason = "smbios_too_many_structures"; return false; }
+        const size_t q = p + slen;
+        size_t qe = q;
+        while (qe + 1 < n && !(t[qe] == 0 && t[qe + 1] == 0)) ++qe;
+        if (qe + 1 >= n) { reason = "smbios_string_set_unterminated"; return false; }
+        SmbiosTableStruct st;
+        st.type = type;
+        st.fmtLen = slen;
+        st.fmtOff = 8 + p;
+        size_t r = q;
+        while (r < qe) {
+            size_t e = r;
+            while (e < qe && t[e] != 0) ++e;
+            const size_t sl = e - r;
+            if (sl > 255) { reason = "smbios_string_too_long"; return false; }
+            if (st.strings.size() >= 24) { reason = "smbios_too_many_strings"; return false; }
+            st.strings.push_back(SmbiosStringSpan{8 + r, sl});
+            r = e + 1;
+        }
+        out.push_back(std::move(st));
+        p = qe + 2;
+        if (type == 127) { sawEnd = true; break; }
+    }
+    if (!sawEnd) { reason = "smbios_end_structure_missing"; return false; }
+    return true;
+}
+
+bool SmbiosTableGetString(const Bytes& blob, const SmbiosTableStruct& s, uint8_t idx,
+                          std::string& out) {
+    if (idx == 0 || static_cast<size_t>(idx) > s.strings.size()) return false;
+    const SmbiosStringSpan& sp = s.strings[static_cast<size_t>(idx) - 1];
+    if (sp.off + sp.len > blob.size()) return false;
+    out.assign(reinterpret_cast<const char*>(blob.data() + sp.off), sp.len);
+    return true;
+}
+
+bool SmbiosTableSetString(Bytes& blob, const SmbiosTableStruct& s, uint8_t idx,
+                          const std::string& value) {
+    if (idx == 0 || static_cast<size_t>(idx) > s.strings.size()) return false;
+    const SmbiosStringSpan& sp = s.strings[static_cast<size_t>(idx) - 1];
+    if (value.size() != sp.len || sp.off + sp.len > blob.size()) return false;
+    if (!value.empty()) std::memcpy(blob.data() + sp.off, value.data(), value.size());
+    return true;
+}
+
+bool SmbiosTableGetFieldString(const Bytes& blob, const SmbiosTableStruct& s, size_t off,
+                               std::string& out) {
+    if (off >= s.fmtLen) return false;
+    return SmbiosTableGetString(blob, s, blob[s.fmtOff + off], out);
+}
+
+struct SmbiosToken {
+    std::string orig;
+    std::string repl;
+};
+
+void SmbiosRecordToken(std::vector<SmbiosToken>& tokens, const std::string& orig,
+                       const std::string& repl) {
+    if (orig.size() < 4 || orig.size() != repl.size() || orig == repl) return;
+    for (const SmbiosToken& t : tokens) {
+        if (t.orig == orig) return;
+    }
+    if (tokens.size() >= 64) return;
+    tokens.push_back(SmbiosToken{orig, repl});
+}
+
+// Rewrite the same SMBIOS fields/domains OemCfgUefi.c apply_patches() derives:
+// Type 0/1/2/3/4/11/17/22 with identical placeholder policy, indexed domains,
+// Type 11 token scrubbing and Type 1 MAC-coherent UUID/serial relation. All
+// replacements preserve the original string/field lengths so the table layout,
+// header length and total blob size stay byte-valid; malformed/unsupported
+// input leaves out == input and returns false (callers must no-op safely).
+bool BuildDerivedSmbiosTable(const std::string& seed, const Bytes& input, Bytes& output,
+                             SmbiosTablePatchInfo* outInfo = nullptr) {
+    SmbiosTablePatchInfo info;
+    output = input;
+    std::vector<SmbiosTableStruct> structs;
+    size_t tableLen = 0;
+    if (!ParseSmbiosRawBlob(input, structs, tableLen, info.reason)) {
+        if (outInfo) *outInfo = info;
+        return false;
+    }
+    Bytes blob = input;
+    std::vector<SmbiosToken> tokens;
+    auto patternField = [&](const SmbiosTableStruct& s, size_t off, const std::string& domain,
+                            bool record) {
+        if (off >= s.fmtLen) { info.skipped++; return; }
+        std::string orig;
+        if (!SmbiosTableGetFieldString(blob, s, off, orig) || IsSmbiosPlaceholder(orig)) {
+            info.skipped++;
+            return;
+        }
+        const std::string val = DeriveSmbiosPattern(seed, domain, orig);
+        const uint8_t idx = blob[s.fmtOff + off];
+        if (val.size() != orig.size() || !SmbiosTableSetString(blob, s, idx, val)) {
+            info.skipped++;
+            return;
+        }
+        info.applied++;
+        if (record) SmbiosRecordToken(tokens, orig, val);
+    };
+    auto dateField = [&](const SmbiosTableStruct& s, size_t off, const std::string& domain) {
+        if (off >= s.fmtLen) { info.skipped++; return; }
+        std::string orig;
+        if (!SmbiosTableGetFieldString(blob, s, off, orig) || IsSmbiosPlaceholder(orig)) {
+            info.skipped++;
+            return;
+        }
+        const std::string val = DeriveSmbiosDate(seed, domain, orig);
+        const uint8_t idx = blob[s.fmtOff + off];
+        if (val.size() != orig.size() || !SmbiosTableSetString(blob, s, idx, val)) {
+            info.skipped++;
+            return;
+        }
+        info.applied++;
+        SmbiosRecordToken(tokens, orig, val);
+    };
+    auto familyField = [&](const SmbiosTableStruct& s, size_t off, const std::string& domain) {
+        if (off >= s.fmtLen) { info.skipped++; return; }
+        std::string orig;
+        if (!SmbiosTableGetFieldString(blob, s, off, orig) || IsSmbiosPlaceholder(orig)) {
+            info.skipped++;
+            return;
+        }
+        const std::string val = DeriveSmbiosFamily(seed, domain, orig);
+        const uint8_t idx = blob[s.fmtOff + off];
+        if (val.size() != orig.size() || !SmbiosTableSetString(blob, s, idx, val)) {
+            info.skipped++;
+            return;
+        }
+        info.applied++;
+        SmbiosRecordToken(tokens, orig, val);
+    };
+    auto indexedPattern = [&](const SmbiosTableStruct& s, size_t off, const std::string& base,
+                              size_t idx) {
+        patternField(s, off, SmbiosOccurrenceDomain(base, idx), true);
+    };
+    auto memPattern = [&](const SmbiosTableStruct& s, size_t off, const std::string& base,
+                          size_t idx) {
+        // OemCfgUefi.c patch_mem_string uses make_domain() (always "
+        // base:<n>" including occurrence 0).
+        patternField(s, off, base + ":" + std::to_string(idx), true);
+    };
+    auto memId16 = [&](const SmbiosTableStruct& s, size_t off, const std::string& base,
+                       size_t idx) {
+        if (off + 2 > s.fmtLen) return;
+        const uint16_t orig = static_cast<uint16_t>(blob[s.fmtOff + off]) |
+                              (static_cast<uint16_t>(blob[s.fmtOff + off + 1]) << 8);
+        if (orig == 0) return;
+        const Hash32 h = DeriveSmbiosHash(seed, base + ":" + std::to_string(idx));
+        uint16_t val = static_cast<uint16_t>((static_cast<uint16_t>(h[0]) << 8) | h[1]);
+        if (val == 0) val = 1;
+        blob[s.fmtOff + off] = static_cast<uint8_t>(val & 0xFF);
+        blob[s.fmtOff + off + 1] = static_cast<uint8_t>((val >> 8) & 0xFF);
+        info.applied++;
+    };
+
+    size_t t2Idx = 0, t3Idx = 0, t4Idx = 0, t22Idx = 0, memIdx = 0;
+    size_t type2Count = 0, type17Count = 0;
+    for (const SmbiosTableStruct& s : structs) {
+        if (s.type == 2) type2Count++;
+        if (s.type == 17) type17Count++;
+        if (s.type == 0) {
+            patternField(s, 0x04, "bios-vendor", true);
+            patternField(s, 0x05, "bios-version", true);
+            dateField(s, 0x08, "bios-date");
+        } else if (s.type == 1) {
+            patternField(s, 0x04, "system-manufacturer", true);
+            patternField(s, 0x05, "system-product", true);
+            patternField(s, 0x06, "system-version", true);
+            patternField(s, 0x07, "system-serial", true);
+            if (s.fmtLen >= 0x18) {
+                const uint8_t* oldRaw = blob.data() + s.fmtOff + 0x08;
+                const Uuid16 oldStd = SmbiosUuidLeToStd(oldRaw);
+                const Uuid16 newStd = DeriveSmbiosUuid(seed, "system-uuid", oldStd);
+                uint8_t newRaw[16];
+                SmbiosUuidStdToLe(newStd, newRaw);
+                std::memcpy(blob.data() + s.fmtOff + 0x08, newRaw, 16);
+                info.applied++;
+                bool zero = true, ones = true;
+                for (size_t k = 0; k < 16; ++k) {
+                    const uint8_t b = oldRaw[k];
+                    if (b != 0x00) zero = false;
+                    if (b != 0xFF) ones = false;
+                }
+                if (!(zero || ones)) {
+                    for (int form = 0; form < 6; ++form) {
+                        const bool upper = (form % 2) == 0;
+                        const bool braces = (form == 2 || form == 3);
+                        const bool hyphens = form < 4;
+                        const std::string before = hyphens
+                            ? FormatUuid(oldStd, braces, upper, false)
+                            : FormatSmbiosUuidCompact(oldStd, upper);
+                        const std::string after = hyphens
+                            ? FormatUuid(newStd, braces, upper, false)
+                            : FormatSmbiosUuidCompact(newStd, upper);
+                        SmbiosRecordToken(tokens, before, after);
+                    }
+                }
+            } else {
+                info.skipped++;
+            }
+            patternField(s, 0x19, "system-sku", true);
+            familyField(s, 0x1A, "system-family");
+        } else if (s.type == 2) {
+            const size_t idx = t2Idx++;
+            indexedPattern(s, 0x04, "baseboard-manufacturer", idx);
+            indexedPattern(s, 0x05, "baseboard-product", idx);
+            indexedPattern(s, 0x06, "baseboard-version", idx);
+            indexedPattern(s, 0x07, "baseboard-serial", idx);
+            indexedPattern(s, 0x08, "baseboard-asset", idx);
+        } else if (s.type == 3) {
+            const size_t idx = t3Idx++;
+            indexedPattern(s, 0x04, "chassis-manufacturer", idx);
+            indexedPattern(s, 0x06, "chassis-version", idx);
+            if (s.fmtLen > 0x07) {
+                std::string orig;
+                if (SmbiosTableGetFieldString(blob, s, 0x07, orig) && !orig.empty()) {
+                    const std::string domain = SmbiosOccurrenceDomain("chassis-serial", idx);
+                    const std::string val = DeriveSmbiosPattern(seed, domain, orig);
+                    const uint8_t strIdx = blob[s.fmtOff + 0x07];
+                    if (val.size() == orig.size() &&
+                        SmbiosTableSetString(blob, s, strIdx, val)) {
+                        info.applied++;
+                        if (!IsSmbiosPlaceholder(orig)) SmbiosRecordToken(tokens, orig, val);
+                    } else {
+                        info.skipped++;
+                    }
+                } else {
+                    info.skipped++;
+                }
+            }
+            if (s.fmtLen > 0x08) indexedPattern(s, 0x08, "chassis-asset", idx);
+            if (s.fmtLen >= 0x12) {
+                bool set = false;
+                for (size_t k = 0; k < 4; ++k) {
+                    const uint8_t b = blob[s.fmtOff + 0x0E + k];
+                    if (b != 0x00 && b != 0xFF) set = true;
+                }
+                if (set) {
+                    const Hash32 h =
+                        DeriveSmbiosHash(seed, SmbiosOccurrenceDomain("chassis-oem", idx));
+                    std::memcpy(blob.data() + s.fmtOff + 0x0E, h.data(), 4);
+                    info.applied++;
+                } else {
+                    info.skipped++;
+                }
+            } else {
+                info.skipped++;
+            }
+        } else if (s.type == 4) {
+            const size_t idx = t4Idx++;
+            indexedPattern(s, 0x07, "processor-manufacturer", idx);
+            indexedPattern(s, 0x10, "processor-version", idx);
+            indexedPattern(s, 0x20, "processor-serial", idx);
+            indexedPattern(s, 0x21, "processor-asset", idx);
+            indexedPattern(s, 0x22, "processor-part", idx);
+        } else if (s.type == 22) {
+            const size_t idx = t22Idx++;
+            if (s.fmtLen > 0x07) indexedPattern(s, 0x07, "battery-serial", idx);
+        } else if (s.type == 17) {
+            uint16_t msize = 0;
+            if (s.fmtLen >= 0x0E) {
+                msize = static_cast<uint16_t>(blob[s.fmtOff + 0x0C]) |
+                        (static_cast<uint16_t>(blob[s.fmtOff + 0x0D]) << 8);
+            }
+            if (msize == 0) {
+                info.skipped++;
+            } else {
+                const size_t idx = memIdx;
+                memPattern(s, 0x17, "memory-manufacturer", idx);
+                memPattern(s, 0x18, "memory-serial", idx);
+                memPattern(s, 0x19, "memory-asset", idx);
+                memPattern(s, 0x1A, "memory-part", idx);
+                memPattern(s, 0x2B, "memory-firmware", idx);
+                memId16(s, 0x2C, "memory-mfg-id", idx);
+                memId16(s, 0x2E, "memory-prod-id", idx);
+                memId16(s, 0x30, "memory-ctrl-mfg-id", idx);
+                memId16(s, 0x32, "memory-ctrl-prod-id", idx);
+                memIdx++;
+            }
+        }
+    }
+    if (type2Count == 0) info.skipped++;
+    if (type17Count == 0) info.skipped++;
+    // Type 11 OEM strings: scrub only known original tokens (same-length
+    // replacement), preserving unrelated OEM strings.
+    for (const SmbiosTableStruct& s : structs) {
+        if (s.type != 11) continue;
+        for (const SmbiosStringSpan& sp : s.strings) {
+            bool changedString = false;
+            for (const SmbiosToken& tok : tokens) {
+                const size_t ol = tok.orig.size();
+                if (ol == 0 || ol > sp.len) continue;
+                size_t i = 0;
+                while (i + ol <= sp.len) {
+                    if (std::memcmp(blob.data() + sp.off + i, tok.orig.data(), ol) == 0) {
+                        std::memcpy(blob.data() + sp.off + i, tok.repl.data(), ol);
+                        i += ol;
+                        changedString = true;
+                    } else {
+                        ++i;
+                    }
+                }
+            }
+            if (changedString) info.applied++;
+        }
+    }
+    output = std::move(blob);
+    info.changed = output != input;
+    if (outInfo) *outInfo = info;
+    return true;
+}
+
+// Parse the SMBIOS identity view from a RawSMBIOSData blob (shared by the live
+// RSMB read and derived/journal blob paths for scrub alignment).
+SmbiosIdentity ParseSmbiosIdentityBlob(const Bytes& buf) {
     SmbiosIdentity id;
-    DWORD size = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);
-    if (size < 16) return id;
-    std::vector<uint8_t> buf(size);
-    DWORD n = GetSystemFirmwareTable('RSMB', 0, buf.data(), size);
-    if (n < 16 || n > size) return id;
-    DWORD tlen = static_cast<DWORD>(buf[4]) | (static_cast<DWORD>(buf[5]) << 8) |
-                 (static_cast<DWORD>(buf[6]) << 16) | (static_cast<DWORD>(buf[7]) << 24);
-    if (tlen > n - 8) tlen = n - 8;
+    if (buf.size() < 16) return id;
+    uint32_t tlen = static_cast<uint32_t>(buf[4]) | (static_cast<uint32_t>(buf[5]) << 8) |
+                    (static_cast<uint32_t>(buf[6]) << 16) | (static_cast<uint32_t>(buf[7]) << 24);
+    if (tlen > buf.size() - 8) tlen = static_cast<uint32_t>(buf.size() - 8);
     const uint8_t* p = buf.data() + 8;
     const uint8_t* end = p + tlen;
     while (p + 4 <= end) {
@@ -3756,6 +4167,8 @@ SmbiosIdentity ReadSmbiosIdentity() {
                             u[3], u[2], u[1], u[0], u[5], u[4], u[7], u[6], u[8], u[9],
                             u[10], u[11], u[12], u[13], u[14], u[15]);
                 id.uuid = t;
+                id.uuidStd = SmbiosUuidLeToStd(u);
+                id.hasUuidStd = true;
             }
             id.ok = true;
         } else if (type == 2 && !id.hasType2 && slen >= 0x08) {
@@ -3784,6 +4197,16 @@ SmbiosIdentity ReadSmbiosIdentity() {
         p = e + 2;
     }
     return id;
+}
+
+SmbiosIdentity ReadSmbiosIdentity() {
+    DWORD size = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);
+    if (size < 16) return SmbiosIdentity();
+    std::vector<uint8_t> buf(size);
+    DWORD n = GetSystemFirmwareTable('RSMB', 0, buf.data(), size);
+    if (n < 16 || n > size) return SmbiosIdentity();
+    buf.resize(n);
+    return ParseSmbiosIdentityBlob(buf);
 }
 
 std::string DerivedComputerName(const std::string& seed) {
@@ -6240,7 +6663,7 @@ void AddSmbiosOemCachePlan(Plan& plan, const std::string& seedUtf8) {
     const std::string chassisVersion = deriveField(id.chassisVersion, "chassis-version", false);
     const std::string chassisSerial = DeriveSmbiosChassisSerialAt(seedUtf8, id.chassisSerial, 0);
     const std::string chassisAsset = deriveField(id.chassisAsset, "chassis-asset", false);
-    const Uuid16 sysUuid = DeriveSmbiosUuid(seedUtf8, "system-uuid");
+    const Uuid16 sysUuid = DeriveSmbiosUuid(seedUtf8, "system-uuid", id.uuidStd);
 
     auto planCopy = [&](const std::wstring& key, const std::wstring& name,
                         const std::string& orig, const std::string& derived,
@@ -6354,6 +6777,109 @@ void AddSmbiosOemCachePlan(Plan& plan, const std::string& seedUtf8) {
         AddRegDeletePlan(plan, sbKey, L"OEMModelSKU");
         AddRegDeletePlan(plan, sbKey, L"OEMModelSystemFamily");
     }
+}
+
+// Read the live raw SMBIOS table blob (RawSMBIOSData: 8-byte header + table).
+bool ReadLiveSmbiosRaw(Bytes& out, std::string& reason) {
+    DWORD need = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);
+    if (need < 8) { reason = "raw_unavailable"; return false; }
+    out.assign(need, 0);
+    const DWORD got = GetSystemFirmwareTable('RSMB', 0, out.data(), need);
+    if (got < 8 || got > need) {
+        out.clear();
+        reason = "raw_read_failed";
+        return false;
+    }
+    out.resize(got);
+    return true;
+}
+
+// Choose which blob to derive from. Inspect both RSMB and the mssmbios cache:
+// if both exist and differ, skip safely (never overwrite an unrelated refresh);
+// if the cache is absent/non-binary while raw is present, skip (nothing to
+// journal/rewrite); if raw is unavailable, fall back to the cache blob.
+bool ChooseSmbiosCacheSource(bool haveRaw, const Bytes& raw, bool cachePresent,
+                             bool cacheBinary, const Bytes& cache, Bytes& source,
+                             std::string& reason) {
+    source.clear();
+    if (haveRaw && cachePresent && cacheBinary) {
+        if (cache != raw) {
+            reason = "raw_cache_mismatch";
+            return false;
+        }
+        source = raw;
+        return true;
+    }
+    if (haveRaw) {
+        reason = cachePresent ? "cache_type_unsupported" : "cache_absent";
+        return false;
+    }
+    if (cachePresent && cacheBinary) {
+        source = cache;
+        return true;
+    }
+    reason = cachePresent ? "cache_type_unsupported" : "cache_absent";
+    return false;
+}
+
+enum class SmbiosCacheScrubAction { AlreadyDerived, WriteDerived, SkipUnrelated };
+
+SmbiosCacheScrubAction DecideSmbiosCacheScrub(const Bytes& original, const Bytes& derived,
+                                              const Bytes& current) {
+    if (current == derived) return SmbiosCacheScrubAction::AlreadyDerived;
+    if (current == original) return SmbiosCacheScrubAction::WriteDerived;
+    return SmbiosCacheScrubAction::SkipUnrelated;
+}
+
+// Immediate SMBIOS cache patch: Windows exposes SMBIOS through mssmbios\Data\
+// SMBiosData (and GetSystemFirmwareTable RSMB). Rewrite the same fields the
+// UEFI loader patches so WMI/RSMB reflect the derived values without waiting
+// for reboot; journal the exact original blob (AddRegBinaryPlan) so restore
+// writes it back byte-for-byte. Malformed/unsupported/mismatched tables are a
+// safe no-op with a short diagnostic (no raw identifiers printed).
+void AddSmbiosLiveCachePlan(Plan& plan, const std::string& seedUtf8) {
+    Bytes raw;
+    std::string rawReason;
+    const bool haveRaw = ReadLiveSmbiosRaw(raw, rawReason);
+    bool cachePresent = false, cacheBinary = false;
+    Bytes cache;
+    try {
+        RegValue cur = RegQueryValue(kMssmbiosDataKey, kMssmbiosDataValue);
+        if (cur.exists) {
+            cachePresent = true;
+            cacheBinary = cur.type == REG_BINARY;
+            if (cacheBinary) cache = std::move(cur.data);
+        }
+    } catch (const std::exception&) {
+        Print(L"smbios cache: skipped (cache read error)");
+        return;
+    }
+    Bytes source;
+    std::string reason;
+    if (!ChooseSmbiosCacheSource(haveRaw, raw, cachePresent, cacheBinary, cache, source, reason)) {
+        Print(L"smbios cache: skipped (" + Utf8ToWide(reason) + ")");
+        return;
+    }
+    if (!cachePresent || !cacheBinary || !RegKeyWritable(kMssmbiosDataKey)) {
+        Print(L"smbios cache: skipped (cache not writable)");
+        return;
+    }
+    Bytes derived;
+    SmbiosTablePatchInfo info;
+    if (!BuildDerivedSmbiosTable(seedUtf8, source, derived, &info)) {
+        Print(L"smbios cache: skipped (unsupported table: " + Utf8ToWide(info.reason) + ")");
+        return;
+    }
+    if (!info.changed || derived == cache) {
+        Print(L"smbios cache: unchanged (applied=" + std::to_wstring(info.applied) +
+              L" skipped=" + std::to_wstring(info.skipped) +
+              L"; firmware raw table still original until UEFI reboot)");
+        return;
+    }
+    AddRegBinaryPlan(plan, kMssmbiosDataKey, kMssmbiosDataValue, derived);
+    Print(L"smbios cache: live SMBiosData rewritten (applied=" +
+          std::to_wstring(info.applied) + L" skipped=" + std::to_wstring(info.skipped) +
+          L"; original blob journaled; firmware raw table still original until UEFI reboot)");
 }
 
 Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
@@ -6520,6 +7046,7 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
             }
         }
         AddSmbiosOemCachePlan(plan, seedUtf8);
+        AddSmbiosLiveCachePlan(plan, seedUtf8);
         // Computer name (takes effect after reboot).
         const std::string newName = DerivedComputerName(seedUtf8);
         AddRegPlan(plan, L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName", L"ComputerName", newName);
@@ -7570,8 +8097,44 @@ bool LooksLikeGuidKey(const std::wstring& s) {
 // is present. Never touches kernel-managed HKLM\HARDWARE\ACPI or Enum\ACPI.
 int ScrubOemCaches(bool quiet) {
     if (!FileExists(kJournalPath)) return 0;
-    SmbiosIdentity id = ReadSmbiosIdentity();
+    std::wstring journalSeed;
+    Bytes smbiosOriginal;
+    bool haveSmbiosOriginal = false;
+    try {
+        JournalFile jf = ReadJournal();
+        if (IsValidSeedText(jf.seed)) journalSeed = jf.seed;
+        for (const JournalRec& rec : jf.recs) {
+            if (rec.kind != RecKind::Reg) continue;
+            if (_wcsicmp(rec.a.c_str(), kMssmbiosDataKey) != 0 ||
+                _wcsicmp(rec.b.c_str(), kMssmbiosDataValue) != 0) continue;
+            if (rec.c == L"ABSENT") break;
+            try {
+                const uint64_t typeValue = ParseUint64(rec.c);
+                if (typeValue == REG_BINARY && !rec.data.empty()) {
+                    smbiosOriginal = rec.data;
+                    haveSmbiosOriginal = true;
+                }
+            } catch (const std::exception&) {
+            }
+            break;
+        }
+    } catch (const std::exception&) {
+    }
+    SmbiosIdentity id;
+    bool haveDerivedSmbios = false;
+    Bytes derivedSmbios;
+    if (haveSmbiosOriginal && !journalSeed.empty()) {
+        SmbiosTablePatchInfo info;
+        if (BuildDerivedSmbiosTable(WideToUtf8(journalSeed), smbiosOriginal, derivedSmbios, &info)) {
+            haveDerivedSmbios = true;
+            id = ParseSmbiosIdentityBlob(derivedSmbios);
+        }
+    }
+    if (!id.ok && !id.hasType0 && !id.hasType1 && !id.hasType2 && !id.hasType3) {
+        id = ReadSmbiosIdentity();
+    }
     int updated = 0, skipped = 0, hcRemoved = 0, hcFailed = 0, cacheUpdated = 0;
+    int cacheAlready = 0, cacheSkipped = 0;
 
     auto syncVal = [&](const std::wstring& key, const std::wstring& name,
                        const std::string& live) {
@@ -7640,25 +8203,49 @@ int ScrubOemCaches(bool quiet) {
     }
 
     // The mssmbios service stores a copy of the raw SMBIOS table in its Data
-    // value. It is not authoritative (WMI uses the live firmware table) but a
-    // stale copy can retain original serials/UUIDs in a registry scan.
+    // value. Replay from the journaled original when the current blob is the
+    // original (rewrite to derived) or already derived (no-op); never clobber
+    // an unrelated refresh that matches neither. Legacy journals without an
+    // SMBiosData record keep the old live-raw sync behavior.
     try {
-        DWORD need = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);
-        if (need >= 8) {
-            std::vector<uint8_t> raw(need);
-            const DWORD got = GetSystemFirmwareTable('RSMB', 0, raw.data(), need);
-            if (got >= 8 && got <= need) {
-                raw.resize(got);
-                const std::wstring key = L"SYSTEM\\CurrentControlSet\\Services\\mssmbios\\Data";
-                RegValue cur = RegQueryValue(key, L"SMBiosData");
-                if (cur.exists && cur.type == REG_BINARY && cur.data != raw && RegKeyWritable(key)) {
-                    RegSetValueData(key, L"SMBiosData", REG_BINARY, raw);
+        if (haveSmbiosOriginal && !journalSeed.empty()) {
+            RegValue cur = RegQueryValue(kMssmbiosDataKey, kMssmbiosDataValue);
+            if (cur.exists && cur.type == REG_BINARY && haveDerivedSmbios) {
+                switch (DecideSmbiosCacheScrub(smbiosOriginal, derivedSmbios, cur.data)) {
+                    case SmbiosCacheScrubAction::WriteDerived:
+                        if (RegKeyWritable(kMssmbiosDataKey)) {
+                            RegSetValueData(kMssmbiosDataKey, kMssmbiosDataValue, REG_BINARY,
+                                            derivedSmbios);
+                            cacheUpdated++;
+                        } else {
+                            cacheSkipped++;
+                        }
+                        break;
+                    case SmbiosCacheScrubAction::AlreadyDerived:
+                        cacheAlready++;
+                        break;
+                    case SmbiosCacheScrubAction::SkipUnrelated:
+                        cacheSkipped++;
+                        break;
+                }
+            } else {
+                cacheSkipped++;
+            }
+        } else {
+            Bytes raw;
+            std::string reason;
+            if (ReadLiveSmbiosRaw(raw, reason)) {
+                RegValue cur = RegQueryValue(kMssmbiosDataKey, kMssmbiosDataValue);
+                if (cur.exists && cur.type == REG_BINARY && cur.data != raw &&
+                    RegKeyWritable(kMssmbiosDataKey)) {
+                    RegSetValueData(kMssmbiosDataKey, kMssmbiosDataValue, REG_BINARY, raw);
                     cacheUpdated++;
                 }
             }
         }
     } catch (const std::exception&) {
         skipped++;
+        cacheSkipped++;
     }
 
     if (!quiet) {
@@ -7666,7 +8253,9 @@ int ScrubOemCaches(bool quiet) {
               L" skipped=" + std::to_wstring(skipped) +
               L" hardwareconfig_stale_removed=" + std::to_wstring(hcRemoved) +
               L" hardwareconfig_failed=" + std::to_wstring(hcFailed) +
-              L" smbios_cache_updated=" + std::to_wstring(cacheUpdated));
+              L" smbios_cache_updated=" + std::to_wstring(cacheUpdated) +
+              L" smbios_cache_already_derived=" + std::to_wstring(cacheAlready) +
+              L" smbios_cache_skipped=" + std::to_wstring(cacheSkipped));
     }
     return 0;
 }
@@ -8365,8 +8954,33 @@ int CmdSelftest() {
     check(IsSmbiosPlaceholder("Default string") && IsSmbiosPlaceholder("Asset Tag") &&
               !IsSmbiosPlaceholder("SYS123456"),
           "smbios placeholder helper");
-    const std::string smUuid = FormatUuid(DeriveSmbiosUuid("test-seed", "system-uuid"), false, true, false);
-    check(smUuid == "AAAB674C-5F50-4900-92D3-20DEC781653D", "smbios uuid vector");
+    // v4.5.29 SMBIOS system UUID matches OemCfgUefi.c golden vectors: first 10
+    // standard bytes from the existing SHA-256 + RFC 4122 v4/variant bits, last
+    // 6 bytes = canonical netcfg v2 Ethernet/global MAC from the ORIGINAL UUID
+    // last 6 bytes (raw bytes 10..15) with same seed/OUI/fallback/retry rules.
+    const Uuid16 origUuid1{0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x43, 0x33,
+                           0x84, 0x44, 0x00, 0x1B, 0x21, 0xAA, 0xBB, 0xCC};
+    const Uuid16 origUuid2{0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x43, 0x33,
+                           0x84, 0x44, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF};
+    const Uuid16 origUuid3{0x38, 0x44, 0x43, 0x35, 0x37, 0x34, 0x44, 0x37,
+                           0x46, 0x51, 0xE4, 0xE7, 0x49, 0x34, 0x99, 0x7A};
+    const Uuid16 macUuid1 = DeriveSmbiosUuid("test-seed", "system-uuid", origUuid1);
+    const Uuid16 macUuid2 = DeriveSmbiosUuid("test-seed", "system-uuid", origUuid2);
+    const Uuid16 macUuid3 = DeriveSmbiosUuid("test-seed", "system-uuid", origUuid3);
+    check(FormatUuid(macUuid1, false, true, false) ==
+              "AAAB674C-5F50-4900-92D3-001B2164A8DE",
+          "smbios uuid MAC-coherent golden vector 1");
+    check(FormatUuid(macUuid2, false, true, false) ==
+              "AAAB674C-5F50-4900-92D3-001018BE66B6",
+          "smbios uuid MAC-coherent golden vector LAA fallback");
+    check(FormatUuid(macUuid3, false, true, false) ==
+              "AAAB674C-5F50-4900-92D3-E4E74987FCCD",
+          "smbios uuid MAC-coherent golden vector target-shaped suffix");
+    check(FormatUuid(DeriveSmbiosUuid("other-seed", "system-uuid", origUuid1), false, true,
+                     false) != FormatUuid(macUuid1, false, true, false),
+          "smbios uuid MAC-coherent seed separated");
+    check(DeriveSmbiosUuid("test-seed", "system-uuid", origUuid1) == macUuid1,
+          "smbios uuid MAC-coherent deterministic");
     // Type 3 layout sanity: serial is 0x07, asset tag 0x08 (SMBIOS Chassis spec offsets).
     check(DeriveSmbiosPattern("test-seed", "chassis-asset", "CASSET77") == "BFZJYX01",
           "smbios chassis asset domain");
@@ -8457,6 +9071,271 @@ int CmdSelftest() {
               DeriveSmbiosField("test-seed", "processor-version", 1, "Test CPU") ==
                   DeriveSmbiosPattern("test-seed", "processor-version:1", "Test CPU"),
           "smbios indexed field domain suffix vectors");
+
+    // SMBIOS raw table rewrite/restore/scrub vectors (live SMBiosData path):
+    // same fields/domains/placeholder policy as OemCfgUefi.c, in-place byte
+    // length/layout preserving, exact original restore, scrub decisions, and
+    // malformed/unsupported no-op.
+    {
+        struct SmbiosTestStruc {
+            Bytes fmt;
+            std::vector<std::string> strs;
+        };
+        auto makeStruc = [](uint8_t type, uint16_t handle, size_t len,
+                            std::vector<std::string> strs) {
+            SmbiosTestStruc t;
+            t.fmt.assign(len, 0);
+            t.fmt[0] = type;
+            t.fmt[1] = static_cast<uint8_t>(len);
+            t.fmt[2] = static_cast<uint8_t>(handle & 0xFF);
+            t.fmt[3] = static_cast<uint8_t>((handle >> 8) & 0xFF);
+            t.strs = std::move(strs);
+            return t;
+        };
+        auto buildBlob = [](const std::vector<SmbiosTestStruc>& list) {
+            Bytes table;
+            for (const SmbiosTestStruc& t : list) {
+                table.insert(table.end(), t.fmt.begin(), t.fmt.end());
+                if (t.strs.empty()) {
+                    table.push_back(0);
+                    table.push_back(0);
+                } else {
+                    for (const std::string& str : t.strs) {
+                        table.insert(table.end(), str.begin(), str.end());
+                        table.push_back(0);
+                    }
+                    table.push_back(0);
+                }
+            }
+            Bytes blob(8, 0);
+            blob[1] = 3;
+            blob[2] = 2;
+            const uint32_t tl = static_cast<uint32_t>(table.size());
+            blob[4] = static_cast<uint8_t>(tl & 0xFF);
+            blob[5] = static_cast<uint8_t>((tl >> 8) & 0xFF);
+            blob[6] = static_cast<uint8_t>((tl >> 16) & 0xFF);
+            blob[7] = static_cast<uint8_t>((tl >> 24) & 0xFF);
+            blob.insert(blob.end(), table.begin(), table.end());
+            return blob;
+        };
+        std::vector<SmbiosTestStruc> list;
+        SmbiosTestStruc t0 = makeStruc(0, 0, 0x12, {"AMI", "1.23.4", "03/26/2021"});
+        t0.fmt[4] = 1; t0.fmt[5] = 2; t0.fmt[8] = 3;
+        list.push_back(std::move(t0));
+        SmbiosTestStruc t1 = makeStruc(1, 1, 0x1B,
+            {"HP", "OMEN Test", "1.0", "SYS12345", "SKU123", "103C_5335KV HP OMEN"});
+        t1.fmt[4] = 1; t1.fmt[5] = 2; t1.fmt[6] = 3; t1.fmt[7] = 4;
+        SmbiosUuidStdToLe(origUuid1, t1.fmt.data() + 0x08);
+        t1.fmt[0x19] = 5; t1.fmt[0x1A] = 6;
+        list.push_back(std::move(t1));
+        SmbiosTestStruc t2 = makeStruc(2, 2, 0x09,
+            {"HP", "BoardProd", "A.1", "BOARD123", "BASSET99"});
+        for (size_t i = 0; i < 5; ++i) t2.fmt[4 + i] = static_cast<uint8_t>(i + 1);
+        list.push_back(std::move(t2));
+        SmbiosTestStruc t3 = makeStruc(3, 3, 0x12,
+            {"HP", "ChassisVer", "CHASS123", "CASSET77"});
+        t3.fmt[4] = 1; t3.fmt[6] = 2; t3.fmt[7] = 3; t3.fmt[8] = 4;
+        t3.fmt[0x0E] = 0x11; t3.fmt[0x0F] = 0x22; t3.fmt[0x10] = 0x33; t3.fmt[0x11] = 0x44;
+        list.push_back(std::move(t3));
+        SmbiosTestStruc t4 = makeStruc(4, 4, 0x23,
+            {"GenuineIntel", "Test CPU", "PROCSER123", "PASSET123", "PART12345"});
+        t4.fmt[0x07] = 1; t4.fmt[0x10] = 2; t4.fmt[0x20] = 3;
+        t4.fmt[0x21] = 4; t4.fmt[0x22] = 5;
+        list.push_back(std::move(t4));
+        SmbiosTestStruc t17 = makeStruc(17, 17, 0x34,
+            {"Samsung", "DIMMSER123", "DASSET123", "PARTDIMM123", "FW123"});
+        t17.fmt[0x0C] = 0x00; t17.fmt[0x0D] = 0x20; // populated (8192)
+        t17.fmt[0x17] = 1; t17.fmt[0x18] = 2; t17.fmt[0x19] = 3;
+        t17.fmt[0x1A] = 4; t17.fmt[0x2B] = 5;
+        for (size_t k = 0; k < 4; ++k) {
+            t17.fmt[0x2C + k * 2] = static_cast<uint8_t>(0x11 + k);
+            t17.fmt[0x2D + k * 2] = static_cast<uint8_t>(0x31 + k);
+        }
+        list.push_back(std::move(t17));
+        SmbiosTestStruc t17Empty = makeStruc(17, 18, 0x34,
+            {"EmptySlot", "EMPTYSER", "DASSET999", "PART999", "FW999"});
+        t17Empty.fmt[0x17] = 1; t17Empty.fmt[0x18] = 2; t17Empty.fmt[0x19] = 3;
+        t17Empty.fmt[0x1A] = 4; t17Empty.fmt[0x2B] = 5;
+        t17Empty.fmt[0x2C] = 0x77; t17Empty.fmt[0x2D] = 0x66;
+        list.push_back(std::move(t17Empty));
+        SmbiosTestStruc t22 = makeStruc(22, 22, 0x08, {"BATT123"});
+        t22.fmt[0x07] = 1;
+        list.push_back(std::move(t22));
+        SmbiosTestStruc t11 = makeStruc(11, 11, 0x04,
+            {"SYS12345", "OEM-KEEP", "11111111-2222-4333-8444-001B21AABBCC"});
+        list.push_back(std::move(t11));
+        list.push_back(makeStruc(127, 127, 0x04, {}));
+        const Bytes smbiosInput = buildBlob(list);
+        Bytes smbiosDerived;
+        SmbiosTablePatchInfo tinfo;
+        check(BuildDerivedSmbiosTable("test-seed", smbiosInput, smbiosDerived, &tinfo) &&
+                  tinfo.changed && smbiosDerived.size() == smbiosInput.size() &&
+                  smbiosDerived[4] == smbiosInput[4] && smbiosDerived[5] == smbiosInput[5] &&
+                  smbiosDerived[6] == smbiosInput[6] && smbiosDerived[7] == smbiosInput[7],
+              "smbios table rewrite length and header preserved");
+        std::vector<SmbiosTableStruct> parsed;
+        size_t parsedLen = 0;
+        std::string parseReason;
+        check(ParseSmbiosRawBlob(smbiosDerived, parsed, parsedLen, parseReason) &&
+                  parsed.size() == list.size(),
+              "smbios table rewrite parses");
+        auto nth = [&](uint8_t type, size_t wantNth) -> const SmbiosTableStruct* {
+            size_t n = 0;
+            for (const SmbiosTableStruct& st : parsed) {
+                if (st.type != type) continue;
+                if (n == wantNth) return &st;
+                ++n;
+            }
+            return nullptr;
+        };
+        std::string f1, f2, f3;
+        const SmbiosTableStruct* pt0 = nth(0, 0);
+        check(pt0 && SmbiosTableGetFieldString(smbiosDerived, *pt0, 0x04, f1) &&
+                  f1 == "MBG" &&
+                  SmbiosTableGetFieldString(smbiosDerived, *pt0, 0x05, f2) && f2 == "8.28.5" &&
+                  SmbiosTableGetFieldString(smbiosDerived, *pt0, 0x08, f3) && f3 == "07/25/2010",
+              "smbios table rewrite type0 fields");
+        const SmbiosTableStruct* pt1 = nth(1, 0);
+        check(pt1 && SmbiosTableGetFieldString(smbiosDerived, *pt1, 0x07, f1) &&
+                  f1 == DeriveSmbiosPattern("test-seed", "system-serial", "SYS12345") &&
+                  f1 == "JCB41848",
+              "smbios table rewrite type1 serial relation");
+        check(pt1 && FormatUuid(SmbiosUuidLeToStd(smbiosDerived.data() + pt1->fmtOff + 0x08),
+                                false, true, false) ==
+                        "AAAB674C-5F50-4900-92D3-001B2164A8DE",
+              "smbios table rewrite type1 uuid MAC-coherent vector");
+        check(pt1 && SmbiosTableGetFieldString(smbiosDerived, *pt1, 0x1A, f1) &&
+                  f1 == "285T_5068PI HP OMEN",
+              "smbios table rewrite type1 family domain");
+        const SmbiosTableStruct* pt2 = nth(2, 0);
+        check(pt2 && SmbiosTableGetFieldString(smbiosDerived, *pt2, 0x04, f1) && f1 == "TS" &&
+                  SmbiosTableGetFieldString(smbiosDerived, *pt2, 0x07, f2) &&
+                  f2 == DeriveSmbiosPattern("test-seed", "baseboard-serial", "BOARD123"),
+              "smbios table rewrite type2 domains");
+        const SmbiosTableStruct* pt3 = nth(3, 0);
+        const Hash32 oemHash = DeriveSmbiosHash("test-seed", "chassis-oem");
+        check(pt3 && SmbiosTableGetFieldString(smbiosDerived, *pt3, 0x07, f1) &&
+                  f1 == "HOKLP690" &&
+                  std::memcmp(smbiosDerived.data() + pt3->fmtOff + 0x0E, oemHash.data(), 4) == 0,
+              "smbios table rewrite type3 chassis serial and oem");
+        const SmbiosTableStruct* pt4 = nth(4, 0);
+        check(pt4 && SmbiosTableGetFieldString(smbiosDerived, *pt4, 0x07, f1) &&
+                  f1 == "HgcfatdNghag" &&
+                  SmbiosTableGetFieldString(smbiosDerived, *pt4, 0x20, f2) &&
+                  f2 == DeriveSmbiosPattern("test-seed", "processor-serial", "PROCSER123"),
+              "smbios table rewrite type4 domains");
+        const SmbiosTableStruct* pt17 = nth(17, 0);
+        const SmbiosTableStruct* pt17Empty = nth(17, 1);
+        const Hash32 memIdHash = DeriveSmbiosHash("test-seed", "memory-mfg-id:0");
+        uint16_t wantMemId = static_cast<uint16_t>((static_cast<uint16_t>(memIdHash[0]) << 8) |
+                                                   memIdHash[1]);
+        if (wantMemId == 0) wantMemId = 1;
+        uint16_t gotMemId = 0;
+        if (pt17) {
+            gotMemId = static_cast<uint16_t>(smbiosDerived[pt17->fmtOff + 0x2C]) |
+                       (static_cast<uint16_t>(smbiosDerived[pt17->fmtOff + 0x2D]) << 8);
+        }
+        check(pt17 && SmbiosTableGetFieldString(smbiosDerived, *pt17, 0x18, f1) &&
+                  f1 == DeriveSmbiosPattern("test-seed", "memory-serial:0", "DIMMSER123") &&
+                  SmbiosTableGetFieldString(smbiosDerived, *pt17, 0x17, f2) &&
+                  f2 == DeriveSmbiosPattern("test-seed", "memory-manufacturer:0", "Samsung") &&
+                  gotMemId == wantMemId,
+              "smbios table rewrite type17 populated indexed domains");
+        check(pt17Empty && SmbiosTableGetFieldString(smbiosDerived, *pt17Empty, 0x18, f1) &&
+                  f1 == "EMPTYSER" && smbiosDerived[pt17Empty->fmtOff + 0x2C] == 0x77,
+              "smbios table rewrite type17 empty slot preserved");
+        const SmbiosTableStruct* pt22 = nth(22, 0);
+        check(pt22 && SmbiosTableGetFieldString(smbiosDerived, *pt22, 0x07, f1) &&
+                  f1 == DeriveSmbiosPattern("test-seed", "battery-serial", "BATT123"),
+              "smbios table rewrite type22 battery serial");
+        const SmbiosTableStruct* pt11 = nth(11, 0);
+        std::string s11a, s11b, s11c;
+        check(pt11 && SmbiosTableGetString(smbiosDerived, *pt11, 1, s11a) &&
+                  s11a == "JCB41848" &&
+                  SmbiosTableGetString(smbiosDerived, *pt11, 2, s11b) &&
+                  s11b == "OEM-KEEP" &&
+                  SmbiosTableGetString(smbiosDerived, *pt11, 3, s11c) &&
+                  s11c == "AAAB674C-5F50-4900-92D3-001B2164A8DE",
+              "smbios table rewrite type11 token scrub");
+        // Exact restore: original blob remains unchanged and journal roundtrips.
+        check(smbiosInput.size() == smbiosDerived.size() &&
+                  smbiosInput != smbiosDerived &&
+                  buildBlob(list) == smbiosInput,
+              "smbios cache restore original exact");
+        JournalRec cacheRec;
+        cacheRec.kind = RecKind::Reg;
+        cacheRec.a = kMssmbiosDataKey;
+        cacheRec.b = kMssmbiosDataValue;
+        cacheRec.c = L"3";
+        cacheRec.data = smbiosInput;
+        const JournalFile cacheJournal =
+            JournalDecode(JournalEncode(L"test-seed", {cacheRec}));
+        check(cacheJournal.recs.size() == 1 &&
+                  cacheJournal.recs[0].a == kMssmbiosDataKey &&
+                  cacheJournal.recs[0].data == smbiosInput,
+              "smbios cache journal original roundtrip");
+        check(DecideSmbiosCacheScrub(smbiosInput, smbiosDerived, smbiosInput) ==
+                  SmbiosCacheScrubAction::WriteDerived &&
+                  DecideSmbiosCacheScrub(smbiosInput, smbiosDerived, smbiosDerived) ==
+                      SmbiosCacheScrubAction::AlreadyDerived,
+              "smbios cache scrub rewrite and idempotent");
+        Bytes unrelatedSmbios = smbiosDerived;
+        unrelatedSmbios[0] ^= 0x01;
+        check(DecideSmbiosCacheScrub(smbiosInput, smbiosDerived, unrelatedSmbios) ==
+                  SmbiosCacheScrubAction::SkipUnrelated,
+              "smbios cache scrub unrelated refresh preserved");
+        Bytes chosen;
+        std::string srcReason;
+        check(!ChooseSmbiosCacheSource(true, smbiosInput, true, true, smbiosDerived,
+                                       chosen, srcReason) &&
+                  srcReason == "raw_cache_mismatch" && chosen.empty(),
+              "smbios cache raw/cache mismatch skipped");
+        check(ChooseSmbiosCacheSource(true, smbiosInput, true, true, smbiosInput,
+                                      chosen, srcReason) &&
+                  chosen == smbiosInput,
+              "smbios cache source raw aligned");
+        check(ChooseSmbiosCacheSource(false, Bytes{}, true, true, smbiosInput,
+                                      chosen, srcReason) &&
+                  chosen == smbiosInput,
+              "smbios cache source cache fallback");
+        // Malformed / unsupported tables are safe no-ops (out == input).
+        Bytes malOut;
+        SmbiosTablePatchInfo badInfo;
+        const Bytes shortBlob{1, 2, 3};
+        check(!BuildDerivedSmbiosTable("test-seed", shortBlob, malOut, &badInfo) &&
+                  malOut == shortBlob && badInfo.reason == "smbios_blob_short",
+              "smbios table malformed short no-op");
+        Bytes badLen = smbiosInput;
+        badLen[4] = 0xFF; badLen[5] = 0xFF; badLen[6] = 0x0F; badLen[7] = 0x00;
+        check(!BuildDerivedSmbiosTable("test-seed", badLen, malOut, &badInfo) &&
+                  malOut == badLen && badInfo.reason == "smbios_length_invalid",
+              "smbios table unsupported length no-op");
+        Bytes unterminated(8 + 6, 0);
+        unterminated[1] = 3; unterminated[2] = 2;
+        unterminated[4] = 6;
+        unterminated[8] = 0; unterminated[9] = 4; // type 0 len 4
+        unterminated[12] = 'A'; unterminated[13] = 0;
+        check(!BuildDerivedSmbiosTable("test-seed", unterminated, malOut, &badInfo) &&
+                  malOut == unterminated &&
+                  badInfo.reason == "smbios_string_set_unterminated",
+              "smbios table malformed string set no-op");
+        Bytes missingEnd(8 + 6, 0);
+        missingEnd[1] = 3; missingEnd[2] = 2;
+        missingEnd[4] = 6;
+        missingEnd[8] = 0; missingEnd[9] = 4;
+        check(!BuildDerivedSmbiosTable("test-seed", missingEnd, malOut, &badInfo) &&
+                  malOut == missingEnd && badInfo.reason == "smbios_end_structure_missing",
+              "smbios table malformed missing end no-op");
+        std::vector<SmbiosTestStruc> unkList;
+        unkList.push_back(makeStruc(128, 0, 0x04, {}));
+        unkList.push_back(makeStruc(127, 127, 0x04, {}));
+        const Bytes unknownBlob = buildBlob(unkList);
+        SmbiosTablePatchInfo unkInfo;
+        Bytes unkOut;
+        check(BuildDerivedSmbiosTable("test-seed", unknownBlob, unkOut, &unkInfo) &&
+                  !unkInfo.changed && unkOut == unknownBlob,
+              "smbios table unsupported structure no-op");
+    }
 
     // Volume serial derivation and formatting.
     const Bytes s1 = DeriveSerial("seed-a", "C:");
