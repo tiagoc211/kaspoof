@@ -3515,6 +3515,9 @@ std::string DeriveSmbiosDate(const std::string& seed, const std::string& domain,
     return DeriveSmbiosPattern(seed, domain, orig);
 }
 
+std::string DeriveSmbiosFamily(const std::string& seed, const std::string& domain,
+                               const std::string& orig);
+
 std::string DeriveSmbiosField(const std::string& seed, const std::string& base, size_t index,
                               const std::string& orig, bool family = false) {
     if (orig.empty() || IsSmbiosPlaceholder(orig)) return std::string();
