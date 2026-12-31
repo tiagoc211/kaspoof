@@ -455,6 +455,25 @@ changes are journaled/restored and replay idempotently. Residual/untouched:
 activation/licensing state and installed product-key bytes are intentionally
 preserved to avoid activation damage.
 
+**Activation/SPP local coverage completion (post-5.0.1).** CfgCtl also covers
+`DefaultProductKey` + WOW6432Node DPID/DPID4/ProductId copies, IE Registration
+WOW ProductId, WOW `MSLicensing\HardwareID\ClientHWID`, SPP `ClientMachineID`,
+and default-on local MSA/GDID/OneSettings/DiagTrack/telemetry registry caches
+(HKCU/HKU `.DEFAULT`/`S-1-5-18` IdentityCRL LID/PUID/GDID/DeviceId, Token
+DeviceId copies, Property LID renames/blobs, NegativeCache PUID caches;
+`--skip-msa` opts out), all journaled/restored/scrubbed. Opt-in
+`--product-keys` derives DPID3/DPID4 `CDKeyBytes` (PKEY2009 N marker, CRC32,
+CDKey256Hash/Hash256) and `BackupProductKeyDefault`/`BackupProductKey`. Opt-in
+`--spp-tokens` journals exact byte-for-byte backups of `tokens.dat`, `data.dat`
+and `cache.dat`, validates/rewrites tokens.dat v3 metadata with same-length
+replacements and recomputed SHA-256 hashes, restarts `sppsvc`, and restores the
+exact files; `data.dat` is encrypted/integrity-protected and backup/restore-only.
+Consistency reports product-key/token-store/WMI/SPP/MSA/telemetry hashes and
+counts only. Locally impossible/server-side identities: MSA PUID/GDID and
+device registration at Microsoft, activation/reactivation at Microsoft servers,
+encrypted physical store derived WMI state, and firmware ACPI MSDM key; no
+online/server-side claims are made.
+
 **SMBIOS UUID<->Ethernet MAC coherence and live cache.** UEFI loader and CfgCtl
 mirror the same vectors: system UUID first 10 standard bytes use the existing
 `hwidlab/smbios/v1/system-uuid` hash with RFC4122 v4/variant bits and the last
@@ -602,3 +621,4 @@ tools is still hardware-original because no hypervisor/CPUID-faulting trap is
 installed; HWID-Privacy CPU items are aligned through registry/SMBIOS Type 4
 and the virtual CPUID IOCTL, and per-slot memory serials through Type 17 plus
 the virtual SPD cache IOCTL (direct SMBus reads still hardware).
+kaspoof CLI opt-ins: `-ProductKeys`, `-SppTokens`, `-SppIdentifiers`, `-SkipMsa`.

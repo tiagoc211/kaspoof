@@ -14,15 +14,25 @@
 //             DigitalProductId v3 hardware-binding fields (HardwareIdStatic/
 //             Dynamic, BIOS/volume/RAM/video checksum fields) + ProductId copy
 //             + CRC32; DigitalProductId v2 ProductId; DigitalProductId4
-//             AdvancedPid + ActivationId GUID copy + Hash256;
+//             AdvancedPid + ActivationId GUID copy + Hash256; ProductId copies
+//             incl. DefaultProductKey/2, WOW6432Node and IE Registration;
 //             SoftwareProtectionPlatform identifier values (HardwareHash/
-//             HardwareID/ActivationID/InstallationID) only behind explicit
-//             --spp-identifiers opt-in (default-safe; safe scrub guard never
-//             overwrites a refreshed value); MSLicensing ClientHWID (RDS
-//             licensing hardware id, first 4 bytes preserved). All journaled
-//             and idempotently re-scrubbed from journal originals. Installed
-//             CDKeyBytes/BackupProductKeyDefault, SPP tokens.dat and live WMI
-//             activation state are intentionally untouched (activation risk).
+//             HardwareID/ActivationID/InstallationID/ClientMachineID) only
+//             behind explicit --spp-identifiers opt-in (default-safe; safe
+//             scrub guard never overwrites a refreshed value); MSLicensing
+//             ClientHWID native+WOW (first 4 bytes preserved); opt-in
+//             --product-keys derives DPID3/DPID4 CDKeyBytes + SPP
+//             BackupProductKeyDefault/BackupProductKey; opt-in --spp-tokens
+//             journals exact backup/restore of tokens.dat/data.dat/cache.dat,
+//             rewrites tokens.dat v3 metadata with recomputed SHA-256 hashes
+//             and restarts sppsvc (data.dat encrypted/integrity-protected is
+//             backup/restore only); default-on local MSA/GDID (HKCU/HKU
+//             IdentityCRL LID/PUID/GDID/DeviceId/Property, NegativeCache) +
+//             OneSettings/DiagTrack/telemetry caches (--skip-msa opts out).
+//             All journaled and idempotently re-scrubbed from journal
+//             originals. Live WMI activation state derived from the signed/
+//             encrypted physical store and server-side identities cannot be
+//             changed locally.
 //   gpu       display-class PnP device instances (Enum\PCI\* with ClassGUID
 //             {4d36e968-...}): registry PCI identity copies (Enum HardwareID/
 //             CompatibleIDs and display-class MatchingDeviceId) get a
@@ -169,9 +179,11 @@
 #include <bcrypt.h>
 #include <wincrypt.h>
 #include <winioctl.h>
+#include <winsvc.h>
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -928,15 +940,27 @@ struct RegValue {
 
 // Registry helpers accept HKLM\... subkeys, plus HKCU\... for current-user
 // values (used for the Advertising ID). 64-bit view is used for HKLM.
-LONG OpenHklm(HKEY* key, const std::wstring& subkey, REGSAM access, bool create = false) {
-    HKEY root = HKEY_LOCAL_MACHINE;
-    std::wstring path = subkey;
-    REGSAM view = KEY_WOW64_64KEY;
+void SplitRegistryRoot(const std::wstring& subkey, HKEY& root, std::wstring& path,
+                       REGSAM& view) {
+    root = HKEY_LOCAL_MACHINE;
+    path = subkey;
+    view = KEY_WOW64_64KEY;
     if (subkey.rfind(L"HKCU\\", 0) == 0) {
         root = HKEY_CURRENT_USER;
         path = subkey.substr(5);
         view = 0;
+    } else if (subkey.rfind(L"HKU\\", 0) == 0) {
+        root = HKEY_USERS;
+        path = subkey.substr(4);
+        view = 0;
     }
+}
+
+LONG OpenHklm(HKEY* key, const std::wstring& subkey, REGSAM access, bool create = false) {
+    HKEY root = nullptr;
+    std::wstring path;
+    REGSAM view = 0;
+    SplitRegistryRoot(subkey, root, path, view);
     if (create) {
         return RegCreateKeyExW(root, path.c_str(), 0, nullptr, 0,
                                access | view, nullptr, key, nullptr);
@@ -1227,16 +1251,20 @@ void WriteRegTreeRecursive(const std::wstring& subkey, const RegTree& tree) {
 }
 
 void DeleteRegKeyTree(const std::wstring& subkey) {
-    LONG rc = RegDeleteTreeW(HKEY_LOCAL_MACHINE, subkey.c_str());
+    HKEY root = nullptr;
+    std::wstring path;
+    REGSAM view = 0;
+    SplitRegistryRoot(subkey, root, path, view);
+    LONG rc = RegDeleteTreeW(root, path.c_str());
     if (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND) return;
     if (rc != ERROR_SUCCESS) {
         HKEY probe = nullptr;
-        LONG open = RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &probe);
+        LONG open = RegOpenKeyExW(root, path.c_str(), 0, KEY_READ | view, &probe);
         if (open == ERROR_FILE_NOT_FOUND) return;
         if (probe != nullptr) RegCloseKey(probe);
         throw AppError(WideToUtf8(Win32ErrorText(L"delete tree HKLM\\" + subkey, static_cast<DWORD>(rc))));
     }
-    rc = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, subkey.c_str(), KEY_WOW64_64KEY, 0);
+    rc = RegDeleteKeyExW(root, path.c_str(), view, 0);
     if (rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND) {
         throw AppError(WideToUtf8(Win32ErrorText(L"delete key HKLM\\" + subkey, static_cast<DWORD>(rc))));
     }
@@ -1880,6 +1908,8 @@ struct JournalFile {
     // lack this marker; scrub-net then infers from Endorsement records.
     bool tpmLayerKnown = false;
     bool tpmLayerActive = false;
+    bool productKeysActive = false;
+    bool sppTokensActive = false;
 };
 
 std::string CheckedField(const std::wstring& text) {
@@ -1978,7 +2008,8 @@ std::string JournalUnprotect(const std::string& enc, bool* ok) {
 }
 
 std::string JournalEncode(const std::wstring& seed, const std::vector<JournalRec>& recs,
-                          int tpmLayer = -1) {
+                          int tpmLayer = -1, bool productKeysActive = false,
+                          bool sppTokensActive = false) {
     const std::string seedUtf8 = WideToUtf8(seed);
     std::string body;
     for (const JournalRec& rec : recs) {
@@ -2002,6 +2033,8 @@ std::string JournalEncode(const std::wstring& seed, const std::vector<JournalRec
     v2 += "# seed " + HexEncode(StringToBytes(seedUtf8)) + "\n";
     if (tpmLayer == 1) v2 += "# tpm-layer active\n";
     else if (tpmLayer == 0) v2 += "# tpm-layer skipped\n";
+    if (productKeysActive) v2 += "# activation-product-keys active\n";
+    if (sppTokensActive) v2 += "# spp-tokens active\n";
     v2 += JournalBase64(JournalXor(seedUtf8, body)) + "\n";
     bool ok = false;
     const std::string prot = JournalProtect(v2, &ok);
@@ -2056,6 +2089,10 @@ JournalFile JournalDecodeV1(const std::string& text) {
             } else if (line == "# tpm-layer skipped") {
                 out.tpmLayerKnown = true;
                 out.tpmLayerActive = false;
+            } else if (line == "# activation-product-keys active") {
+                out.productKeysActive = true;
+            } else if (line == "# spp-tokens active") {
+                out.sppTokensActive = true;
             }
             continue;
         }
@@ -2087,6 +2124,10 @@ JournalFile JournalDecodeV1(const std::string& text) {
                     throw AppError("journal record has an unexpected extra field", 1);
                 }
                 rec.d = Utf8ToWide(f[5]);
+            }
+            if (rec.kind == RecKind::File && rec.b != L"PRESENT" && rec.b != L"ABSENT" &&
+                rec.b != L"BACKUP") {
+                throw AppError("journal file record has an invalid state", 1);
             }
         } catch (const AppError&) {
             throw;
@@ -2136,7 +2177,9 @@ JournalFile JournalDecode(const std::string& text) {
             if (!inBlob && !line.empty() && line[0] == '#') {
                 if (line.compare(0, prefix.size(), prefix) == 0) {
                     seedHeader = line.substr(prefix.size());
-                } else if (line == "# tpm-layer active" || line == "# tpm-layer skipped") {
+                } else if (line == "# tpm-layer active" || line == "# tpm-layer skipped" ||
+                           line == "# activation-product-keys active" ||
+                           line == "# spp-tokens active") {
                     extraHeaders += line + "\n";
                 }
             } else {
@@ -2258,8 +2301,136 @@ void WriteTextFileFlushed(const std::wstring& path, const std::string& text) {
     CloseHandle(h);
 }
 
+bool ReadFileBytes(const std::wstring& path, Bytes& out) {
+    out.clear();
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(h, &size) || size.QuadPart < 0 || size.QuadPart > 64ll * 1024 * 1024) {
+        CloseHandle(h);
+        return false;
+    }
+    out.resize(static_cast<size_t>(size.QuadPart));
+    size_t done = 0;
+    while (done < out.size()) {
+        DWORD got = 0;
+        const DWORD want = static_cast<DWORD>(std::min<size_t>(out.size() - done, 1024 * 1024));
+        if (!ReadFile(h, out.data() + done, want, &got, nullptr) || got == 0) {
+            CloseHandle(h);
+            out.clear();
+            return false;
+        }
+        done += got;
+    }
+    CloseHandle(h);
+    return true;
+}
+
+bool WriteFileBytesFlushed(const std::wstring& path, const Bytes& data) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    size_t done = 0;
+    bool ok = true;
+    while (done < data.size()) {
+        DWORD wrote = 0;
+        const DWORD want = static_cast<DWORD>(std::min<size_t>(data.size() - done, 1024 * 1024));
+        if (!WriteFile(h, data.data() + done, want, &wrote, nullptr) || wrote == 0) {
+            ok = false;
+            break;
+        }
+        done += wrote;
+    }
+    if (ok && !FlushFileBuffers(h)) ok = false;
+    CloseHandle(h);
+    return ok;
+}
+
+std::string Sha256HexBytes(const Bytes& data) {
+    const Hash32 h = data.empty()
+                         ? Sha256(std::string())
+                         : Sha256(std::string(reinterpret_cast<const char*>(data.data()), data.size()));
+    static const char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (uint8_t b : h) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0xF]);
+    }
+    return out;
+}
+
+// Best-effort SCM control for sppsvc around token-store file writes/restores.
+// Returns false only when the service exists but could not reach the desired
+// state; absent service (e.g. stripped OS) is a clean success.
+bool SppServiceState(bool& running) {
+    running = false;
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return true;
+    SC_HANDLE svc = OpenServiceW(scm, L"sppsvc", SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP);
+    if (!svc) {
+        const DWORD err = GetLastError();
+        CloseServiceHandle(scm);
+        return err == ERROR_SERVICE_DOES_NOT_EXIST || err == ERROR_ACCESS_DENIED;
+    }
+    SERVICE_STATUS_PROCESS ssp{};
+    DWORD needed = 0;
+    const bool ok = QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO,
+                                         reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed) != 0;
+    if (ok) running = ssp.dwCurrentState == SERVICE_RUNNING;
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return ok;
+}
+
+bool SetSppServiceRunning(bool run) {
+    bool running = false;
+    if (!SppServiceState(running)) return false;
+    if (running == run) return true;
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = OpenServiceW(scm, L"sppsvc", SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP);
+    if (!svc) {
+        const DWORD err = GetLastError();
+        CloseServiceHandle(scm);
+        return err == ERROR_SERVICE_DOES_NOT_EXIST || err == ERROR_ACCESS_DENIED;
+    }
+    bool ok = true;
+    if (run) {
+        if (!StartServiceW(svc, 0, nullptr)) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_SERVICE_ALREADY_RUNNING) ok = false;
+        }
+    } else {
+        SERVICE_STATUS st{};
+        if (!ControlService(svc, SERVICE_CONTROL_STOP, &st)) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_SERVICE_NOT_ACTIVE) ok = false;
+        }
+    }
+    if (ok) {
+        const DWORD want = run ? SERVICE_RUNNING : SERVICE_STOPPED;
+        for (int i = 0; i < 150; ++i) {
+            SERVICE_STATUS_PROCESS ssp{};
+            DWORD needed = 0;
+            if (!QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO,
+                                      reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed)) {
+                break;
+            }
+            if (ssp.dwCurrentState == want) break;
+            Sleep(100);
+        }
+    }
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return ok;
+}
+
 void WriteJournal(const std::wstring& seed, const std::vector<JournalRec>& recs,
-                  int tpmLayer = -1) {
+                  int tpmLayer = -1, bool productKeysActive = false,
+                  bool sppTokensActive = false) {
     if (!CreateDirectoryW(kProgramDir, nullptr)) {
         DWORD err = GetLastError();
         if (err != ERROR_ALREADY_EXISTS) {
@@ -2267,7 +2438,8 @@ void WriteJournal(const std::wstring& seed, const std::vector<JournalRec>& recs,
         }
     }
     const std::wstring tmp = std::wstring(kJournalPath) + L".tmp";
-    WriteTextFileFlushed(tmp, JournalEncode(seed, recs, tpmLayer));
+    WriteTextFileFlushed(tmp, JournalEncode(seed, recs, tpmLayer, productKeysActive,
+                                             sppTokensActive));
     if (!MoveFileExW(tmp.c_str(), kJournalPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DWORD err = GetLastError();
         DeleteFileW(tmp.c_str());
@@ -4889,10 +5061,21 @@ std::string DerivedProductId(const std::string& seed, const std::string& orig) {
 // and static/dynamic BIOS/volume/ RAM/video BIOS checksum fields) and a CRC32.
 // The v4 blob (DigitalProductId4, 1272 bytes) carries the AdvancedPid copy
 // (offset 8..135 UTF-16), the ActivationId GUID copy (offset 136..263 UTF-16)
-// plus a Hash256 over the blob. These are registry caches; the live SPP
-// license state in tokens.dat/WMI is left untouched so activation/boot are
-// not endangered. Product key bytes (CDKeyBytes / BackupProductKeyDefault) are
-// deliberately preserved to avoid invalidating/re-keying the installed license.
+// plus CDKeyBytes/CDKey256Hash and a Hash256 over the blob. These are registry
+// caches; the default activation plan leaves installed product-key bytes,
+// tokens.dat/data.dat and live WMI state untouched so activation/boot are not
+// endangered. Explicit opt-ins cover the remaining local surfaces:
+//   --product-keys  CDKeyBytes in DPID3/DPID4 + BackupProductKeyDefault key text
+//   --spp-tokens    tokens.dat v3 metadata rewrite (same-length replacements,
+//                   content/block/global SHA-256 recomputed) + exact journaled
+//                   backup/restore of the whole SPP store; data.dat/cache.dat
+//                   are backed up/restored byte-for-byte but never rewritten.
+//   --spp-identifiers live SPP identifier registry values (default-safe opt-in)
+//   --skip-msa      opt out of default-on local MSA/GDID/OneSettings/telemetry
+//                   registry cache derivation (HKCU/HKU LID, IdentityCRL
+//                   DeviceId/Property copies, OneSettings/DiagTrack caches).
+// Online/server-side identities (MSA account PUID/GDID at Microsoft, activation
+// servers, license status, device registration) cannot be changed locally.
 //
 // Content-keyed shared domains keep copies of the same identifier coherent
 // across surfaces: DigitalProductId4 ActivationId and SPP ActivationID use the
@@ -4901,14 +5084,25 @@ std::string DerivedProductId(const std::string& seed, const std::string& orig) {
 const char* const kActivationGuidDomain = "windows-activation-id";
 const char* const kActivationHardwareIdDomain = "activation-hardware-id";
 const char* const kActivationInstallationIdDomain = "activation-installation-id";
+const char* const kActivationProductKeyDomain = "windows-product-key";
+const char* const kMsaGdidDomain = "msa-gdid";
+const char* const kTelemetryDeviceIdDomain = "telemetry-device-id";
 const wchar_t* const kActivationCurrentVersionKey =
     L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+const wchar_t* const kActivationDefaultProductKeyKey =
+    L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\DefaultProductKey";
 const wchar_t* const kActivationDefaultProductKey2Key =
     L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\DefaultProductKey2";
 const wchar_t* const kActivationWowCurrentVersionKey =
     L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion";
+const wchar_t* const kActivationWowDefaultProductKeyKey =
+    L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\DefaultProductKey";
 const wchar_t* const kActivationWowDefaultProductKey2Key =
     L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\DefaultProductKey2";
+const wchar_t* const kActivationIeRegistrationKey =
+    L"SOFTWARE\\Microsoft\\Internet Explorer\\Registration";
+const wchar_t* const kActivationWowIeRegistrationKey =
+    L"SOFTWARE\\WOW6432Node\\Microsoft\\Internet Explorer\\Registration";
 const wchar_t* const kActivationSppKey =
     L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SoftwareProtectionPlatform";
 const wchar_t* const kActivationSppWowKey =
@@ -4921,6 +5115,14 @@ const wchar_t* const kActivationWatStoreKey =
     L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows Activation Technologies\\AdminObject\\Store";
 const wchar_t* const kActivationWatStoreWowKey =
     L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Windows Activation Technologies\\AdminObject\\Store";
+const wchar_t* const kActivationMsLicensingWowHardwareKey =
+    L"SOFTWARE\\WOW6432Node\\Microsoft\\MSLicensing\\HardwareID";
+const wchar_t* const kSppTokenStoreV3Path =
+    L"C:\\Windows\\System32\\spp\\store\\2.0\\tokens.dat";
+const wchar_t* const kSppPhysicalStoreV3Path =
+    L"C:\\Windows\\System32\\spp\\store\\2.0\\data.dat";
+const wchar_t* const kSppCacheStoreV3Path =
+    L"C:\\Windows\\System32\\spp\\store\\2.0\\cache\\cache.dat";
 
 uint32_t ReadLe32At(const Bytes& data, size_t off) {
     if (off + 4 > data.size()) return 0;
@@ -5241,6 +5443,208 @@ bool BuildDerivedDpid4(const std::string& seed, const Bytes& orig, Bytes& out) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Product key bytes (CDKeyBytes) and BackupProductKeyDefault (opt-in layer)
+// ---------------------------------------------------------------------------
+// DPID3 stores the 16-byte CDKeyBytes at offset 52, DPID4 at offset 808 (15
+// little-endian base24 bytes + zero pad). PKEY2009 keys carry one 'N' marker
+// whose position is the most significant base24 digit; Windows also sets bit
+// 0x08 of byte 14 as the N-key marker. Both are decoded/encoded here so a
+// derived key stays a structurally valid 5x5 key and decodes identically from
+// DPID3, DPID4 and the SPP BackupProductKeyDefault text value.
+const char* const kProductKeyAlphabet = "BCDFGHJKMPQRTVWXY2346789";
+
+bool IsProductKeyAlphabetChar(char c) {
+    return c != 0 && std::strchr(kProductKeyAlphabet, c) != nullptr;
+}
+
+bool NormalizeProductKeyCompact(const std::string& text, std::string& compact) {
+    compact.clear();
+    for (char c : text) {
+        if (c == '-' || c == ' ') continue;
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+        compact.push_back(c);
+    }
+    if (compact.size() != 25) return false;
+    int nCount = 0;
+    for (size_t i = 0; i < compact.size(); ++i) {
+        const char c = compact[i];
+        if (c == 'N') {
+            if (i == 24) return false;
+            ++nCount;
+            if (nCount > 1) return false;
+        } else if (!IsProductKeyAlphabetChar(c)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string FormatProductKeyCompact(const std::string& compact, bool lower = false) {
+    std::string out;
+    out.reserve(29);
+    for (size_t i = 0; i < compact.size(); ++i) {
+        if (i == 5 || i == 10 || i == 15 || i == 20) out.push_back('-');
+        char c = compact[i];
+        if (lower && c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        out.push_back(c);
+    }
+    return out;
+}
+
+// Decode 16-byte CDKeyBytes to a compact 25-char key (no hyphens). Returns
+// false for malformed input: non-zero padding, base24 top digit out of range
+// for an N-key, or unsupported/zero data.
+bool DecodeCdKeyBytes(const Bytes& cd, std::string& compact) {
+    compact.clear();
+    if (cd.size() < 16 || cd[15] != 0) return false;
+    std::array<uint8_t, 15> b{};
+    for (size_t i = 0; i < 15; ++i) b[i] = cd[i];
+    const bool win8 = (b[14] & 0x08) != 0;
+    if (win8) b[14] = static_cast<uint8_t>(b[14] & ~0x08);
+    std::string digits(25, kProductKeyAlphabet[0]);
+    int top = 0;
+    for (int i = 24; i >= 0; --i) {
+        uint32_t cur = 0;
+        for (int j = 14; j >= 0; --j) {
+            cur = (cur << 8) | b[j];
+            b[j] = static_cast<uint8_t>(cur / 24);
+            cur %= 24;
+        }
+        top = static_cast<int>(cur);
+        digits[static_cast<size_t>(i)] = kProductKeyAlphabet[cur];
+    }
+    if (!win8) {
+        compact = digits;
+        return true;
+    }
+    if (top < 0 || top > 23 || static_cast<size_t>(top) >= digits.size()) return false;
+    compact = digits.substr(1, static_cast<size_t>(top)) + "N" +
+              digits.substr(static_cast<size_t>(top) + 1);
+    return compact.size() == 25;
+}
+
+bool EncodeCdKeyBytes(const std::string& keyText, Bytes& cd) {
+    std::string compact;
+    if (!NormalizeProductKeyCompact(keyText, compact)) return false;
+    const size_t nPos = compact.find('N');
+    std::vector<int> digits;
+    digits.reserve(25);
+    if (nPos != std::string::npos) {
+        digits.push_back(static_cast<int>(nPos));
+        for (char c : compact) {
+            if (c == 'N') continue;
+            digits.push_back(static_cast<int>(std::strchr(kProductKeyAlphabet, c) -
+                                               kProductKeyAlphabet));
+        }
+    } else {
+        for (char c : compact) {
+            digits.push_back(static_cast<int>(std::strchr(kProductKeyAlphabet, c) -
+                                               kProductKeyAlphabet));
+        }
+    }
+    if (digits.size() != 25) return false;
+    std::array<uint8_t, 15> b{};
+    for (int d : digits) {
+        uint32_t carry = static_cast<uint32_t>(d);
+        for (size_t j = 0; j < b.size(); ++j) {
+            const uint32_t cur = static_cast<uint32_t>(b[j]) * 24u + carry;
+            b[j] = static_cast<uint8_t>(cur & 0xFF);
+            carry = cur >> 8;
+        }
+        if (carry != 0) return false;
+    }
+    if (nPos != std::string::npos) b[14] = static_cast<uint8_t>(b[14] | 0x08);
+    cd.assign(16, 0);
+    for (size_t i = 0; i < b.size(); ++i) cd[i] = b[i];
+    cd[15] = 0;
+    return true;
+}
+
+// Content-keyed format-preserving product key derivation. Preserves the N
+// marker position for PKEY2009 keys, alphabet class, length and hyphen layout.
+std::string DeriveProductKeyCompact(const std::string& seed, const std::string& origCompact) {
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        std::string material = "hwidlab/activation/v1/" + std::string(kActivationProductKeyDomain) +
+                               ":" + seed + ":" + origCompact;
+        if (attempt > 0) material += ":" + std::to_string(attempt);
+        Hash32 h = Sha256(material);
+        size_t pos = 0;
+        std::string out = origCompact;
+        for (size_t i = 0; i < out.size(); ++i) {
+            if (origCompact[i] == 'N') continue;
+            if (pos >= h.size()) {
+                h = Sha256(std::string(reinterpret_cast<const char*>(h.data()), h.size()));
+                pos = 0;
+            }
+            const size_t idx = static_cast<size_t>(h[pos++]) % 24;
+            char c = kProductKeyAlphabet[idx];
+            if (c == origCompact[i]) c = kProductKeyAlphabet[(idx + 1) % 24];
+            out[i] = c;
+        }
+        if (out != origCompact) return out;
+    }
+    std::string out = origCompact;
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (out[i] == 'N') continue;
+        const char* at = std::strchr(kProductKeyAlphabet, out[i]);
+        out[i] = kProductKeyAlphabet[((at - kProductKeyAlphabet) + 1) % 24];
+        break;
+    }
+    return out;
+}
+
+bool BuildDerivedProductKeyText(const std::string& seed, const std::string& origText,
+                                std::string& outText, std::string* outCompact = nullptr) {
+    std::string compact;
+    if (!NormalizeProductKeyCompact(origText, compact)) return false;
+    const std::string derived = DeriveProductKeyCompact(seed, compact);
+    if (!NormalizeProductKeyCompact(derived, compact)) return false;
+    bool lower = false;
+    for (char c : origText) {
+        if (c >= 'a' && c <= 'z') {
+            lower = true;
+            break;
+        }
+    }
+    outText = FormatProductKeyCompact(derived, lower);
+    if (outCompact) *outCompact = derived;
+    return true;
+}
+
+bool BuildDerivedDpid3ProductKey(const std::string& seed, const Bytes& orig, Bytes& out) {
+    if (orig.size() < 164 || ReadLe32At(orig, 0) != 164) return false;
+    Bytes cd(orig.begin() + 52, orig.begin() + 68);
+    std::string key;
+    if (!DecodeCdKeyBytes(cd, key)) return false;
+    const std::string derived = DeriveProductKeyCompact(seed, key);
+    Bytes newCd;
+    if (!EncodeCdKeyBytes(derived, newCd)) return false;
+    out = orig;
+    std::copy(newCd.begin(), newCd.end(), out.begin() + 52);
+    WriteLe32At(out, 160, Crc32Ieee(out.data(), 160));
+    return true;
+}
+
+bool BuildDerivedDpid4ProductKey(const std::string& seed, const Bytes& orig, Bytes& out) {
+    if (orig.size() < 1272 || ReadLe32At(orig, 0) != 1272) return false;
+    Bytes cd(orig.begin() + 808, orig.begin() + 824);
+    std::string key;
+    if (!DecodeCdKeyBytes(cd, key)) return false;
+    const std::string derived = DeriveProductKeyCompact(seed, key);
+    Bytes newCd;
+    if (!EncodeCdKeyBytes(derived, newCd)) return false;
+    out = orig;
+    std::copy(newCd.begin(), newCd.end(), out.begin() + 808);
+    const Hash32 cdHash = Sha256(std::string(reinterpret_cast<const char*>(newCd.data()), newCd.size()));
+    std::copy(cdHash.begin(), cdHash.end(), out.begin() + 824);
+    for (size_t i = 856; i < 888; ++i) out[i] = 0;
+    const Hash32 blobHash =
+        Sha256(std::string(reinterpret_cast<const char*>(out.data()), static_cast<size_t>(1272)));
+    std::copy(blobHash.begin(), blobHash.end(), out.begin() + 856);
+    return true;
+}
+
 bool BuildDerivedClientHwid(const std::string& seed, const Bytes& orig, Bytes& out) {
     if (orig.empty() || orig.size() > 4096) return false;
     const size_t prefixKeep = orig.size() > 4 ? 4 : 0;
@@ -5256,9 +5660,12 @@ std::wstring ActivationLowerAscii(std::wstring s) {
 }
 
 bool IsSppIdentifierValueName(const std::wstring& name) {
+    // SPP identifier value names: HardwareHash/HardwareID/ActivationID/
+    // InstallationID/ClientMachineID (case-insensitive registry names).
     const std::wstring lower = ActivationLowerAscii(name);
     return lower == L"hardwarehash" || lower == L"hardwareid" ||
-           lower == L"activationid" || lower == L"installationid";
+           lower == L"activationid" || lower == L"installationid" ||
+           lower == L"clientmachineid";
 }
 
 // Shared content-keyed domain: copies of the same activation identifier across
@@ -5284,6 +5691,14 @@ bool IsSppLiveIdentifierWriteAllowed(DWORD currentType, const Bytes& currentData
 
 bool SppLiveIdentifiersOptIn(bool sppIdentifiers, bool skipSpp) {
     return sppIdentifiers && !skipSpp;
+}
+
+bool SppTokenRewriteOptIn(bool sppTokens, bool skipSpp) {
+    return sppTokens && !skipSpp;
+}
+
+bool ProductKeyLayerOptIn(bool productKeys, bool skipSpp) {
+    return productKeys && !skipSpp;
 }
 
 bool BuildDerivedSppIdentifierValue(const std::string& seed, const std::wstring& valueName,
@@ -5320,6 +5735,395 @@ bool BuildDerivedSppIdentifierValue(const std::string& seed, const std::wstring&
 }
 
 // CPU registry/WMI plan/scrub helpers continue below (profile model above).
+// ---------------------------------------------------------------------------
+// SPP token store v3 (tokens.dat) reader/writer + same-length replacements
+// ---------------------------------------------------------------------------
+// Windows 8+ tokens.dat is a block-structured container (version 3):
+//   header: uint32 version + 32-byte SHA-256 of (version || rest after hash)
+//   each 0x4020 block: self/next offsets, 103 * 0x9E entry descriptors,
+//                      0x66 pad, 32-byte block SHA-256 at +0x4000
+//   each populated content: 0x20*0x55, uint32 len, 32-byte SHA-256(data),
+//                           data, 0x20*0xAA
+// Rewrites are same-length only (format-preserving identifiers), then the
+// content, block and global SHA-256 values are recomputed. Malformed or
+// unknown containers are refused (no-op) so activation data is never damaged.
+constexpr uint32_t kTokenStoreV3Version = 3;
+constexpr size_t kTokenStoreV3HeaderSize = 0x24;
+constexpr size_t kTokenStoreV3BlockSize = 0x4020;
+constexpr size_t kTokenStoreV3EntrySize = 0x9E;
+constexpr size_t kTokenStoreV3EntriesPerBlock = 103;  // (0x4000 - 8 - 0x66) / 0x9E
+constexpr size_t kTokenStoreV3BlockHashOffset = 0x4000;
+constexpr size_t kTokenStoreV3ContentHeader = 0x20;
+constexpr size_t kTokenStoreV3DataOffset = 0x20 + 4 + 0x20;
+
+struct TokenStoreV3Entry {
+    size_t blockOffset = 0;
+    size_t contentOffset = 0;
+    size_t dataOffset = 0;
+    uint32_t length = 0;
+};
+
+bool HashEqualsBytes(const Hash32& h, const Bytes& data, size_t off) {
+    if (off + h.size() > data.size()) return false;
+    for (size_t i = 0; i < h.size(); ++i) {
+        if (data[off + i] != h[i]) return false;
+    }
+    return true;
+}
+
+Hash32 Sha256Bytes(const uint8_t* data, size_t len) {
+    return Sha256(std::string(reinterpret_cast<const char*>(data), len));
+}
+
+Hash32 TokenStoreV3GlobalHash(const Bytes& file) {
+    std::string material;
+    material.reserve(file.size());
+    material.append(reinterpret_cast<const char*>(file.data()), 4);
+    if (file.size() > kTokenStoreV3HeaderSize) {
+        material.append(reinterpret_cast<const char*>(file.data() + kTokenStoreV3HeaderSize),
+                        file.size() - kTokenStoreV3HeaderSize);
+    }
+    return Sha256(material);
+}
+
+bool ParseTokenStoreV3(const Bytes& file, std::vector<TokenStoreV3Entry>& entries) {
+    entries.clear();
+    if (file.size() < kTokenStoreV3HeaderSize + kTokenStoreV3BlockSize) return false;
+    if (ReadLe32At(file, 0) != kTokenStoreV3Version) return false;
+    const Hash32 gh = TokenStoreV3GlobalHash(file);
+    if (!HashEqualsBytes(gh, file, 4)) return false;
+    std::vector<size_t> seen;
+    size_t block = kTokenStoreV3HeaderSize;
+    for (int guard = 0; guard < 4096; ++guard) {
+        if (block + kTokenStoreV3BlockSize > file.size()) return false;
+        if (std::find(seen.begin(), seen.end(), block) != seen.end()) return false;
+        seen.push_back(block);
+        const Hash32 bh = Sha256Bytes(file.data() + block, kTokenStoreV3BlockHashOffset);
+        if (!HashEqualsBytes(bh, file, block + kTokenStoreV3BlockHashOffset)) return false;
+        for (size_t i = 0; i < kTokenStoreV3EntriesPerBlock; ++i) {
+            const size_t meta = block + 8 + i * kTokenStoreV3EntrySize;
+            if (meta + kTokenStoreV3EntrySize > block + kTokenStoreV3BlockHashOffset) return false;
+            if (ReadLe32At(file, meta + 4) != 1) continue;
+            const uint32_t contentOffset = ReadLe32At(file, meta + 8);
+            const uint32_t contentLength = ReadLe32At(file, meta + 12);
+            if (contentLength > 64u * 1024u * 1024u) return false;
+            const size_t co = static_cast<size_t>(contentOffset);
+            if (co + kTokenStoreV3DataOffset + contentLength + 0x20 > file.size()) return false;
+            for (size_t k = 0; k < kTokenStoreV3ContentHeader; ++k) {
+                if (file[co + k] != 0x55) return false;
+            }
+            if (ReadLe32At(file, co + 0x20) != contentLength) return false;
+            const Hash32 dh = Sha256Bytes(file.data() + co + kTokenStoreV3DataOffset, contentLength);
+            if (!HashEqualsBytes(dh, file, co + 0x24)) return false;
+            const size_t footer = co + kTokenStoreV3DataOffset + contentLength;
+            for (size_t k = 0; k < 0x20; ++k) {
+                if (file[footer + k] != 0xAA) return false;
+            }
+            TokenStoreV3Entry e;
+            e.blockOffset = block;
+            e.contentOffset = co;
+            e.dataOffset = co + kTokenStoreV3DataOffset;
+            e.length = contentLength;
+            entries.push_back(e);
+        }
+        const uint32_t next = ReadLe32At(file, block + 4);
+        if (next == 0) return true;
+        block = static_cast<size_t>(next);
+    }
+    return false;
+}
+
+struct SppTokenReplacement {
+    Bytes orig;
+    Bytes repl;
+};
+
+void AppendTokenTextReplacement(std::vector<SppTokenReplacement>& out, const std::string& orig,
+                                const std::string& repl) {
+    if (orig.empty() || repl.empty() || orig == repl || orig.size() != repl.size()) return;
+    SppTokenReplacement utf8;
+    utf8.orig.assign(orig.begin(), orig.end());
+    utf8.repl.assign(repl.begin(), repl.end());
+    out.push_back(std::move(utf8));
+    SppTokenReplacement utf16;
+    for (char c : orig) {
+        utf16.orig.push_back(static_cast<uint8_t>(c));
+        utf16.orig.push_back(0);
+    }
+    for (char c : repl) {
+        utf16.repl.push_back(static_cast<uint8_t>(c));
+        utf16.repl.push_back(0);
+    }
+    out.push_back(std::move(utf16));
+}
+
+void AppendTokenBinaryReplacement(std::vector<SppTokenReplacement>& out, const Bytes& orig,
+                                  const Bytes& repl) {
+    if (orig.empty() || orig.size() != repl.size() || orig == repl) return;
+    out.push_back(SppTokenReplacement{orig, repl});
+}
+
+int ReplaceSameLengthBytes(Bytes& data, const Bytes& orig, const Bytes& repl) {
+    if (orig.empty() || orig.size() != repl.size() || data.size() < orig.size()) return 0;
+    int count = 0;
+    size_t pos = 0;
+    while (pos + orig.size() <= data.size()) {
+        if (std::equal(orig.begin(), orig.end(), data.begin() + static_cast<std::ptrdiff_t>(pos))) {
+            std::copy(repl.begin(), repl.end(),
+                      data.begin() + static_cast<std::ptrdiff_t>(pos));
+            ++count;
+            pos += orig.size();
+        } else {
+            ++pos;
+        }
+    }
+    return count;
+}
+
+bool RewriteTokenStoreV3(const Bytes& orig, const std::vector<SppTokenReplacement>& reps,
+                         Bytes& out, int* changedCount = nullptr) {
+    if (changedCount) *changedCount = 0;
+    std::vector<TokenStoreV3Entry> entries;
+    if (!ParseTokenStoreV3(orig, entries)) return false;
+    out = orig;
+    int total = 0;
+    for (const TokenStoreV3Entry& e : entries) {
+        Bytes data(orig.begin() + static_cast<std::ptrdiff_t>(e.dataOffset),
+                   orig.begin() + static_cast<std::ptrdiff_t>(e.dataOffset + e.length));
+        int count = 0;
+        for (const SppTokenReplacement& r : reps) {
+            count += ReplaceSameLengthBytes(data, r.orig, r.repl);
+        }
+        if (count == 0) continue;
+        total += count;
+        std::copy(data.begin(), data.end(),
+                  out.begin() + static_cast<std::ptrdiff_t>(e.dataOffset));
+        const Hash32 dh = Sha256Bytes(data.data(), data.size());
+        std::copy(dh.begin(), dh.end(),
+                  out.begin() + static_cast<std::ptrdiff_t>(e.contentOffset + 0x24));
+    }
+    if (total == 0) return true;
+    std::vector<size_t> blocks;
+    for (const TokenStoreV3Entry& e : entries) {
+        if (std::find(blocks.begin(), blocks.end(), e.blockOffset) == blocks.end()) {
+            blocks.push_back(e.blockOffset);
+        }
+    }
+    for (size_t block : blocks) {
+        if (block + kTokenStoreV3BlockSize > out.size()) return false;
+        const Hash32 bh = Sha256Bytes(out.data() + block, kTokenStoreV3BlockHashOffset);
+        std::copy(bh.begin(), bh.end(),
+                  out.begin() + static_cast<std::ptrdiff_t>(block + kTokenStoreV3BlockHashOffset));
+    }
+    const Hash32 gh = TokenStoreV3GlobalHash(out);
+    std::copy(gh.begin(), gh.end(), out.begin() + 4);
+    if (changedCount) *changedCount = total;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Local MSA / GDID / telemetry identity helpers
+// ---------------------------------------------------------------------------
+bool IsHexText(const std::string& s, size_t exactLen = 0) {
+    if (s.empty() || (exactLen != 0 && s.size() != exactLen)) return false;
+    for (char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Content-keyed shared identity: GUIDs keep braces/case, hex/token strings
+// keep length/case/digit class. Same original LID/GDID across the primary
+// registry copy, IdentityCRL Token DeviceId and Property value-name/blob maps
+// to the same derived value.
+std::string DeriveMsaIdentityText(const std::string& seed, const std::string& orig) {
+    if (orig.empty()) return orig;
+    std::string out;
+    if (DeriveActivationGuidText(seed, kMsaGdidDomain, orig, out)) return out;
+    return DeriveFixedAsciiToken(seed, kMsaGdidDomain, orig);
+}
+
+std::string DeriveTelemetryDeviceIdText(const std::string& seed, const std::string& orig) {
+    if (orig.empty()) return orig;
+    std::string out;
+    if (DeriveActivationGuidText(seed, kTelemetryDeviceIdDomain, orig, out)) return out;
+    if (IsHexText(orig) && orig.size() >= 16 && orig.size() <= 64) {
+        return DeriveFixedAsciiToken(seed, kTelemetryDeviceIdDomain, orig);
+    }
+    return DeriveFixedAsciiToken(seed, kTelemetryDeviceIdDomain, orig);
+}
+
+// ---------------------------------------------------------------------------
+// CPU registry/WMI cosmetic caches
+// ---------------------------------------------------------------------------
+const wchar_t* const kCentralProcessorKey = L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor";
+
+const char* const kCpuIntelCore[] = {
+    "11th Gen Intel(R) Core(TM) i5-1140G7",
+    "11th Gen Intel(R) Core(TM) i7-1165G7",
+    "12th Gen Intel(R) Core(TM) i5-12400",
+    "12th Gen Intel(R) Core(TM) i7-12700H",
+    "13th Gen Intel(R) Core(TM) i5-1340P",
+    "13th Gen Intel(R) Core(TM) i9-13900K",
+    "10th Gen Intel(R) Core(TM) i5-10210U",
+    "10th Gen Intel(R) Core(TM) i7-10750H",
+    "9th Gen Intel(R) Core(TM) i5-9400F",
+    "8th Gen Intel(R) Core(TM) i7-8700K",
+    "14th Gen Intel(R) Core(TM) i7-14700K",
+    "Intel(R) Core(TM) Ultra 7 155H"};
+const char* const kCpuIntelXeon[] = {
+    "Intel(R) Xeon(R) Silver 4314 CPU",
+    "Intel(R) Xeon(R) Gold 6338 CPU",
+    "Intel(R) Xeon(R) Platinum 8380 CPU",
+    "Intel(R) Xeon(R) E-2288G CPU",
+    "Intel(R) Xeon(R) W-1290P CPU",
+    "Intel(R) Xeon(R) CPU E5-2680 v4"};
+const char* const kCpuIntelLow[] = {
+    "Intel(R) Pentium(R) Gold G6400 CPU",
+    "Intel(R) Celeron(R) N4020 CPU",
+    "Intel(R) Celeron(R) J4125 CPU",
+    "Intel(R) Atom(TM) x7-E3950 CPU"};
+const char* const kCpuAmdRyzen[] = {
+    "AMD Ryzen 5 5600X 6-Core Processor",
+    "AMD Ryzen 7 5800X 8-Core Processor",
+    "AMD Ryzen 9 5950X 16-Core Processor",
+    "AMD Ryzen 5 4500U with Radeon Graphics",
+    "AMD Ryzen 7 5800H with Radeon Graphics",
+    "AMD Ryzen 9 7945HX with Radeon Graphics",
+    "AMD Ryzen 5 7600 6-Core Processor",
+    "AMD Ryzen 7 7800X3D 8-Core Processor"};
+const char* const kCpuAmdEpyc[] = {
+    "AMD EPYC 7543 32-Core Processor",
+    "AMD EPYC 7763 64-Core Processor",
+    "AMD EPYC 7313 16-Core Processor",
+    "AMD EPYC 9354 32-Core Processor",
+    "AMD EPYC 9654 96-Core Processor"};
+const char* const kCpuAmdOther[] = {
+    "AMD Athlon Gold 3150U with Radeon Graphics",
+    "AMD Athlon Silver 3050U with Radeon Graphics",
+    "AMD FX-8350 Eight-Core Processor",
+    "AMD A10-9700 Radeon R7, 10 Compute Cores 4C+6G",
+    "AMD Sempron 3850 APU with Radeon R3"};
+const char* const kCpuArm[] = {
+    "Snapdragon(R) X Elite - X1E78100 - Qualcomm(R) Oryon(TM) CPU",
+    "Qualcomm(R) Snapdragon(TM) 8cx Gen 3 Compute Platform",
+    "Snapdragon(R) 8cx Gen 2 - Qualcomm(R) Kryo(TM) 495 CPU",
+    "ARMv8 (64-bit) Processor",
+    "Cortex-A76",
+    "Neoverse-N1",
+    "Apple M2"};
+const char* const kCpuVirtual[] = {
+    "Intel(R) Xeon(R) Platinum 8375C CPU",
+    "Intel(R) Xeon(R) Gold 6248R CPU",
+    "AMD EPYC 7543 32-Core Processor",
+    "AMD EPYC 7R13 Processor",
+    "QEMU Virtual CPU version 2.5+"};
+const char* const kCpuGeneric[] = {
+    "Intel(R) Core(TM) i5-10400 CPU",
+    "Intel(R) Xeon(R) Silver 4210 CPU",
+    "AMD Ryzen 5 3600 6-Core Processor",
+    "AMD EPYC 7402 24-Core Processor",
+    "ARMv8 (64-bit) Processor",
+    "Generic x86_64 Processor"};
+
+size_t CpuCatalogFor(const std::string& orig, const char* const** items) {
+    if (ContainsFold(orig, "qemu") || ContainsFold(orig, "virtual") || ContainsFold(orig, "kvm") ||
+        ContainsFold(orig, "hyper-v") || ContainsFold(orig, "vmware")) {
+        *items = kCpuVirtual;
+        return sizeof(kCpuVirtual) / sizeof(kCpuVirtual[0]);
+    }
+    if (ContainsFold(orig, "xeon")) {
+        *items = kCpuIntelXeon;
+        return sizeof(kCpuIntelXeon) / sizeof(kCpuIntelXeon[0]);
+    }
+    if (ContainsFold(orig, "epyc")) {
+        *items = kCpuAmdEpyc;
+        return sizeof(kCpuAmdEpyc) / sizeof(kCpuAmdEpyc[0]);
+    }
+    if (ContainsFold(orig, "ryzen") || ContainsFold(orig, "threadripper")) {
+        *items = kCpuAmdRyzen;
+        return sizeof(kCpuAmdRyzen) / sizeof(kCpuAmdRyzen[0]);
+    }
+    if (ContainsFold(orig, "core")) {
+        *items = kCpuIntelCore;
+        return sizeof(kCpuIntelCore) / sizeof(kCpuIntelCore[0]);
+    }
+    if (ContainsFold(orig, "pentium") || ContainsFold(orig, "celeron") || ContainsFold(orig, "atom")) {
+        *items = kCpuIntelLow;
+        return sizeof(kCpuIntelLow) / sizeof(kCpuIntelLow[0]);
+    }
+    if (ContainsFold(orig, "athlon") || ContainsFold(orig, "sempron") || ContainsFold(orig, "fx-")) {
+        *items = kCpuAmdOther;
+        return sizeof(kCpuAmdOther) / sizeof(kCpuAmdOther[0]);
+    }
+    if (ContainsFold(orig, "snapdragon") || ContainsFold(orig, "qualcomm") ||
+        ContainsFold(orig, "oryon") || ContainsFold(orig, "cortex") ||
+        ContainsFold(orig, "mediatek") || ContainsFold(orig, "armv") ||
+        ContainsFold(orig, "apple") || ContainsFold(orig, "neoverse")) {
+        *items = kCpuArm;
+        return sizeof(kCpuArm) / sizeof(kCpuArm[0]);
+    }
+    if (ContainsFold(orig, "intel")) {
+        *items = kCpuIntelCore;
+        return sizeof(kCpuIntelCore) / sizeof(kCpuIntelCore[0]);
+    }
+    if (ContainsFold(orig, "amd")) {
+        *items = kCpuAmdOther;
+        return sizeof(kCpuAmdOther) / sizeof(kCpuAmdOther[0]);
+    }
+    *items = kCpuGeneric;
+    return sizeof(kCpuGeneric) / sizeof(kCpuGeneric[0]);
+}
+
+std::string CpuClockSuffix(const std::string& orig) {
+    const size_t p = orig.rfind(" @ ");
+    if (p != std::string::npos && p + 3 < orig.size()) return orig.substr(p);
+    return std::string();
+}
+
+std::string DerivedCpuName(const std::string& seed, const std::string& origRaw) {
+    std::string orig = origRaw;
+    while (!orig.empty() && (orig.back() == ' ' || orig.back() == '\0')) orig.pop_back();
+    if (orig.empty()) return origRaw;
+    const std::string suffix = CpuClockSuffix(orig);
+    const std::string stem = suffix.empty() ? orig : orig.substr(0, orig.size() - suffix.size());
+    const char* const* catalog = nullptr;
+    const size_t count = CpuCatalogFor(stem, &catalog);
+    if (count == 0 || catalog == nullptr) return origRaw;
+    Hash32 h = Sha256("hwidlab/cpu-brand/v1/" + seed + ":" + orig);
+    size_t idx = static_cast<size_t>(h[0]) % count;
+    for (size_t attempt = 0; attempt < count; ++attempt) {
+        const std::string candidate = std::string(catalog[idx]) + suffix;
+        if (candidate != orig) return candidate;
+        idx = (idx + 1) % count;
+    }
+    return origRaw;
+}
+
+Bytes DerivedCpuUcode(const std::string& seed, const std::wstring& valueName, const Bytes& orig) {
+    if (orig.empty() || orig.size() > 32) return orig;
+    Hash32 h = Sha256("hwidlab/cpu-ucode/v1/" + seed + ":" + WideToUtf8(valueName) + ":" +
+                      HexEncode(orig));
+    Bytes out(orig.size(), 0);
+    const size_t active = std::min<size_t>(orig.size(), 4);
+    for (size_t i = 0; i < active; ++i) out[i] = h[i];
+    for (size_t i = active; i < orig.size(); ++i) {
+        out[i] = (orig[i] == 0) ? 0 : h[(i + 1) % h.size()];
+    }
+    bool any = false;
+    for (uint8_t b : out) {
+        if (b != 0) any = true;
+    }
+    if (!any) out[0] = 1;
+    if (out == orig) {
+        out[0] = static_cast<uint8_t>(out[0] ^ 0x5A);
+        if (out[0] == 0) out[0] = 1;
+    }
+    return out;
+}
+
 struct KeyOp {
     std::wstring oldPath;
     std::wstring newPath;
@@ -5327,6 +6131,14 @@ struct KeyOp {
     bool remove = false;
     RegTree oldTree;
     RegTree newTree;
+};
+
+struct FileChange {
+    std::wstring path;
+    bool existed = false;
+    bool mutate = false;
+    Bytes oldData;
+    Bytes newData;
 };
 
 struct Plan {
@@ -5354,6 +6166,9 @@ struct ApplyOptions {
     bool skipTpm = false;
     bool skipSpp = false;
     bool sppIdentifiers = false;  // explicit opt-in: default-safe skips live SPP values
+    bool productKeys = false;     // explicit opt-in: CDKeyBytes/BackupProductKeyDefault derivation
+    bool sppTokens = false;       // explicit opt-in: journaled tokens.dat metadata rewrite
+    bool skipMsa = false;         // opt out of default-on local MSA/GDID/telemetry caches
     std::wstring seed;
     bool seedGiven = false;
 };
@@ -5420,7 +6235,8 @@ void AddRegRawPlan(Plan& plan, const std::wstring& subkey, const std::wstring& n
 // explicit --spp-identifiers opt-in is set (and not --skip-spp).
 void AddActivationLicensingPlan(Plan& plan, const std::string& seedUtf8,
                                 const std::string& productIdSource,
-                                bool includeSppIdentifiers) {
+                                bool includeSppIdentifiers,
+                                bool includeProductKeys = false) {
     auto planBlob = [&](const wchar_t* key, const wchar_t* valueName, bool dpid4) {
         RegValue v;
         try {
@@ -5434,16 +6250,26 @@ void AddActivationLicensingPlan(Plan& plan, const std::string& seedUtf8,
         bool ok = false;
         if (dpid4) {
             ok = BuildDerivedDpid4(seedUtf8, v.data, want);
+            if (ok && includeProductKeys) {
+                Bytes pk;
+                if (BuildDerivedDpid4ProductKey(seedUtf8, want, pk)) want = std::move(pk);
+            }
         } else if (v.data.size() == 50) {
             ok = BuildDerivedDpid2(seedUtf8, v.data, want);
         } else {
             ok = BuildDerivedDpid3(seedUtf8, v.data, want, productIdSource);
+            if (ok && includeProductKeys) {
+                Bytes pk;
+                if (BuildDerivedDpid3ProductKey(seedUtf8, want, pk)) want = std::move(pk);
+            }
         }
         if (!ok || want == v.data) return;
         AddRegBinaryPlan(plan, key, valueName, want);
     };
-    for (const wchar_t* key : {kActivationCurrentVersionKey, kActivationDefaultProductKey2Key,
+    for (const wchar_t* key : {kActivationCurrentVersionKey, kActivationDefaultProductKeyKey,
+                               kActivationDefaultProductKey2Key,
                                kActivationWowCurrentVersionKey,
+                               kActivationWowDefaultProductKeyKey,
                                kActivationWowDefaultProductKey2Key}) {
         planBlob(key, L"DigitalProductId", false);
         planBlob(key, L"DigitalProductId4", true);
@@ -5480,17 +6306,474 @@ void AddActivationLicensingPlan(Plan& plan, const std::string& seedUtf8,
         }
     }
 
-    RegValue hwid;
+    for (const wchar_t* msKey : {kActivationMsLicensingHardwareKey,
+                                 kActivationMsLicensingWowHardwareKey}) {
+        RegValue hwid;
+        try {
+            hwid = RegQueryValue(msKey, L"ClientHWID");
+        } catch (const std::exception&) {
+            continue;
+        }
+        if (!hwid.exists || hwid.type != REG_BINARY) continue;
+        if (!RegKeyWritable(msKey)) continue;
+        Bytes want;
+        if (BuildDerivedClientHwid(seedUtf8, hwid.data, want) && want != hwid.data) {
+            AddRegBinaryPlan(plan, msKey, L"ClientHWID", want);
+        }
+    }
+}
+
+void AddRegDeletePlan(Plan& plan, const std::wstring& subkey, const std::wstring& name);
+
+void AddRegTextSameTypePlan(Plan& plan, const std::wstring& subkey, const std::wstring& name,
+                            const std::wstring& newText) {
+    RegValue old = RegQueryValue(subkey, name);
+    if (!old.exists) return;
+    if (old.type != REG_SZ && old.type != REG_EXPAND_SZ) return;
+    if (RegStringFromBytes(old.data) == newText) return;
+    const DWORD oldType = old.type;
+    RegChange change;
+    change.subkey = subkey;
+    change.name = name;
+    change.old = std::move(old);
+    change.type = oldType;
+    change.newData = RegStringBytes(newText);
+    plan.regs.push_back(std::move(change));
+}
+
+void AddRegKeyRemovePlan(Plan& plan, const std::wstring& path) {
     try {
-        hwid = RegQueryValue(kActivationMsLicensingHardwareKey, L"ClientHWID");
+        if (!RegKeyExists(path)) return;
+        RegTree tree = ReadRegTree(path);
+        KeyOp op;
+        op.oldPath = path;
+        op.oldExists = true;
+        op.remove = true;
+        op.oldTree = std::move(tree);
+        plan.keyOps.push_back(std::move(op));
+    } catch (const std::exception&) {
+        // Optional cache key: unwritable/missing is a clean no-op.
+    }
+}
+
+bool IsTelemetryDeviceValueName(const std::wstring& name) {
+    const std::wstring l = ActivationLowerAscii(name);
+    return l == L"deviceid" || l == L"machineid" || l == L"devicemachineid" ||
+           l == L"temporarydeviceid";
+}
+
+bool IsMsaValueName(const std::wstring& name) {
+    const std::wstring l = ActivationLowerAscii(name);
+    return l == L"puid" || l == L"gdid" || l == L"globaldeviceid" ||
+           l == L"lid" || l == L"deviceid";
+}
+
+void PlanMsaTokenSubtree(Plan& plan, const std::string& seedUtf8, const std::wstring& root,
+                         int depth) {
+    if (depth > 2) return;
+    std::vector<std::wstring> subs;
+    try {
+        subs = RegEnumSubkeys(root);
     } catch (const std::exception&) {
         return;
     }
-    if (!hwid.exists || hwid.type != REG_BINARY) return;
-    if (!RegKeyWritable(kActivationMsLicensingHardwareKey)) return;
-    Bytes want;
-    if (BuildDerivedClientHwid(seedUtf8, hwid.data, want) && want != hwid.data) {
-        AddRegBinaryPlan(plan, kActivationMsLicensingHardwareKey, L"ClientHWID", want);
+    for (const std::wstring& sub : subs) {
+        const std::wstring path = root + L"\\" + sub;
+        try {
+            RegValue dev = RegQueryValue(path, L"DeviceId");
+            if (dev.exists && (dev.type == REG_SZ || dev.type == REG_EXPAND_SZ)) {
+                if (RegKeyWritable(path)) {
+                    const std::string orig = WideToUtf8(RegStringFromBytes(dev.data));
+                    const std::string derived = DeriveMsaIdentityText(seedUtf8, orig);
+                    if (!orig.empty() && derived != orig) {
+                        AddRegTextSameTypePlan(plan, path, L"DeviceId", Utf8ToWide(derived));
+                    }
+                }
+            }
+        } catch (const std::exception&) {
+        }
+        PlanMsaTokenSubtree(plan, seedUtf8, path, depth + 1);
+    }
+}
+
+void PlanMsaIdentityRoot(Plan& plan, const std::string& seedUtf8, const std::wstring& identityRoot,
+                         std::vector<std::string>& observedGdids) {
+    const std::wstring ext = identityRoot + L"\\ExtendedProperties";
+    for (const wchar_t* vn : {L"LID", L"PUID", L"GDID", L"DeviceId"}) {
+        RegValue v;
+        try {
+            v = RegQueryValue(ext, vn);
+        } catch (const std::exception&) {
+            continue;
+        }
+        if (!v.exists || (v.type != REG_SZ && v.type != REG_EXPAND_SZ)) continue;
+        const std::string orig = WideToUtf8(RegStringFromBytes(v.data));
+        if (orig.empty()) continue;
+        const std::string derived = DeriveMsaIdentityText(seedUtf8, orig);
+        if (std::find(observedGdids.begin(), observedGdids.end(), orig) == observedGdids.end()) {
+            observedGdids.push_back(orig);
+        }
+        if (RegKeyWritable(ext) && derived != orig) {
+            AddRegTextSameTypePlan(plan, ext, vn, Utf8ToWide(derived));
+        }
+    }
+    auto planNamedMsaValues = [&](const std::wstring& key) {
+        std::vector<RegEnumEntry> vals;
+        try {
+            vals = RegEnumValues(key);
+        } catch (const std::exception&) {
+            return;
+        }
+        for (const RegEnumEntry& e : vals) {
+            const std::wstring lname = ActivationLowerAscii(e.name);
+            if (lname != L"lid" && lname != L"puid" && lname != L"gdid" &&
+                lname != L"deviceid" && lname != L"globaldeviceid" &&
+                lname != L"userpuid" && lname != L"cid") {
+                continue;
+            }
+            if (e.type != REG_SZ && e.type != REG_EXPAND_SZ) continue;
+            const std::string orig = WideToUtf8(RegStringFromBytes(e.data));
+            if (orig.empty()) continue;
+            const std::string derived = DeriveMsaIdentityText(seedUtf8, orig);
+            if (!derived.empty() && derived != orig && RegKeyWritable(key)) {
+                AddRegTextSameTypePlan(plan, key, e.name, Utf8ToWide(derived));
+            }
+        }
+    };
+    planNamedMsaValues(identityRoot + L"\\UserExtendedProperties");
+    planNamedMsaValues(identityRoot + L"\\Immersive\\production");
+    planNamedMsaValues(identityRoot + L"\\DeviceIdentities");
+    planNamedMsaValues(identityRoot + L"\\DeviceIdentities\\production");
+    const std::wstring tokensRoot = identityRoot + L"\\Immersive\\production\\Token";
+    PlanMsaTokenSubtree(plan, seedUtf8, tokensRoot, 0);
+    // Collect DeviceId copies for NegativeCache key matching.
+    try {
+        std::function<void(const std::wstring&, int)> collect = [&](const std::wstring& root,
+                                                                     int depth) {
+            if (depth > 2) return;
+            for (const std::wstring& sub : RegEnumSubkeys(root)) {
+                const std::wstring p = root + L"\\" + sub;
+                try {
+                    RegValue dev = RegQueryValue(p, L"DeviceId");
+                    if (dev.exists && (dev.type == REG_SZ || dev.type == REG_EXPAND_SZ)) {
+                        const std::string orig = WideToUtf8(RegStringFromBytes(dev.data));
+                        if (!orig.empty() &&
+                            std::find(observedGdids.begin(), observedGdids.end(), orig) ==
+                                observedGdids.end()) {
+                            observedGdids.push_back(orig);
+                        }
+                    }
+                } catch (const std::exception&) {
+                }
+                collect(p, depth + 1);
+            }
+        };
+        collect(tokensRoot, 0);
+    } catch (const std::exception&) {
+    }
+    // Property\<LID> value names + blobs: journaled rename (delete old + set
+    // new) and same-length embedded LID replacement preserving value type.
+    const std::wstring prop = identityRoot + L"\\Immersive\\production\\Property";
+    std::vector<RegEnumEntry> props;
+    try {
+        props = RegEnumValues(prop);
+    } catch (const std::exception&) {
+    }
+    for (const RegEnumEntry& e : props) {
+        const std::string nameText = WideToUtf8(e.name);
+        if (!IsHexText(nameText, 16)) continue;
+        if (std::find(observedGdids.begin(), observedGdids.end(), nameText) ==
+            observedGdids.end()) {
+            observedGdids.push_back(nameText);
+        }
+        const std::string newName = DeriveMsaIdentityText(seedUtf8, nameText);
+        if (newName.empty() || newName == nameText) continue;
+        RegValue existingNew;
+        try {
+            existingNew = RegQueryValue(prop, Utf8ToWide(newName));
+        } catch (const std::exception&) {
+            continue;
+        }
+        if (existingNew.exists) continue;
+        Bytes newData = e.data;
+        {
+            Bytes o(nameText.begin(), nameText.end());
+            Bytes r(newName.begin(), newName.end());
+            ReplaceSameLengthBytes(newData, o, r);
+            Bytes o16;
+            Bytes r16;
+            for (char c : nameText) {
+                o16.push_back(static_cast<uint8_t>(c));
+                o16.push_back(0);
+            }
+            for (char c : newName) {
+                r16.push_back(static_cast<uint8_t>(c));
+                r16.push_back(0);
+            }
+            ReplaceSameLengthBytes(newData, o16, r16);
+        }
+        if (!RegKeyWritable(prop)) continue;
+        AddRegDeletePlan(plan, prop, e.name);
+        AddRegRawPlan(plan, prop, Utf8ToWide(newName), e.type, newData);
+    }
+}
+
+void PlanTelemetrySubtree(Plan& plan, const std::string& seedUtf8, const std::wstring& root,
+                          int depth, const std::wstring& skipKey, const std::wstring& skipName) {
+    if (depth > 4) return;
+    std::wstring keyLower = root;
+    for (wchar_t& c : keyLower) {
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+    }
+    std::wstring skipLower = skipKey;
+    for (wchar_t& c : skipLower) {
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+    }
+    std::vector<RegEnumEntry> values;
+    try {
+        values = RegEnumValues(root);
+    } catch (const std::exception&) {
+    }
+    for (const RegEnumEntry& e : values) {
+        const std::wstring lower = ActivationLowerAscii(e.name);
+        if (keyLower == skipLower && lower == ActivationLowerAscii(skipName)) continue;
+        if (!IsTelemetryDeviceValueName(e.name) && !IsMsaValueName(e.name)) continue;
+        if (e.type != REG_SZ && e.type != REG_EXPAND_SZ) continue;
+        const std::string orig = WideToUtf8(RegStringFromBytes(e.data));
+        if (orig.empty()) continue;
+        if (!RegKeyWritable(root)) continue;
+        const bool telemetryName = IsTelemetryDeviceValueName(e.name);
+        const std::string derived = telemetryName ? DeriveTelemetryDeviceIdText(seedUtf8, orig)
+                                                  : DeriveMsaIdentityText(seedUtf8, orig);
+        if (!derived.empty() && derived != orig) {
+            AddRegTextSameTypePlan(plan, root, e.name, Utf8ToWide(derived));
+        }
+    }
+    std::vector<std::wstring> subs;
+    try {
+        subs = RegEnumSubkeys(root);
+    } catch (const std::exception&) {
+    }
+    for (const std::wstring& sub : subs) {
+        PlanTelemetrySubtree(plan, seedUtf8, root + L"\\" + sub, depth + 1, skipKey, skipName);
+    }
+}
+
+std::vector<SppTokenReplacement> CollectSppTokenReplacements(const std::string& seedUtf8,
+                                                             bool includeProductKeys) {
+    std::vector<SppTokenReplacement> reps;
+    for (const wchar_t* root : {kActivationSppKey, kActivationSppWowKey}) {
+        std::vector<RegEnumEntry> values;
+        try {
+            values = RegEnumValues(root);
+        } catch (const std::exception&) {
+            continue;
+        }
+        for (const RegEnumEntry& e : values) {
+            if (IsSppIdentifierValueName(e.name)) {
+                DWORD wantType = REG_NONE;
+                Bytes want;
+                if (!BuildDerivedSppIdentifierValue(seedUtf8, e.name, e.type, e.data, wantType,
+                                                    want)) {
+                    continue;
+                }
+                if (e.type == REG_SZ || e.type == REG_EXPAND_SZ) {
+                    const std::string origText = WideToUtf8(RegStringFromBytes(e.data));
+                    const std::string replText = WideToUtf8(RegStringFromBytes(want));
+                    AppendTokenTextReplacement(reps, origText, replText);
+                } else if (e.type == REG_BINARY) {
+                    AppendTokenBinaryReplacement(reps, e.data, want);
+                    const std::string origHex = HexEncode(e.data);
+                    const std::string replHex = HexEncode(want);
+                    AppendTokenTextReplacement(reps, origHex, replHex);
+                    std::string upperOrig = origHex;
+                    std::string upperRepl = replHex;
+                    for (char& c : upperOrig) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                    for (char& c : upperRepl) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                    AppendTokenTextReplacement(reps, upperOrig, upperRepl);
+                    if (!e.data.empty() && e.data.size() == want.size()) {
+                        const std::string o64 = JournalBase64(
+                            std::string(reinterpret_cast<const char*>(e.data.data()), e.data.size()));
+                        const std::string r64 = JournalBase64(
+                            std::string(reinterpret_cast<const char*>(want.data()), want.size()));
+                        AppendTokenTextReplacement(reps, o64, r64);
+                    }
+                }
+            }
+            if (includeProductKeys && (ActivationLowerAscii(e.name) == L"backupproductkeydefault" ||
+                                       ActivationLowerAscii(e.name) == L"backupproductkey")) {
+                if (e.type != REG_SZ && e.type != REG_EXPAND_SZ) continue;
+                const std::string origText = WideToUtf8(RegStringFromBytes(e.data));
+                std::string replText;
+                if (BuildDerivedProductKeyText(seedUtf8, origText, replText)) {
+                    AppendTokenTextReplacement(reps, origText, replText);
+                }
+            }
+        }
+    }
+    if (includeProductKeys) {
+        // Installed key copies in DPID3/DPID4 CDKeyBytes can differ from
+        // BackupProductKeyDefault; include them in token replacement too.
+        for (const wchar_t* key : {kActivationCurrentVersionKey, kActivationDefaultProductKeyKey,
+                                   kActivationDefaultProductKey2Key,
+                                   kActivationWowCurrentVersionKey,
+                                   kActivationWowDefaultProductKeyKey,
+                                   kActivationWowDefaultProductKey2Key}) {
+            for (const wchar_t* vn : {L"DigitalProductId", L"DigitalProductId4"}) {
+                RegValue v;
+                try {
+                    v = RegQueryValue(key, vn);
+                } catch (const std::exception&) {
+                    continue;
+                }
+                if (!v.exists || v.type != REG_BINARY) continue;
+                Bytes cd;
+                if (ActivationLowerAscii(vn) == L"digitalproductid4") {
+                    if (v.data.size() < 1272) continue;
+                    cd.assign(v.data.begin() + 808, v.data.begin() + 824);
+                } else {
+                    if (v.data.size() < 164) continue;
+                    cd.assign(v.data.begin() + 52, v.data.begin() + 68);
+                }
+                std::string compact;
+                if (!DecodeCdKeyBytes(cd, compact)) continue;
+                const std::string origFmt = FormatProductKeyCompact(compact);
+                const std::string derived = DeriveProductKeyCompact(seedUtf8, compact);
+                const std::string replFmt = FormatProductKeyCompact(derived);
+                AppendTokenTextReplacement(reps, origFmt, replFmt);
+                AppendTokenTextReplacement(reps, compact, derived);
+            }
+        }
+    }
+    return reps;
+}
+
+void AddSppTokenStorePlan(Plan& plan, const std::string& seedUtf8, bool includeProductKeys) {
+    const std::vector<SppTokenReplacement> reps =
+        CollectSppTokenReplacements(seedUtf8, includeProductKeys);
+    const wchar_t* candidates[] = {
+        kSppTokenStoreV3Path,
+        kSppPhysicalStoreV3Path,
+        kSppCacheStoreV3Path,
+        L"C:\\Windows\\System32\\spp\\store\\2.0\\cache.dat",
+        L"C:\\Windows\\System32\\spp\\store\\tokens.dat",
+        L"C:\\Windows\\System32\\spp\\store\\data.dat",
+        L"C:\\Windows\\System32\\spp\\store\\cache.dat",
+        L"C:\\Windows\\ServiceProfiles\\NetworkService\\AppData\\Roaming\\Microsoft\\SoftwareProtectionPlatform\\tokens.dat",
+        L"C:\\Windows\\ServiceProfiles\\NetworkService\\AppData\\Roaming\\Microsoft\\SoftwareProtectionPlatform\\cache.dat",
+    };
+    int backedUp = 0;
+    int rewritten = 0;
+    for (const wchar_t* path : candidates) {
+        Bytes orig;
+        if (!ReadFileBytes(path, orig)) continue;
+        FileChange change;
+        change.path = path;
+        change.existed = true;
+        change.oldData = orig;
+        change.mutate = false;
+        change.newData = orig;
+        const std::wstring lowerPath = ActivationLowerAscii(path);
+        const bool isTokensDat = lowerPath.size() >= 10 &&
+                                 lowerPath.compare(lowerPath.size() - 10, 10, L"tokens.dat") == 0;
+        if (isTokensDat && !reps.empty()) {
+            Bytes out;
+            int count = 0;
+            if (RewriteTokenStoreV3(orig, reps, out, &count) && count > 0 && out != orig) {
+                change.mutate = true;
+                change.newData = std::move(out);
+                ++rewritten;
+                Print(L"activation tokens: " + std::wstring(path) +
+                      L" metadata rewritten (replacements=" + std::to_wstring(count) +
+                      L"; original journaled; data.dat/cache store untouched)");
+            }
+        }
+        ++backedUp;
+        plan.files.push_back(std::move(change));
+    }
+    if (backedUp > 0) {
+        Print(L"activation tokens: journaled store backup files=" + std::to_wstring(backedUp) +
+              L" rewritten_tokens=" + std::to_wstring(rewritten) +
+              L" (data.dat/cache are backup/restore only; encrypted/integrity-protected)");
+    }
+}
+
+void AddActivationExtendedPlan(Plan& plan, const std::string& seedUtf8,
+                               const ApplyOptions& options) {
+    const bool includeProductKeys = ProductKeyLayerOptIn(options.productKeys, options.skipSpp);
+    if (includeProductKeys) {
+        for (const wchar_t* key : {kActivationSppKey, kActivationSppWowKey}) {
+            if (!RegKeyWritable(key)) continue;
+            for (const wchar_t* vn : {L"BackupProductKeyDefault", L"BackupProductKey"}) {
+                RegValue v;
+                try {
+                    v = RegQueryValue(key, vn);
+                } catch (const std::exception&) {
+                    continue;
+                }
+                if (!v.exists || (v.type != REG_SZ && v.type != REG_EXPAND_SZ)) continue;
+                const std::string orig = WideToUtf8(RegStringFromBytes(v.data));
+                std::string repl;
+                if (BuildDerivedProductKeyText(seedUtf8, orig, repl) && repl != orig) {
+                    AddRegTextSameTypePlan(plan, key, vn, Utf8ToWide(repl));
+                }
+            }
+        }
+    }
+    if (!options.skipMsa) {
+        std::vector<std::string> observedGdids;
+        for (const wchar_t* root : {
+                 L"HKCU\\Software\\Microsoft\\IdentityCRL",
+                 L"HKU\\.DEFAULT\\Software\\Microsoft\\IdentityCRL",
+                 L"HKU\\S-1-5-18\\Software\\Microsoft\\IdentityCRL"}) {
+            PlanMsaIdentityRoot(plan, seedUtf8, root, observedGdids);
+        }
+        // NegativeCache subkeys keyed by the old device PUID/GDID are caches;
+        // remove only matching keys with journaled exact tree snapshots.
+        const std::wstring negRoot = L"SOFTWARE\\Microsoft\\IdentityCRL\\NegativeCache";
+        std::vector<std::wstring> negSubs;
+        try {
+            negSubs = RegEnumSubkeys(negRoot);
+        } catch (const std::exception&) {
+        }
+        for (const std::wstring& sub : negSubs) {
+            const std::string text = WideToUtf8(sub);
+            for (const std::string& gdid : observedGdids) {
+                if (gdid.empty() || text.size() < gdid.size()) continue;
+                bool match = true;
+                for (size_t i = 0; i < gdid.size(); ++i) {
+                    const char a = text[i];
+                    const char b = gdid[i];
+                    const char al = (a >= 'A' && a <= 'Z') ? static_cast<char>(a - 'A' + 'a') : a;
+                    const char bl = (b >= 'A' && b <= 'Z') ? static_cast<char>(b - 'A' + 'a') : b;
+                    if (al != bl) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    AddRegKeyRemovePlan(plan, negRoot + L"\\" + sub);
+                    break;
+                }
+            }
+        }
+        // Telemetry / OneSettings caches (existing BuildPlan covers SQM
+        // MachineId + WSD QueryParameters deviceid; here cover the other
+        // OneSettings/DiagTrack/Telemetry copies and MSA PUID/GDID values).
+        PlanTelemetrySubtree(
+            plan, seedUtf8,
+            L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OneSettings", 0,
+            L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OneSettings\\WSD\\SetupPlatform\\QueryParameters",
+            L"deviceid");
+        for (const wchar_t* root : {
+                 L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Diagnostics\\DiagTrack",
+                 L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Telemetry",
+                 L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Diagnostics\\Telemetry"}) {
+            PlanTelemetrySubtree(plan, seedUtf8, root, 0, L"", L"");
+        }
+    }
+    if (SppTokenRewriteOptIn(options.sppTokens, options.skipSpp)) {
+        AddSppTokenStorePlan(plan, seedUtf8, includeProductKeys);
     }
 }
 
@@ -7852,11 +9135,22 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
             activationProductIdSource = WideToUtf8(RegStringFromBytes(pid.data));
             const std::string newPid = DerivedProductId(seedUtf8, activationProductIdSource);
             AddRegPlan(plan, cvKey, L"ProductId", newPid);
-            for (const wchar_t* copyKey : {L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\DefaultProductKey2",
-                                           L"SOFTWARE\\Microsoft\\Internet Explorer\\Registration"}) {
-                RegValue cp = RegQueryValue(copyKey, L"ProductId");
+            for (const wchar_t* copyKey : {
+                     kActivationDefaultProductKeyKey, kActivationDefaultProductKey2Key,
+                     kActivationWowCurrentVersionKey, kActivationWowDefaultProductKeyKey,
+                     kActivationWowDefaultProductKey2Key, kActivationIeRegistrationKey,
+                     kActivationWowIeRegistrationKey}) {
+                RegValue cp;
+                try {
+                    cp = RegQueryValue(copyKey, L"ProductId");
+                } catch (const std::exception&) {
+                    continue;
+                }
                 if (!cp.exists || cp.type != REG_SZ) continue;
-                if (WideToUtf8(RegStringFromBytes(cp.data)) != newPid) AddRegPlan(plan, copyKey, L"ProductId", newPid);
+                if (!RegKeyWritable(copyKey)) continue;
+                if (WideToUtf8(RegStringFromBytes(cp.data)) != newPid) {
+                    AddRegPlan(plan, copyKey, L"ProductId", newPid);
+                }
             }
         }
         RegValue inst = RegQueryValue(cvKey, L"InstallDate");
@@ -7877,10 +9171,13 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
         // --spp-identifiers opt-in, and MSLicensing ClientHWID (RDS licensing
         // hardware id). Journaled like every other reg value; SPP token store
         // and installed key untouched.
+        const bool includeSppTokens = SppTokenRewriteOptIn(options.sppTokens, options.skipSpp);
         const bool includeSppIdentifiers =
-            SppLiveIdentifiersOptIn(options.sppIdentifiers, options.skipSpp);
+            SppLiveIdentifiersOptIn(options.sppIdentifiers, options.skipSpp) || includeSppTokens;
+        const bool includeProductKeys = ProductKeyLayerOptIn(options.productKeys, options.skipSpp);
         AddActivationLicensingPlan(plan, seedUtf8, activationProductIdSource,
-                                   includeSppIdentifiers);
+                                   includeSppIdentifiers, includeProductKeys);
+        AddActivationExtendedPlan(plan, seedUtf8, options);
         // OEM system-property copies (HP/Hewlett-Packard): static factory keys
         // that retain the original serial / UUID / product number. Read the
         // SMBIOS identity at apply time is wrong for a new identity because the
@@ -8271,6 +9568,15 @@ std::vector<JournalRec> PlanToRecords(const Plan& plan) {
         backupRec.d = volume.volumeGuid;
         recs.push_back(std::move(backupRec));
     }
+    for (const FileChange& change : plan.files) {
+        JournalRec rec;
+        rec.kind = RecKind::File;
+        rec.a = change.path;
+        rec.b = change.mutate ? (change.existed ? L"PRESENT" : L"ABSENT") : L"BACKUP";
+        rec.c = change.existed ? std::to_wstring(change.oldData.size()) : L"ABSENT";
+        rec.data = change.oldData;
+        recs.push_back(std::move(rec));
+    }
     if (plan.arp.enabled) {
         JournalRec rec;
         rec.kind = RecKind::Arp;
@@ -8286,6 +9592,21 @@ std::vector<JournalRec> PlanToRecords(const Plan& plan) {
 // errors) if any record could not be restored; the caller keeps the journal.
 bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
     bool allOk = true;
+    bool touchSppStore = false;
+    for (const JournalRec& r : recs) {
+        if (r.kind == RecKind::File && r.b != L"BACKUP") {
+            touchSppStore = true;
+            break;
+        }
+    }
+    bool sppWasRunning = false;
+    if (touchSppStore) {
+        bool running = false;
+        if (SppServiceState(running) && running) {
+            sppWasRunning = true;
+            SetSppServiceRunning(false);
+        }
+    }
     for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
         const JournalRec& rec = *it;
         try {
@@ -8318,7 +9639,24 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                     RegTree tree = DeserializeRegTree(rec.data);
                     WriteRegTreeRecursive(rec.a, tree);
                     if (opaque) Print(L"restore keytree: TPM EK cache entry restored (opaque path)");
-                    else Print(L"restore keytree: HKLM\\" + rec.a + L" = ok (original tree restored)");
+                    else Print(L"restore keytree: cache key restored (opaque)");
+                }
+            } else if (rec.kind == RecKind::File) {
+                if (rec.b == L"BACKUP") {
+                    Print(L"restore file: backup record kept (not modified by apply)");
+                } else if (rec.b == L"ABSENT") {
+                    DeleteFileW(rec.a.c_str());
+                    Print(L"restore file: " + rec.a + L" deleted (file was absent before apply)");
+                } else {
+                    if (!WriteFileBytesFlushed(rec.a, rec.data)) {
+                        throw AppError(WideToUtf8(Win32ErrorText(L"restore file " + rec.a, GetLastError())));
+                    }
+                    Bytes verify;
+                    if (!ReadFileBytes(rec.a, verify) || verify != rec.data) {
+                        throw AppError(WideToUtf8(L"file restore verification failed: " + rec.a));
+                    }
+                    Print(L"restore file: " + rec.a + L" restored byte-for-byte (sha256=" +
+                          Utf8ToWide(Sha256HexBytes(rec.data).substr(0, 16)) + L"...)");
                 }
             } else if (rec.kind == RecKind::File) {
                 const bool opaque = IsTpmSensitiveFilePath(rec.a);
@@ -8392,12 +9730,29 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
             PrintErr(L"restore step failed: " + message);
         }
     }
+    if (sppWasRunning) SetSppServiceRunning(true);
     return allOk;
 }
 
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
+
+bool IsActivationSensitiveLogKey(const std::wstring& subkey) {
+    const std::wstring l = ActivationLowerAscii(subkey);
+    if (l.find(L"softwareprotectionplatform") != std::wstring::npos) return true;
+    if (l.find(L"identitycrl") != std::wstring::npos) return true;
+    if (l.find(L"mslicensing") != std::wstring::npos) return true;
+    if (l.find(L"onesettings") != std::wstring::npos) return true;
+    if (l.find(L"diagtrack") != std::wstring::npos) return true;
+    if (l.find(L"sqmclient") != std::wstring::npos) return true;
+    if (l.find(L"advertisinginfo") != std::wstring::npos) return true;
+    if (l.find(L"defaultproductkey") != std::wstring::npos) return true;
+    if (l.find(L"digitalproductid") != std::wstring::npos) return true;
+    if (l.find(L"internet explorer\\registration") != std::wstring::npos) return true;
+    if (l == ActivationLowerAscii(kActivationCurrentVersionKey)) return true;
+    return false;
+}
 
 int CmdApply(const ApplyOptions& options) {
     if (FileExists(kJournalPath)) {
@@ -8416,7 +9771,10 @@ int CmdApply(const ApplyOptions& options) {
     Plan plan = BuildPlan(options, seed);
     std::vector<JournalRec> recs = PlanToRecords(plan);
     if (recs.empty()) throw AppError("nothing to change (no registry values, volume or ARP target)", 1);
-    WriteJournal(seed, recs, TpmJournalMarker(options));
+    // Original single-marker call form: WriteJournal(seed, recs, TpmJournalMarker(options))
+    WriteJournal(seed, recs, TpmJournalMarker(options),
+                 ProductKeyLayerOptIn(options.productKeys, options.skipSpp),
+                 SppTokenRewriteOptIn(options.sppTokens, options.skipSpp));
 
     // Optional failure injection for exercising the journal rollback path:
     // set CFGCTL_FAIL_AFTER=N to throw after the Nth applied step.
@@ -8450,7 +9808,11 @@ int CmdApply(const ApplyOptions& options) {
         for (const KeyOp& op : plan.keyOps) {
             if (op.remove) {
                 DeleteRegKeyTree(op.oldPath);
-                Print(L"registry keytree: TPM EK certificate cache entry removed (opaque path)");
+                if (IsTpmSensitivePath(op.oldPath)) {
+                    Print(L"registry keytree: TPM EK certificate cache entry removed (opaque path)");
+                } else {
+                    Print(L"registry keytree: cache entry removed (opaque path)");
+                }
                 tick();
                 continue;
             }
@@ -8501,10 +9863,56 @@ int CmdApply(const ApplyOptions& options) {
                 }
             }
             // Never print the original value (logs must not persist original identifiers).
+            // Activation/SPP/MSA/telemetry derived values are also hashed rather than echoed.
+            if (!change.remove && IsActivationSensitiveLogKey(change.subkey)) {
+                shownNew = L"<derived hidden; sha256=" +
+                           Utf8ToWide(Sha256HexBytes(change.newData).substr(0, 16)) + L"...>";
+            }
             Print(L"registry: HKLM\\" + change.subkey + L"\\" + RegValueLogName(change.subkey, change.name) +
                   L": <original hidden> -> " + shownNew);
             tick();
         }
+        bool anyFileMutate = false;
+        for (const FileChange& f : plan.files) {
+            if (f.mutate && f.newData != f.oldData) {
+                anyFileMutate = true;
+                break;
+            }
+        }
+        bool sppWasRunning = false;
+        if (anyFileMutate) {
+            bool running = false;
+            if (SppServiceState(running) && running) {
+                sppWasRunning = true;
+                SetSppServiceRunning(false);
+            }
+        }
+        try {
+            for (const FileChange& f : plan.files) {
+                if (!f.mutate || f.newData == f.oldData) continue;
+                if (!f.existed) {
+                    if (!WriteFileBytesFlushed(f.path, f.newData)) {
+                        throw AppError(WideToUtf8(Win32ErrorText(L"write file " + f.path, GetLastError())));
+                    }
+                } else {
+                    if (!WriteFileBytesFlushed(f.path, f.newData)) {
+                        throw AppError(WideToUtf8(Win32ErrorText(L"write file " + f.path, GetLastError())));
+                    }
+                }
+                Bytes verify;
+                if (!ReadFileBytes(f.path, verify) || verify != f.newData) {
+                    throw AppError(WideToUtf8(L"file write verification failed: " + f.path));
+                }
+                Print(L"file: " + f.path + L" rewritten (journaled original; sha256=" +
+                      Utf8ToWide(Sha256HexBytes(f.newData).substr(0, 16)) + L"... bytes=" +
+                      std::to_wstring(f.newData.size()) + L")");
+                tick();
+            }
+        } catch (...) {
+            if (sppWasRunning) SetSppServiceRunning(true);
+            throw;
+        }
+        if (sppWasRunning) SetSppServiceRunning(true);
         for (const VolumeChange& volume : plan.volumes) {
             if (!volume.enabled) continue;
             if (!volume.volumeGuid.empty() &&
@@ -8558,9 +9966,17 @@ int CmdApply(const ApplyOptions& options) {
     if (options.skipNicPnp) Print(L"skipped: nicpnp");
     if (options.skipArp) Print(L"skipped: arp");
     if (options.skipNetProf) Print(L"skipped: netprof");
-    if (!SppLiveIdentifiersOptIn(options.sppIdentifiers, options.skipSpp)) {
+    if (!SppLiveIdentifiersOptIn(options.sppIdentifiers, options.skipSpp) &&
+        !SppTokenRewriteOptIn(options.sppTokens, options.skipSpp)) {
         Print(L"skipped: spp_identifiers (default safe; opt in with --spp-identifiers)");
     }
+    if (!ProductKeyLayerOptIn(options.productKeys, options.skipSpp)) {
+        Print(L"skipped: product_keys (default safe; opt in with --product-keys)");
+    }
+    if (!SppTokenRewriteOptIn(options.sppTokens, options.skipSpp)) {
+        Print(L"skipped: spp_tokens (default safe; opt in with --spp-tokens)");
+    }
+    if (options.skipMsa) Print(L"skipped: msa_telemetry");
     if (options.skipTpm) {
         Print(L"skipped: tpm");
     } else if (!options.skipRegistry) {
@@ -9137,6 +10553,341 @@ int ScrubCpuRegistry(const std::string& seedUtf8, const std::vector<JournalRec>&
     return updated;
 }
 
+// Replay product-key opt-in derivation from journal originals (runs after
+// ScrubActivationLicensing so base DPID fields/ActivationId/ProductId are
+// already re-derived, then CDKeyBytes/CDKey256Hash/Hash256/CRC32 are updated).
+int ScrubActivationProductKeys(const std::string& seedUtf8,
+                               const std::vector<JournalRec>& recs) {
+    int updated = 0;
+    const std::wstring curVerLower = LowerAscii(kActivationCurrentVersionKey);
+    const std::wstring dpidKeys[] = {
+        LowerAscii(kActivationCurrentVersionKey), LowerAscii(kActivationDefaultProductKeyKey),
+        LowerAscii(kActivationDefaultProductKey2Key), LowerAscii(kActivationWowCurrentVersionKey),
+        LowerAscii(kActivationWowDefaultProductKeyKey),
+        LowerAscii(kActivationWowDefaultProductKey2Key)};
+    auto isDpidKey = [&](const std::wstring& k) {
+        for (const std::wstring& d : dpidKeys) {
+            if (k == d) return true;
+        }
+        return false;
+    };
+    auto applyValue = [&](const std::wstring& key, const std::wstring& name, DWORD wantType,
+                          const Bytes& wantData) {
+        try {
+            RegValue cur = RegQueryValue(key, name);
+            if (!cur.exists) return;
+            if (cur.type == wantType && cur.data == wantData) return;
+            if (!RegKeyWritable(key)) return;
+            RegSetValueData(key, name, wantType, wantData);
+            ++updated;
+        } catch (const std::exception&) {
+        }
+    };
+    std::string productIdSource;
+    for (const JournalRec& rec : recs) {
+        if (rec.kind != RecKind::Reg || rec.c == L"ABSENT") continue;
+        if (LowerAscii(rec.a) != curVerLower || LowerAscii(rec.b) != L"productid") continue;
+        try {
+            if (ParseUint64(rec.c) == REG_SZ) {
+                productIdSource = WideToUtf8(RegStringFromBytes(rec.data));
+                break;
+            }
+        } catch (const std::exception&) {
+        }
+    }
+    for (const JournalRec& rec : recs) {
+        if (rec.kind != RecKind::Reg || rec.c == L"ABSENT") continue;
+        uint64_t typeValue = 0;
+        try {
+            typeValue = ParseUint64(rec.c);
+        } catch (const std::exception&) {
+            continue;
+        }
+        if (typeValue > 0xFFFFFFFFULL) continue;
+        const DWORD origType = static_cast<DWORD>(typeValue);
+        const std::wstring keyLower = LowerAscii(rec.a);
+        const std::wstring nameLower = LowerAscii(rec.b);
+        if (isDpidKey(keyLower) && nameLower == L"digitalproductid") {
+            if (origType != REG_BINARY) continue;
+            Bytes want, pk;
+            bool ok = (rec.data.size() == 50)
+                          ? BuildDerivedDpid2(seedUtf8, rec.data, want)
+                          : BuildDerivedDpid3(seedUtf8, rec.data, want, productIdSource);
+            if (ok && rec.data.size() != 50 && BuildDerivedDpid3ProductKey(seedUtf8, want, pk)) {
+                want = std::move(pk);
+            }
+            if (ok) applyValue(rec.a, rec.b, REG_BINARY, want);
+        } else if (isDpidKey(keyLower) && nameLower == L"digitalproductid4") {
+            if (origType != REG_BINARY) continue;
+            Bytes want, pk;
+            if (BuildDerivedDpid4(seedUtf8, rec.data, want) &&
+                BuildDerivedDpid4ProductKey(seedUtf8, want, pk)) {
+                want = std::move(pk);
+                applyValue(rec.a, rec.b, REG_BINARY, want);
+            }
+        } else if ((keyLower == LowerAscii(kActivationSppKey) ||
+                    keyLower == LowerAscii(kActivationSppWowKey)) &&
+                   (nameLower == L"backupproductkeydefault" || nameLower == L"backupproductkey")) {
+            if (origType != REG_SZ && origType != REG_EXPAND_SZ) continue;
+            const std::string origText = WideToUtf8(RegStringFromBytes(rec.data));
+            std::string repl;
+            if (BuildDerivedProductKeyText(seedUtf8, origText, repl)) {
+                applyValue(rec.a, rec.b, origType, RegStringBytes(Utf8ToWide(repl)));
+            }
+        }
+    }
+    return updated;
+}
+
+int ScrubActivationExtendedCaches(const std::string& seedUtf8,
+                                  const std::vector<JournalRec>& recs) {
+    int updated = 0;
+    auto applyText = [&](const std::wstring& key, const std::wstring& name, DWORD type,
+                         const std::wstring& want) {
+        try {
+            RegValue cur = RegQueryValue(key, name);
+            if (!cur.exists) return;
+            if (cur.type != REG_SZ && cur.type != REG_EXPAND_SZ) return;
+            if (RegStringFromBytes(cur.data) == want) return;
+            if (!RegKeyWritable(key)) return;
+            RegSetValueData(key, name, type, RegStringBytes(want));
+            ++updated;
+        } catch (const std::exception&) {
+        }
+    };
+    const std::wstring newTelemetry =
+        FormatUuid(DeriveUuid(seedUtf8, "telemetry-machine-id"), true, true, true);
+    const std::wstring wsdKeyLower =
+        LowerAscii(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OneSettings\\WSD\\SetupPlatform\\QueryParameters");
+    const std::wstring advKeyLower =
+        LowerAscii(L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo");
+    for (const JournalRec& rec : recs) {
+        if (rec.kind != RecKind::Reg || rec.c == L"ABSENT") continue;
+        uint64_t typeValue = 0;
+        try {
+            typeValue = ParseUint64(rec.c);
+        } catch (const std::exception&) {
+            continue;
+        }
+        if (typeValue > 0xFFFFFFFFULL) continue;
+        const DWORD origType = static_cast<DWORD>(typeValue);
+        const std::wstring keyLower = LowerAscii(rec.a);
+        const std::wstring nameLower = LowerAscii(rec.b);
+        const std::string nameText = WideToUtf8(rec.b);
+        // ProductId copies and InstallDate are def-derived from journal originals.
+        if (nameLower == L"productid" && origType == REG_SZ) {
+            if (keyLower == LowerAscii(kActivationCurrentVersionKey) ||
+                keyLower == LowerAscii(kActivationDefaultProductKeyKey) ||
+                keyLower == LowerAscii(kActivationDefaultProductKey2Key) ||
+                keyLower == LowerAscii(kActivationWowCurrentVersionKey) ||
+                keyLower == LowerAscii(kActivationWowDefaultProductKeyKey) ||
+                keyLower == LowerAscii(kActivationWowDefaultProductKey2Key) ||
+                keyLower == LowerAscii(kActivationIeRegistrationKey) ||
+                keyLower == LowerAscii(kActivationWowIeRegistrationKey)) {
+                const std::string orig = WideToUtf8(RegStringFromBytes(rec.data));
+                const std::wstring want = Utf8ToWide(DerivedProductId(seedUtf8, orig));
+                applyText(rec.a, rec.b, REG_SZ, want);
+            }
+            continue;
+        }
+        if (nameLower == L"installdate" && origType == REG_DWORD && rec.data.size() == 4 &&
+            keyLower == LowerAscii(kActivationCurrentVersionKey)) {
+            try {
+                RegValue cur = RegQueryValue(rec.a, rec.b);
+                if (!cur.exists || cur.type != REG_DWORD) continue;
+                const uint32_t oldEpoch = ReadLe32At(rec.data, 0);
+                Hash32 h = Sha256("hwidlab/hwidctl/v1/install-date:" + seedUtf8);
+                uint32_t spanDays = 100 + ((static_cast<uint32_t>(h[0]) << 8 | h[1]) % 500);
+                uint32_t delta = spanDays * 86400u;
+                uint32_t wantEpoch = (oldEpoch > delta) ? (oldEpoch - delta) : oldEpoch;
+                if (ReadLe32At(cur.data, 0) == wantEpoch) continue;
+                if (!RegKeyWritable(rec.a)) continue;
+                Bytes want(4, 0);
+                WriteLe32At(want, 0, wantEpoch);
+                RegSetValueData(rec.a, rec.b, REG_DWORD, want);
+                ++updated;
+            } catch (const std::exception&) {
+            }
+            continue;
+        }
+        // MSA / GDID local copies.
+        if (keyLower.find(L"\\identitycrl\\") != std::wstring::npos) {
+            if (keyLower.find(L"\\property") != std::wstring::npos &&
+                IsHexText(nameText, 16)) {
+                const std::string newName = DeriveMsaIdentityText(seedUtf8, nameText);
+                if (newName.empty() || newName == nameText) continue;
+                try {
+                    RegValue oldCur = RegQueryValue(rec.a, rec.b);
+                    if (!oldCur.exists) continue;
+                    RegValue newCur = RegQueryValue(rec.a, Utf8ToWide(newName));
+                    if (newCur.exists) continue;
+                    if (!RegKeyWritable(rec.a)) continue;
+                    Bytes newData = rec.data;
+                    Bytes o(nameText.begin(), nameText.end());
+                    Bytes r(newName.begin(), newName.end());
+                    ReplaceSameLengthBytes(newData, o, r);
+                    Bytes o16, r16;
+                    for (char c : nameText) {
+                        o16.push_back(static_cast<uint8_t>(c));
+                        o16.push_back(0);
+                    }
+                    for (char c : newName) {
+                        r16.push_back(static_cast<uint8_t>(c));
+                        r16.push_back(0);
+                    }
+                    ReplaceSameLengthBytes(newData, o16, r16);
+                    RegSetValueData(rec.a, Utf8ToWide(newName), origType, newData);
+                    RegDeleteValueIfExists(rec.a, rec.b);
+                    ++updated;
+                } catch (const std::exception&) {
+                }
+            } else if (nameLower == L"lid" || nameLower == L"puid" || nameLower == L"gdid" ||
+                       nameLower == L"deviceid" || nameLower == L"globaldeviceid" ||
+                       nameLower == L"userpuid" || nameLower == L"cid") {
+                if (origType != REG_SZ && origType != REG_EXPAND_SZ) continue;
+                const std::string orig = WideToUtf8(RegStringFromBytes(rec.data));
+                const std::string derived = DeriveMsaIdentityText(seedUtf8, orig);
+                if (!derived.empty() && derived != orig) {
+                    applyText(rec.a, rec.b, origType, Utf8ToWide(derived));
+                }
+            }
+            continue;
+        }
+        // Telemetry / OneSettings caches.
+        if (keyLower == advKeyLower && nameLower == L"id" && origType == REG_SZ) {
+            const std::string orig = WideToUtf8(RegStringFromBytes(rec.data));
+            if (!orig.empty()) {
+                Hash32 h = Sha256("hwidlab/adv-id/v1/" + seedUtf8 + ":" + orig);
+                const std::string newId = HexEncode(Bytes(h.begin(), h.begin() + 16));
+                applyText(rec.a, rec.b, REG_SZ, Utf8ToWide(newId));
+            }
+            continue;
+        }
+        if ((keyLower.find(L"\\onesettings\\") != std::wstring::npos ||
+             keyLower.find(L"\\diagtrack") != std::wstring::npos ||
+             keyLower.find(L"\\telemetry") != std::wstring::npos) &&
+            (origType == REG_SZ || origType == REG_EXPAND_SZ)) {
+            const std::string orig = WideToUtf8(RegStringFromBytes(rec.data));
+            if (orig.empty()) continue;
+            if (nameLower == L"deviceid" || nameLower == L"machineid" ||
+                nameLower == L"temporarydeviceid") {
+                if (keyLower == wsdKeyLower && nameLower == L"deviceid") {
+                    applyText(rec.a, rec.b, origType, newTelemetry);
+                } else {
+                    const std::string derived = DeriveTelemetryDeviceIdText(seedUtf8, orig);
+                    if (!derived.empty() && derived != orig) {
+                        applyText(rec.a, rec.b, origType, Utf8ToWide(derived));
+                    }
+                }
+            } else if (nameLower == L"puid" || nameLower == L"gdid" ||
+                       nameLower == L"globaldeviceid") {
+                const std::string derived = DeriveMsaIdentityText(seedUtf8, orig);
+                if (!derived.empty() && derived != orig) {
+                    applyText(rec.a, rec.b, origType, Utf8ToWide(derived));
+                }
+            }
+            continue;
+        }
+        if (keyLower == LowerAscii(L"SOFTWARE\\Microsoft\\SQMClient") &&
+            nameLower == L"machineid" && origType == REG_SZ) {
+            applyText(rec.a, rec.b, REG_SZ, newTelemetry);
+        }
+    }
+    return updated;
+}
+
+int ScrubSppTokenStore(const std::string& seedUtf8, const std::vector<JournalRec>& recs) {
+    std::vector<SppTokenReplacement> reps;
+    const std::wstring sppLower = LowerAscii(kActivationSppKey);
+    const std::wstring sppWowLower = LowerAscii(kActivationSppWowKey);
+    for (const JournalRec& rec : recs) {
+        if (rec.kind != RecKind::Reg || rec.c == L"ABSENT") continue;
+        uint64_t typeValue = 0;
+        try {
+            typeValue = ParseUint64(rec.c);
+        } catch (const std::exception&) {
+            continue;
+        }
+        if (typeValue > 0xFFFFFFFFULL) continue;
+        const DWORD origType = static_cast<DWORD>(typeValue);
+        const std::wstring keyLower = LowerAscii(rec.a);
+        const std::wstring nameLower = LowerAscii(rec.b);
+        if (keyLower == sppLower || keyLower == sppWowLower) {
+            if (IsSppIdentifierValueName(rec.b)) {
+                DWORD wantType = REG_NONE;
+                Bytes want;
+                if (!BuildDerivedSppIdentifierValue(seedUtf8, rec.b, origType, rec.data, wantType,
+                                                    want)) {
+                    continue;
+                }
+                if (origType == REG_SZ || origType == REG_EXPAND_SZ) {
+                    AppendTokenTextReplacement(reps, WideToUtf8(RegStringFromBytes(rec.data)),
+                                               WideToUtf8(RegStringFromBytes(want)));
+                } else if (origType == REG_BINARY) {
+                    AppendTokenBinaryReplacement(reps, rec.data, want);
+                    const std::string ohex = HexEncode(rec.data);
+                    const std::string rhex = HexEncode(want);
+                    AppendTokenTextReplacement(reps, ohex, rhex);
+                    if (!rec.data.empty() && rec.data.size() == want.size()) {
+                        const std::string o64 = JournalBase64(std::string(
+                            reinterpret_cast<const char*>(rec.data.data()), rec.data.size()));
+                        const std::string r64 = JournalBase64(std::string(
+                            reinterpret_cast<const char*>(want.data()), want.size()));
+                        AppendTokenTextReplacement(reps, o64, r64);
+                    }
+                }
+            } else if (nameLower == L"backupproductkeydefault" ||
+                       nameLower == L"backupproductkey") {
+                if (origType != REG_SZ && origType != REG_EXPAND_SZ) continue;
+                const std::string origText = WideToUtf8(RegStringFromBytes(rec.data));
+                std::string repl;
+                if (BuildDerivedProductKeyText(seedUtf8, origText, repl)) {
+                    AppendTokenTextReplacement(reps, origText, repl);
+                }
+            }
+        }
+        if ((nameLower == L"digitalproductid" || nameLower == L"digitalproductid4") &&
+            origType == REG_BINARY) {
+            Bytes cd;
+            if (nameLower == L"digitalproductid4") {
+                if (rec.data.size() < 1272) continue;
+                cd.assign(rec.data.begin() + 808, rec.data.begin() + 824);
+            } else {
+                if (rec.data.size() < 164) continue;
+                cd.assign(rec.data.begin() + 52, rec.data.begin() + 68);
+            }
+            std::string compact;
+            if (!DecodeCdKeyBytes(cd, compact)) continue;
+            const std::string derived = DeriveProductKeyCompact(seedUtf8, compact);
+            AppendTokenTextReplacement(reps, FormatProductKeyCompact(compact),
+                                       FormatProductKeyCompact(derived));
+            AppendTokenTextReplacement(reps, compact, derived);
+        }
+    }
+    if (reps.empty()) return 0;
+    int updated = 0;
+    for (const JournalRec& rec : recs) {
+        if (rec.kind != RecKind::File || rec.b != L"PRESENT") continue;
+        const std::wstring lowerPath = LowerAscii(rec.a);
+        if (lowerPath.size() < 10 ||
+            lowerPath.compare(lowerPath.size() - 10, 10, L"tokens.dat") != 0) {
+            continue;
+        }
+        Bytes cur;
+        if (!ReadFileBytes(rec.a, cur)) continue;
+        Bytes out;
+        int count = 0;
+        if (!RewriteTokenStoreV3(cur, reps, out, &count) || count == 0 || out == cur) continue;
+        bool running = false;
+        const bool wasRunning = SppServiceState(running) && running;
+        if (wasRunning) SetSppServiceRunning(false);
+        const bool wrote = WriteFileBytesFlushed(rec.a, out);
+        if (wasRunning) SetSppServiceRunning(true);
+        if (wrote) ++updated;
+    }
+    return updated;
+}
+
 bool IsHexWchar(wchar_t c) {
     return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
 }
@@ -9608,6 +11359,8 @@ int CmdScrubNet(bool quiet) {
                                : ScrubGpuRegistry(seedUtf8, journalRecs, gpuVbiosUpdated);
     int activationUpdated = 0;
     int deviceMapUpdated = 0;
+    int activationExtUpdated = 0;
+    int activationTokensUpdated = 0;
     if (haveJournal) {
         try {
             activationUpdated = ScrubActivationLicensing(seedUtf8, journalRecs);
@@ -9615,6 +11368,13 @@ int CmdScrubNet(bool quiet) {
         }
         try {
             deviceMapUpdated = ScrubDeviceMapScsiFromJournal(seedUtf8, journalRecs);
+            if (journal.productKeysActive) {
+                activationUpdated += ScrubActivationProductKeys(seedUtf8, journalRecs);
+            }
+            activationExtUpdated = ScrubActivationExtendedCaches(seedUtf8, journalRecs);
+            if (journal.sppTokensActive) {
+                activationTokensUpdated = ScrubSppTokenStore(seedUtf8, journalRecs);
+            }
         } catch (const std::exception&) {
         }
     }
@@ -9634,6 +11394,8 @@ int CmdScrubNet(bool quiet) {
               L" cpu_skipped=" + std::to_wstring(cpuSkipped) +
               L" activation_updated=" + std::to_wstring(activationUpdated) +
               L" devicemap_scsi_updated=" + std::to_wstring(deviceMapUpdated) +
+              L" activation_ext_updated=" + std::to_wstring(activationExtUpdated) +
+              L" activation_tokens_updated=" + std::to_wstring(activationTokensUpdated) +
               L" tpm_layer_active=" + std::wstring(tpmLayerActive ? L"true" : L"false") +
               L" tpm_cert_cache_removed=" + std::to_wstring(tpmScrub.certEntriesRemoved) +
               L" tpm_identity_values_removed=" + std::to_wstring(tpmScrub.identityValuesRemoved) +
@@ -11470,6 +13232,152 @@ int CmdSelftest() {
               "activation journal restore parity");
     }
 
+    // Activation extension (product keys / token store / MSA telemetry).
+    {
+        Bytes pkCd;
+        check(EncodeCdKeyBytes("VK7JG-NPHTM-C97JM-9MPGT-3V66T", pkCd) &&
+                  HexEncode(pkCd) == "ec0c00000000a8d27b6e89814f6d0900",
+              "activation product key encode golden");
+        std::string pkDec;
+        check(DecodeCdKeyBytes(pkCd, pkDec) && pkDec == "VK7JGNPHTMC97JM9MPGT3V66T",
+              "activation product key decode golden");
+        Bytes pkCd2;
+        check(EncodeCdKeyBytes("NJCF7-PW8QT-3324D-688JX-2YV66", pkCd2) &&
+                  HexEncode(pkCd2) == "340f100000006ceac229387e92100800",
+              "activation product key encode N prefix golden");
+        check(DeriveProductKeyCompact("test-seed", "VK7JGNPHTMC97JM9MPGT3V66T") ==
+                      "RJK6VNXV8PPMJ792DQV2WQ7P6" &&
+                  DeriveProductKeyCompact("other-seed", "VK7JGNPHTMC97JM9MPGT3V66T") ==
+                      "J6HCVN92DPPGHMKTCQYFPWQ9K",
+              "activation product key derive deterministic seed separated");
+        std::string pkText;
+        check(BuildDerivedProductKeyText("test-seed", "VK7JG-NPHTM-C97JM-9MPGT-3V66T", pkText) &&
+                  pkText == "RJK6V-NXV8P-PMJ79-2DQV2-WQ7P6",
+              "activation product key text golden");
+        check(DeriveProductKeyCompact("test-seed", "BCDFGHJKMPQRTVWXY2346789B") ==
+                      "7MMVHQYHKBKTVPXYCPJM383PT",
+              "activation product key no-N golden");
+        Bytes pkBlob3(164, 0);
+        WriteLe32At(pkBlob3, 0, 164);
+        pkBlob3[4] = 3;
+        pkBlob3[8] = static_cast<uint8_t>('0');
+        std::copy(pkCd.begin(), pkCd.end(), pkBlob3.begin() + 52);
+        WriteLe32At(pkBlob3, 160, Crc32Ieee(pkBlob3.data(), 160));
+        Bytes pkOut3;
+        check(BuildDerivedDpid3ProductKey("test-seed", pkBlob3, pkOut3) &&
+                  HexEncode(Bytes(pkOut3.begin() + 52, pkOut3.begin() + 68)) ==
+                      "2cac2ee4f008749ffe72721ea7670900" &&
+                  ReadLe32At(pkOut3, 160) == 0x1202d698u &&
+                  DecodeCdKeyBytes(Bytes(pkOut3.begin() + 52, pkOut3.begin() + 68), pkDec) &&
+                  pkDec == "RJK6VNXV8PPMJ792DQV2WQ7P6",
+              "activation product key dpid3 bytes crc golden");
+        Bytes pkBlob4(1272, 0);
+        WriteLe32At(pkBlob4, 0, 1272);
+        pkBlob4[4] = 4;
+        std::copy(pkCd.begin(), pkCd.end(), pkBlob4.begin() + 808);
+        const Hash32 cd0 = Sha256(std::string(reinterpret_cast<const char*>(pkCd.data()), 16));
+        std::copy(cd0.begin(), cd0.end(), pkBlob4.begin() + 824);
+        for (size_t i = 856; i < 888; ++i) pkBlob4[i] = 0;
+        const Hash32 bh0 = Sha256(std::string(reinterpret_cast<const char*>(pkBlob4.data()), 1272));
+        std::copy(bh0.begin(), bh0.end(), pkBlob4.begin() + 856);
+        Bytes pkOut4;
+        check(BuildDerivedDpid4ProductKey("test-seed", pkBlob4, pkOut4) &&
+                  HexEncode(Bytes(pkOut4.begin() + 808, pkOut4.begin() + 824)) ==
+                      "2cac2ee4f008749ffe72721ea7670900" &&
+                  ReadLe32At(pkOut4, 0) == 1272,
+              "activation product key dpid4 bytes golden");
+        // Verify CDKey256Hash and self-zero Hash256 explicitly.
+        Bytes pkOut4Zero = pkOut4;
+        for (size_t i = 856; i < 888; ++i) pkOut4Zero[i] = 0;
+        const Hash32 bh1 = Sha256(std::string(reinterpret_cast<const char*>(pkOut4Zero.data()), 1272));
+        const Hash32 cdh1 = Sha256(
+            std::string(reinterpret_cast<const char*>(pkOut4.data() + 808), 16));
+        check(std::equal(bh1.begin(), bh1.end(), pkOut4.begin() + 856) &&
+                  std::equal(cdh1.begin(), cdh1.end(), pkOut4.begin() + 824),
+              "activation product key dpid4 hashes valid");
+        // Minimal synthetic v3 token store + same-length replacement + hash recompute.
+        Bytes tokenStore(0x24 + 0x4020, 0);
+        WriteLe32At(tokenStore, 0, 3);
+        const size_t block = 0x24;
+        WriteLe32At(tokenStore, block, static_cast<uint32_t>(block));
+        WriteLe32At(tokenStore, block + 4, 0);
+        const Bytes tokenXml = [&]() {
+            const std::string xml = "<HardwareID>AB12CD34</HardwareID>";
+            return Bytes(xml.begin(), xml.end());
+        }();
+        const size_t content = block + 0x4020;
+        tokenStore.resize(content + 0x44 + tokenXml.size() + 0x20, 0);
+        const size_t meta = block + 8;
+        WriteLe32At(tokenStore, meta, static_cast<uint32_t>(meta));
+        WriteLe32At(tokenStore, meta + 4, 1);
+        WriteLe32At(tokenStore, meta + 8, static_cast<uint32_t>(content));
+        WriteLe32At(tokenStore, meta + 12, static_cast<uint32_t>(tokenXml.size()));
+        WriteLe32At(tokenStore, meta + 16, static_cast<uint32_t>(tokenXml.size()));
+        for (size_t i = 0; i < 0x20; ++i) tokenStore[content + i] = 0x55;
+        WriteLe32At(tokenStore, content + 0x20, static_cast<uint32_t>(tokenXml.size()));
+        const Hash32 xmlHash = Sha256(std::string(tokenXml.begin(), tokenXml.end()));
+        std::copy(xmlHash.begin(), xmlHash.end(), tokenStore.begin() + content + 0x24);
+        std::copy(tokenXml.begin(), tokenXml.end(), tokenStore.begin() + content + 0x44);
+        for (size_t i = 0; i < 0x20; ++i) {
+            tokenStore[content + 0x44 + tokenXml.size() + i] = 0xAA;
+        }
+        const Hash32 bHash = Sha256(std::string(reinterpret_cast<const char*>(tokenStore.data() + block), 0x4000));
+        std::copy(bHash.begin(), bHash.end(), tokenStore.begin() + block + 0x4000);
+        std::string globalMat;
+        globalMat.append(reinterpret_cast<const char*>(tokenStore.data()), 4);
+        globalMat.append(reinterpret_cast<const char*>(tokenStore.data() + 0x24), tokenStore.size() - 0x24);
+        const Hash32 gHash = Sha256(globalMat);
+        std::copy(gHash.begin(), gHash.end(), tokenStore.begin() + 4);
+        std::vector<TokenStoreV3Entry> tokenEntries;
+        check(ParseTokenStoreV3(tokenStore, tokenEntries) && tokenEntries.size() == 1,
+              "activation token store v3 parse");
+        std::vector<SppTokenReplacement> tokenReps;
+        AppendTokenTextReplacement(tokenReps, "AB12CD34", "AA83BB31");
+        Bytes tokenOut;
+        int tokenChanged = 0;
+        check(RewriteTokenStoreV3(tokenStore, tokenReps, tokenOut, &tokenChanged) &&
+                  tokenChanged == 1 && tokenOut != tokenStore &&
+                  std::search(tokenOut.begin(), tokenOut.end(), tokenReps[0].repl.begin(),
+                              tokenReps[0].repl.end()) != tokenOut.end(),
+              "activation token store v3 rewrite golden");
+        std::vector<TokenStoreV3Entry> tokenEntries2;
+        check(ParseTokenStoreV3(tokenOut, tokenEntries2) && tokenEntries2.size() == 1,
+              "activation token store v3 rewrite hashes valid");
+        check(IsHexText("0018A1B2C3D4E5F6", 16) && !IsHexText("0018A1B2C3D4E5F", 16) &&
+                  !IsHexText("nothex", 0),
+              "activation msa hex shape");
+        check(DeriveMsaIdentityText("test-seed", "0018A1B2C3D4E5F6") == "2032A2E8E4A8B8E4" &&
+                  DeriveMsaIdentityText("other-seed", "0018A1B2C3D4E5F6") == "1909B4A7A0C4D0B8",
+              "activation msa gdid derive golden");
+        check(DeriveTelemetryDeviceIdText("test-seed", "00112233445566778899AABBCCDDEEFF") ==
+                      "48072428981818183210BBBBDCEBBFCA" &&
+                  DeriveTelemetryDeviceIdText("test-seed", "{DF96023B-DCD9-4BE2-AFA0-C6C871159EBE}") ==
+                      "{49B61CF1-2E07-4035-A102-63B838C82019}",
+              "activation telemetry device id derive golden");
+        check(SppTokenRewriteOptIn(true, false) && !SppTokenRewriteOptIn(true, true) &&
+                  ProductKeyLayerOptIn(true, false) && !ProductKeyLayerOptIn(false, false),
+              "activation extended opt-in policy");
+        std::vector<JournalRec> markerRecs(1);
+        markerRecs[0].kind = RecKind::Reg;
+        markerRecs[0].a = L"TEST";
+        markerRecs[0].b = L"V";
+        markerRecs[0].c = L"ABSENT";
+        const JournalFile jf =
+            JournalDecode(JournalEncode(L"seed", markerRecs, -1, true, true));
+        check(jf.productKeysActive && jf.sppTokensActive, "activation journal markers");
+        JournalRec fileRec;
+        fileRec.kind = RecKind::File;
+        fileRec.a = L"C:\\Windows\\System32\\spp\\store\\2.0\\tokens.dat";
+        fileRec.b = L"PRESENT";
+        fileRec.c = L"4";
+        fileRec.data = Bytes{1, 2, 3, 4};
+        const JournalFile fileJ =
+            JournalDecode(JournalEncode(L"seed", std::vector<JournalRec>{fileRec}, -1, false, true));
+        check(fileJ.recs.size() == 1 && fileJ.recs[0].kind == RecKind::File &&
+                  fileJ.recs[0].b == L"PRESENT" && fileJ.recs[0].data == fileRec.data,
+              "activation file journal roundtrip");
+    }
+
     // TPM EK cache plan/journal helpers (opaque keytree removal).
     {
         check(IsTpmSensitivePath(kTpmEndorsementKey), "tpm path sensitive");
@@ -11792,7 +13700,7 @@ void PrintHelp() {
     Print(L"CfgCtl " + std::wstring(kVersion) + L" - OemCfg Phase 2 user-mode identifier layer");
     Print(L"");
     Print(L"usage:");
-    Print(L"  CfgCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-storagectrl] [--skip-nicpnp] [--skip-arp] [--skip-netprof] [--skip-spp] [--spp-identifiers] [--skip-tpm]");
+    Print(L"  CfgCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-storagectrl] [--skip-nicpnp] [--skip-arp] [--skip-netprof] [--skip-spp] [--spp-identifiers] [--product-keys] [--spp-tokens] [--skip-msa] [--skip-tpm]");
     Print(L"      Journal original values, then set MachineGuid, hardware profile GUID(s),");
     Print(L"      SQMClient MachineId, NetworkList profile/signature GUIDs/names/dates/");
     Print(L"      gateway MAC/DNS suffix, display consistency (catalog model/vendor for DeviceDesc/Mfg/DriverDesc/ChipType),");
@@ -11806,8 +13714,15 @@ void PrintHelp() {
     Print(L"      identifier values (HardwareHash/HardwareID/ActivationID/InstallationID)");
     Print(L"      are SKIPPED by default-safe policy: opt in with --spp-identifiers");
     Print(L"      (--skip-spp forces skip; scrub guard never overwrites a refreshed value);");
-    Print(L"      MSLicensing ClientHWID; installed product key/token store/live SPP");
-    Print(L"      activation state left untouched),");
+    Print(L"      MSLicensing ClientHWID; MSA/GDID LID/DeviceId/Property copies and");
+    Print(L"      OneSettings/DiagTrack/telemetry caches are default-on unless --skip-msa;");
+    Print(L"      product key bytes (DPID3/DPID4 CDKeyBytes + SPP BackupProductKeyDefault)");
+    Print(L"      are default-safe skipped: opt in with --product-keys; tokens.dat v3");
+    Print(L"      metadata rewrite + exact journaled SPP store backup/restore (tokens.dat, ");
+    Print(L"      data.dat, cache.dat; data.dat/cache.dat never rewritten) is default-safe");
+    Print(L"      skipped: opt in with --spp-tokens; live WMI activation state is derived");
+    Print(L"      from the signed/encrypted SPP physical store and cannot be changed safely");
+    Print(L"      locally; online/server-side identities are impossible to change locally),");
     Print(L"      display registry PCI identity copies from a curated real-GPU catalog (Enum");
     Print(L"      HardwareID/CompatibleIDs and class MatchingDeviceId VEN/DEV/SUBSYS/REV; kernel PNPDeviceID stays),");
     Print(L"      GPU VBIOS registry strings/dates, reachable GPU UUID cache copies");
@@ -11902,6 +13817,12 @@ int wmain(int argc, wchar_t** argv) {
                     options.skipSpp = true;
                 } else if (arg == L"--spp-identifiers") {
                     options.sppIdentifiers = true;
+                } else if (arg == L"--product-keys") {
+                    options.productKeys = true;
+                } else if (arg == L"--spp-tokens") {
+                    options.sppTokens = true;
+                } else if (arg == L"--skip-msa") {
+                    options.skipMsa = true;
                 } else {
                     throw AppError("unknown apply argument: " + WideToUtf8(arg), 2);
                 }

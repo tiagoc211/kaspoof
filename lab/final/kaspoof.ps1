@@ -46,6 +46,10 @@ param(
     [switch]$PurgeUsn,
     [switch]$PurgeEventLogs,
     [switch]$HideTpm
+    [switch]$SppIdentifiers,
+    [switch]$ProductKeys,
+    [switch]$SppTokens,
+    [switch]$SkipMsa
 )
 
 $ErrorActionPreference = 'Stop'
@@ -1500,6 +1504,10 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag, [switch]$Hi
     $ErrorActionPreference = 'Continue'
     try {
         $applyArgs = @('apply', '--seed', $newSeed, '--skip-arp')
+        if ($SppIdentifiers) { $applyArgs += '--spp-identifiers' }
+        if ($ProductKeys) { $applyArgs += '--product-keys' }
+        if ($SppTokens) { $applyArgs += '--spp-tokens' }
+        if ($SkipMsa) { $applyArgs += '--skip-msa' }
         if (-not (Test-Path -LiteralPath $DiskLoader)) { $applyArgs += '--skip-diskpnp' }
         $r = & $Hwidctl @applyArgs 2>&1 | Out-String
         $rc = $LASTEXITCODE
@@ -2521,6 +2529,10 @@ function Invoke-Repair {
         } else { $L.Add('[test-signing] testsigning=' + $tsRep.testsigning) }
     } catch { $L.Add('[test-signing] check failed: ' + $_.Exception.Message) }
     $repairApply = @('apply', '--seed', $expected, '--skip-arp')
+    if ($SppIdentifiers) { $repairApply += '--spp-identifiers' }
+    if ($ProductKeys) { $repairApply += '--product-keys' }
+    if ($SppTokens) { $repairApply += '--spp-tokens' }
+    if ($SkipMsa) { $repairApply += '--skip-msa' }
     if (-not (Test-Path -LiteralPath $DiskLoader)) { $repairApply += '--skip-diskpnp' }
     if (Test-Path -LiteralPath $HwidJournal) {
         if (-not (Test-Path -LiteralPath $Hwidctl)) { throw ('cfgctl.exe missing; cannot restore/repair journal at ' + $HwidJournal) }

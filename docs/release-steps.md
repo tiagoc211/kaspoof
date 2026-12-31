@@ -475,6 +475,39 @@ kernel drivers bypass the safe virtualized SPD cache; SPD writes, DDR5
 128-byte/SPD-hub banking beyond the 512-byte DDR4 image and raw timing bytes
 are not attempted; ARM64 has no kernel helper; normal reboot restores firmware
 SMBIOS.
+## Activation / SPP local coverage extension (post-5.0.1)
+
+Host-side implementation and contract tests added for the Windows activation /
+licensing and local MSA/telemetry layer:
+- **Activation registry expansion**: DPID/DPID4 also cover `DefaultProductKey`
+  and WOW6432Node keys; `ProductId` copies cover CurrentVersion,
+  DefaultProductKey, DefaultProductKey2, WOW Native, IE Registration native +
+  WOW; `MSLicensing\HardwareID\ClientHWID` native + WOW; SPP
+  `ClientMachineID` included in live identifier values.
+- **Opt-in `--product-keys`**: journaled format-preserving derivation of
+  DPID3/DPID4 `CDKeyBytes` (PKEY2009 marker round-trip, CDKey256Hash/Hash256,
+  CRC32) and `BackupProductKeyDefault`/`BackupProductKey`; scrub replays from
+  journal originals; default-safe skipped (`--skip-spp` forces skip).
+- **Opt-in `--spp-tokens`**: exact byte-for-byte journaled backup/restore of
+  `tokens.dat`, `data.dat`, `cache.dat` (sha256-only output); `tokens.dat` v3
+  parser validates global/block/content SHA-256 and applies same-length
+  identifier/product-key replacements with hashes recomputed; `data.dat`
+  encrypted physical store is backup/restore-only; `sppsvc` stop/start around
+  writes; scrub replay included; implies SPP live identifier values.
+- **Default-on `--skip-msa` opt-out**: HKCU/HKU `.DEFAULT`/`S-1-5-18`
+  IdentityCRL LID/PUID/GDID/DeviceId, recursive Token DeviceId copies,
+  Property LID-named value renames/blobs, NegativeCache PUID subkey cache
+  removal, OneSettings/DiagTrack/Telemetry device IDs, SQMClient MachineId,
+  AdvertisingInfo Id — all journaled/restored/scrubbed.
+- **Consistency (hash/count only)**: product-key hashes/match booleans,
+  CDKey256Hash, SPP live value coherence, token store presence/sha8/v3_valid/
+  entries, WMI SoftwareLicensingProduct/Service hashes/counts, local
+  MSA/GDID/OneSettings/DiagTrack hashes/counts; no raw identifiers printed.
+- **Cannot-fix locally**: server-side MSA PUID/GDID/activation/remote service
+  identities, encrypted SPP physical store `data.dat` (RSA/AES/HMAC
+  integrity-protected; live WMI state derived from it), and firmware ACPI
+  `MSDM` key remain explicit residuals and cannot be changed locally; no online
+  or server-side claims are made. Host tests only (no real-hardware E2E claimed).
 
 ## V5.0.0 release notes and validation status
 
@@ -768,3 +801,4 @@ uncovered V5.0.1 registry gaps for the follow-up user-mode registry workstream.
 Host vectors updated (`tests/test_kernel_runtime_vectors.c` normal + ASAN/UBSAN,
 contract tests); Windows x64 WDK/reproducibility/hardware validation for this
 supplement remains pending.
+kaspoof CLI exposes the activation opt-ins as `-ProductKeys`, `-SppTokens`, `-SppIdentifiers` and `-SkipMsa` (defaults unchanged; use with `-Mode new-identity` / `-Mode repair`).

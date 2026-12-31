@@ -324,6 +324,55 @@ is flashed and no auto-load task is added (manual two-phase remains).
   cache changes; a normal reboot restores firmware tables.
 
 
+## Activation / SPP local coverage extension (post-5.0.1, host-side)
+
+- [x] **Registry activation surface expansion**: `DigitalProductId` /
+  `DigitalProductId4` now cover CurrentVersion, DefaultProductKey,
+  DefaultProductKey2 and WOW6432Node equivalents; `ProductId` copies cover
+  CurrentVersion, DefaultProductKey, DefaultProductKey2, WOW6432Node,
+  Internet Explorer Registration (native + WOW) aligned to the shared
+  CurrentVersion ProductId source. `MSLicensing\HardwareID\ClientHWID` is
+  covered for native + WOW6432Node, and SPP `ClientMachineID` is included in
+  the live identifier value set.
+- [x] **Opt-in product key layer (`--product-keys`)**: journaled derivation of
+  DPID3/DPID4 `CDKeyBytes` (15-byte base24 + zero pad, PKEY2009 `N` marker
+  round-trip, CDKey256Hash and Hash256 recompute, DPID3 CRC32 recompute) and
+  SPP `BackupProductKeyDefault`/`BackupProductKey` text (format-preserving
+  5x5 key, same hyphen/case layout). Default-safe skipped; `--skip-spp`
+  forces skip; scrub replays from journal originals.
+- [x] **Opt-in SPP token store handling (`--spp-tokens`)**: exact byte-for-byte
+  journaled backup/restore of `tokens.dat`, `data.dat`, `cache.dat` (Win8/10/11
+  2.0 + legacy paths) with sha256-only logging. `tokens.dat` v3 container is
+  parsed/validated (header/global hash, per-block SHA-256, content SHA-256);
+  metadata entries get same-length identifier/product-key replacements with
+  content/block/global SHA-256 recomputed. `data.dat` is encrypted/integrity
+  protected and is backup/restore-only (never rewritten). `sppsvc` is stopped
+  and restarted around store writes/restores; `--spp-tokens` implies SPP live
+  identifier values; scrub replays idempotently from journal originals.
+- [x] **Default-on local MSA/GDID/OneSettings/telemetry caches (`--skip-msa`
+  opt-out)**: derive HKCU/HKU `.DEFAULT`/`S-1-5-18` IdentityCRL
+  `ExtendedProperties\LID` and PUID/GDID/DeviceId values, recursive
+  `Immersive\production\Token\*\DeviceId` copies, `Immersive\production\Property`
+  value-name/blob renames (journaled delete+set), `NegativeCache` PUID-keyed
+  subkey cache removal (journaled keytree), OneSettings recursive
+  deviceid/puid/gdid values, DiagTrack/Telemetry device-id values, SQMClient
+  MachineId, AdvertisingInfo Id; journal/restore/scrub replay included.
+- [x] **SPP WMI / consistency checks (hash/count only)**: consistency reports
+  DPID3/DPID4 product-key hashes and match booleans, `CDKey256Hash`, token store
+  presence/len/sha8/v3_valid/entries, SoftwareLicensingProduct count/status and
+  ActivationID/HardwareID/InstallationID hashes, SoftwareLicensingService
+  ClientMachineID/OA3 key hashes (OA3 firmware MSDM residual), SPP live
+  identifier coherence booleans, and local MSA/GDID/OneSettings/telemetry
+  hashes/counts. No raw IDs/keys/UUIDs are printed.
+- [ ] **Cannot-fix locally / server-side**: MSA account PUID/GDID ownership and
+  device registration at Microsoft, activation/license state and reactivation
+  at Microsoft activation servers, WMI `SoftwareLicensingProduct` state derived
+  from the signed/encrypted physical store `data.dat`, firmware ACPI `MSDM`
+  product key, and remote service registrations cannot be changed locally by a
+  user-mode tool; local writes can only alter local copies and must not be
+  claimed to change the server-side identity. Changing `data.dat` would break
+  its RSA/AES/HMAC integrity and activation, so it is backup/restore-only.
+
 ## V5.0 identity realism, activation and cross-layer coherence (5.0.0)
 
 V5.0.0 is the post-4.5.27 release line. The build/verify scripts default to
@@ -1428,10 +1477,18 @@ validated in the same combined cycle (see below).
   V5.0.0 derives journaled `DigitalProductId` v2/v3 and `DigitalProductId4`
   registry caches (ProductId alignment, AdvancedPid, ActivationId, Hash256),
   optional default-safe SPP identifier values (`--spp-identifiers`, `--skip-spp`,
-  scrub guard) and `MSLicensing\HardwareID\ClientHWID`; `CDKeyBytes`,
-  `BackupProductKeyDefault`, SPP `tokens.dat`/token store, live WMI activation
-  state and installed product-key bytes are intentionally untouched/residual.
+  scrub guard) and `MSLicensing\HardwareID\ClientHWID`; post-5.0.1 adds
+  opt-in product-key bytes (`--product-keys`: CDKeyBytes/BackupProductKeyDefault)
+  and token store handling (`--spp-tokens`: tokens.dat v3 same-length rewrite +
+  exact journaled backup/restore of tokens.dat/data.dat/cache.dat), default-on
+  local MSA/GDID/OneSettings/telemetry caches (`--skip-msa` opt-out), expanded
+  ProductId copies/ClientMachineID, and WMI hash-count consistency. Remaining
+  locally-impossible/untouched: encrypted `data.dat` physical store and live
+  WMI state derived from it, firmware ACPI MSDM key, and server-side identities.
 - [ ] Server-side identities (MSA PUID/GDID, activation, remote service registrations)
+  — cannot be changed locally; local MSA/telemetry registry caches are spoofed
+  only as local copies while the account/server-side PUID/GDID remains
+  Microsoft-assigned.
 - [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` /
   `MSFT_NetAdapterHardwareInfo` (hardware-backed NDIS miniport cache; LWF OID
   interception confirmed ineffective; 4.5.7 scrubs/journals registry/NDI copies
@@ -1477,6 +1534,16 @@ validated in the same combined cycle (see below).
   obfuscated with a neutral path (`bootres.dat`); the static obfuscation key is
   in source and the registry/journal seed storage remains a documented residual
   (no cryptographic secrecy claim).
+- [ ] Cross-layer residuals (V5.0.0 + post-5.0.1): live kernel NDIS `PermanentAddress` and
+  Bluetooth radio `BD_ADDR`, firmware raw SMBIOS/ACPI/MSDM (Windows cache is
+  patched immediately, raw firmware table original until UEFI reboot), live GPU
+  kernel-driver/DXGI/NVAPI/NVML UUIDs, live WMI activation state / encrypted
+  `data.dat` physical store (backup/restore only; local `tokens.dat` metadata is
+  opt-in `--spp-tokens` and product keys opt-in `--product-keys`), server-side
+  MSA/activation identities, and the temporary two-phase flow without
+  UEFI (user-mode SMBIOS cache only until reboot; manual disk filter load after
+  reboot). Public plaintext ESP `config.txt`/registry seed storage remains a
+  documented residual.
 - [x] Windows validation status: combined `4.5.17` x64/arm64 builds and
   reproducibility pass; real x64 LAPTOP E2E validated (ORIGINAL 100/0 →
   apply/reboot/load-driver → SPOOF ACTIVE verify+consistency 94/0 → restore +
@@ -1552,3 +1619,4 @@ validated in the same combined cycle (see below).
   needs journaled registry layer); direct CPUID, NDIS/GPU/SMBus hardware/
   vendor paths, and complete coverage require hypervisor/signed driver/
   firmware.
+kaspoof CLI exposes the activation opt-ins as `-ProductKeys`, `-SppTokens`, `-SppIdentifiers` and `-SkipMsa` (defaults unchanged; use with `-Mode new-identity` / `-Mode repair`).

@@ -579,6 +579,116 @@ public static class HwCheck
         return true;
     }
 
+    // Format a compact 25-char Windows product key as 5x5. Internal only;
+    // callers must hash/compare the result and never print raw keys.
+    public static string FormatProductKey5x5(string compact)
+    {
+        if (compact == null || compact.Length != 25) return "";
+        return compact.Substring(0, 5) + "-" + compact.Substring(5, 5) + "-" +
+               compact.Substring(10, 5) + "-" + compact.Substring(15, 5) + "-" +
+               compact.Substring(20, 5);
+    }
+
+    // Decode 16-byte DPID3 (offset 52) / DPID4 (offset 808) CDKeyBytes into
+    // a 5x5 key (N-marker bit 0x08 on byte 14 handled). Returns "" if invalid.
+    public static string DecodeCdKey(byte[] b, int off)
+    {
+        if (b == null || off < 0 || off + 16 > b.Length) return "";
+        if (b[off + 15] != 0) return "";
+        byte[] x = new byte[15];
+        Array.Copy(b, off, x, 0, 15);
+        bool win8 = (x[14] & 0x08) != 0;
+        if (win8) x[14] = (byte)(x[14] & 0xF7);
+        const string alphabet = "BCDFGHJKMPQRTVWXY2346789";
+        char[] digits = new char[25];
+        int top = 0;
+        for (int i = 24; i >= 0; i--)
+        {
+            int cur = 0;
+            for (int j = 14; j >= 0; j--)
+            {
+                cur = (cur << 8) | x[j];
+                x[j] = (byte)(cur / 24);
+                cur = cur % 24;
+            }
+            top = cur;
+            digits[i] = alphabet[cur];
+        }
+        string s = new string(digits);
+        if (!win8) return FormatProductKey5x5(s);
+        if (top < 0 || top > 23) return "";
+        string compact = s.Substring(1, top) + "N" + s.Substring(1 + top);
+        return FormatProductKey5x5(compact);
+    }
+
+    static bool TokenHashMatches(byte[] data, int off, int len, byte[] hash, int hashOff)
+    {
+        if (off < 0 || len < 0 || off + len > data.Length ||
+            hashOff < 0 || hashOff + 32 > data.Length) return false;
+        byte[] slice = new byte[len];
+        Array.Copy(data, off, slice, 0, len);
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        {
+            byte[] h = sha.ComputeHash(slice);
+            for (int i = 0; i < 32; i++) if (h[i] != hash[hashOff + i]) return false;
+        }
+        return true;
+    }
+
+    static bool TokenStoreV3Parse(byte[] b, out int entries)
+    {
+        entries = 0;
+        if (b == null || b.Length < 0x24 + 0x4020) return false;
+        if (BitConverter.ToUInt32(b, 0) != 3) return false;
+        byte[] material = new byte[4 + (b.Length - 0x24)];
+        Array.Copy(b, 0, material, 0, 4);
+        Array.Copy(b, 0x24, material, 4, b.Length - 0x24);
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        {
+            byte[] gh = sha.ComputeHash(material);
+            for (int i = 0; i < 32; i++) if (gh[i] != b[4 + i]) return false;
+        }
+        int block = 0x24;
+        int guard = 0;
+        while (true)
+        {
+            if (guard++ > 4096 || block + 0x4020 > b.Length) return false;
+            if (!TokenHashMatches(b, block, 0x4000, b, block + 0x4000)) return false;
+            for (int i = 0; i < 103; i++)
+            {
+                int meta = block + 8 + i * 0x9E;
+                if (meta + 0x9E > block + 0x4000) return false;
+                if (BitConverter.ToUInt32(b, meta + 4) != 1) continue;
+                uint co = BitConverter.ToUInt32(b, meta + 8);
+                uint cl = BitConverter.ToUInt32(b, meta + 12);
+                if (cl > 64u * 1024u * 1024u) return false;
+                long need = (long)co + 0x44 + cl + 0x20;
+                if (co > (uint)b.Length || need > b.Length) return false;
+                for (int k = 0; k < 0x20; k++) if (b[(int)co + k] != 0x55) return false;
+                if (BitConverter.ToUInt32(b, (int)co + 0x20) != cl) return false;
+                if (!TokenHashMatches(b, (int)(co + 0x44), (int)cl, b, (int)co + 0x24)) return false;
+                int foot = (int)(co + 0x44 + cl);
+                for (int k = 0; k < 0x20; k++) if (b[foot + k] != 0xAA) return false;
+                entries++;
+            }
+            uint next = BitConverter.ToUInt32(b, block + 4);
+            if (next == 0) return true;
+            block = (int)next;
+        }
+    }
+
+    public static bool TokenStoreV3Valid(byte[] b)
+    {
+        int entries;
+        return TokenStoreV3Parse(b, out entries);
+    }
+
+    public static int TokenStoreV3Entries(byte[] b)
+    {
+        int entries;
+        return TokenStoreV3Parse(b, out entries) ? entries : -1;
+    }
+
     // CfgCtl derives GPU UUIDs as RFC 4122 v4 (version nibble 4, variant 8..b).
     public static bool IsDerivedV4UuidText(string s)
     {
@@ -988,11 +1098,15 @@ $wmiInst = ([DateTime](Get-CimInstance Win32_OperatingSystem).InstallDate).ToUni
 CheckBaseline 'installDate.os==reg' $wmiInst.ToString('yyyy-MM-dd') $inst.ToString('yyyy-MM-dd') 'install_date_baseline_variance'
 
 # ---------- Windows activation / licensing registry caches ----------
-# Structural checks only; hashes/booleans/counts never raw identifiers. The
-# live SPP token store/WMI activation state remains a documented residual.
+# Structural/identity checks only; hashes/booleans/counts never raw identifiers.
+# Local registry caches, ProductId copies, ClientHWID, optional product-key
+# bytes, SPP identifier values, token store container integrity, WMI-derived
+# state and local MSA/GDID/telemetry caches are reported with hash/count only.
+# The encrypted SPP physical store (data.dat) and server-side identities stay
+# documented residuals (backup/restore only; impossible to change safely).
 try {
     $actCvKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-    $dpid3 = $null
+    $dpid3 = $null; $dpid3Key = ''
     try { $dpid3 = (Get-ItemProperty -LiteralPath $actCvKey -Name 'DigitalProductId' -ErrorAction Stop).DigitalProductId } catch { }
     if ($dpid3 -is [byte[]] -and $dpid3.Length -ge 164 -and [BitConverter]::ToUInt32($dpid3, 0) -eq 164) {
         $crcOk = ([BitConverter]::ToUInt32($dpid3, 160) -eq [HwCheck]::Crc32($dpid3, 160))
@@ -1008,9 +1122,13 @@ try {
         }
         $hwS = [Text.Encoding]::ASCII.GetString($dpid3, 104, 8).Split([char]0)[0]
         $hwD = [Text.Encoding]::ASCII.GetString($dpid3, 132, 8).Split([char]0)[0]
-        Write-Output ('INFO dpid3.version=' + [BitConverter]::ToUInt16($dpid3, 4) + ' hw_static_present=' + ($hwS.Length -gt 0) + ' hw_dynamic_present=' + ($hwD.Length -gt 0) + ' hw_static_sha8=' + (Sha8 $hwS) + ' hw_dynamic_sha8=' + (Sha8 $hwD))
+        $cd3 = New-Object byte[] 16
+        [Array]::Copy($dpid3, 52, $cd3, 0, 16)
+        $dpid3Key = [HwCheck]::DecodeCdKey($dpid3, 52)
+        Write-Output ('INFO dpid3.version=' + [BitConverter]::ToUInt16($dpid3, 4) + ' hw_static_present=' + ($hwS.Length -gt 0) + ' hw_dynamic_present=' + ($hwD.Length -gt 0) + ' hw_static_sha8=' + (Sha8 $hwS) + ' hw_dynamic_sha8=' + (Sha8 $hwD) + ' cdkey_present=' + ($dpid3Key.Length -gt 0) + ' cdkey_bytes_sha8=' + (Sha8Bytes $cd3))
+        Write-Output ('INFO dpid3.productKey_sha8=' + (Sha8 $dpid3Key) + ' cdkey_present=' + ($dpid3Key.Length -gt 0))
     } else { Write-Output 'INFO dpid3.present=False' }
-    $dpid4 = $null; $act = ''
+    $dpid4 = $null; $act = ''; $dpid4Key = ''
     try { $dpid4 = (Get-ItemProperty -LiteralPath $actCvKey -Name 'DigitalProductId4' -ErrorAction Stop).DigitalProductId4 } catch { }
     if ($dpid4 -is [byte[]] -and $dpid4.Length -ge 1272 -and [BitConverter]::ToUInt32($dpid4, 0) -eq 1272) {
         $act = [HwCheck]::Utf16Z($dpid4, 136, 128)
@@ -1024,16 +1142,43 @@ try {
         $hashOk = [HwCheck]::Sha256SelfZeroMatches($dpid4, 1272, 856)
         Check 'dpid4.hash256_valid' ([string]$hashOk) 'True'
         $cdOk = [HwCheck]::Sha256DataMatches($dpid4, 808, 16, 824)
+        $dpid4Key = [HwCheck]::DecodeCdKey($dpid4, 808)
+        $cd4 = New-Object byte[] 16
+        [Array]::Copy($dpid4, 808, $cd4, 0, 16)
+        $pkMatch = ($dpid3Key.Length -gt 0 -and $dpid4Key.Length -gt 0 -and ($dpid3Key -eq $dpid4Key))
         Write-Output ('INFO dpid4.activationId_sha8=' + (Sha8 $act) +
             ' advancedPid_present=' + $advPresent + ' advancedPid_shape=' + $advShape +
             ' advancedPid_sha8=' + (Sha8 $adv) + ' advancedPid_matches_productId=' + $advMatchesReg +
-            ' hash256_valid=' + $hashOk + ' cdkey256hash_valid=' + $cdOk)
+            ' hash256_valid=' + $hashOk + ' cdkey256hash_valid=' + $cdOk +
+            ' cdkey_present=' + ($dpid4Key.Length -gt 0) + ' cdkey_bytes_sha8=' + (Sha8Bytes $cd4))
+        Write-Output ('INFO dpid4.productKey_sha8=' + (Sha8 $dpid4Key) + ' productKey_matches_dpid3=' + $pkMatch + ' cdkey_present=' + ($dpid4Key.Length -gt 0))
     } else { Write-Output 'INFO dpid4.present=False' }
     try {
         $slp = Get-CimInstance SoftwareLicensingProduct -ErrorAction Stop | Where-Object { $_.PartialProductKey -and $_.Name -like 'Windows*' } | Select-Object -First 1
         if ($null -ne $slp) {
             $liveAct = [string]$slp.ActivationID
             Write-Output ('INFO spp.live_activationId_sha8=' + (Sha8 $liveAct) + ' live_activationId_matches_dpid4=' + (($act.Length -gt 0) -and ($liveAct -eq $act)) + ' residual=live_spp_token_store_not_modified')
+            $wmiHwProp = $slp.PSObject.Properties['HardwareID']
+            $wmiInstProp = $slp.PSObject.Properties['InstallationID']
+            $wmiHwPresent = ($null -ne $wmiHwProp -and $null -ne $wmiHwProp.Value)
+            $wmiInstPresent = ($null -ne $wmiInstProp -and $null -ne $wmiInstProp.Value)
+            $wmiHwSha = if ($wmiHwPresent) { if ($wmiHwProp.Value -is [byte[]]) { Sha8Bytes $wmiHwProp.Value } else { Sha8 ([string]$wmiHwProp.Value) } } else { '' }
+            $wmiInstSha = if ($wmiInstPresent) { if ($wmiInstProp.Value -is [byte[]]) { Sha8Bytes $wmiInstProp.Value } else { Sha8 ([string]$wmiInstProp.Value) } } else { '' }
+            $wmiCount = @(Get-CimInstance SoftwareLicensingProduct -ErrorAction SilentlyContinue | Where-Object { $_.PartialProductKey -and $_.Name -like 'Windows*' }).Count
+            Write-Output ('INFO spp.wmi.state product_count=' + $wmiCount + ' license_status=' + [string]$slp.LicenseStatus +
+                ' hardwareId_present=' + $wmiHwPresent + ' hardwareId_sha8=' + $wmiHwSha +
+                ' installationId_present=' + $wmiInstPresent + ' installationId_sha8=' + $wmiInstSha +
+                ' partial_key_sha8=' + (Sha8 ([string]$slp.PartialProductKey)) + ' residual=wmi_state_derived_from_physical_store')
+        }
+    } catch { }
+    try {
+        $sls = Get-CimInstance SoftwareLicensingService -ErrorAction Stop
+        if ($null -ne $sls) {
+            $cmid = [string]$sls.ClientMachineID
+            $oa3 = [string]$sls.OA3xOriginalProductKey
+            Write-Output ('INFO spp.wmi.service clientMachineId_present=' + ($cmid.Length -gt 0) + ' clientMachineId_sha8=' + (Sha8 $cmid) +
+                ' oa3_key_present=' + ($oa3.Length -gt 0) + ' oa3_key_sha8=' + (Sha8 $oa3) +
+                ' residual=firmware_msdm_untouched')
         }
     } catch { }
     $msHwid = $null
@@ -1041,17 +1186,120 @@ try {
     if ($msHwid -is [byte[]]) { Write-Output ('INFO mslicensing.clientHWID_present=True len=' + $msHwid.Length + ' sha8=' + (Sha8Bytes $msHwid)) } else { Write-Output 'INFO mslicensing.clientHWID_present=False' }
     $spp = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform' -ErrorAction SilentlyContinue
     if ($null -ne $spp) {
-        foreach ($vn in @('HardwareHash', 'HardwareID', 'ActivationID', 'InstallationID')) {
+        foreach ($vn in @('HardwareHash', 'HardwareID', 'ActivationID', 'InstallationID', 'ClientMachineID')) {
             $prop = $spp.PSObject.Properties[$vn]
             if ($null -ne $prop -and $null -ne $prop.Value) {
                 $hval = if ($prop.Value -is [byte[]]) { Sha8Bytes $prop.Value } else { Sha8 ([string]$prop.Value) }
                 Write-Output ('INFO spp.' + $vn + '_present=True value=' + $hval)
             }
         }
+        $pAct = $spp.PSObject.Properties['ActivationID']
+        $pHw = $spp.PSObject.Properties['HardwareID']
+        $pCmid = $spp.PSObject.Properties['ClientMachineID']
+        $sppActMatch = ($null -ne $pAct -and $null -ne $pAct.Value -and $act.Length -gt 0 -and ([string]$pAct.Value -eq $act))
+        $sppHwMatch = ($null -ne $pHw -and $null -ne $pHw.Value -and $hwS.Length -gt 0 -and ([string]$pHw.Value -eq $hwS))
+        $sppCmidVal = if ($null -ne $pCmid -and $null -ne $pCmid.Value) { [string]$pCmid.Value } else { '' }
+        Write-Output ('INFO spp.live_coherence activationId_matches_dpid4=' + $sppActMatch + ' hardwareId_matches_dpid3=' + $sppHwMatch + ' clientMachineId_present=' + ($sppCmidVal.Length -gt 0))
         $bk = $spp.PSObject.Properties['BackupProductKeyDefault']
-        if ($null -ne $bk -and $null -ne $bk.Value) { Write-Output ('INFO spp.backup_product_key_present=True len=' + ([string]$bk.Value).Length + ' residual=product_key_untouched') }
+        if ($null -ne $bk -and $null -ne $bk.Value) {
+            $bkText = [string]$bk.Value
+            $bkKeys = @()
+            $bkCompact = $bkText.Replace('-', '').ToUpperInvariant()
+            if ($dpid4Key.Length -gt 0) { $bkKeys = @((([HwCheck]::FormatProductKey5x5($bkCompact)))) }
+            $bkMatch = ($dpid4Key.Length -gt 0 -and ($bkCompact -eq $dpid4Key.Replace('-', '')))
+            Write-Output ('INFO spp.backup_product_key_present=True len=' + $bkText.Length + ' sha8=' + (Sha8 $bkText) + ' matches_dpid4_productKey=' + $bkMatch + ' residual=product_key_untouched opt_in=--product-keys')
+        }
+    }
+    # SPP token store container integrity/counts (hash-only, no raw token data).
+    foreach ($tp in @('C:\Windows\System32\spp\store\2.0\tokens.dat', 'C:\Windows\System32\spp\store\2.0\data.dat', 'C:\Windows\System32\spp\store\2.0\cache\cache.dat')) {
+        if (Test-Path -LiteralPath $tp) {
+            $tb = [IO.File]::ReadAllBytes($tp)
+            $leaf = Split-Path -Leaf $tp
+            $v3 = ''
+            $entries = ''
+            if ($leaf -eq 'tokens.dat') {
+                $v3 = [string]([HwCheck]::TokenStoreV3Valid($tb))
+                $entries = [string]([HwCheck]::TokenStoreV3Entries($tb))
+            }
+            Write-Output ('INFO spp.store.' + $leaf + ' present=True len=' + $tb.Length + ' sha8=' + (Sha8Bytes $tb) + $(if ($leaf -eq 'tokens.dat') { ' v3_valid=' + $v3 + ' v3_entries=' + $entries } else { '' }))
+        } else {
+            Write-Output ('INFO spp.store.' + (Split-Path -Leaf $tp) + ' present=False')
+        }
     }
 } catch { Write-Output ('INFO activation.check.error=' + $_.Exception.Message) }
+
+# ---------- local MSA PUID/GDID/OneSettings/telemetry caches ----------
+# Hash/count/boolean checks only; never print LID/PUID/GDID/device IDs.
+try {
+    $identityRoots = @(
+        @{ Name = 'hkcu'; Path = 'HKCU:\SOFTWARE\Microsoft\IdentityCRL' },
+        @{ Name = 'hku_default'; Path = 'HKU:\.DEFAULT\Software\Microsoft\IdentityCRL' },
+        @{ Name = 'hku_system'; Path = 'HKU:\S-1-5-18\Software\Microsoft\IdentityCRL' }
+    )
+    foreach ($ir in $identityRoots) {
+        try {
+            $ext = Get-ItemProperty -LiteralPath ($ir.Path + '\ExtendedProperties') -ErrorAction SilentlyContinue
+            $lid = ''
+            if ($null -ne $ext) {
+                $lp = $ext.PSObject.Properties['LID']
+                if ($null -ne $lp -and $null -ne $lp.Value) { $lid = [string]$lp.Value }
+            }
+            $lidShape = ($lid -match '^[0-9a-fA-F]{16}$')
+            Write-Output ('INFO msa.gdid.' + $ir.Name + ' lid_present=' + ($lid.Length -gt 0) + ' lid_shape16hex=' + $lidShape + ' lid_sha8=' + (Sha8 $lid))
+            $devCount = 0; $devMatch = 0
+            foreach ($tk in @(Get-ChildItem -LiteralPath ($ir.Path + '\Immersive\production\Token') -Recurse -ErrorAction SilentlyContinue)) {
+                try {
+                    $dp = (Get-ItemProperty -LiteralPath $tk.PSPath -Name 'DeviceId' -ErrorAction Stop).DeviceId
+                    if ($null -ne $dp) { $devCount++; if ($lid.Length -gt 0 -and ([string]$dp -eq $lid)) { $devMatch++ } }
+                } catch { }
+            }
+            $propNamed = 0; $propHex = 0
+            $propKey = $ir.Path + '\Immersive\production\Property'
+            $prop = Get-ItemProperty -LiteralPath $propKey -ErrorAction SilentlyContinue
+            if ($null -ne $prop) {
+                foreach ($pp in $prop.PSObject.Properties) {
+                    if ($pp.Name -like 'PS*') { continue }
+                    $propNamed++
+                    if ($pp.Name -match '^[0-9a-fA-F]{16}$') { $propHex++ }
+                }
+            }
+            $userProps = Get-ItemProperty -LiteralPath ($ir.Path + '\UserExtendedProperties') -ErrorAction SilentlyContinue
+            $userIds = @{}
+            if ($null -ne $userProps) {
+                foreach ($up in $userProps.PSObject.Properties) {
+                    if ($up.Name -like 'PS*') { continue }
+                    $nl = $up.Name.ToLowerInvariant()
+                    if (@('puid', 'gdid', 'userpuid', 'cid', 'globaldeviceid') -contains $nl -and $null -ne $up.Value) {
+                        $userIds[$nl] = Sha8 ([string]$up.Value)
+                    }
+                }
+            }
+            $userIdOut = ''
+            foreach ($uk in @('puid', 'gdid', 'userpuid', 'cid', 'globaldeviceid')) {
+                if ($userIds.ContainsKey($uk)) { $userIdOut += ' user_' + $uk + '_sha8=' + $userIds[$uk] }
+            }
+            Write-Output ('INFO msa.gdid.' + $ir.Name + ' token_deviceid_copies=' + $devCount + ' token_deviceid_matches_lid=' + $devMatch + ' property_values=' + $propNamed + ' property_lid_named=' + $propHex + ' user_ext_identified=' + $userIds.Count + $userIdOut)
+        } catch { }
+    }
+    $negRoot = 'HKLM:\SOFTWARE\Microsoft\IdentityCRL\NegativeCache'
+    $negCount = 0
+    if (Test-Path -LiteralPath $negRoot) { $negCount = @(Get-ChildItem -LiteralPath $negRoot -ErrorAction SilentlyContinue).Count }
+    Write-Output ('INFO msa.negativecache_keys=' + $negCount)
+    $ones = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OneSettings\WSD\SetupPlatform\QueryParameters' -ErrorAction SilentlyContinue).deviceid
+    $diag = $null
+    try { $diag = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Diagnostics\DiagTrack' -Name 'DeviceId' -ErrorAction SilentlyContinue).DeviceId } catch { }
+    $oneCount = 0
+    foreach ($o in @(Get-ChildItem -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OneSettings' -Recurse -ErrorAction SilentlyContinue)) {
+        $op = Get-ItemProperty -LiteralPath $o.PSPath -ErrorAction SilentlyContinue
+        if ($null -eq $op) { continue }
+        foreach ($pn in @('deviceid', 'puid', 'gdid', 'globaldeviceid')) {
+            $pp = $op.PSObject.Properties[$pn]
+            if ($null -ne $pp -and $null -ne $pp.Value) { $oneCount++ }
+        }
+    }
+    Write-Output ('INFO telemetry.onesettings deviceid_present=' + ($null -ne $ones -and ([string]$ones).Length -gt 0) + ' deviceid_sha8=' + (Sha8 ([string]$ones)) + ' identified_values=' + $oneCount)
+    Write-Output ('INFO telemetry.diagtrack deviceid_present=' + ($null -ne $diag -and ([string]$diag).Length -gt 0) + ' deviceid_sha8=' + (Sha8 ([string]$diag)))
+} catch { Write-Output ('INFO telemetry.check.error=' + $_.Exception.Message) }
 
 # ---------- telemetry id ----------
 $tele = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\SQMClient' -ErrorAction SilentlyContinue).MachineId
