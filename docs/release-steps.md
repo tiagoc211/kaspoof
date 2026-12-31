@@ -167,17 +167,26 @@ hardware must report `fail=0`.
 - [x] `consistency-check.ps1` reports 0 failures on the validated V4.5.17 LAPTOP lifecycle (active `pass=94 fail=0`, restored ORIGINAL `pass=100 fail=0`).
 - [ ] `leak-audit.ps1` / `fs-leak-audit.ps1` run with local needles; review residuals.
 - [x] Full audit/measurement layer (V5.0.1): `lab/full-audit.ps1` (and
-  `kaspoof.ps1 -Mode full-audit`) is a read-only PASS/FAIL/INFO audit over all
-  documented identifier surfaces/residuals: network PermanentAddress/BD_ADDR,
-  GPU live/UUID/PCI/PNP/EDID, CPUID/ProcessorId/SPD, TPM, ACPI/MSDM/SLIC/firmware/ESP,
-  disk PNP/Volumes/USB/MountedDevices/raw, activation/SPP/tokens/MSA local
-  caches, ARP/interface GUID/cache races, and footprints/seed/tasks/files/event
-  logs. Output is hashes/counts/booleans only (never raw IDs/seeds/MACs/serials/
-  UUIDs/GPU IDs/keys); `docs/audit-coverage-matrix.md` maps every check ID to
-  layer/status/test; `consistency-check.ps1` reports `audit.full_audit_available`;
-  `build-release.ps1` packages `full-audit.ps1` and the matrix and records their
-  source hashes. Contract tests: `tests/test_full_audit_contract.py`. Host-side
-  only; full V5 real-hardware E2E validation remains pending/not done.
+  `kaspoof.ps1 -Mode full-audit`) is a read-only PASS/FAIL/INFO/LIST audit over
+  all documented identifier surfaces/residuals: network PermanentAddress/BD_ADDR
+  (native MIB_IF_ROW2/GetEntry2 corroboration), GPU live/UUID/PCI/PNP/EDID
+  (incl. NVIDIA board serial/NVML/AMD unique_id), CPUID/ProcessorId/SPD, TPM
+  module/EK cert/AIK/NVRAM EK match, ACPI/MSDM/SLIC/firmware/ESP, disk
+  PNP/Volumes/USB/MountedDevices/raw/full 64-bit NTFS serial, boot configuration
+  (BootOrder/Boot####/BCD GUIDs/WinRE/ESP partition), system information
+  (ProductId, firmware product key, MachineGuid, HwProfileGuid, install date,
+  computer name, machine/profile SIDs, SQM, Windows Update Client ID, DUID, WAT
+  AdminObject Store), battery (interface + Type 22), activation/SPP/tokens/MSA
+  local caches, ARP/neighbors IPv4/IPv6 + saved profile/gateway MACs,
+  EAC kernel registry surfaces/SharedUserData+0x274/IoWMI residual and
+  CHID/ComputerHardwareIds recomputation from SMBIOS, plus footprints/seed/
+  tasks/files/event logs. Output is hashes/counts/booleans only (never raw
+  IDs/seeds/MACs/serials/UUIDs/GPU IDs/keys/boot GUIDs). `docs/audit-coverage-matrix.md`
+  maps every check ID to layer/status/test; `consistency-check.ps1` reports
+  `audit.full_audit_available`; `build-release.ps1` packages `full-audit.ps1`
+  and the matrix and records their source hashes. Contract tests:
+  `tests/test_full_audit_contract.py`. Host-side only; full V5 real-hardware E2E
+  validation remains pending/not done.
 - [x] `ioctl-fuzz.ps1` / Driver Verifier: VM ARM64 V3 Free has no kernel driver; x64 BYOVD runtime filter still needs driver-verifier/fuzz pass.
 - [x] x64 BYOVD real hardware E2E (LAPTOP, 3.2.0 final; V4.0.0 stealth + V4.1.0 trace cleanup/randomized device + V4.2.0 loader obfuscation/random pool tag/rolling XOR + V4.4.0 disk/partition GUIDs + V4.5.0 raw GPT/MBR read patching re-verified: all 4 kernel trace cleanups=cleaned, no .sys/loader.log/service, seed in existing SystemProfile registry value, SPOOF ACTIVE 82/2): original 88/0 → apply + reboot → PHASE 2 PENDING with 8 disk verify diffs → load-driver (storage cache refresh) → SPOOF ACTIVE, 82/2 (UniqueId residual) → restore + reboot → ORIGINAL 88/0, service/task/journal gone. ARM64 release build also passes (no BYOVD payload).
 - [x] Host-side validation of combined V4.5.17: `python3 -m pytest -q tests/test_driver_vectors.py tests/test_uefi_vectors.py tests/test_uefi_smbios.py` and full `PYTHONPATH=src python3 -m pytest -q` pass (SMBIOS/UEFI vectors incl. Type 2/3/4/11/17/22, placeholder and Type 17 empty-slot cases; driver derivation/volume/journal vectors).
@@ -732,14 +741,27 @@ new hardware validation:
   `docs/audit-coverage-matrix.md`, and hashes both in `SOURCE-HASHES.txt`.
 - `docs/audit-coverage-matrix.md` maps every check ID to domain, surface,
   mitigation layer / residual status, verdict semantics, and host contract
-  tests (125 check IDs across SMBIOS/UEFI, ACPI/firmware/ESP, TPM, CPU/SPD,
-  GPU/EDID, network, disk/volume/USB, activation/SPP/MSA, seed/task/footprint,
-  and audit meta). Hardware/firmware/bus/server-only residuals are listed with
-  exact reasons (live NDIS PermanentAddress, Bluetooth BD_ADDR, live GPU
-  UUID/PCI/DXGI/NVAPI/NVML, monitor EDID extensions/active path, CPUID/SPD,
-  TPM hardware EK, ACPI/MSDM/SLIC, raw partial reads, PnP instance paths,
-  MountedDevices binary IDs, SPP token store/product key, MSA local caches,
-  logs/footprints, two-phase window).
+  tests (158 check IDs across SMBIOS/UEFI, ACPI/firmware/ESP, TPM, CPU/SPD,
+  battery, GPU/EDID, network, disk/volume/USB, activation/SPP/MSA,
+  seed/task/footprint, boot configuration, system information, EAC
+  kernel/CHID, and audit meta). Includes the HWID-Privacy 16-provider inventory
+  (full 64-bit NTFS serial, SMBIOS Type 2 WMI fallback/Type 3/Type 0/1, Boot
+  GUID/BCD object GUIDs/WinRE/ESP, MachineGuid/HwProfileGuid/machine+profile
+  SIDs/WU Client ID/WAT AdminObject Store, RAM/CPU, TPM module/EK cert/AIK/
+  NVRAM EK match, USB device-reported serial/manufacturer/product, GPU board
+  serial/AMD unique_id/NVML, monitor numeric+text serial, NDIS OID
+  corroboration, Bluetooth radio local address, battery interface + Type 22,
+  IPv4/IPv6 neighbors + saved profile gateway MACs, EAC kernel registry paths,
+  SharedUserData+0x274 processor features, IoWMI kernel queries, CHID/
+  ComputerHardwareIds recomputation from SMBIOS). Hardware/firmware/bus/server-only
+  residuals are listed with exact reasons (live NDIS PermanentAddress, Bluetooth
+  BD_ADDR, live GPU UUID/PCI/DXGI/NVAPI/NVML/board serial/AMD unique_id,
+  monitor EDID extensions/active path, CPUID/SPD/SharedUserData processor
+  features, TPM hardware EK/module/cert/NVRAM EK, ACPI/MSDM/SLIC/firmware key,
+  boot configuration/BCD/WinRE, raw partial reads, PnP instance paths,
+  MountedDevices binary IDs, SPP/WAT token store/product key, machine/profile
+  SIDs, WU Client ID, MSA local caches, battery interface, logs/footprints,
+  two-phase window, EAC/IoWMI kernel queries, CHID derivation).
 - Host tests: `tests/test_full_audit_contract.py` locks matrix<->script ID
   coverage, required domains, hash/count-only reporting and read-only behavior,
   required native probes (SMBIOS/ACPI/disk/volume/firmware), kaspoof/consistency/

@@ -54,6 +54,10 @@ public static class FullAuditNative
     static extern bool ReadFile(IntPtr h, byte[] buf, int len, out int read, IntPtr ov);
     [DllImport("kernel32.dll")]
     static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ReadProcessMemory(IntPtr h, IntPtr addr, byte[] buf, int len, out int read);
+    [DllImport("iphlpapi.dll")]
+    static extern uint GetIfEntry2(IntPtr row);
 
     public static string Sha8(string s)
     {
@@ -128,7 +132,7 @@ public static class FullAuditNative
 
     public static string[] SmbiosSystem()
     {
-        string[] empty = new string[] { "", "", "", "", "", "" };
+        string[] empty = new string[] { "", "", "", "", "", "", "" };
         byte[] b = RawSmbios();
         if (!SmbiosHeaderValid(b)) return empty;
         int end = 8 + BitConverter.ToInt32(b, 4);
@@ -147,11 +151,12 @@ public static class FullAuditNative
                 string family = Str(b, s, e, b[p + 0x1A]);
                 string product = Str(b, s, e, b[p + 5]);
                 string mfg = Str(b, s, e, b[p + 4]);
+                string version = Str(b, s, e, b[p + 6]);
                 int u = p + 8;
                 string uuid = string.Format("{0:X2}{1:X2}{2:X2}{3:X2}-{4:X2}{5:X2}-{6:X2}{7:X2}-{8:X2}{9:X2}-{10:X2}{11:X2}{12:X2}{13:X2}{14:X2}{15:X2}",
                     b[u + 3], b[u + 2], b[u + 1], b[u], b[u + 5], b[u + 4], b[u + 7], b[u + 6],
                     b[u + 8], b[u + 9], b[u + 10], b[u + 11], b[u + 12], b[u + 13], b[u + 14], b[u + 15]);
-                return new string[] { serial, uuid, sku, family, product, mfg };
+                return new string[] { serial, uuid, sku, family, product, mfg, version };
             }
             p = e + 2;
         }
@@ -261,6 +266,37 @@ public static class FullAuditNative
         return empty;
     }
 
+    // Type 22 portable battery: location, manufacturer, manufacture date,
+    // serial, device name, chemistry (hashed by the caller only).
+    public static string[] SmbiosType22()
+    {
+        string[] empty = new string[] { "", "", "", "", "", "" };
+        byte[] b = RawSmbios();
+        if (!SmbiosHeaderValid(b)) return empty;
+        int end = 8 + BitConverter.ToInt32(b, 4);
+        int p = 8;
+        while (p + 4 <= end)
+        {
+            byte type = b[p], slen = b[p + 1];
+            if (slen < 4 || p + slen > end) break;
+            int s = p + slen, e = s;
+            while (e + 1 < end && !(b[e] == 0 && b[e + 1] == 0)) e++;
+            if (e + 1 >= end) break;
+            if (type == 22 && slen >= 0x0A)
+            {
+                string loc = Str(b, s, e, b[p + 4]);
+                string mfg = Str(b, s, e, b[p + 5]);
+                string serial = slen > 7 ? Str(b, s, e, b[p + 7]) : "";
+                string dev = slen > 8 ? Str(b, s, e, b[p + 8]) : "";
+                string date = Str(b, s, e, b[p + 6]);
+                string chem = Str(b, s, e, b[p + 9]);
+                return new string[] { loc, mfg, date, serial, dev, chem };
+            }
+            p = e + 2;
+        }
+        return empty;
+    }
+
     // Returns: slots, populated, then populated records (mfg, serial, asset, part,
     // firmware, moduleMfgId, moduleProdId) separated by 0x1F, records by 0x1E.
     public static string SmbiosType17()
@@ -326,21 +362,22 @@ public static class FullAuditNative
         var sigs = new List<string>();
         bool msdm = false, slic = false, dsdt = false, xsdt = false;
         int msdmLen = 0, slicLen = 0, ssdt = 0;
+        string msdmSha = "-", slicSha = "-";
         for (int i = 0; i + 4 <= n; i += 4)
         {
             string sig = Encoding.ASCII.GetString(b, i, 4);
             byte[] t = GetAcpi(sig);
             int len = t == null ? 0 : t.Length;
             sigs.Add(sig.Trim() + ":" + len);
-            if (sig == "MSDM") { msdm = true; msdmLen = len; }
-            else if (sig == "SLIC") { slic = true; slicLen = len; }
+            if (sig == "MSDM") { msdm = true; msdmLen = len; if (t != null) msdmSha = Sha8Bytes(t); }
+            else if (sig == "SLIC") { slic = true; slicLen = len; if (t != null) slicSha = Sha8Bytes(t); }
             else if (sig == "DSDT") dsdt = true;
             else if (sig == "SSDT") ssdt++;
             else if (sig == "XSDT") xsdt = true;
         }
         return "tables=" + (n / 4) + " sigs=" + string.Join(",", sigs.ToArray()) +
-            " msdm_present=" + (msdm ? "True" : "False") + " msdm_len=" + msdmLen +
-            " slic_present=" + (slic ? "True" : "False") + " slic_len=" + slicLen +
+            " msdm_present=" + (msdm ? "True" : "False") + " msdm_len=" + msdmLen + " msdm_sha8=" + msdmSha +
+            " slic_present=" + (slic ? "True" : "False") + " slic_len=" + slicLen + " slic_sha8=" + slicSha +
             " dsdt_present=" + (dsdt ? "True" : "False") + " ssdt_count=" + ssdt +
             " xsdt_present=" + (xsdt ? "True" : "False");
     }
@@ -357,6 +394,65 @@ public static class FullAuditNative
         byte[] buf = new byte[4096];
         if (!GetFirmwareEnvironmentVariableW(name, guid, buf, (uint)buf.Length)) return -1;
         return buf[0];
+    }
+
+    // Hash/length summary of a firmware variable (BootOrder/Boot####/etc.);
+    // trailing zero padding is trimmed. Never returns raw variable contents.
+    public static string FwVarInfo(string name, string guid)
+    {
+        byte[] buf = new byte[4096];
+        if (!GetFirmwareEnvironmentVariableW(name, guid, buf, (uint)buf.Length)) return "present=0";
+        int len = buf.Length;
+        while (len > 0 && buf[len - 1] == 0) len--;
+        byte[] d = new byte[len];
+        Array.Copy(buf, d, len);
+        return "present=1 len=" + len + " sha8=" + Sha8Bytes(d) + " first0=" + (len > 0 ? buf[0].ToString() : "-");
+    }
+
+    // Native NDIS MIB_IF_ROW2 current/permanent address corroboration via
+    // GetIfEntry2 (hashes only). Row layout: InterfaceLuid(8), InterfaceIndex(4),
+    // GUID(16), Alias[257], Description[257], PhysicalAddressLength, PhysicalAddress[32],
+    // PermanentPhysicalAddress[32] (offsets 1056/1060/1092 in MIB_IF_ROW2).
+    public static string IfRow2Info(int ifIndex)
+    {
+        IntPtr row = Marshal.AllocHGlobal(4096);
+        try
+        {
+            for (int i = 0; i < 4096; i++) Marshal.WriteByte(row, i, 0);
+            Marshal.WriteInt32(row, 8, ifIndex);
+            uint rc = GetIfEntry2(row);
+            if (rc != 0) return "ok=0 err=" + rc;
+            int len = Marshal.ReadInt32(row, 1056);
+            if (len < 0) len = 0;
+            if (len > 32) len = 32;
+            byte[] cur = new byte[len];
+            byte[] perm = new byte[len];
+            if (len > 0)
+            {
+                Marshal.Copy(new IntPtr(row.ToInt64() + 1060), cur, 0, len);
+                Marshal.Copy(new IntPtr(row.ToInt64() + 1092), perm, 0, len);
+            }
+            bool permNonZero = false;
+            for (int i = 0; i < perm.Length; i++) if (perm[i] != 0) { permNonZero = true; break; }
+            return "ok=1 len=" + len + " current_sha8=" + Sha8Bytes(cur) +
+                " permanent_sha8=" + Sha8Bytes(perm) + " permanent_present=" + (permNonZero ? "1" : "0");
+        }
+        catch (Exception) { return "ok=0 err=exception"; }
+        finally { Marshal.FreeHGlobal(row); }
+    }
+
+    // KUSER_SHARED_DATA+0x274 ProcessorFeatures[64] (EAC reads this via the
+    // fixed user-mode page). Hash/count only; hardware/firmware CPU features.
+    public static string SharedUserDataFeatures()
+    {
+        byte[] buf = new byte[64];
+        int got = 0;
+        IntPtr addr = new IntPtr(0x7FFE0000L + 0x274L);
+        if (!ReadProcessMemory(GetCurrentProcess(), addr, buf, 64, out got) || got != 64)
+            return "ok=0 read=" + got;
+        int nz = 0;
+        for (int i = 0; i < 64; i++) if (buf[i] != 0) nz++;
+        return "ok=1 bytes=64 nonzero=" + nz + " sha8=" + Sha8Bytes(buf);
     }
 
     // ---------- CPUID/UUID shape helpers ----------
@@ -699,28 +795,34 @@ public static class FullAuditNative
             int bps = BitConverter.ToUInt16(b, 0x0B);
             if (bps != 512 && bps != 1024 && bps != 2048 && bps != 4096) bps = 512;
             ulong total = BitConverter.ToUInt64(b, 0x28);
-            uint serial = BitConverter.ToUInt32(b, 0x48);
+            ulong serial64 = BitConverter.ToUInt64(b, 0x48);
+            uint serial = (uint)(serial64 & 0xFFFFFFFFu);
             string serialSha = Sha8(serial.ToString("X8"));
-            bool backupPresent = false, backupMatch = false;
-            string backupSha = "-";
+            string serial64Sha = Sha8(serial64.ToString("X16"));
+            bool backupPresent = false, backupMatch = false, backupMatch64 = false;
+            string backupSha = "-", backupSha64 = "-";
             if (total > 0 && total <= (ulong)(long.MaxValue / bps))
             {
                 long backupOff = (long)(total * (ulong)bps);
                 int block = VolumePhysicalSectorSize(h);
                 if (block < bps) block = bps;
                 byte[] bb = ReadVolumeRange(h, backupOff, bps, block);
-                if (bb != null && bb.Length >= 0x4C && Encoding.ASCII.GetString(bb, 3, 8) == "NTFS    ")
+                if (bb != null && bb.Length >= 0x50 && Encoding.ASCII.GetString(bb, 3, 8) == "NTFS    ")
                 {
                     backupPresent = true;
-                    uint bs = BitConverter.ToUInt32(bb, 0x48);
+                    ulong bs64 = BitConverter.ToUInt64(bb, 0x48);
+                    uint bs = (uint)(bs64 & 0xFFFFFFFFu);
                     backupSha = Sha8(bs.ToString("X8"));
+                    backupSha64 = Sha8(bs64.ToString("X16"));
                     backupMatch = (bs == serial);
+                    backupMatch64 = (bs64 == serial64);
                 }
             }
-            return "ok=1 fs=NTFS bps=" + bps + " serial_sha8=" + serialSha +
+            return "ok=1 fs=NTFS bps=" + bps + " serial_sha8=" + serialSha + " serial64_sha8=" + serial64Sha +
                 " backup_present=" + (backupPresent ? "1" : "0") +
-                " backup_serial_sha8=" + backupSha +
-                " backup_matches=" + (backupMatch ? "1" : "0");
+                " backup_serial_sha8=" + backupSha + " backup_serial64_sha8=" + backupSha64 +
+                " backup_matches=" + (backupMatch ? "1" : "0") +
+                " backup_matches64=" + (backupMatch64 ? "1" : "0");
         }
         finally { CloseHandle(h); }
     }
@@ -731,6 +833,7 @@ Add-Type -TypeDefinition $src -Language CSharp
 $script:pass = 0
 $script:fail = 0
 $script:info = 0
+$script:list = 0
 
 function Sha8([string]$s) {
     if ($null -eq $s) { $s = '' }
@@ -751,6 +854,10 @@ function Add-Fail([string]$id, [string]$detail) {
 function Add-Info([string]$id, [string]$detail) {
     $script:info++
     Out-Line ("INFO " + $id + " " + $detail)
+}
+function Add-List([string]$id, [string]$detail) {
+    $script:list++
+    Out-Line ("LIST " + $id + " " + $detail)
 }
 function Res([string]$id, [bool]$ok, [string]$detail) {
     if ($ok) { Add-Pass $id $detail } else { Add-Fail $id $detail }
@@ -868,6 +975,16 @@ function Get-MacBits([string]$mac) {
 function Normalize-NetGuid([string]$g) {
     if ($null -eq $g) { return '' }
     return (([string]$g).Trim().Trim([char[]]'{}').ToUpperInvariant())
+}
+function Get-HexBytes([string]$hex) {
+    if ($null -eq $hex) { return ,([byte[]]@()) }
+    $h = ([string]$hex -replace '[^0-9A-Fa-f]', '')
+    if (($h.Length % 2) -ne 0) { return ,([byte[]]@()) }
+    $b = New-Object byte[] ($h.Length / 2)
+    for ($i = 0; $i -lt $b.Length; $i++) {
+        try { $b[$i] = [Convert]::ToByte($h.Substring($i * 2, 2), 16) } catch { return ,([byte[]]@()) }
+    }
+    return ,$b
 }
 
 function Get-EspInfo {
@@ -1022,11 +1139,12 @@ if ($rawValid -and $bios -and $csp) {
     $pairs = @(
         @($sm[5], [string]$cs.Manufacturer),
         @($sm[4], [string]$cs.Model),
+        @($sm[6], [string]$csp.Version),
         @($sm[2], [string]$cs.SystemSKUNumber),
         @($sm[3], [string]$cs.SystemFamily))
     $matched = 0
     foreach ($p in $pairs) { if ((TrimVal $p[0]) -ceq (TrimVal $p[1])) { $matched++ } }
-    Res 'smbios.system.product_matches_wmi' ($matched -eq $pairs.Count) ('fields=' + $pairs.Count + ' matched=' + $matched)
+    Res 'smbios.system.product_matches_wmi' ($matched -eq $pairs.Count) ('fields=' + $pairs.Count + ' matched=' + $matched + ' includes_type1_version=True')
 } else {
     Add-Info 'smbios.system.serial_matches_wmi' 'available=False raw_valid=' + $rawValid
     Add-Info 'smbios.system.uuid_matches_wmi' 'available=False raw_valid=' + $rawValid
@@ -1045,6 +1163,13 @@ if ($rawValid -and $null -ne $bb) {
 } else {
     Add-Info 'smbios.baseboard_matches_wmi' ('available=False raw_valid=' + $rawValid + ' wmi=' + ($null -ne $bb))
 }
+$bbRawNonEmpty = @($bbSm | Where-Object { (TrimVal ([string]$_)) -ne '' }).Count
+$bbWmiValues = @()
+if ($null -ne $bb) { $bbWmiValues = @([string]$bb.Manufacturer, [string]$bb.Product, [string]$bb.Version, [string]$bb.SerialNumber) }
+$bbWmiNonEmpty = @($bbWmiValues | Where-Object { (TrimVal $_) -ne '' }).Count
+Add-List 'smbios.baseboard_fallback_info' ('type2_present=' + ($bbRawNonEmpty -gt 0) + ' type2_fields=' + $bbRawNonEmpty +
+    ' wmi_fallback_fields=' + $bbWmiNonEmpty + ' raw_sha8=' + (Sha8 ((@($bbSm | ForEach-Object { TrimVal ([string]$_) })) -join '|')) +
+    ' wmi_sha8=' + (Sha8 ((@($bbWmiValues | ForEach-Object { TrimVal $_ })) -join '|')) + ' source=type2_then_wmi_fallback')
 
 if ($rawValid -and $null -ne $ch) {
     $pairs = @(
@@ -1058,6 +1183,26 @@ if ($rawValid -and $null -ne $ch) {
 } else {
     Add-Info 'smbios.chassis_matches_wmi' ('available=False raw_valid=' + $rawValid + ' wmi=' + ($null -ne $ch))
 }
+$chType = -1
+$chTypeHash = '-'
+try {
+    $rawChBytes = [FullAuditNative]::RawSmbios()
+    if ($null -ne $rawChBytes -and [FullAuditNative]::SmbiosHeaderValid($rawChBytes)) {
+        $chLen = [BitConverter]::ToInt32($rawChBytes, 4)
+        $chPos = 8; $chEnd = 8 + $chLen
+        while ($chPos + 4 -le $chEnd) {
+            $ty = $rawChBytes[$chPos]; $sl = $rawChBytes[$chPos + 1]
+            if ($sl -lt 4 -or $chPos + $sl -gt $chEnd) { break }
+            $se = $chPos + $sl
+            while ($se + 1 -lt $chEnd -and -not ($rawChBytes[$se] -eq 0 -and $rawChBytes[$se + 1] -eq 0)) { $se++ }
+            if ($se + 1 -ge $chEnd) { break }
+            if ($ty -eq 3) { $chType = [int]$rawChBytes[$chPos + 5]; $chTypeHash = Sha8 ([string]$chType); break }
+            $chPos = $se + 2
+        }
+    }
+} catch { }
+Add-List 'smbios.chassis_type_info' ('type_byte=' + $chType + ' type_sha8=' + $chTypeHash +
+    ' fields_sha8=' + (Sha8 ((@($chSm | ForEach-Object { TrimVal ([string]$_) })) -join '|')) + ' source=type3')
 
 if ($rawValid -and $null -ne $bios) {
     $vOk = ((TrimVal $t0[0]) -ceq (TrimVal ([string]$bios.Manufacturer))) -and ((TrimVal $t0[1]) -ceq (TrimVal ([string]$bios.SMBIOSBIOSVersion)))
@@ -1073,6 +1218,10 @@ if ($rawValid -and $null -ne $bios) {
 } else {
     Add-Info 'smbios.bios_matches_wmi' ('available=False raw_valid=' + $rawValid + ' wmi=' + ($null -ne $bios))
 }
+Add-List 'smbios.bios_fields_info' ('type0_vendor_sha8=' + (Sha8 $t0[0]) + ' type0_version_sha8=' + (Sha8 $t0[1]) +
+    ' type0_date_sha8=' + (Sha8 $t0[2]) + ' raw_sha8=' + $(if ($rawValid) { Sha8Bytes $rawSm } else { '-' }) +
+    ' wmi_vendor_sha8=' + (Sha8 ([string]$bios.Manufacturer)) + ' wmi_version_sha8=' + (Sha8 ([string]$bios.SMBIOSBIOSVersion)) +
+    ' wmi_release_sha8=' + (Sha8 ([string]$bios.ReleaseDate)))
 
 $cpuWmi = $null
 try { $cpuWmi = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1 } catch { }
@@ -1196,9 +1345,14 @@ try { $acpi = [FullAuditNative]::AcpiInfo() } catch { }
 $acpiTok = Parse-Tokens $acpi
 Add-Info 'acpi.tables' $acpi
 $msdmPresent = Get-BoolToken $acpiTok 'msdm_present'
-Add-Info 'acpi.msdm_residual' ('present=' + $msdmPresent + ' len=' + $(if ($acpiTok.ContainsKey('msdm_len')) { $acpiTok['msdm_len'] } else { 0 }) + ' residual=acpi_table_untouched_product_key')
+$msdmSha = if ($acpiTok.ContainsKey('msdm_sha8')) { $acpiTok['msdm_sha8'] } else { '-' }
+Add-Info 'acpi.msdm_residual' ('present=' + $msdmPresent + ' len=' + $(if ($acpiTok.ContainsKey('msdm_len')) { $acpiTok['msdm_len'] } else { 0 }) + ' table_sha8=' + $msdmSha + ' residual=acpi_table_untouched_product_key')
 $slicPresent = Get-BoolToken $acpiTok 'slic_present'
-Add-Info 'acpi.slic_residual' ('present=' + $slicPresent + ' len=' + $(if ($acpiTok.ContainsKey('slic_len')) { $acpiTok['slic_len'] } else { 0 }) + ' residual=acpi_table_untouched')
+$slicSha = if ($acpiTok.ContainsKey('slic_sha8')) { $acpiTok['slic_sha8'] } else { '-' }
+Add-Info 'acpi.slic_residual' ('present=' + $slicPresent + ' len=' + $(if ($acpiTok.ContainsKey('slic_len')) { $acpiTok['slic_len'] } else { 0 }) + ' table_sha8=' + $slicSha + ' residual=acpi_table_untouched')
+Add-List 'system.firmware_product_key_info' ('msdm_present=' + $msdmPresent + ' msdm_len=' + $(if ($acpiTok.ContainsKey('msdm_len')) { $acpiTok['msdm_len'] } else { 0 }) +
+    ' msdm_sha8=' + $msdmSha + ' slic_present=' + $slicPresent + ' slic_len=' + $(if ($acpiTok.ContainsKey('slic_len')) { $acpiTok['slic_len'] } else { 0 }) +
+    ' slic_sha8=' + $slicSha + ' residual=oem_key_firmware_abi_untouched')
 $acpiPnpCount = 0
 try { $acpiPnpCount = @(Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI' -ErrorAction SilentlyContinue).Count } catch { }
 Add-Info 'acpi.pnp_ids_residual' ('device_keys=' + $acpiPnpCount + ' residual=acpi_oem_ids_unpatched')
@@ -1261,6 +1415,105 @@ if ($oemPathHits -gt 0) {
     Add-Info 'firmware.boot_entry' 'path_present=False legacy_desc_present=' + ($legacyDesc -gt 0)
 }
 Add-Info 'firmware.nvram_path_residual' ('path_mentions=' + $oemPathHits + ' residual=unsigned_uefi_firmware_path_visible')
+
+# Boot configuration inventory (hashes/counts only): BootOrder/BootCurrent/
+# Boot#### variables, BCD object GUIDs, WinRE link, ESP partition.
+try {
+    $fwGuid = '{8be4df61-93ca-11d2-aa0d-00e098032b8c}'
+    $bo = [FullAuditNative]::FwVarInfo('BootOrder', $fwGuid)
+    $bc = [FullAuditNative]::FwVarInfo('BootCurrent', $fwGuid)
+    $boTok = Parse-Tokens $bo
+    $bcTok = Parse-Tokens $bc
+    $bootOrderCount = 0
+    $bootOrderSha = '-'
+    $bootOrderBytes = $null
+    try {
+        # Read BootOrder bytes again is not exposed raw; derive count from len/2
+        # and report the variable hash/length only.
+        if (Get-BoolToken $boTok 'present') {
+            $boLen = 0
+            if ($boTok.ContainsKey('len')) { [void][int]::TryParse($boTok['len'], [ref]$boLen) }
+            $bootOrderCount = [int]($boLen / 2)
+            $bootOrderSha = $boTok['sha8']
+        }
+    } catch { }
+    $bootVarNames = @()
+    $bootVarHashes = @()
+    for ($i = 0; $i -le 0x20; $i++) {
+        $vn = 'Boot' + $i.ToString('X4')
+        $vi = [FullAuditNative]::FwVarInfo($vn, $fwGuid)
+        $vt = Parse-Tokens $vi
+        if (Get-BoolToken $vt 'present') {
+            $bootVarNames += $vn
+            if ($vt.ContainsKey('sha8')) { $bootVarHashes += $vt['sha8'] }
+        }
+    }
+    Add-List 'boot.firmware_vars_info' ('boot_order_present=' + (Get-BoolToken $boTok 'present') + ' boot_order_entries=' + $bootOrderCount +
+        ' boot_order_sha8=' + $bootOrderSha + ' boot_current_present=' + (Get-BoolToken $bcTok 'present') +
+        ' boot_current_sha8=' + $(if ($bcTok.ContainsKey('sha8')) { $bcTok['sha8'] } else { '-' }) +
+        ' boot_entries=' + $bootVarNames.Count + ' boot_entries_sha8=' + (Sha8 ((@($bootVarHashes | Sort-Object)) -join '|')) +
+        ' residual=firmware_boot_order_untouched')
+
+    $bcdAll = ''
+    try {
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try { $bcdAll = (& bcdedit.exe /enum all 2>$null | Out-String) } finally { $ErrorActionPreference = $prev }
+    } catch { }
+    $bcdGuids = @([regex]::Matches($bcdAll, '\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}') | ForEach-Object { $_.Value.ToUpperInvariant() } | Sort-Object -Unique)
+    $bcdBootmgrHash = '-'
+    if ($bcdAll -match '\{bootmgr\}') { $bcdBootmgrHash = Sha8 ('{bootmgr}') }
+    Add-List 'boot.bcd_objects_info' ('bcd_guid_count=' + $bcdGuids.Count + ' bcd_guids_sha8=' + (Sha8 (($bcdGuids | Sort-Object) -join '|')) +
+        ' bootmgr_present=' + [bool]($bcdAll -match '\{bootmgr\}') + ' bootmgr_sha8=' + $bcdBootmgrHash +
+        ' winre_refs=' + ([regex]::Matches($bcdAll, '(?i)winre|winpe|recovery|ramdisk')).Count +
+        ' residual=generated_bcd_object_guids_not_rewritten')
+
+    $reagentXml = 'C:\Windows\System32\Recovery\ReAgent.xml'
+    $reagentPresent = Test-Path -LiteralPath $reagentXml
+    Add-List 'boot.winre_info' ('reagent_xml_present=' + $reagentPresent +
+        ' reagent_sha8=' + $(if ($reagentPresent) { Get-FileSha8 $reagentXml } else { 'absent' }) +
+        ' bcd_winre_refs=' + ([regex]::Matches($bcdAll, '(?i)winre|winpe|recovery|ramdisk')).Count +
+        ' residual=winre_link_and_recovery_state_untouched')
+
+    $espParts = @()
+    try {
+        $espParts = @(Get-Partition -ErrorAction SilentlyContinue | Where-Object { ([string]$_.GptType).Trim('{','}') -ieq 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b' })
+    } catch { }
+    $espGuids = @($espParts | ForEach-Object { NormUuid ([string]$_.Guid) } | Where-Object { $_ -ne '' } | Sort-Object -Unique)
+    Add-List 'boot.esp_partition_info' ('esp_partitions=' + $espParts.Count + ' esp_guid_sha8=' + (Sha8 (($espGuids | Sort-Object) -join '|')) +
+        ' mounted_esp_available=' + $esp.available + ' residual=esp_partition_guid_not_renamed')
+
+    $idConfigKeys = 0; $idConfigVals = @(); $bootGuidVals = @()
+    try {
+        foreach ($k in @(Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\IDConfigDB' -Recurse -ErrorAction SilentlyContinue)) {
+            $idConfigKeys++
+            $kp = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+            if ($null -eq $kp) { continue }
+            foreach ($prop in $kp.PSObject.Properties) {
+                if ($prop.Name -in @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider')) { continue }
+                if ($null -ne $prop.Value) { $idConfigVals += (Sha8 ([string]$prop.Value)) }
+            }
+        }
+        foreach ($k in @(Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control' -ErrorAction SilentlyContinue)) {
+            try {
+                $kp = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+                if ($null -eq $kp) { continue }
+                foreach ($prop in $kp.PSObject.Properties) {
+                    if ($prop.Name -match '(?i)boot.*guid|guid.*boot' -and $null -ne $prop.Value) { $bootGuidVals += (Sha8 ([string]$prop.Value)) }
+                }
+            } catch { }
+        }
+    } catch { }
+    Add-List 'boot.guid_info' ('idconfigdb_keys=' + $idConfigKeys + ' idconfigdb_values_sha8=' + (Sha8 ((@($idConfigVals | Sort-Object)) -join '|')) +
+        ' boot_guid_values=' + $bootGuidVals.Count + ' boot_guid_sha8=' + (Sha8 ((@($bootGuidVals | Sort-Object)) -join '|')) +
+        ' residual=boot_configuration_guid_not_spoofed')
+} catch {
+    Add-List 'boot.firmware_vars_info' 'error=inspect_failed'
+    Add-List 'boot.bcd_objects_info' 'error=inspect_failed'
+    Add-List 'boot.winre_info' 'error=inspect_failed'
+    Add-List 'boot.esp_partition_info' 'error=inspect_failed'
+    Add-List 'boot.guid_info' 'error=inspect_failed'
+}
 
 # ---------------------------------------------------------------------------
 # TPM
@@ -1337,6 +1590,113 @@ foreach ($p in @(
 }
 Add-Info 'tpm.other_caches_residual' ('present_paths=' + $otherTpm + ' residual=srk_aik_pcr_quotes_intermediate_ca_and_owner_auth_untouched')
 
+# TPM module identity (manufacturer/firmware/spec), EK certificate identity,
+# AIK/EKPub caches and firmware-NVRAM EK probe (hashes/counts only).
+$tpmModParts = @()
+$tpmModCount = 0
+try {
+    $wt2 = Get-CimInstance -Namespace 'root\cimv2\security\microsofttpm' -ClassName Win32_Tpm -ErrorAction SilentlyContinue
+    if ($null -ne $wt2) {
+        foreach ($pn in @('ManufacturerIdTxt', 'ManufacturerVersion', 'SpecVersion', 'ManufacturerId', 'ManufacturerVersionFull20', 'PhysicalPresenceVersionInfo', 'ManagedAuthLevel')) {
+            $pp = $wt2.PSObject.Properties[$pn]
+            if ($null -ne $pp -and $null -ne $pp.Value) {
+                $tpmModCount++
+                $tpmModParts += ($pn + '=' + (Sha8 ([string]$pp.Value)))
+            }
+        }
+    }
+} catch { }
+if ($tpmModCount -eq 0) {
+    try {
+        $tobj = Get-Tpm -ErrorAction Stop
+        foreach ($pn in @('ManufacturerIdTxt', 'ManufacturerVersion', 'SpecVersion', 'ManufacturerId', 'ManufacturerVersionFull20')) {
+            $pp = $tobj.PSObject.Properties[$pn]
+            if ($null -ne $pp -and $null -ne $pp.Value) {
+                $tpmModCount++
+                $tpmModParts += ($pn + '=' + (Sha8 ([string]$pp.Value)))
+            }
+        }
+    } catch { }
+}
+Add-List 'tpm.module_info' ('properties=' + $tpmModCount + ' ' + (($tpmModParts | Sort-Object) -join ' ') + ' state_present=' + $tpmPresent + ' state_ready=' + $tpmReady + ' residual=hardware_tpm_module_identity')
+
+$ekCertIdentity = @()
+$ekCertReadable = 0; $ekCertTotalSeen = 0
+try {
+    Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
+    foreach ($storeName in @('EKCertStore', 'EKCertStoreECC')) {
+        $cp = Join-Path $tpmEnd ($storeName + '\Certificates')
+        if (-not (Test-Path -LiteralPath $cp)) { continue }
+        foreach ($ck in @(Get-ChildItem -LiteralPath $cp -ErrorAction SilentlyContinue)) {
+            $ekCertTotalSeen++
+            try {
+                $kp = Get-ItemProperty -LiteralPath $ck.PSPath -ErrorAction Stop
+                $blob = $null
+                foreach ($propName in @('Blob', '(default)', '')) {
+                    $prop = $null
+                    if ($propName -eq '(default)' -or $propName -eq '') { $prop = $kp.PSObject.Properties['(default)']; if ($null -eq $prop) { $prop = $kp.PSObject.Properties[''] } }
+                    else { $prop = $kp.PSObject.Properties[$propName] }
+                    if ($null -ne $prop -and $prop.Value -is [byte[]] -and $prop.Value.Length -gt 32) { $blob = [byte[]]$prop.Value; break }
+                }
+                if ($null -eq $blob) {
+                    foreach ($prop in $kp.PSObject.Properties) {
+                        if ($prop.Name -in @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider')) { continue }
+                        if ($prop.Value -is [byte[]] -and $prop.Value.Length -gt 32) { $blob = [byte[]]$prop.Value; break }
+                    }
+                }
+                if ($null -ne $blob) {
+                    $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList (,$blob)
+                    $ser = ''
+                    try { $ser = $cert.GetSerialString() } catch { $ser = [string]$cert.SerialNumber }
+                    $ekCertReadable++
+                    $ekCertIdentity += ('serial=' + (Sha8 $ser) + ':thumb=' + (Sha8 ([string]$cert.Thumbprint)) + ':issuer=' + (Sha8 ([string]$cert.Issuer)))
+                }
+            } catch { }
+        }
+    }
+} catch { }
+Add-List 'tpm.ek_cert_identity_info' ('cert_entries=' + $ekCertTotalSeen + ' parsed=' + $ekCertReadable +
+    ' identity_sha8=' + (Sha8 ((@($ekCertIdentity | Sort-Object)) -join '|')) + ' residual=hardware_ek_cert_identity_when_present')
+
+$tpmKeyHashes = @(); $tpmKeyCount = 0
+foreach ($kpPath in @($tpmEnd, (Join-Path $tpmEnd 'Admin'))) {
+    try {
+        $kpObj = Get-ItemProperty -LiteralPath $kpPath -ErrorAction SilentlyContinue
+        if ($null -eq $kpObj) { continue }
+        foreach ($prop in $kpObj.PSObject.Properties) {
+            if ($prop.Name -in @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider')) { continue }
+            if ($prop.Name -match '(?i)ekpub|aikpub|srkpub|windowsaik|quote') {
+                $tpmKeyCount++
+                if ($prop.Value -is [byte[]]) { $tpmKeyHashes += ($prop.Name + '=' + (Sha8Bytes $prop.Value)) }
+                else { $tpmKeyHashes += ($prop.Name + '=' + (Sha8 ([string]$prop.Value))) }
+            }
+        }
+    } catch { }
+}
+Add-List 'tpm.ek_aik_hashes_info' ('values=' + $tpmKeyCount + ' sha8=' + (Sha8 ((@($tpmKeyHashes | Sort-Object)) -join '|')) +
+    ' ekpub_registry_sha8=' + $ekPubSha + ' residual=hardware_aik_srk_ekpub_hashes')
+
+$ekProbeAvailable = $false; $ekProbeSha = '-'; $ekProbeMatch = $false; $ekProbeProbe = 'unavailable'
+try {
+    if (Get-Command Get-TpmEndorsementKeyInfo -ErrorAction SilentlyContinue) {
+        $ekObj = Get-TpmEndorsementKeyInfo -HashAlgorithm Sha256 -ErrorAction Stop
+        if ($null -ne $ekObj) {
+            $ekProbeAvailable = $true; $ekProbeProbe = 'get-tpmendorsementkeyinfo'
+            $pk = $null
+            try { $pk = $ekObj.PSObject.Properties['PublicKey'] } catch { }
+            if ($null -ne $pk -and $null -ne $pk.Value) {
+                $pv = $pk.Value
+                if ($pv -is [byte[]]) { $ekProbeSha = Sha8Bytes $pv }
+                elseif ($pv -is [System.Security.Cryptography.X509Certificates.X509Certificate2]) { $ekProbeSha = Sha8Bytes ([byte[]]$pv.RawData) }
+                else { $ekProbeSha = Sha8 ([string]$pv) }
+                $ekProbeMatch = ($ekProbeSha -ceq $ekPubSha)
+            }
+        }
+    }
+} catch { $ekProbeProbe = 'error' }
+Add-List 'tpm.nvram_ek_match_info' ('probe=' + $ekProbeProbe + ' available=' + $ekProbeAvailable + ' public_key_sha8=' + $ekProbeSha +
+    ' registry_ekpub_sha8=' + $ekPubSha + ' match=' + $ekProbeMatch + ' residual=firmware_nvram_ek_hardware_backed')
+
 # ---------------------------------------------------------------------------
 # CPU / memory hardware residuals
 # ---------------------------------------------------------------------------
@@ -1365,6 +1725,31 @@ $procEnvCount = 0
 try { $procEnvCount = @(Get-ChildItem Env: | Where-Object { $_.Name -like 'PROCESSOR_*' }).Count } catch { }
 Add-Info 'cpu.env_processor_residual' ('vars=' + $procEnvCount + ' residual=hardware_only')
 Add-Info 'memory.spd_direct_residual' 'interface=smbus_i2c range=0x50-0x57 hardware_only=True residual=1 mitigation=type17_smbios_only'
+
+# Battery: SMBIOS Type 22 and battery interface serial/unique ID.
+$t22 = @([FullAuditNative]::SmbiosType22())
+Add-List 'battery.smbios_type22_info' ('present=' + [bool]((@($t22 | Where-Object { (TrimVal ([string]$_)) -ne '' })).Count -gt 0) +
+    ' location_sha8=' + (Sha8 $t22[0]) + ' mfg_sha8=' + (Sha8 $t22[1]) + ' date_sha8=' + (Sha8 $t22[2]) +
+    ' serial_sha8=' + (Sha8 $t22[3]) + ' device_sha8=' + (Sha8 $t22[4]) + ' chemistry_sha8=' + (Sha8 $t22[5]) +
+    ' residual=type22_strings_covered_on_laptop_only')
+$battStatic = @()
+try { $battStatic = @(Get-CimInstance -Namespace 'root\wmi' -ClassName BatteryStaticData -ErrorAction SilentlyContinue) } catch { }
+$battWin32 = @()
+try { $battWin32 = @(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue) } catch { }
+$battVals = @()
+$battFieldCount = 0
+foreach ($b in $battStatic) {
+    foreach ($pn in @('SerialNumber', 'UniqueID', 'ManufactureName', 'DeviceName', 'Chemistry')) {
+        $pp = $b.PSObject.Properties[$pn]
+        if ($null -ne $pp -and $null -ne $pp.Value) {
+            $battFieldCount++
+            $battVals += ($pn + '=' + (Sha8 ([string]$pp.Value)))
+        }
+    }
+}
+Add-List 'battery.interface_info' ('battery_static_devices=' + $battStatic.Count + ' win32_battery=' + $battWin32.Count +
+    ' fields=' + $battFieldCount + ' fields_sha8=' + (Sha8 ((@($battVals | Sort-Object)) -join '|')) +
+    ' residual=battery_interface_serial_unique_id_not_rewritten')
 
 # ---------------------------------------------------------------------------
 # GPU
@@ -1569,6 +1954,51 @@ if ($null -ne $gpu) {
     $nvHash = if ($script:gpuNvHashes.Count -gt 0) { (@($script:gpuNvHashes | Sort-Object -Unique) -join ',') } else { '-' }
     Add-Info 'gpu.uuid_vendor_caches' ('values=' + $script:gpuNvCache + ' sha8=' + $nvHash + ' residual=vendor_cache_partial')
     Add-Info 'gpu.live_uuid_residual' 'kernel_graphics_driver=residual dxgi=residual nvapi=residual nvml=residual state=' + $(if ($cfgActive) { 'active' } else { 'original' })
+
+    # Vendor board serial / AMD unique_id / NVML residual inventory.
+    $gpuVendorCount = 0; $gpuVendorHashes = @()
+    function Scan-GpuVendorIdKey([string]$path) {
+        $up = $null
+        try { $up = Get-ItemProperty -LiteralPath $path -ErrorAction Stop } catch { return }
+        if ($null -eq $up) { return }
+        foreach ($prop in $up.PSObject.Properties) {
+            if ($prop.Name -in @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider')) { continue }
+            if ($prop.Name -match '(?i)board.?serial|serial.?number|unique.?id|uniqueid|adapter.?serial|boardserial') {
+                $script:gpuVendorCount++
+                $v = $prop.Value
+                if ($v -is [byte[]]) { $script:gpuVendorHashes += ($prop.Name + '=' + (Sha8Bytes $v)) }
+                elseif ($null -ne $v) { $script:gpuVendorHashes += ($prop.Name + '=' + (Sha8 ([string]$v))) }
+            }
+        }
+    }
+    $script:gpuVendorCount = 0
+    $script:gpuVendorHashes = @()
+    try {
+        foreach ($dk in @(Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Enum\PCI' -ErrorAction SilentlyContinue)) {
+            foreach ($ik in @(Get-ChildItem -LiteralPath $dk.PSPath -ErrorAction SilentlyContinue)) {
+                $ig = ''
+                try { $ig = [string](Get-ItemProperty -LiteralPath $ik.PSPath -Name 'ClassGUID' -ErrorAction Stop).ClassGUID } catch { }
+                if ($ig -ine $gpuClassGuid) { continue }
+                Scan-GpuVendorIdKey $ik.PSPath
+                $dp = Join-Path $ik.PSPath 'Device Parameters'
+                if (Test-Path -LiteralPath $dp) { Scan-GpuVendorIdKey $dp }
+            }
+        }
+        foreach ($ckk in @(Get-ChildItem -LiteralPath $classRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d+$' })) { Scan-GpuVendorIdKey $ckk.PSPath }
+        foreach ($vk in @(Get-ChildItem -LiteralPath $allVideoRoot -ErrorAction SilentlyContinue)) {
+            foreach ($sk in @(Get-ChildItem -LiteralPath $vk.PSPath -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d' })) { Scan-GpuVendorIdKey $sk.PSPath }
+        }
+        foreach ($nv in @(
+            'HKLM:\SOFTWARE\NVIDIA Corporation\Global',
+            'HKLM:\SOFTWARE\NVIDIA Corporation\Global\CoProcManager',
+            'HKLM:\SOFTWARE\WOW6432Node\NVIDIA Corporation\Global',
+            'HKLM:\SOFTWARE\WOW6432Node\NVIDIA Corporation\Global\CoProcManager',
+            'HKLM:\SOFTWARE\AMD', 'HKLM:\SOFTWARE\WOW6432Node\AMD')) {
+            if (Test-Path -LiteralPath $nv) { Scan-GpuVendorIdKey $nv }
+        }
+    } catch { }
+    Add-List 'gpu.board_serial_uniqueid_info' ('values=' + $script:gpuVendorCount + ' sha8=' + (Sha8 ((@($script:gpuVendorHashes | Sort-Object)) -join '|')) +
+        ' residual=nvidia_board_serial_nvml_and_amd_unique_id_hardware')
 } else {
     Add-Info 'gpu.name_driver_info' 'physical_pci_gpu=False'
     Add-Info 'gpu.pnp_path_residual' 'physical_pci_gpu=False'
@@ -1579,6 +2009,7 @@ if ($null -ne $gpu) {
     Add-Info 'gpu.uuid_canonical' 'physical_pci_gpu=False'
     Add-Info 'gpu.uuid_vendor_caches' 'physical_pci_gpu=False'
     Add-Info 'gpu.live_uuid_residual' 'physical_pci_gpu=False residual=live_kernel_driver_uuid'
+    Add-List 'gpu.board_serial_uniqueid_info' 'physical_pci_gpu=False residual=nvidia_board_serial_nvml_and_amd_unique_id_hardware'
 }
 
 # ---------------------------------------------------------------------------
@@ -1665,6 +2096,32 @@ try {
                 Add-Info 'monitor.override_matches_edid' ('idx=' + $monIndex + ' override_present=False edid_journal_active=False')
             }
             Add-Info 'monitor.edid_extension_residual' ('idx=' + $monIndex + ' ext_blocks=' + [int]$edid[126] + ' residual=extension_descriptors_untouched')
+            # EDID identity fields: numeric serial (offset 12..15), text
+            # descriptors 0xFC (model name) / 0xFF (serial), manufacturer/
+            # product code/week/year (hashes only).
+            $numSerial = [BitConverter]::ToUInt32([byte[]]$edid, 12)
+            $textSerials = @()
+            $modelNames = @()
+            foreach ($off in @(54, 72, 90, 108)) {
+                if ($off + 18 -gt 128) { continue }
+                if ([int]$edid[$off] -eq 0 -and [int]$edid[$off + 1] -eq 0 -and [int]$edid[$off + 2] -eq 0) {
+                    $tag = [int]$edid[$off + 3]
+                    $sb = New-Object System.Text.StringBuilder
+                    for ($k = 5; $k -lt 18; $k++) {
+                        $c = [int]$edid[$off + $k]
+                        if ($c -eq 0 -or $c -eq 0x0A) { break }
+                        if ($c -ge 0x20 -and $c -lt 0x7F) { [void]$sb.Append([char]$c) }
+                    }
+                    $txt = $sb.ToString().Trim()
+                    if ($tag -eq 0xFC -and $txt) { $modelNames += $txt }
+                    elseif ($tag -eq 0xFF -and $txt) { $textSerials += $txt }
+                }
+            }
+            Add-List 'monitor.edid_serial_info' ('idx=' + $monIndex + ' numeric_serial_sha8=' + (Sha8 ($numSerial.ToString('X8'))) +
+                ' product_code_sha8=' + (Sha8 $expHwid) + ' mfg_sha8=' + (Sha8 $mfg) +
+                ' model_name_count=' + $modelNames.Count + ' model_name_sha8=' + (Sha8 ((@($modelNames | Sort-Object)) -join '|')) +
+                ' text_serial_count=' + $textSerials.Count + ' text_serial_sha8=' + (Sha8 ((@($textSerials | Sort-Object)) -join '|')) +
+                ' week=' + $week + ' year=' + $year + ' coverage=edid_block0_serial_and_model_text')
         }
     }
     # Count binary EDID copies in Device Parameters and class keys.
@@ -1695,6 +2152,7 @@ try {
     Add-Info 'monitor.edid_hwid_matches_pnp' 'error=inspect_failed'
     Add-Info 'monitor.override_matches_edid' 'error=inspect_failed'
     Add-Info 'monitor.edid_extension_residual' 'error=inspect_failed'
+    Add-List 'monitor.edid_serial_info' 'error=inspect_failed'
     Add-Info 'monitor.binary_edid_copies_residual' 'error=inspect_failed'
     Add-Info 'monitor.pnp_path_residual' 'error=inspect_failed'
 }
@@ -1724,12 +2182,14 @@ try {
 $adapters = @()
 try { $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Present' } | Sort-Object Name) } catch { }
 $permAdapters = 0; $permPresent = 0; $permDiff = 0; $permSpoof = 0; $permCimChecked = 0; $permCimMatch = 0
+$ndisOidChecked = 0; $ndisOidCurrentChecked = 0; $ndisOidCurrentMatch = 0; $ndisOidPermChecked = 0; $ndisOidPermMatch = 0
 $adapterIdx = 0
 $pnpPathHashes = @()
 $guidPresent = 0; $guidMatch = 0
 $nicHwValues = @()
 foreach ($na in $adapters) {
     $adapterIdx++
+    $nameHash = Sha8 ([string]$na.Name)
     $mac = (([string]$na.MacAddress) -replace '[^0-9A-Fa-f]', '').ToUpperInvariant()
     $naGuid = Normalize-NetGuid ([string]$na.InterfaceGuid)
     if ($naGuid) { $guidPresent++ }
@@ -1752,15 +2212,15 @@ foreach ($na in $adapters) {
         $classOk = if ($laaClass) { [bool]$bits.laa } else { [bool]$bits.global }
         $naddrClassOk = if ($laaClass) { [bool]$nbits.laa } else { [bool]$nbits.global }
         if (-not $liveMatches -and ($bt -or $virt)) {
-            Add-Info 'net.adapter.mac_policy' ('idx=' + $adapterIdx + ' driver_ignored_keyword=1 bluetooth=' + $bt + ' virtual=' + $virt + ' wireless=' + $wifi + ' residual=documented')
+            Add-Info 'net.adapter.mac_policy' ('idx=' + $adapterIdx + ' name_sha8=' + $nameHash + ' driver_ignored_keyword=1 bluetooth=' + $bt + ' virtual=' + $virt + ' wireless=' + $wifi + ' residual=documented')
         } else {
-            Res 'net.adapter.mac_policy' ($liveMatches -and $classOk -and $naddrClassOk) ('idx=' + $adapterIdx + ' mac_eq_networkaddress=' + $liveMatches +
+            Res 'net.adapter.mac_policy' ($liveMatches -and $classOk -and $naddrClassOk) ('idx=' + $adapterIdx + ' name_sha8=' + $nameHash + ' mac_eq_networkaddress=' + $liveMatches +
                 ' class_bits_ok=' + $classOk + ' networkaddress_class_ok=' + $naddrClassOk + ' wireless=' + $wifi + ' bluetooth=' + $bt + ' virtual=' + $virt)
         }
         $ndiDefault = ''
         if ($null -ne $ckInfo) {
             try {
-                $ndiPath = ($ckInfo.Path.TrimEnd('\') + '\Ndi\Params\NetworkAddress')
+                $ndiPath = ($ckInfo.Path.TrimEnd([char]'\') + '\Ndi\Params\NetworkAddress')
                 $ndi = Get-ItemProperty -LiteralPath $ndiPath -ErrorAction SilentlyContinue
                 if ($ndi -and $ndi.default) { $ndiDefault = [string]$ndi.default }
             } catch { }
@@ -1771,11 +2231,11 @@ foreach ($na in $adapters) {
             Add-Info 'net.adapter.ndi_default_matches' ('idx=' + $adapterIdx + ' ndi_default_present=False')
         }
     } else {
-        Add-Info 'net.adapter.mac_policy' ('idx=' + $adapterIdx + ' networkaddress_absent=1 wireless=' + $wifi + ' bluetooth=' + $bt + ' virtual=' + $virt + ' residual=original_or_unsupported')
+        Add-Info 'net.adapter.mac_policy' ('idx=' + $adapterIdx + ' name_sha8=' + $nameHash + ' networkaddress_absent=1 wireless=' + $wifi + ' bluetooth=' + $bt + ' virtual=' + $virt + ' residual=original_or_unsupported')
         Add-Info 'net.adapter.ndi_default_matches' ('idx=' + $adapterIdx + ' networkaddress_absent=1')
     }
 
-    # NDIS PermanentAddress / CIM evidence (counts/booleans only).
+    # NDIS PermanentAddress / CIM / native MIB_IF_ROW2 evidence (hashes/booleans only).
     $permAdapters++
     $cur = $mac
     $perm = (([string]$na.PermanentAddress) -replace '[^0-9A-Fa-f]', '').ToUpperInvariant()
@@ -1793,8 +2253,32 @@ foreach ($na in $adapters) {
         if ($permOk -and $cimPerm.Length -eq 12 -and $cimPerm -eq $perm) { $permCimMatch++; $permCimOk = $true }
     }
     if ($permOk -and $perm -ne $cur) { $permDiff++ }
-    Add-Info 'net.permanent_address_residual' ('idx=' + $adapterIdx + ' present=' + $permOk + ' differs=' + [bool]($permOk -and $perm -ne $cur) +
+    $row2 = ''
+    try { $row2 = [FullAuditNative]::IfRow2Info([int]$na.ifIndex) } catch { $row2 = 'ok=0 err=exception' }
+    $r2 = Parse-Tokens $row2
+    $r2Ok = Get-BoolToken $r2 'ok'
+    $r2CurrentMatch = $false; $r2PermMatch = $false
+    $r2CurSha = '-'; $r2PermSha = '-'
+    if ($r2Ok) {
+        $ndisOidChecked++
+        if ($r2.ContainsKey('current_sha8')) { $r2CurSha = $r2['current_sha8'] }
+        if ($r2.ContainsKey('permanent_sha8')) { $r2PermSha = $r2['permanent_sha8'] }
+        if ($mac.Length -eq 12) {
+            $ndisOidCurrentChecked++
+            $curHash = Sha8Bytes (Get-HexBytes $mac)
+            $r2CurrentMatch = ($r2CurSha -ceq $curHash)
+            if ($r2CurrentMatch) { $ndisOidCurrentMatch++ }
+        }
+        if ($permOk) {
+            $ndisOidPermChecked++
+            $permHash = Sha8Bytes (Get-HexBytes $perm)
+            $r2PermMatch = ($r2PermSha -ceq $permHash)
+            if ($r2PermMatch) { $ndisOidPermMatch++ }
+        }
+    }
+    Add-Info 'net.permanent_address_residual' ('idx=' + $adapterIdx + ' name_sha8=' + $nameHash + ' present=' + $permOk + ' differs=' + [bool]($permOk -and $perm -ne $cur) +
         ' matches_spoof=' + $permMatchesSpoof + ' matches_cim=' + $permCimOk +
+        ' ndis_oid_ok=' + $r2Ok + ' ndis_oid_current_sha8=' + $r2CurSha + ' ndis_oid_permanent_sha8=' + $r2PermSha +
         ' source=ndis_miniport_cache writable=False residual=documented')
 
     $pnpPathHash = Sha8 ([string]$na.PNPDeviceID)
@@ -1810,7 +2294,39 @@ foreach ($na in $adapters) {
 }
 Add-Info 'net.permanent_summary' ('adapters=' + $permAdapters + ' present=' + $permPresent + ' differs=' + $permDiff +
     ' matches_spoof=' + $permSpoof + ' cim_checked=' + $permCimChecked + ' cim_matches=' + $permCimMatch +
+    ' ndis_oid_checked=' + $ndisOidChecked + ' ndis_oid_current_checked=' + $ndisOidCurrentChecked + ' ndis_oid_current_matches=' + $ndisOidCurrentMatch +
+    ' ndis_oid_permanent_checked=' + $ndisOidPermChecked + ' ndis_oid_permanent_matches=' + $ndisOidPermMatch +
     ' source=ndis_miniport_cache writable=False')
+if ($ndisOidChecked -gt 0) {
+    $curOkAll = ($ndisOidCurrentChecked -eq 0) -or ($ndisOidCurrentMatch -eq $ndisOidCurrentChecked)
+    $permOkAll = ($ndisOidPermChecked -eq 0) -or ($ndisOidPermMatch -eq $ndisOidPermChecked)
+    Res 'net.ndis_oid_corroboration' ($curOkAll -and $permOkAll) ('checked=' + $ndisOidChecked +
+        ' current_checked=' + $ndisOidCurrentChecked + ' current_matches=' + $ndisOidCurrentMatch +
+        ' permanent_checked=' + $ndisOidPermChecked + ' permanent_matches=' + $ndisOidPermMatch + ' source=GetIfEntry2_MIB_IF_ROW2')
+} else {
+    Add-Info 'net.ndis_oid_corroboration' 'checked=0 native_probe=unavailable residual=documented'
+}
+
+# Registry override flags (class NetworkAddress + NDI default + bogus PermanentAddress values).
+$netClassCount = 0; $netOverrideKeys = 0; $netNdiDefaults = 0; $netBogusPermanent = 0
+try {
+    foreach ($ckp in @(Get-ChildItem -LiteralPath $netClassRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' })) {
+        $netClassCount++
+        $pp = Get-ItemProperty -LiteralPath $ckp.PSPath -ErrorAction SilentlyContinue
+        if ($null -eq $pp) { continue }
+        $naVal = [string]$pp.NetworkAddress
+        if ($naVal) { $netOverrideKeys++ }
+        if ($null -ne $pp.PSObject.Properties['PermanentAddress'] -and $pp.PermanentAddress) { $netBogusPermanent++ }
+        $ndiP = ($ckp.PSPath.ToString().TrimEnd([char]'\') + '\Ndi\Params\NetworkAddress')
+        try {
+            $np = Get-ItemProperty -LiteralPath $ndiP -ErrorAction SilentlyContinue
+            if ($null -ne $np -and $np.default) { $netNdiDefaults++ }
+        } catch { }
+    }
+} catch { }
+Add-List 'net.registry_override_flags_info' ('class_keys=' + $netClassCount + ' networkaddress_values=' + $netOverrideKeys +
+    ' ndi_defaults=' + $netNdiDefaults + ' bogus_permanentaddress_values=' + $netBogusPermanent +
+    ' residual=registry_overrides_scrubbed_ndis_cache_unchanged')
 
 $pnpHashAll = if ($pnpPathHashes.Count -gt 0) { Sha8 ((@($pnpPathHashes | Sort-Object)) -join '|') } else { '-' }
 Add-Info 'net.pnp_path_residual' ('adapters=' + $adapters.Count + ' pnp_paths=' + $pnpPathHashes.Count + ' sha8=' + $pnpHashAll + ' residual=kernel_enumerated')
@@ -1933,6 +2449,7 @@ try {
 Res 'net.profiles_valid' ($profileMismatch -eq 0) ('profiles=' + $profileCount + ' signatures=' + $sigCount + ' mismatches=' + $profileMismatch)
 
 $dhcpCheckedGw = 0; $dhcpBadGw = 0; $dhcpCheckedSuffix = 0; $dhcpBadSuffix = 0
+$dhcpGatewayMacs = @()
 try {
     $tcpIfRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces'
     foreach ($ik in @(Get-ChildItem -LiteralPath $tcpIfRoot -ErrorAction SilentlyContinue)) {
@@ -1941,6 +2458,7 @@ try {
         if ($ip.DhcpGatewayHardware -is [byte[]] -and $ip.DhcpGatewayHardware.Length -ge 6) {
             $gwHex = (($ip.DhcpGatewayHardware[($ip.DhcpGatewayHardware.Length - 6)..($ip.DhcpGatewayHardware.Length - 1)] | ForEach-Object { $_.ToString('x2') }) -join '')
             $dhcpCheckedGw++
+            $dhcpGatewayMacs += $gwHex
             if (-not ($sigGateMacs -contains $gwHex)) { $dhcpBadGw++ }
         }
         foreach ($dn in @('DhcpDomain', 'DhcpDomainSearchList')) {
@@ -1963,6 +2481,28 @@ if ($dhcpCheckedGw -eq 0 -and $dhcpCheckedSuffix -eq 0) {
     Res 'net.dhcp_cache_matches_signatures' (($dhcpBadGw -eq 0) -and ($dhcpBadSuffix -eq 0)) ('gw_checked=' + $dhcpCheckedGw + ' gw_mismatch=' + $dhcpBadGw +
         ' suffix_checked=' + $dhcpCheckedSuffix + ' suffix_mismatch=' + $dhcpBadSuffix + ' active=' + $anyJournal)
 }
+
+Add-List 'net.saved_profile_gateway_macs_info' ('signatures=' + $sigCount + ' signature_gateway_macs=' + $sigGateMacs.Count +
+    ' signature_gateway_sha8=' + (Sha8 ((@($sigGateMacs | Sort-Object -Unique)) -join '|')) +
+    ' dhcp_gateway_cache=' + $dhcpGatewayMacs.Count + ' dhcp_gateway_sha8=' + (Sha8 ((@($dhcpGatewayMacs | Sort-Object -Unique)) -join '|')) +
+    ' residual=saved_profile_gateway_macs_rewritten_only_for_networklist')
+
+# IPv6 neighbor inventory (gateway/neighbors) with hashes only.
+$ipv6Count = 0; $ipv6Route = $false; $ipv6Neighbor = $false; $ipv6State = 'none'; $ipv6MacSha = '-'
+try { $ipv6Count = @(Get-NetNeighbor -AddressFamily IPv6 -ErrorAction SilentlyContinue).Count } catch { }
+try {
+    $r6 = Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1
+    if ($null -ne $r6) {
+        $ipv6Route = $true
+        $n6 = Get-NetNeighbor -InterfaceIndex $r6.ifIndex -IPAddress $r6.NextHop -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $n6) {
+            $ipv6Neighbor = $true; $ipv6State = [string]$n6.State
+            $ipv6MacSha = Sha8 (([string]$n6.LinkLayerAddress -replace '[^0-9A-Fa-f]', '').ToUpperInvariant())
+        }
+    }
+} catch { }
+Add-List 'net.ipv6_neighbors_info' ('ipv6_neighbors=' + $ipv6Count + ' route_found=' + $ipv6Route + ' gateway_neighbor=' + $ipv6Neighbor +
+    ' gateway_state=' + $ipv6State + ' gateway_mac_sha8=' + $ipv6MacSha + ' residual=ipv6_neighbor_cache_volatile')
 
 # Scheduled scrub task state / race window.
 $taskPresent = $false; $taskState = 'absent'; $taskActions = 0; $taskTriggers = 0; $taskLast = -1
@@ -2157,26 +2697,45 @@ foreach ($v in $fixedVols) {
         try { $mountedSerial = ([string]$v.VolumeSerialNumber).Trim().ToUpperInvariant() } catch { }
         $mountedHash = Sha8 $mountedSerial
         $vbrHash = if ($vt.ContainsKey('serial_sha8')) { $vt['serial_sha8'] } else { '-' }
+        $vbr64Hash = if ($vt.ContainsKey('serial64_sha8')) { $vt['serial64_sha8'] } else { '-' }
         if ($vt['fs'] -eq 'NTFS') {
             Res 'volume.vbr_primary_matches_mounted' ($vbrHash -ceq $mountedHash) ('idx=' + $volumeIdx + ' match=' + ($vbrHash -ceq $mountedHash) +
                 ' vbr_sha8=' + $vbrHash + ' mounted_sha8=' + $mountedHash + ' active=' + $anyJournal)
             $backPresent = ($vt['backup_present'] -eq '1')
             $backMatch = ($vt['backup_matches'] -eq '1')
+            $backMatch64 = if ($vt.ContainsKey('backup_matches64')) { ($vt['backup_matches64'] -eq '1') } else { $backMatch }
+            $back64Hash = if ($vt.ContainsKey('backup_serial64_sha8')) { $vt['backup_serial64_sha8'] } else { '-' }
             if ($backPresent) {
-                Res 'volume.vbr_backup_matches_primary' $backMatch ('idx=' + $volumeIdx + ' backup_matches_primary=' + $backMatch + ' backup_sha8=' + $vt['backup_serial_sha8'])
+                Res 'volume.vbr_backup_matches_primary' $backMatch64 ('idx=' + $volumeIdx + ' backup_matches_primary64=' + $backMatch64 +
+                    ' backup_matches_low32=' + $backMatch + ' backup_sha8=' + $vt['backup_serial_sha8'] + ' backup_serial64_sha8=' + $back64Hash)
+                $cfgMatch64 = $true
+                if ($cfgInfo.volumeVbrSha) { $cfgMatch64 = ($cfgInfo.volumeVbrSha -ceq $vbr64Hash) }
+                Res 'volume.vbr_serial64_valid' (($vbr64Hash -ceq $back64Hash) -and $cfgMatch64) ('idx=' + $volumeIdx +
+                    ' primary64_sha8=' + $vbr64Hash + ' backup64_sha8=' + $back64Hash + ' cfgctl_sha8=' + $(if ($cfgInfo.volumeVbrSha) { $cfgInfo.volumeVbrSha } else { '-' }) +
+                    ' cfgctl_match=' + $cfgMatch64)
+                Add-List 'volume.vbr_serial64_info' ('idx=' + $volumeIdx + ' primary64_sha8=' + $vbr64Hash + ' backup64_sha8=' + $back64Hash +
+                    ' mounted_low32_sha8=' + $mountedHash + ' cfgctl_sha8=' + $(if ($cfgInfo.volumeVbrSha) { $cfgInfo.volumeVbrSha } else { '-' }) +
+                    ' full64_match=' + ($vbr64Hash -ceq $back64Hash))
             } else {
                 Add-Info 'volume.vbr_backup_matches_primary' ('idx=' + $volumeIdx + ' backup_present=False residual=backup_read_unavailable_or_locked')
+                Add-Info 'volume.vbr_serial64_valid' ('idx=' + $volumeIdx + ' backup_present=False residual=backup_read_unavailable_or_locked')
+                Add-List 'volume.vbr_serial64_info' ('idx=' + $volumeIdx + ' primary64_sha8=' + $vbr64Hash + ' backup_present=False')
             }
             Add-Info 'volume.vbr_info' ('idx=' + $volumeIdx + ' fs=NTFS bps=' + $vt['bps'] + ' serial_sha8=' + $vbrHash +
-                ' backup_present=' + $backPresent + ' backup_sha8=' + $vt['backup_serial_sha8'])
+                ' serial64_sha8=' + $vbr64Hash + ' backup_present=' + $backPresent + ' backup_sha8=' + $vt['backup_serial_sha8'] +
+                ' backup_serial64_sha8=' + $back64Hash)
         } else {
             Add-Info 'volume.vbr_primary_matches_mounted' ('idx=' + $volumeIdx + ' fs=' + $vt['fs'] + ' residual=non_ntfs_volume')
             Add-Info 'volume.vbr_backup_matches_primary' ('idx=' + $volumeIdx + ' fs=' + $vt['fs'])
+            Add-Info 'volume.vbr_serial64_valid' ('idx=' + $volumeIdx + ' fs=' + $vt['fs'] + ' residual=non_ntfs_volume')
+            Add-List 'volume.vbr_serial64_info' ('idx=' + $volumeIdx + ' fs=' + $vt['fs'])
             Add-Info 'volume.vbr_info' ('idx=' + $volumeIdx + ' fs=' + $vt['fs'])
         }
     } else {
         Add-Info 'volume.vbr_primary_matches_mounted' ('idx=' + $volumeIdx + ' ok=0 err=' + $(if ($vt.ContainsKey('err')) { $vt['err'] } else { 'unknown' }))
         Add-Info 'volume.vbr_backup_matches_primary' ('idx=' + $volumeIdx + ' ok=0')
+        Add-Info 'volume.vbr_serial64_valid' ('idx=' + $volumeIdx + ' ok=0')
+        Add-List 'volume.vbr_serial64_info' ('idx=' + $volumeIdx + ' ok=0')
         Add-Info 'volume.vbr_info' ('idx=' + $volumeIdx + ' ok=0')
     }
 }
@@ -2266,6 +2825,43 @@ try {
 Add-Info 'usb.devices_residual' ('usb_instances=' + $usbKeys + ' usbstor_instances=' + $usbstorKeys +
     ' ids_sha8=' + (Sha8 ((@($usbNames | Sort-Object)) -join '|')) + ' residual=bus_enumeration_serials_and_instance_ids')
 Add-Info 'usb.container_ids_residual' ('usb_container_ids=' + $usbContainerCount + ' residual=container_ids_not_rewritten')
+
+$usbProps = @(); $usbPropKeys = 0; $usbInstances = @(); $usbParentIds = @()
+foreach ($root in @('HKLM:\SYSTEM\CurrentControlSet\Enum\USB', 'HKLM:\SYSTEM\CurrentControlSet\Enum\USBSTOR')) {
+    try {
+        foreach ($dk in @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+            $usbParentIds += ([string]$dk.PSChildName + '|' + $root)
+            foreach ($ik in @(Get-ChildItem -LiteralPath $dk.PSPath -ErrorAction SilentlyContinue)) {
+                $usbInstances += [string]$ik.PSChildName
+                try {
+                    $p = Get-ItemProperty -LiteralPath $ik.PSPath -ErrorAction SilentlyContinue
+                    if ($null -eq $p) { continue }
+                    foreach ($vn in @('Mfg', 'DeviceDesc', 'FriendlyName', 'HardwareID', 'CompatibleIDs', 'ContainerID', 'ParentIdPrefix', 'LocationInformation', 'Service')) {
+                        $prop = $p.PSObject.Properties[$vn]
+                        if ($null -ne $prop -and $null -ne $prop.Value) {
+                            foreach ($x in @($prop.Value)) {
+                                if ($null -ne $x -and ([string]$x).Length -gt 0) {
+                                    $usbPropKeys++
+                                    $usbProps += ($vn + '=' + (Sha8 ([string]$x)))
+                                }
+                            }
+                        }
+                    }
+                } catch { }
+            }
+        }
+    } catch { }
+}
+$usbPnpIds = @()
+try {
+    $usbPnpIds = @(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | Where-Object { $_.PNPDeviceID -match '^(USB|USBSTOR)\\' } | ForEach-Object { $_.PNPDeviceID } | Sort-Object)
+} catch { }
+Add-List 'usb.device_properties_info' ('instances=' + $usbInstances.Count + ' parent_ids=' + $usbParentIds.Count +
+    ' instance_sha8=' + (Sha8 ((@($usbInstances | Sort-Object)) -join '|')) +
+    ' parent_sha8=' + (Sha8 ((@($usbParentIds | Sort-Object)) -join '|')) +
+    ' property_values=' + $usbPropKeys + ' properties_sha8=' + (Sha8 ((@($usbProps | Sort-Object)) -join '|')) +
+    ' wmi_pnp_ids=' + $usbPnpIds.Count + ' wmi_pnp_sha8=' + (Sha8 ((@($usbPnpIds | Sort-Object)) -join '|')) +
+    ' note=device_reported_serial_is_instance_name_and_mfg_product_hashed residual=usb_serial_device_reported_strings_not_rewritten')
 
 $servicePresent = $false
 try { $servicePresent = [bool](Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue) } catch { }
@@ -2712,6 +3308,189 @@ if (Test-Path -LiteralPath $fsReport) {
 }
 
 # ---------------------------------------------------------------------------
+# System information, WU/WAT/identity, EAC registry, SharedUserData, CHID
+# ---------------------------------------------------------------------------
+$machineGuid = ''; $hwProfileGuid = ''; $installDateRaw = ''; $computerNameReg = ''
+try { $machineGuid = [string](Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name 'MachineGuid' -ErrorAction SilentlyContinue).MachineGuid } catch { }
+try { $hwProfileGuid = [string](Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\Current' -Name 'HwProfileGuid' -ErrorAction SilentlyContinue).HwProfileGuid } catch { }
+try { $installDateRaw = [string](Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name 'InstallDate' -ErrorAction SilentlyContinue).InstallDate } catch { }
+try { $computerNameReg = [string](Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName' -Name 'ComputerName' -ErrorAction SilentlyContinue).ComputerName } catch { }
+$activeComputerName = ''
+try { $activeComputerName = [string](Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ActiveComputerName' -Name 'ComputerName' -ErrorAction SilentlyContinue).ComputerName } catch { }
+$tcpHostName = ''
+try { $tcpHostName = [string](Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -Name 'Hostname' -ErrorAction SilentlyContinue).Hostname } catch { }
+$wmiComputerName = ''
+try { $wmiComputerName = [string](Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).Name } catch { }
+$nameVals = @($activeComputerName, $computerNameReg, $env:COMPUTERNAME, $wmiComputerName, $tcpHostName)
+$nameMatched = 0
+foreach ($nv in $nameVals) { if ((TrimVal ([string]$nv)) -ceq (TrimVal $computerNameReg)) { $nameMatched++ } }
+if ($computerNameReg) {
+    Res 'system.computer_name_consistent' ($nameMatched -eq $nameVals.Count) ('fields=' + $nameVals.Count + ' matched=' + $nameMatched + ' name_sha8=' + (Sha8 $computerNameReg))
+} else {
+    Add-Info 'system.computer_name_consistent' 'available=False'
+}
+$productIdForInfo = ''
+try { $productIdForInfo = [string](Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name 'ProductId' -ErrorAction SilentlyContinue).ProductId } catch { }
+$sqmForInfo = ''; $duidForInfo = @()
+try { $sqmForInfo = [string](Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\SQMClient' -Name 'MachineId' -ErrorAction SilentlyContinue).MachineId } catch { }
+try {
+    foreach ($ik in @(Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces' -ErrorAction SilentlyContinue)) {
+        $ip = Get-ItemProperty -LiteralPath $ik.PSPath -ErrorAction SilentlyContinue
+        if ($null -eq $ip -or $null -eq $ip.Dhcpv6DUID) { continue }
+        if ($ip.Dhcpv6DUID -is [byte[]]) { $duidForInfo += (Sha8Bytes $ip.Dhcpv6DUID) }
+        else { $duidForInfo += (Sha8 ([string]$ip.Dhcpv6DUID)) }
+    }
+} catch { }
+Add-List 'system.identity_info' ('machineguid_present=' + [bool]$machineGuid + ' machineguid_sha8=' + (Sha8 $machineGuid) +
+    ' hwprofileguid_present=' + [bool]$hwProfileGuid + ' hwprofileguid_sha8=' + (Sha8 $hwProfileGuid) +
+    ' productid_sha8=' + (Sha8 $productIdForInfo) + ' installdate_present=' + [bool]$installDateRaw +
+    ' installdate_sha8=' + (Sha8 $installDateRaw) + ' computer_name_sha8=' + (Sha8 $computerNameReg) +
+    ' sqm_sha8=' + (Sha8 $sqmForInfo) + ' duid_count=' + $duidForInfo.Count + ' duid_sha8=' + (Sha8 ((@($duidForInfo | Sort-Object)) -join '|')))
+
+$machineSid = ''
+try {
+    $who = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    if ($null -ne $who -and $null -ne $who.User) { $machineSid = ($who.User.Value -replace '-\d+$', '') }
+} catch { }
+$profileSids = @(); $profilePaths = @()
+try {
+    $proot = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+    foreach ($pk in @(Get-ChildItem -LiteralPath $proot -ErrorAction SilentlyContinue)) {
+        $sid = [string]$pk.PSChildName
+        if ($sid -match '^S-1-5-21-\d+-\d+-\d+-\d+$') {
+            $profileSids += (Sha8 $sid)
+            try {
+                $pp = Get-ItemProperty -LiteralPath $pk.PSPath -Name ProfileImagePath -ErrorAction SilentlyContinue
+                if ($pp -and $pp.ProfileImagePath) { $profilePaths += (Sha8 ([string]$pp.ProfileImagePath)) }
+            } catch { }
+        }
+    }
+} catch { }
+Add-List 'system.machine_sid_info' ('machine_sid_present=' + [bool]$machineSid + ' machine_sid_sha8=' + (Sha8 $machineSid) +
+    ' profile_entries=' + $profileSids.Count + ' profile_sids_sha8=' + (Sha8 ((@($profileSids | Sort-Object)) -join '|')) +
+    ' profile_paths_sha8=' + (Sha8 ((@($profilePaths | Sort-Object)) -join '|')) + ' residual=machine_and_profile_sids_not_rewritten')
+
+$wuSusId = ''; $wuSusValidation = $null
+try { $wuSusId = [string](Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate' -Name 'SusClientId' -ErrorAction SilentlyContinue).SusClientId } catch { }
+try { $wuSusValidation = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate' -Name 'SusClientIdValidation' -ErrorAction SilentlyContinue).SusClientIdValidation } catch { }
+$wuValHash = '-'
+if ($wuSusValidation -is [byte[]]) { $wuValHash = Sha8Bytes $wuSusValidation } elseif ($null -ne $wuSusValidation) { $wuValHash = Sha8 ([string]$wuSusValidation) }
+Add-List 'system.wu_client_ids_info' ('sus_client_id_present=' + [bool]$wuSusId + ' sus_client_id_sha8=' + (Sha8 $wuSusId) +
+    ' sus_validation_present=' + [bool]$wuSusValidation + ' sus_validation_sha8=' + $wuValHash +
+    ' residual=windows_update_client_id_cache_reissued_by_wu')
+
+$watVals = @(); $watKeys = 0
+try {
+    foreach ($wk in @('HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform')) {
+        if (-not (Test-Path -LiteralPath $wk)) { continue }
+        $watItems = @(Get-Item -LiteralPath $wk -ErrorAction SilentlyContinue) + @(Get-ChildItem -LiteralPath $wk -Recurse -ErrorAction SilentlyContinue)
+        foreach ($k in $watItems) {
+            if ($null -eq $k) { continue }
+            $watKeys++
+            $kp = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+            if ($null -eq $kp) { continue }
+            foreach ($prop in $kp.PSObject.Properties) {
+                if ($prop.Name -in @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider')) { continue }
+                if ($prop.Name -match '(?i)machineid|adminobject|hardwarehash|hardwareid|installationid') {
+                    if ($prop.Value -is [byte[]]) { $watVals += ($prop.Name + '=' + (Sha8Bytes $prop.Value)) }
+                    elseif ($null -ne $prop.Value) { $watVals += ($prop.Name + '=' + (Sha8 ([string]$prop.Value))) }
+                }
+            }
+        }
+    }
+} catch { }
+Add-List 'system.wat_store_info' ('spp_subkeys=' + $watKeys + ' machine_related_values=' + $watVals.Count +
+    ' sha8=' + (Sha8 ((@($watVals | Sort-Object)) -join '|')) +
+    ' data_dat_present=' + (Test-Path -LiteralPath 'C:\Windows\System32\spp\store\2.0\data.dat') +
+    ' residual=wat_adminobject_store_machineid_tokens_untouched')
+
+# EAC kernel/ring0-observed registry surface inventory (counts/hashes only).
+$eacRoots = @(
+    'HKLM:\SYSTEM\CurrentControlSet\Control\IDConfigDB',
+    'HKLM:\SYSTEM\CurrentControlSet\Control\SystemInformation',
+    'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName',
+    'HKLM:\SOFTWARE\Microsoft\Cryptography',
+    'HKLM:\HARDWARE\DESCRIPTION\System\BIOS',
+    'HKLM:\SYSTEM\CurrentControlSet\Enum\PCI',
+    'HKLM:\SYSTEM\CurrentControlSet\Enum\SCSI',
+    'HKLM:\SYSTEM\CurrentControlSet\Enum\USB',
+    'HKLM:\SYSTEM\CurrentControlSet\Enum\USBSTOR',
+    'HKLM:\SYSTEM\CurrentControlSet\Enum\DISPLAY',
+    'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI',
+    'HKLM:\SYSTEM\CurrentControlSet\Services\Disk\Enum',
+    'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}',
+    'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}',
+    'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e967-e325-11ce-bfc1-08002be10318}',
+    'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e97b-e325-11ce-bfc1-08002be10318}',
+    'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters',
+    'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList',
+    'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform',
+    'HKLM:\SYSTEM\CurrentControlSet\Services\TPM',
+    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate',
+    'HKLM:\SYSTEM\CurrentControlSet\Services\BTHPORT',
+    'HKLM:\SOFTWARE\Microsoft\MSLicensing',
+    'HKLM:\SYSTEM\CurrentControlSet\Enum\BTHLE',
+    'HKLM:\SYSTEM\CurrentControlSet\Enum\BTHENUM')
+$eacRootsChecked = 0; $eacKeys = 0; $eacValues = 0; $eacNameHashes = @()
+foreach ($er in $eacRoots) {
+    if (-not (Test-Path -LiteralPath $er)) { continue }
+    $eacRootsChecked++
+    try {
+        $eacNameHashes += (Sha8 $er)
+        $eacKeys++
+        $objs = @(Get-ChildItem -LiteralPath $er -Recurse -ErrorAction SilentlyContinue)
+        foreach ($o in $objs) {
+            $eacKeys++
+            try {
+                $op = Get-ItemProperty -LiteralPath $o.PSPath -ErrorAction SilentlyContinue
+                if ($null -ne $op) {
+                    foreach ($prop in $op.PSObject.Properties) {
+                        if ($prop.Name -in @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider')) { continue }
+                        $eacValues++
+                        $eacNameHashes += (Sha8 ([string]$o.PSChildName + '\' + [string]$prop.Name))
+                    }
+                }
+            } catch { }
+        }
+    } catch { }
+}
+Add-List 'eac.kernel_registry_surfaces_info' ('roots_checked=' + $eacRootsChecked + '/' + $eacRoots.Count + ' keys=' + $eacKeys +
+    ' values=' + $eacValues + ' names_sha8=' + (Sha8 ((@($eacNameHashes | Sort-Object)) -join '|')) +
+    ' residual=eac_kernel_also_reads_live_smbios_cpuid_pci_tpm_disk_ioctls')
+
+$sud = ''
+try { $sud = [FullAuditNative]::SharedUserDataFeatures() } catch { $sud = 'ok=0 err=exception' }
+Add-List 'eac.shared_userdata_features_info' ($sud + ' address=KUSER_SHARED_DATA offset=0x274 residual=hardware_cpu_processor_features')
+
+Add-Info 'eac.kernel_queries_residual' ('surface=IoWmi_kernel_queries shared_userdata=measured_above hardware_ioctls=residual note=user_mode_audit_cannot_introspect_kernel_ring0_queries')
+
+# CHID / ComputerHardwareIds recomputation from SMBIOS (hashes/counts only).
+$chidExe = ''
+foreach ($cand in @('C:\ProgramData\OemCfg\computerhardwareids.exe')) {
+    if (-not $chidExe -and (Test-Path -LiteralPath $cand)) { $chidExe = $cand }
+}
+if (-not $chidExe) {
+    try {
+        $hit = @(Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter 'ComputerHardwareIds.exe' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1)
+        if ($hit.Count -gt 0) { $chidExe = $hit[0].FullName }
+    } catch { }
+}
+$chidCount = 0; $chidSha = '-'
+if ($chidExe) {
+    try {
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try { $chOut = (& $chidExe 2>$null | Out-String) } finally { $ErrorActionPreference = $prev }
+        $chGuids = @([regex]::Matches($chOut, '\{[0-9a-fA-F-]{36}\}') | ForEach-Object { $_.Value.ToLowerInvariant() } | Sort-Object -Unique)
+        $chidCount = $chGuids.Count
+        $chidSha = Sha8 (($chGuids | Sort-Object) -join '|')
+    } catch { }
+}
+$smbiosSourceHash = Sha8 ((@($t0) + @($sm[0..4]) + @($bbSm) + @($chSm) + @($t4)) -join '|')
+Add-List 'chid.recompute_info' ('tool_present=' + [bool]$chidExe + ' chid_count=' + $chidCount + ' chid_sha8=' + $chidSha +
+    ' smbios_source_sha8=' + $smbiosSourceHash + ' residual=chid_is_deterministic_from_smbios_and_cannot_diverge_without_smbios_spoof')
+
+# ---------------------------------------------------------------------------
 # Existing consistency-check suite (aggregate summary only)
 # ---------------------------------------------------------------------------
 if (-not $SkipConsistency) {
@@ -2740,7 +3519,7 @@ if (-not $SkipConsistency) {
     Add-Info 'audit.consistency' 'skipped=True'
 }
 
-Add-Info 'audit.summary' ('pass=' + $script:pass + ' fail=' + $script:fail + ' info=' + $script:info +
+Add-Info 'audit.summary' ('pass=' + $script:pass + ' fail=' + $script:fail + ' info=' + $script:info + ' list=' + $script:list +
     ' active_journals=' + $anyJournal + ' no_raw_identifiers=True')
-Out-Line ('SUMMARY pass=' + $script:pass + ' fail=' + $script:fail + ' info=' + $script:info)
+Out-Line ('SUMMARY pass=' + $script:pass + ' fail=' + $script:fail + ' info=' + $script:info + ' list=' + $script:list)
 if ($script:fail -gt 0) { exit 1 } else { exit 0 }

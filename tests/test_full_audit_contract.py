@@ -51,7 +51,7 @@ def test_matrix_maps_every_full_audit_check_id_to_layer_verdict_and_test() -> No
         assert cells[3], cid
         assert cells[4], cid
         assert cells[5], cid
-        assert "PASS" in cells[4] or "INFO" in cells[4], (cid, cells[4])
+        assert any(v in cells[4] for v in ("PASS", "INFO", "LIST")), (cid, cells[4])
         for ref in re.findall(r"`(tests/[^`]+\.py)`", cells[5]):
             assert (ROOT / ref).exists(), (cid, ref)
         assert any((ROOT / ref).exists() for ref in re.findall(r"`(tests/[^`]+\.py)`", cells[5])), cid
@@ -94,6 +94,24 @@ def test_matrix_documents_required_domains_and_residual_reasons() -> None:
         "tasks",
         "files",
         "event logs",
+        # Supplemental inventory: HWID-Privacy 16 providers + EAC kernel/CHID.
+        "battery",
+        "boot configuration",
+        "machine sid",
+        "profile sids",
+        "windows update client id",
+        "wat adminobject store",
+        "shareduserdata",
+        "iowmi",
+        "chid",
+        "computerhardwareids",
+        "ndis oid",
+        "full 64-bit ntfs serial",
+        "board serial",
+        "unique_id",
+        "numeric",
+        "text serial",
+        "list",
     ):
         assert token in lower, token
     # Explicit residual section with exact reasons for hardware/firmware/server gaps.
@@ -121,6 +139,14 @@ def test_matrix_documents_required_domains_and_residual_reasons() -> None:
         "prefetch",
         "event-log",
         "two-phase",
+        "boot configuration",
+        "eac",
+        "iowmi",
+        "shareduserdata",
+        "chid",
+        "battery",
+        "machine/profile sids",
+        "wat",
     ):
         assert token in rlow, token
     # Every matrix check ID gets a mention in the docs summary or residual section too.
@@ -173,9 +199,11 @@ def test_full_audit_is_read_only_and_hash_count_only() -> None:
     assert "function Add-Pass([string]$id, [string]$detail)" in src
     assert "function Add-Fail([string]$id, [string]$detail)" in src
     assert "function Add-Info([string]$id, [string]$detail)" in src
+    assert "function Add-List([string]$id, [string]$detail)" in src
     assert 'Out-Line ("PASS " + $id + " " + $detail)' in src
     assert 'Out-Line ("FAIL " + $id + " " + $detail)' in src
     assert 'Out-Line ("INFO " + $id + " " + $detail)' in src
+    assert 'Out-Line ("LIST " + $id + " " + $detail)' in src
     assert "if ($ok) { Add-Pass $id $detail } else { Add-Fail $id $detail }" in src
     # Never interpolate raw value variables directly in a result line; detail
     # strings are constructed and raw values only appear via Sha8/Sha8Bytes.
@@ -190,6 +218,7 @@ def test_full_audit_is_read_only_and_hash_count_only() -> None:
         "residual=",
         "no_raw_identifiers=True",
         "SUMMARY pass=",
+        " list=' + $script:list",
         "if ($script:fail -gt 0) { exit 1 } else { exit 0 }",
     ):
         assert token in src, token
@@ -227,6 +256,21 @@ def test_full_audit_uses_real_native_and_wmi_probes() -> None:
         "Get-CimInstance Win32_DiskDrive",
         "Get-CimInstance Win32_LogicalDisk",
         "Get-CimInstance Win32_OperatingSystem",
+        "Get-CimInstance -Namespace 'root\\wmi' -ClassName BatteryStaticData",
+        "GetIfEntry2",
+        "FwVarInfo",
+        "SharedUserDataFeatures",
+        "0x7FFE0000L + 0x274L",
+        "bcdedit.exe /enum all",
+        "ReAgent.xml",
+        "Get-TpmEndorsementKeyInfo",
+        "BatteryStaticData",
+        "MachineGuid",
+        "HwProfileGuid",
+        "ProfileList",
+        "SusClientId",
+        "SoftwareProtectionPlatform",
+        "ComputerHardwareIds.exe",
         "Get-PhysicalDisk",
         "Get-Disk",
         "Get-Partition",
@@ -314,6 +358,40 @@ def test_full_audit_covers_every_required_surface_id() -> None:
         "footprint.eventlog_trace",
         "footprint.leak_audit_registry",
         "footprint.leak_audit_fs",
+        # Supplemental HWID-Privacy 16-provider inventory + EAC kernel/CHID.
+        "smbios.baseboard_fallback_info",
+        "smbios.chassis_type_info",
+        "smbios.bios_fields_info",
+        "system.firmware_product_key_info",
+        "boot.firmware_vars_info",
+        "boot.bcd_objects_info",
+        "boot.winre_info",
+        "boot.esp_partition_info",
+        "boot.guid_info",
+        "tpm.module_info",
+        "tpm.ek_cert_identity_info",
+        "tpm.ek_aik_hashes_info",
+        "tpm.nvram_ek_match_info",
+        "battery.smbios_type22_info",
+        "battery.interface_info",
+        "gpu.board_serial_uniqueid_info",
+        "monitor.edid_serial_info",
+        "net.ndis_oid_corroboration",
+        "net.registry_override_flags_info",
+        "net.saved_profile_gateway_macs_info",
+        "net.ipv6_neighbors_info",
+        "system.identity_info",
+        "system.computer_name_consistent",
+        "system.machine_sid_info",
+        "system.wu_client_ids_info",
+        "system.wat_store_info",
+        "usb.device_properties_info",
+        "volume.vbr_serial64_info",
+        "volume.vbr_serial64_valid",
+        "eac.kernel_registry_surfaces_info",
+        "eac.shared_userdata_features_info",
+        "eac.kernel_queries_residual",
+        "chid.recompute_info",
     ):
         assert cid in ids, cid
 
@@ -352,4 +430,4 @@ def test_full_audit_wiring_and_docs() -> None:
         assert "pass/fail/info" in lowered, name
         assert "no raw" in lowered or "hashes/counts" in lowered, name
         assert "residual" in lowered, name
-    assert "125" in release
+    assert "158" in release
