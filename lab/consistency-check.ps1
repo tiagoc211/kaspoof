@@ -192,6 +192,58 @@ public static class HwCheck
         }
         finally { CloseHandle(h); }
     }
+
+    // Activation/licensing blob helpers (structure only; never return raw ids).
+    public static uint Crc32(byte[] b, int len)
+    {
+        uint crc = 0xFFFFFFFFu;
+        for (int i = 0; i < len && i < b.Length; i++)
+        {
+            crc ^= (uint)b[i];
+            for (int k = 0; k < 8; k++)
+                crc = ((crc & 1u) != 0) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+        return crc ^ 0xFFFFFFFFu;
+    }
+
+    public static string Utf16Z(byte[] b, int off, int len)
+    {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i + 1 < len && off + i + 1 < b.Length; i += 2)
+        {
+            int ch = b[off + i] | (b[off + i + 1] << 8);
+            if (ch == 0) break;
+            sb.Append((char)ch);
+        }
+        return sb.ToString();
+    }
+
+    public static bool Sha256DataMatches(byte[] b, int dataOff, int dataLen, int hashOff)
+    {
+        if (dataOff + dataLen > b.Length || hashOff + 32 > b.Length) return false;
+        byte[] data = new byte[dataLen];
+        Array.Copy(b, dataOff, data, 0, dataLen);
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        {
+            byte[] h = sha.ComputeHash(data);
+            for (int i = 0; i < 32; i++) if (h[i] != b[hashOff + i]) return false;
+        }
+        return true;
+    }
+
+    public static bool Sha256SelfZeroMatches(byte[] b, int blobLen, int hashOff)
+    {
+        if (blobLen > b.Length || hashOff + 32 > blobLen) return false;
+        byte[] data = new byte[blobLen];
+        Array.Copy(b, 0, data, 0, blobLen);
+        for (int i = 0; i < 32; i++) data[hashOff + i] = 0;
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        {
+            byte[] h = sha.ComputeHash(data);
+            for (int i = 0; i < 32; i++) if (h[i] != b[hashOff + i]) return false;
+        }
+        return true;
+    }
 }
 '@
 Add-Type -TypeDefinition $src -Language CSharp
@@ -367,6 +419,57 @@ Check 'productId.ieRegistration==reg' (Get-ItemProperty 'HKLM:\SOFTWARE\Microsof
 $epoch = [int]$cv.InstallDate; $inst = [DateTimeOffset]::FromUnixTimeSeconds($epoch).UtcDateTime
 $wmiInst = ([DateTime](Get-CimInstance Win32_OperatingSystem).InstallDate).ToUniversalTime()
 Check 'installDate.os==reg' $wmiInst.ToString('yyyy-MM-dd') $inst.ToString('yyyy-MM-dd')
+
+# ---------- Windows activation / licensing registry caches ----------
+# Structural checks only; hashes/booleans/counts never raw identifiers. The
+# live SPP token store/WMI activation state remains a documented residual.
+try {
+    $actCvKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    $dpid3 = $null
+    try { $dpid3 = (Get-ItemProperty -LiteralPath $actCvKey -Name 'DigitalProductId' -ErrorAction Stop).DigitalProductId } catch { }
+    if ($dpid3 -is [byte[]] -and $dpid3.Length -ge 164 -and [BitConverter]::ToUInt32($dpid3, 0) -eq 164) {
+        $crcOk = ([BitConverter]::ToUInt32($dpid3, 160) -eq [HwCheck]::Crc32($dpid3, 160))
+        Check 'dpid3.crc32_valid' ([string]$crcOk) 'True'
+        $pid3 = [Text.Encoding]::ASCII.GetString($dpid3, 8, 24).Split([char]0)[0].Trim()
+        Check 'dpid3.productId==reg' $pid3 ([string]$cv.ProductId)
+        $hwS = [Text.Encoding]::ASCII.GetString($dpid3, 104, 8).Split([char]0)[0]
+        $hwD = [Text.Encoding]::ASCII.GetString($dpid3, 132, 8).Split([char]0)[0]
+        Write-Output ('INFO dpid3.version=' + [BitConverter]::ToUInt16($dpid3, 4) + ' hw_static_present=' + ($hwS.Length -gt 0) + ' hw_dynamic_present=' + ($hwD.Length -gt 0) + ' hw_static_sha8=' + (Sha8 $hwS) + ' hw_dynamic_sha8=' + (Sha8 $hwD))
+    } else { Write-Output 'INFO dpid3.present=False' }
+    $dpid4 = $null; $act = ''
+    try { $dpid4 = (Get-ItemProperty -LiteralPath $actCvKey -Name 'DigitalProductId4' -ErrorAction Stop).DigitalProductId4 } catch { }
+    if ($dpid4 -is [byte[]] -and $dpid4.Length -ge 1272 -and [BitConverter]::ToUInt32($dpid4, 0) -eq 1272) {
+        $act = [HwCheck]::Utf16Z($dpid4, 136, 128)
+        $actShape = ($act -match '^\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}?$')
+        if ($act.Length -gt 0) { Check 'dpid4.activationId_shape' ([string]$actShape) 'True' } else { Write-Output 'INFO dpid4.activationId_present=False' }
+        $hashOk = [HwCheck]::Sha256SelfZeroMatches($dpid4, 1272, 856)
+        Check 'dpid4.hash256_valid' ([string]$hashOk) 'True'
+        $cdOk = [HwCheck]::Sha256DataMatches($dpid4, 808, 16, 824)
+        Write-Output ('INFO dpid4.activationId_sha8=' + (Sha8 $act) + ' hash256_valid=' + $hashOk + ' cdkey256hash_valid=' + $cdOk)
+    } else { Write-Output 'INFO dpid4.present=False' }
+    try {
+        $slp = Get-CimInstance SoftwareLicensingProduct -ErrorAction Stop | Where-Object { $_.PartialProductKey -and $_.Name -like 'Windows*' } | Select-Object -First 1
+        if ($null -ne $slp) {
+            $liveAct = [string]$slp.ActivationID
+            Write-Output ('INFO spp.live_activationId_sha8=' + (Sha8 $liveAct) + ' live_activationId_matches_dpid4=' + (($act.Length -gt 0) -and ($liveAct -eq $act)) + ' residual=live_spp_token_store_not_modified')
+        }
+    } catch { }
+    $msHwid = $null
+    try { $msHwid = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\MSLicensing\HardwareID' -Name 'ClientHWID' -ErrorAction Stop).ClientHWID } catch { }
+    if ($msHwid -is [byte[]]) { Write-Output ('INFO mslicensing.clientHWID_present=True len=' + $msHwid.Length + ' sha8=' + (Sha8Bytes $msHwid)) } else { Write-Output 'INFO mslicensing.clientHWID_present=False' }
+    $spp = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform' -ErrorAction SilentlyContinue
+    if ($null -ne $spp) {
+        foreach ($vn in @('HardwareHash', 'HardwareID', 'ActivationID', 'InstallationID')) {
+            $prop = $spp.PSObject.Properties[$vn]
+            if ($null -ne $prop -and $null -ne $prop.Value) {
+                $hval = if ($prop.Value -is [byte[]]) { Sha8Bytes $prop.Value } else { Sha8 ([string]$prop.Value) }
+                Write-Output ('INFO spp.' + $vn + '_present=True value=' + $hval)
+            }
+        }
+        $bk = $spp.PSObject.Properties['BackupProductKeyDefault']
+        if ($null -ne $bk -and $null -ne $bk.Value) { Write-Output ('INFO spp.backup_product_key_present=True len=' + ([string]$bk.Value).Length + ' residual=product_key_untouched') }
+    }
+} catch { Write-Output ('INFO activation.check.error=' + $_.Exception.Message) }
 
 # ---------- telemetry id ----------
 $tele = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\SQMClient' -ErrorAction SilentlyContinue).MachineId
