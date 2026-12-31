@@ -134,6 +134,7 @@ static std::string g_sExFreePool, g_sExAllocPoolWithTag, g_sExFreePoolWithTag, g
 
 #define IOCTL_IQVW64E 0x80862007u
 #define OEMCFG_IOCTL_STATS 0x00222000u
+#define OEMCFG_IOCTL_RUNTIME_RESTORE 0x00222004u
 
 typedef struct _OEMCFG_STATS {
     uint32_t magic;
@@ -169,6 +170,22 @@ typedef struct _OEMCFG_STATS {
     uint32_t protocol_cmd_patched;
     uint32_t scsi_ata_patched;
     uint32_t vpd89_patched;
+    uint32_t runtime_magic;
+    uint32_t runtime_version;
+    uint32_t runtime_arch_supported;
+    uint32_t runtime_selftest_ok;
+    uint32_t runtime_selftest_hook_ok;
+    uint32_t runtime_selftest_patch_ok;
+    uint32_t runtime_resolver_ok;
+    uint32_t runtime_hooks_installed;
+    uint32_t runtime_hooks_removed;
+    uint32_t runtime_hooks_active;
+    uint32_t runtime_patches_applied;
+    uint32_t runtime_patches_restored;
+    uint32_t runtime_patches_active;
+    uint32_t runtime_guard_rejects;
+    uint32_t runtime_restore_all_ok;
+    uint32_t runtime_last_status;
 } OEMCFG_STATS;
 
 typedef struct _COPY_MEMORY_BUFFER_INFO {
@@ -1449,11 +1466,28 @@ static bool LoadFilter(const std::wstring& /*driverPath*/, const std::wstring& s
     return true;
 }
 
+static bool RestoreRuntimeHooks() {
+    if (g_filterCtlPath.empty()) return false;
+    HANDLE h = CreateFileW(g_filterCtlPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE || !h) return false;
+    uint32_t restored = 0;
+    DWORD ret = 0;
+    BOOL ok = DeviceIoControl(h, OEMCFG_IOCTL_RUNTIME_RESTORE, nullptr, 0,
+                              &restored, sizeof(restored), &ret, nullptr);
+    CloseHandle(h);
+    return ok != FALSE && restored != 0;
+}
+
 static bool UnloadFilter(bool removeService) {
     // Never detach/delete live storage-stack filter devices: volume/partmgr and
     // cached handles may still reference them, which corrupts filesystem I/O
     // and can kill critical processes (csrss 0xEF). The filter stays attached
     // until reboot; this command only marks/cleans the service registration.
+    // Runtime hooks/data patches are restored live via the control device when
+    // present (they are independent of the storage stack and guard-checked).
+    RestoreRuntimeHooks();
     if (removeService) {
         DeleteRegTree(HKEY_LOCAL_MACHINE, g_oldFilterRegPath.c_str());
         DeleteRegTree(HKEY_LOCAL_MACHINE, g_legacySeedKey.c_str());
@@ -1512,6 +1546,13 @@ int wmain(int argc, wchar_t** argv) {
         wprintf(L" protocol_cmd_requests=%u protocol_cmd_patched=%u scsi_ata_patched=%u vpd89_patched=%u\n",
                 st.protocol_cmd_requests, st.protocol_cmd_patched,
                 st.scsi_ata_patched, st.vpd89_patched);
+        wprintf(L" runtime_magic=0x%X runtime_version=%u runtime_arch_supported=%u runtime_selftest=%u runtime_selftest_hook=%u runtime_selftest_patch=%u runtime_resolver_ok=%u runtime_hooks_installed=%u runtime_hooks_removed=%u runtime_hooks_active=%u runtime_patches_active=%u runtime_guard_rejects=%u runtime_restore_all_ok=%u runtime_last_status=%d\n",
+                st.runtime_magic, st.runtime_version, st.runtime_arch_supported,
+                st.runtime_selftest_ok, st.runtime_selftest_hook_ok,
+                st.runtime_selftest_patch_ok, st.runtime_resolver_ok, st.runtime_hooks_installed,
+                st.runtime_hooks_removed, st.runtime_hooks_active,
+                st.runtime_patches_active, st.runtime_guard_rejects,
+                st.runtime_restore_all_ok, (int32_t)st.runtime_last_status);
         return st.attached_count > 0 ? 0 : 1;
     }
     if (cmd == L"unload" || cmd == L"remove") {
@@ -1521,7 +1562,7 @@ int wmain(int argc, wchar_t** argv) {
         bool have = GetFilterStats(&st);
         bool attached = have && st.attached_count > 0;
         wprintf(L"driver_loaded=%ls module_loaded=%ls\n", attached ? L"True" : L"False", have ? L"True" : L"False");
-        wprintf(L"unload_ok=%ls restart_required_to_unload_module=%ls\n", ok ? L"True" : L"False", have ? L"True" : L"False");
+        wprintf(L"unload_ok=%ls restart_required_to_unload_module=%ls runtime_restore_all_ok=%u runtime_hooks_active=%u\n", ok ? L"True" : L"False", have ? L"True" : L"False", have ? st.runtime_restore_all_ok : 0u, have ? st.runtime_hooks_active : 0u);
         return ok ? 0 : 1;
     }
     if (cmd != L"load" && cmd != g_cmdTestTraces && argc < 3) { PrintUsage(); return 2; }

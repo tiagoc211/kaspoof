@@ -1738,6 +1738,46 @@ try {
         " source=ndis_miniport_cache writable=false")
 } catch { }
 
+# ---------- Kernel runtime hook/patch prototype diagnostics (counts only) ----------
+# Reads the BYOVD loader stats control reply; never prints identifiers/seeds.
+try {
+    $rtLoader = 'C:\ProgramData\OemCfg\OemCfgLoader.exe'
+    $rtLoaded = $false; $rtMagic = 0; $rtVer = 0; $rtArch = 0
+    $rtSelf = 0; $rtHookSelf = 0; $rtPatchSelf = 0; $rtResolver = 0
+    $rtHooks = 0; $rtPatches = 0; $rtGuards = 0; $rtRestoreAll = 0; $rtLast = 0
+    if (Test-Path -LiteralPath $rtLoader) {
+        try {
+            $prevEapRt = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try { $rtOut = (& $rtLoader stats 2>$null | Out-String) }
+            finally { $ErrorActionPreference = $prevEapRt }
+            $rtLoaded = [bool]($rtOut -match 'driver_loaded=True')
+            if ($rtOut -match 'runtime_magic=0x([0-9A-Fa-f]+)') { $rtMagic = [Convert]::ToUInt32($Matches[1], 16) }
+            if ($rtOut -match 'runtime_version=(\d+)') { $rtVer = [int]$Matches[1] }
+            if ($rtOut -match 'runtime_arch_supported=(\d+)') { $rtArch = [int]$Matches[1] }
+            if ($rtOut -match 'runtime_selftest=(\d+)') { $rtSelf = [int]$Matches[1] }
+            if ($rtOut -match 'runtime_selftest_hook=(\d+)') { $rtHookSelf = [int]$Matches[1] }
+            if ($rtOut -match 'runtime_selftest_patch=(\d+)') { $rtPatchSelf = [int]$Matches[1] }
+            if ($rtOut -match 'runtime_resolver_ok=(\d+)') { $rtResolver = [int]$Matches[1] }
+            if ($rtOut -match 'runtime_hooks_active=(\d+)') { $rtHooks = [int]$Matches[1] }
+            if ($rtOut -match 'runtime_patches_active=(\d+)') { $rtPatches = [int]$Matches[1] }
+            if ($rtOut -match 'runtime_guard_rejects=(\d+)') { $rtGuards = [int]$Matches[1] }
+            if ($rtOut -match 'runtime_restore_all_ok=(\d+)') { $rtRestoreAll = [int]$Matches[1] }
+            if ($rtOut -match 'runtime_last_status=(-?\d+)') { $rtLast = [int]$Matches[1] }
+        } catch { }
+    }
+    $rtMagicOk = [bool]($rtMagic -eq 0x52544D48)
+    Write-Output ("INFO runtime_hook.loaded=" + $rtLoaded + " magic_ok=" + $rtMagicOk +
+        " version=" + $rtVer + " arch_supported=" + $rtArch +
+        " selftest=" + $rtSelf + " selftest_hook=" + $rtHookSelf + " selftest_patch=" + $rtPatchSelf + " resolver_ok=" + $rtResolver +
+        " hooks_active=" + $rtHooks + " patches_active=" + $rtPatches +
+        " guard_rejects=" + $rtGuards + " restore_all_ok=" + $rtRestoreAll +
+        " last_status=" + $rtLast + " note=kernel_generic_engine_no_domain_hooks")
+    if ($rtLoaded -and $rtMagicOk -and $rtArch -eq 1) {
+        Check 'runtime.selftest_ok' ($rtSelf -eq 1) $true
+    }
+} catch { Write-Output ('INFO runtime_hook.inspect_error=' + $_.Exception.Message) }
+
 # ---------- CPU identity cache diagnostics (cosmetic; direct CPUID stays hardware) ----------
 try {
     $cpuReg = Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -ErrorAction SilentlyContinue

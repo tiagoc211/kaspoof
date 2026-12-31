@@ -501,3 +501,26 @@ MSDM, live GPU kernel-driver/DXGI/NVAPI/NVML UUIDs, live SPP/WMI activation
 state/tokens.dat/product-key bytes, and the temporary two-phase flow before UEFI
 reboot (user-mode SMBIOS cache only until reboot; disk filter manual load after
 reboot). No layer claims to change these live values.
+
+**Kernel runtime patch/hook prototype (post-5.0.1 layer).** `OemCfgRuntime.c/.h`
+is compiled into the same manually mapped `OemCfgFilter.sys` image (no new
+service, driver file, scheduled task or auto-load; DSE stays ON; no
+Defender-tamper/C2/license code). It provides a reusable x64 inline-detour
+planner/trampoline/restorer (5-byte rel32 when within +/-2 GiB, otherwise
+14-byte absolute indirect jump; strict decoder rejects control-flow/unsupported/
+out-of-range RIP-relative prologues; exact-byte restore with guard), a journaled
+kernel data-patch engine (expected-byte guard, idempotence, confirmed exact
+restore), a PE export resolver, and an init self-test of hook + trampoline +
+patch/guard/restore. `OEMCFG_STATS` appends `runtime_*` counters after the
+existing v4.5.21 prefix (loader `stats` prints them); `OemCfgLoader unload/remove`
+sends the new control-device `OEMCFG_IOCTL_RUNTIME_RESTORE` (`0x00222004`) so
+runtime hooks/patches are restored live while the disk filter remains attached
+until reboot. `consistency-check.ps1` reports `INFO runtime_hook.*` counts and
+`runtime.selftest_ok` when loaded. No domain hooks are installed beyond the
+private self-test; `docs/kernel-runtime-hooks.md` has the full feasibility
+matrix (CPUID requires a hypervisor/SMM/firmware; PatchGuard-protected core
+text/tables are never patched; NDIS/WMI/NSI/DXGI/NVAPI/NVML/SMBus/ACPI/
+Bluetooth targets need per-surface resolvers and ABI decoders; TPM/PCI/firmware
+remain hardware-backed). Windows x64 WDK build/reproducibility and
+real-hardware validation for this prototype are pending; host decoder/plan/
+journal vectors pass normal + ASAN/UBSAN.

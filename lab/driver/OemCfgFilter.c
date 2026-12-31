@@ -103,6 +103,8 @@ typedef struct _GUID {
 #include <ntdddisk.h>
 #endif
 
+#include "OemCfgRuntime.h"
+
 #define OEMCFG_SEED_MAX   96
 #define OEMCFG_SEED_MAX_LEN 63
 #define OEMCFG_TOKEN_LEN  12
@@ -193,6 +195,8 @@ static WCHAR g_CtlLinkNameBuf[64];
  * The original field order/size is preserved as a prefix; v4.5.21 appends
  * dynamic-attach and new-IOCTL counters (mirrored in OemCfgLoader.cpp). */
 #define OEMCFG_IOCTL_STATS 0x00222000u
+/* Restore runtime hooks/data patches without detaching live disk filters. */
+#define OEMCFG_IOCTL_RUNTIME_RESTORE 0x00222004u
 typedef struct _OEMCFG_STATS {
     ULONG magic;
     ULONG total_dev_control;
@@ -227,6 +231,23 @@ typedef struct _OEMCFG_STATS {
     ULONG protocol_cmd_patched;
     ULONG scsi_ata_patched;
     ULONG vpd89_patched;
+    /* Kernel runtime hook/patch prototype counters (OemCfgRuntime.c). */
+    ULONG runtime_magic;
+    ULONG runtime_version;
+    ULONG runtime_arch_supported;
+    ULONG runtime_selftest_ok;
+    ULONG runtime_selftest_hook_ok;
+    ULONG runtime_selftest_patch_ok;
+    ULONG runtime_resolver_ok;
+    ULONG runtime_hooks_installed;
+    ULONG runtime_hooks_removed;
+    ULONG runtime_hooks_active;
+    ULONG runtime_patches_applied;
+    ULONG runtime_patches_restored;
+    ULONG runtime_patches_active;
+    ULONG runtime_guard_rejects;
+    ULONG runtime_restore_all_ok;
+    ULONG runtime_last_status;
 } OEMCFG_STATS, *POEMCFG_STATS;
 static OEMCFG_STATS g_Stats = { 0x4F454D53u, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0 };
 
@@ -2815,9 +2836,27 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
         code = irpSp->Parameters.DeviceIoControl.IoControlCode;
         if (code == OEMCFG_IOCTL_STATS) {
             OEMCFG_STATS snap = g_Stats;
+            OEMCFG_RUNTIME_STATS rt;
             ULONG need = (ULONG)sizeof(snap);
             ULONG outCap = irpSp->Parameters.DeviceIoControl.OutputBufferLength;
             snap.attached_count = (ULONG)g_AttachedCount;
+            OemCfgRuntimeGetStats(&rt);
+            snap.runtime_magic = rt.magic;
+            snap.runtime_version = rt.version;
+            snap.runtime_arch_supported = rt.arch_supported;
+            snap.runtime_selftest_ok = rt.selftest_ok;
+            snap.runtime_selftest_hook_ok = rt.selftest_hook_ok;
+            snap.runtime_selftest_patch_ok = rt.selftest_patch_ok;
+            snap.runtime_resolver_ok = rt.resolver_ok;
+            snap.runtime_hooks_installed = rt.hooks_installed;
+            snap.runtime_hooks_removed = rt.hooks_removed;
+            snap.runtime_hooks_active = rt.hooks_active;
+            snap.runtime_patches_applied = rt.patches_applied;
+            snap.runtime_patches_restored = rt.patches_restored;
+            snap.runtime_patches_active = rt.patches_active;
+            snap.runtime_guard_rejects = rt.guard_rejects;
+            snap.runtime_restore_all_ok = rt.restore_all_ok;
+            snap.runtime_last_status = rt.last_status;
             if (need > outCap) need = outCap;
             if (Irp->AssociatedIrp.SystemBuffer != NULL && need >= sizeof(ULONG)) {
                 RtlCopyMemory(Irp->AssociatedIrp.SystemBuffer, &snap, need);
@@ -2826,6 +2865,20 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
             Irp->IoStatus.Status = STATUS_SUCCESS;
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
             return STATUS_SUCCESS;
+        }
+        if (code == OEMCFG_IOCTL_RUNTIME_RESTORE) {
+            OEMCFG_RUNTIME_STATS rt;
+            ULONG outCap = irpSp->Parameters.DeviceIoControl.OutputBufferLength;
+            int rc = OemCfgRuntimeRestoreAll();
+            OemCfgRuntimeGetStats(&rt);
+            Irp->IoStatus.Information = 0;
+            if (Irp->AssociatedIrp.SystemBuffer != NULL && outCap >= sizeof(ULONG)) {
+                *(ULONG *)Irp->AssociatedIrp.SystemBuffer = rt.restore_all_ok;
+                Irp->IoStatus.Information = (ULONG)sizeof(ULONG);
+            }
+            Irp->IoStatus.Status = (rc == OEMCFG_RUNTIME_OK) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return Irp->IoStatus.Status;
         }
         Irp->IoStatus.Status = STATUS_SUCCESS;
         Irp->IoStatus.Information = 0;
@@ -3340,6 +3393,7 @@ static VOID OemCfgFilterUnload(PDRIVER_OBJECT DriverObject)
     UNREFERENCED_PARAMETER(DriverObject);
 
     InterlockedExchange(&g_ShuttingDown, 1);
+    OemCfgRuntimeShutdown();
     KeAcquireSpinLock(&g_RetryLock, &oldIrql);
     KeReleaseSpinLock(&g_RetryLock, oldIrql);
     KeCancelTimer(&g_RetryTimer);
@@ -3390,6 +3444,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     UNREFERENCED_PARAMETER(RegistryPath);
 
     OemCfgFilterReadSeed();
+    OemCfgRuntimeInit();
 
     g_DriverObject = DriverObject;
     OemCfgFilterTrackerInit(&g_AttachTracker);

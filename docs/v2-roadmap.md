@@ -1314,3 +1314,34 @@ validated in the same combined cycle (see below).
   `EKPub` present) and ORIGINAL 100/0; Phase 2 auto-load/restore worked with
   TPM off. `--skip-tpm` remains host-tested only; direct TPM/TBS challenge
   impossible while firmware TPM is truly off.
+
+## Kernel runtime patch/hook prototype (post-5.0.1 layer)
+
+- [x] Reusable `OemCfgRuntime.c/.h` kernel runtime component linked into the
+  existing BYOVD-mapped filter image (DSE ON, manual two-phase, no auto-load,
+  no new service/file/task, no Defender-tamper/C2/license): x64 inline detour
+  planner/trampoline (rel32 or 14-byte absolute indirect jump, strict decoder,
+  control-flow/unsupported/range failures closed), exact restore guard,
+  journaled data-patch engine, PE export resolver, init self-test, MDL/IPI
+  safe code write, appended `runtime_*` stats, live restore-all IOCTL on
+  loader `unload/remove`.
+- [x] Host vectors (normal + ASAN/UBSAN) cover decoder cases, rel32/abs14
+  plans, trampoline RIP-relative relocation/NOP padding, rejection cases, and
+  data patch apply/guard/idempotence/restore/conflict; contract checks cover
+  build/loader/stats/consistency/docs; `consistency-check.ps1` reports
+  `INFO runtime_hook.*` and `runtime.selftest_ok` when loaded.
+- [ ] Domain kernel hooks are not installed beyond the private self-test;
+  precise feasibility matrix in `docs/kernel-runtime-hooks.md`:
+  - CPUID interception: **impossible without hypervisor/SMM/firmware** (ring-3
+    `cpuid` cannot be trapped by a kernel driver).
+  - PatchGuard-protected core kernel text/tables (SSDT/IDT/MSRs/ntoskrnl):
+    excluded.
+  - NDIS WMI/cached permanent MAC, `\Device\Nsi` rows, DXGI/D3DKMT/NVAPI/NVML/
+    NV-SMI, SMBus/SPD, ACPI/MSDM raw tables, Bluetooth radio BD_ADDR, PnP
+    instance paths: need per-surface fixed target resolvers/ABI decoders on
+    top of the engine (or signed bus/vendor drivers / hypervisor for complete
+    coverage); not claimed in this prototype.
+  - TPM attestation, direct PCI config, firmware/ACPI/AML and server-side
+    identities remain hardware/firmware/server-backed.
+- [ ] Windows x64 WDK compile/reproducibility and real-hardware validation for
+  this prototype: pending (host-only worktree; not run on VM/relay/DESKTOP).

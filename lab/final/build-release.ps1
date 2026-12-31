@@ -73,9 +73,11 @@ if ($UsePrebuilt) {
     )
     if ($byovd) {
         $srcFilter = Join-Path $Repo 'lab\driver\OemCfgFilter.c'
+        $srcRuntime = Join-Path $Repo 'lab\driver\OemCfgRuntime.c'
+        $srcRuntimeHdr = Join-Path $Repo 'lab\driver\OemCfgRuntime.h'
         $srcLoader = Join-Path $Repo 'lab\driver\byovd\OemCfgLoader.cpp'
         $srcVuln = Join-Path $Repo 'lab\driver\byovd\iqvw64e.sys'
-        foreach ($p in @($srcFilter, $srcLoader, $srcVuln)) { Require-File $p }
+        foreach ($p in @($srcFilter, $srcRuntime, $srcRuntimeHdr, $srcLoader, $srcVuln)) { Require-File $p }
         $buildScripts += @(
             (Join-Path $Repo 'lab\driver\build-filter.ps1'),
             (Join-Path $Repo 'lab\driver\byovd\build-loader.ps1')
@@ -101,7 +103,7 @@ if ($UsePrebuilt) {
     Invoke-BuildStep 'procctl' (Join-Path $Repo 'lab\build-procctl.ps1') @('-Arch', $Arch, '-Root', $BuildDir)
     Invoke-BuildStep 'uefi' (Join-Path $Repo 'lab\uefi\build-uefi.ps1') @('-Arch', $Arch, '-Src', (Join-Path $BuildDir 'uefi\OemCfgUefi.c'), '-Out', (Join-Path $BuildDir $uefiOutName))
     if ($byovd) {
-        Invoke-BuildStep 'filter' (Join-Path $Repo 'lab\driver\build-filter.ps1') @('-Src', $srcFilter, '-Out', (Join-Path $BuildDir 'OemCfgFilter.sys'), '-Arch', 'x64')
+        Invoke-BuildStep 'filter' (Join-Path $Repo 'lab\driver\build-filter.ps1') @('-Src', $srcFilter, '-RuntimeSrc', $srcRuntime, '-Out', (Join-Path $BuildDir 'OemCfgFilter.sys'), '-Arch', 'x64')
         Invoke-BuildStep 'loader' (Join-Path $Repo 'lab\driver\byovd\build-loader.ps1') @('-Src', $srcLoader, '-Out', (Join-Path $BuildDir 'OemCfgLoader.exe'), '-FilterSys', (Join-Path $BuildDir 'OemCfgFilter.sys'), '-VulnSys', $srcVuln, '-Arch', 'x64')
     }
 
@@ -204,7 +206,7 @@ if ($NotesFile -and (Test-Path -LiteralPath $NotesFile)) { Copy-Into $NotesFile 
 
 $sourceHashLines = @()
 $sourceList = @('lab\CfgCtl.cpp', 'lab\ProcCtl.cpp', 'lab\uefi\OemCfgUefi.c', 'lab\final\kaspoof.ps1', 'lab\final\kaspoof.ico', 'lab\netcfg.ps1', 'lab\edid-override.ps1', 'lab\consistency-check.ps1')
-if ($byovd) { $sourceList += @('lab\driver\OemCfgFilter.c', 'lab\driver\byovd\OemCfgLoader.cpp', 'lab\driver\byovd\iqvw64e.sys') }
+if ($byovd) { $sourceList += @('lab\driver\OemCfgFilter.c', 'lab\driver\OemCfgRuntime.c', 'lab\driver\OemCfgRuntime.h', 'lab\driver\byovd\OemCfgLoader.cpp', 'lab\driver\byovd\iqvw64e.sys') }
 foreach ($s in $sourceList) {
     $sp = Join-Path $Repo $s
     if (Test-Path -LiteralPath $sp) {
@@ -264,6 +266,7 @@ $notes = @(
     '  V5.0.1: restore hotfix: registry value restore recreates the self-healing SYSTEM\HardwareConfig\Current key if deep-clean/trace purge removed it after apply; deep-clean skips deleting Current/LastConfig while cfg-journal.dat is active; restore/mac/edid/smbios native calls run with EAP=Continue and a non-zero cfgctl restore rc is surfaced with the journal kept instead of aborting on stderr.',
     '  V5.0.1: network apply fix: define $restartName from the resolved adapter name in the apply loop (review regression left it undefined, causing Get-NetAdapter -Name $null ParameterBindingValidationException after the first adapter); apply now completes all selected adapters including renamed/non-ASCII names, with rollback/revert covered.',
     '  V5.0.1: TPM attestation layer: CfgCtl journal/restore + boot re-scrub now covers Endorsement EKCert/EKPub caches, Admin SRKPub/WindowsAIKPub/PlatformQuoteKeys values/subkeys + IntermediateCACertStore Certificates entries, and Windows measured-boot log files (file journal records); consistent with TPM on/off. Opt-in UEFI tpm=hide (kaspoof -HideTpm, BitLocker-guarded, default off) builds a relocated ACPI XSDT/RSDT copy without TPM2/TCPA tables (valid checksums) and drops SMBIOS Type 43 on the patched copy; restore/probe boot restores TPM visibility. Read-only diagnostics cover local TPM inventory presence (state/mfg/fw/spec, live EK key/cert counts, EKPub SHA-8, Admin/AIK/quote/IntermediateCA, measured logs) without raw keys/certs/thumbprints/issuers; no EK/cert chain is fabricated, and the firmware NVRAM EK copy remains a hardware residual. Hardware-rooted EK/AIK/SRK/PCR/direct TPM-TBS challenges (incl. FACEIT EK SHA-256) remain residual while TPM is enabled and not hidden; EAC/FACEIT/Ricochet/ACE require TPM2+Secure Boot and Vanguard/EA may require IOMMU/VBS/HVCI (kaspoof needs Secure Boot OFF/clears VBS/HVCI/blocklist, so these are reported honestly, not spoofed); Windows Hello NGC containers/owner auth/BitLocker/root CA stores untouched; consistency/audit/status report counts/booleans only.',
+    '  kernel runtime hook prototype (post-5.0.1 layer): reusable OemCfgRuntime.c/.h linked into the BYOVD-mapped filter: x64 inline detour planner/trampoline (rel32 or 14-byte absolute indirect jump, strict decoder, rejects control-flow/unsupported/out-of-range RIP-relative prologues), writable-MDL alias + KeIpiGenericCall cross-CPU barrier, exact-byte restore guard, journaled kernel data-patch engine with expected-byte guard/idempotence/exact restore, PE export resolver for follow-up driver hooks, init self-test of hook+trampoline+patch+guard+restore, stats fields appended after the v4.5.21 prefix (loader stats prints runtime_*), live restore-all IOCTL on unload (filter stays attached), DSE ON/manual two-phase/no auto-load/no Defender-tamper/no C2/license; docs/kernel-runtime-hooks.md feasibility matrix (CPUID requires hypervisor/SMM/firmware; PatchGuard-protected text/tables excluded; NDIS/WMI/GPU/SMBus/ACPI targets need per-surface resolvers/decoders and are documented residual/hardware-backed); host decoder/plan/journal vectors normal+ASAN/UBSAN.',
     '  V5.0.0: GPU UUID cache layer: reachable registry/cache copies (display Enum instances + Device Parameters, display class keys, Control\Video adapter keys, NVIDIA Global/CoProcManager native + WOW6432Node ClientUUID/PersistenceIdentifier/ChipsetMatchID caches) derive deterministic v4 UUIDs and GPU-<uuid> tokens from the seed, journal/restore exact originals and scrub idempotently from journal originals; consistency reports copies/counts/hashes and shape only; derived_v4 is INFO-only (never false-FAIL in ORIGINAL/--skip-gpu/read-only keys); live kernel-driver/DXGI/NVAPI/NVML GPU UUID remains residual.',
     '  V5.0.0: NIC permanent-MAC layer: broader journaled registry copy scrub (class/Ndi, Control\Network, Tcpip/Tcpip6 interfaces, Enum, service key, NetworkCards) with boot/periodic reapply write-ahead for new copies, GUID brace/case normalization, honest NDIS evidence from Get-NetAdapter/MSFT_NetAdapter.PermanentAddress and MIB_IF_ROW2.PermanentPhysicalAddress, Bluetooth PAN/virtual adapters attempt class-key NetworkAddress safely or report skipped_unsupported, shared-prefix Wi-Fi/Bluetooth PAN sibling MACs stay coherent (same 5-byte prefix and preserved last-byte delta, LAA/global class rules), vwifimp/wanarp services deliberately left untouched; live NDIS PermanentAddress remains residual.',
     '  V5.0.0: New identity default seed is 128-bit random (16 bytes -> 32 hex chars, master-<32hex> = 39 printable ASCII chars inside the 1-63 printable-ASCII contract); custom 1-63 printable-ASCII seeds remain accepted unchanged; seed/ESP config still stored in plaintext on ESP and seed registry value (documented residual).',

@@ -607,3 +607,28 @@ If a boot failure occurs, use WinRE Command Prompt to restore the disk stack:
 - Set the ESP UEFI config to `mode=probe`.
 - Reboot, then reinstall/reapply with the fixed installer (never delete/recreate
   a running boot-start service; hot-swap the `.sys` file instead).
+
+## Kernel runtime hook prototype (post-5.0.1 layer, host-only)
+
+Added `OemCfgRuntime.c/.h` linked into the existing BYOVD-mapped filter image:
+reusable x64 inline detour planner/trampoline/restorer (rel32 or 14-byte
+absolute indirect jump, strict prologue decoder, exact-byte guard/restore),
+journaled kernel data-patch engine (expected guard, idempotence, confirmed
+exact restore), PE export resolver, init self-test, writable-MDL alias +
+`KeIpiGenericCall` cross-CPU barrier, appended `OEMCFG_STATS` `runtime_*`
+fields (loader `stats` prints them), and live restore-all IOCTL `0x00222004`
+called by loader `unload`/`remove` without detaching the disk filter. No new
+service, auto-load task, Defender/tamper change, C2/license code, or hardcoded
+ID output; DSE stays ON and the manual two-phase flow is unchanged.
+`docs/kernel-runtime-hooks.md` records the precise feasibility matrix:
+CPUID interception requires a hypervisor/SMM/firmware; PatchGuard-protected
+core text/tables are excluded; NDIS/WMI/NSI, DXGI/NVAPI/NVML, SMBus/SPD,
+ACPI/MSDM raw tables, Bluetooth radio and PnP instance paths need fixed
+per-surface target resolvers/ABI decoders (or signed bus/vendor drivers/
+hypervisor for complete coverage) and no domain hooks are claimed installed
+beyond the private self-test. Host validation: `tests/test_kernel_runtime_hooks.py`
+runs `tests/test_kernel_runtime_vectors.c` (normal + ASAN/UBSAN) plus
+source/build/loader/stats/consistency/docs contract checks; full host pytest
+suite passes. Windows x64 WDK build, reproducibility and real-hardware
+validation of this layer remain pending (not run in the isolated host worktree;
+no VM/relay/DESKTOP state touched).
