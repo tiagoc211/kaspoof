@@ -373,6 +373,20 @@ is flashed and no auto-load task is added (manual two-phase remains).
   claimed to change the server-side identity. Changing `data.dat` would break
   its RSA/AES/HMAC integrity and activation, so it is backup/restore-only.
 
+- [x] **Supplemental EAC/HWID surface additions (post-5.0.1)**: WAT
+  `AdminObject\Store\MachineId` (EAC `GetMachineId` hashes it) is derived/
+  journaled/scrubbed; Windows Update `SusClientId`, `PingID`,
+  `ClientId`/`ClientID`, `WUClientId`, `AccountDomainSid` native+WOW are
+  derived and `SusClientIdValidation` (348-byte blob bound to old
+  SusClientId) is dropped/kept deleted on scrub so Windows regenerates it;
+  `--machine-sid` opt-in derives SECURITY/SAM machine SID components and
+  moves local-machine ProfileList SID keys consistently (journaled keytree
+  moves, exact restore, high-risk opt-in); DUID/OneSettings caches already
+  covered. Residual: BCD object GUIDs are boot-critical (bootmgr/BCD element
+  references; renaming can leave Windows unbootable) and reported hash/count
+  only in consistency, not rewritten; encrypted physical store WMI state and
+  server-side MSA/activation identities impossible locally.
+
 ## V5.0 identity realism, activation and cross-layer coherence (5.0.0)
 
 V5.0.0 is the post-4.5.27 release line. The build/verify scripts default to
@@ -1620,3 +1634,4 @@ validated in the same combined cycle (see below).
   vendor paths, and complete coverage require hypervisor/signed driver/
   firmware.
 kaspoof CLI exposes the activation opt-ins as `-ProductKeys`, `-SppTokens`, `-SppIdentifiers` and `-SkipMsa` (defaults unchanged; use with `-Mode new-identity` / `-Mode repair`).
+kaspoof CLI exposes the activation opt-ins as `-ProductKeys`, `-SppTokens`, `-SppIdentifiers` and `-SkipMsa`, `-MachineSid` (defaults unchanged; use with `-Mode new-identity` / `-Mode repair`).

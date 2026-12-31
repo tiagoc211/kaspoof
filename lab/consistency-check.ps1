@@ -1228,6 +1228,95 @@ try {
     }
 } catch { Write-Output ('INFO activation.check.error=' + $_.Exception.Message) }
 
+# ---------- WAT / Windows Update / machine SID / ProfileList / BCD / DUID ----------
+# Hash/count/boolean checks only (never raw MachineId/SIDs/GUIDs/DUIDs).
+try {
+    $watKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows Activation Technologies\AdminObject\Store'
+    $wat = $null
+    try { $wat = (Get-ItemProperty -LiteralPath $watKey -Name 'MachineId' -ErrorAction Stop).MachineId } catch { }
+    Write-Output ('INFO wat.machineid_present=' + ($null -ne $wat) + ' len=' + $(if ($null -ne $wat) { ([string]$wat).Length } else { 0 }) + ' sha8=' + (Sha8 ([string]$wat)))
+    $wuKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate'
+    $wu = Get-ItemProperty -LiteralPath $wuKey -ErrorAction SilentlyContinue
+    if ($null -ne $wu) {
+        foreach ($wn in @('SusClientId', 'ClientId', 'ClientID', 'PingID', 'AccountDomainSid')) {
+            $wp = $wu.PSObject.Properties[$wn]
+            if ($null -ne $wp -and $null -ne $wp.Value) {
+                $wv = if ($wp.Value -is [byte[]]) { Sha8Bytes $wp.Value } else { Sha8 ([string]$wp.Value) }
+                Write-Output ('INFO winupdate.' + $wn + '_present=True value=' + $wv)
+            }
+        }
+        $wvld = $wu.PSObject.Properties['SusClientIdValidation']
+        if ($null -ne $wvld -and $null -ne $wvld.Value) {
+            $vlen = if ($wvld.Value -is [byte[]]) { $wvld.Value.Length } else { ([string]$wvld.Value).Length }
+            $vsha = if ($wvld.Value -is [byte[]]) { Sha8Bytes $wvld.Value } else { Sha8 ([string]$wvld.Value) }
+            Write-Output ('INFO winupdate.SusClientIdValidation_present=True len=' + $vlen + ' sha8=' + $vsha + ' should_be_dropped_on_rotate=True')
+        } else {
+            Write-Output 'INFO winupdate.SusClientIdValidation_present=False'
+        }
+    } else {
+        Write-Output 'INFO winupdate.present=False'
+    }
+} catch { Write-Output ('INFO winupdate.check.error=' + $_.Exception.Message) }
+
+try {
+    $sidKey = 'SECURITY\Policy\PolAcDmS'
+    $sidBytes = $null
+    $lsaKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sidKey, $false)
+    if ($null -ne $lsaKey) {
+        $sidBytes = $lsaKey.GetValue('')
+        $lsaKey.Close()
+    }
+    $sidText = ''
+    if ($sidBytes -is [byte[]] -and $sidBytes.Length -ge 24 -and $sidBytes[0] -eq 1 -and $sidBytes[1] -ge 4 -and $sidBytes[7] -eq 5) {
+        $parts = @('S', [int]$sidBytes[0], [int]$sidBytes[7])
+        for ($i = 0; $i -lt [int]$sidBytes[1]; $i++) {
+            $parts += [BitConverter]::ToUInt32($sidBytes, 8 + $i * 4)
+        }
+        $sidText = ($parts -join '-')
+    }
+    Write-Output ('INFO sid.machine_present=' + ($sidBytes -is [byte[]]) + ' len=' + $(if ($sidBytes -is [byte[]]) { $sidBytes.Length } else { 0 }) + ' shape_valid=' + ($sidText.Length -gt 0) + ' sha8=' + (if ($sidBytes -is [byte[]]) { Sha8Bytes $sidBytes } else { '' }))
+    $plRoot = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+    $plSids = @()
+    $plSidValMatch = 0
+    foreach ($plk in @(Get-ChildItem -LiteralPath $plRoot -ErrorAction SilentlyContinue)) {
+        $nm = [string]$plk.PSChildName
+        if ($nm -match '^S-1-5-[0-9-]+$') {
+            $plSids += $nm
+            try {
+                $sb = (Get-ItemProperty -LiteralPath $plk.PSPath -Name 'Sid' -ErrorAction Stop).Sid
+                if ($sb -is [byte[]] -and $sb.Length -ge 28 -and $sb[0] -eq 1 -and $sb[1] -ge 5 -and $sb[7] -eq 5) {
+                    $sp = @('S', [int]$sb[0], [int]$sb[7])
+                    for ($i = 0; $i -lt [int]$sb[1]; $i++) { $sp += [BitConverter]::ToUInt32($sb, 8 + $i * 4) }
+                    if ((($sp -join '-') -eq $nm)) { $plSidValMatch++ }
+                }
+            } catch { }
+        }
+    }
+    $plSorted = $plSids | Sort-Object
+    $localMatch = 0
+    if ($sidText.Length -gt 0) {
+        foreach ($s in $plSorted) { if ($s.StartsWith($sidText + '-')) { $localMatch++ } }
+    }
+    Write-Output ('INFO sid.profilelist count=' + $plSorted.Count + ' sid_value_matches_key=' + $plSidValMatch + ' machine_prefix_matches=' + $localMatch + ' sid_set_sha8=' + (Sha8 (($plSorted -join "`n"))))
+} catch { Write-Output ('INFO sid.check.error=' + $_.Exception.Message) }
+
+try {
+    $bcdText = (& bcdedit.exe /enum /v 2>$null | Out-String)
+    $bcdGuids = @([regex]::Matches($bcdText, '\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}') | ForEach-Object { $_.Value.ToUpperInvariant() } | Sort-Object -Unique)
+    Write-Output ('INFO bcd.objects=' + $bcdGuids.Count + ' guid_set_sha8=' + (Sha8 (($bcdGuids -join "`n"))) + ' residual=boot_critical_bcd_object_guids_not_rewritten')
+} catch { Write-Output 'INFO bcd.objects=0 residual=bcdedit_unavailable' }
+
+try {
+    $duid = $null
+    try { $duid = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name 'Dhcpv6DUID' -ErrorAction Stop).Dhcpv6DUID } catch { }
+    $duidCopies = 0
+    foreach ($ik in @(Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces' -ErrorAction SilentlyContinue)) {
+        $iv = Get-ItemProperty -LiteralPath $ik.PSPath -Name 'Dhcpv6DUID' -ErrorAction SilentlyContinue
+        if ($null -ne $iv -and $null -ne $iv.Dhcpv6DUID) { $duidCopies++ }
+    }
+    Write-Output ('INFO dhcpv6.duid_present=' + ($duid -is [byte[]]) + ' len=' + $(if ($duid -is [byte[]]) { $duid.Length } else { 0 }) + ' sha8=' + $(if ($duid -is [byte[]]) { Sha8Bytes $duid } else { '' }) + ' interface_copies=' + $duidCopies)
+} catch { }
+
 # ---------- local MSA PUID/GDID/OneSettings/telemetry caches ----------
 # Hash/count/boolean checks only; never print LID/PUID/GDID/device IDs.
 try {

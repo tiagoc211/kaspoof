@@ -318,6 +318,47 @@ def test_token_store_v3_reference_vectors() -> None:
         assert str(exc) != "malformed token store accepted"
 
 
+def _derive_u32(seed: str, domain: str, value: int) -> int:
+    if value == 0:
+        return 0
+    h = _sha(f"hwidlab/activation/v1/{domain}:{seed}:{value}".encode())
+    out = int.from_bytes(h[:4], "little")
+    if out == value:
+        out ^= 0x5A5A5A5A
+    return out or 1
+
+
+def _derive_sid21(seed: str, sid: str) -> str:
+    prefix = "S-1-5-21-"
+    assert sid.startswith(prefix)
+    parts = sid[len(prefix):].split("-")
+    a, b, c = int(parts[0]), int(parts[1]), int(parts[2])
+    na = _derive_u32(seed, "machine-sid-1", a)
+    nb = _derive_u32(seed, "machine-sid-2", b)
+    nc = _derive_u32(seed, "machine-sid-3", c)
+    return f"S-1-5-21-{na}-{nb}-{nc}" + ("-" + "-".join(parts[3:]) if len(parts) > 3 else "")
+
+
+def _derive_wat(seed: str, orig: str) -> str:
+    if len(orig) == 38 and orig[0] == "{" and orig[-1] == "}":
+        core = orig[1:-1].lower()
+        return _format_uuid(_derive_uuid(seed, "wat-admin-machine-id:" + core), True, True)
+    return _derive_fixed_token(seed, "wat-admin-machine-id", orig)
+
+
+def test_sid_wat_windows_update_reference_vectors() -> None:
+    assert _derive_sid21("test-seed", "S-1-5-21-111111111-222222222-333333333-1001") == (
+        "S-1-5-21-4287480064-1541173385-3131267367-1001"
+    )
+    assert _derive_sid21("other-seed", "S-1-5-21-111111111-222222222-333333333-1001") == (
+        "S-1-5-21-2945084882-1154519904-3667948595-1001"
+    )
+    assert _derive_wat("test-seed", "0123456789ABCDEF0123456789ABCDEF") == "2547176857CCBBFC7346701604EBEEEC"
+    assert _derive_wat("test-seed", "{DF96023B-DCD9-4BE2-AFA0-C6C871159EBE}") == (
+        "{6E8F8347-39DB-4786-81DA-3E7FFCCA9827}"
+    )
+
+
 def test_msa_telemetry_reference_vectors() -> None:
     assert _derive_fixed_token("test-seed", "msa-gdid", "0018A1B2C3D4E5F6") == "2032A2E8E4A8B8E4"
     assert _derive_fixed_token("other-seed", "msa-gdid", "0018A1B2C3D4E5F6") == "1909B4A7A0C4D0B8"
@@ -390,6 +431,28 @@ def test_cfgctl_full_activation_surface_contract() -> None:
         "SPP metadata rewritten" if False else "metadata rewritten",
         "data.dat/cache store untouched",
         "encrypted/integrity-protected",
+        "kActivationWatStoreKey",
+        "DeriveWatMachineIdText",
+        "kWindowsUpdateKey",
+        "kWindowsUpdateWowKey",
+        "SusClientIdValidation",
+        "AccountDomainSid",
+        "PingID",
+        "kMachineSidSecurityKey",
+        "kMachineSidSamKeyA",
+        "kMachineSidSamKeyB",
+        "kProfileListKey",
+        "DeriveSid21Text",
+        "DeriveSidBinary",
+        "DeriveSamVLast12",
+        "AddMachineSidPlan",
+        "ScrubMachineSidLayer",
+        "--machine-sid",
+        "# machine-sid active",
+        "activation machine sid derive golden",
+        "activation machine sid binary golden",
+        "activation machine sid sam v golden",
+        "activation wat machineid derive golden",
     ):
         assert token in cfg, token
     # New ProductId copies include IE Registration WOW + DefaultProductKey keys.
@@ -402,7 +465,7 @@ def test_cfgctl_full_activation_surface_contract() -> None:
     assert "original hidden" in cfg or "journaled original" in cfg
     assert "IsActivationSensitiveLogKey" in cfg
     kas = _read("lab/final/kaspoof.ps1")
-    for token in ("--spp-identifiers", "--product-keys", "--spp-tokens", "--skip-msa", "[switch]$ProductKeys", "[switch]$SppTokens"):
+    for token in ("--spp-identifiers", "--product-keys", "--spp-tokens", "--skip-msa", "--machine-sid", "[switch]$ProductKeys", "[switch]$SppTokens", "[switch]$MachineSid"):
         assert token in kas, token
     # Selftest labels for new vectors.
     for label in (
@@ -454,6 +517,14 @@ def test_consistency_check_activation_full_contract() -> None:
         "INFO telemetry.diagtrack",
         "residual=live_spp_token_store_not_modified",
         "residual=product_key_untouched",
+        "INFO wat.machineid_present=",
+        "INFO winupdate.",
+        "SusClientIdValidation_present=",
+        "INFO sid.machine_present=",
+        "INFO sid.profilelist",
+        "INFO bcd.objects=",
+        "INFO dhcpv6.duid_present=",
+        "residual=boot_critical_bcd_object_guids_not_rewritten",
     ):
         assert token in cons, token
     for forbidden in (
@@ -487,6 +558,11 @@ def test_docs_cover_full_activation_and_server_side_limits() -> None:
             "onesettings",
             "telemetry",
             "server-side",
+            "wat",
+            "bcd",
+            "--machine-sid",
+            "profilelist",
+            "susclientid",
             "cannot be changed locally" if name != "readme" else "locally impossible",
         ):
             assert token in low, (name, token)

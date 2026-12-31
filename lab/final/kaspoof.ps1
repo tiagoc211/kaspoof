@@ -49,7 +49,8 @@ param(
     [switch]$SppIdentifiers,
     [switch]$ProductKeys,
     [switch]$SppTokens,
-    [switch]$SkipMsa
+    [switch]$SkipMsa,
+    [switch]$MachineSid
 )
 
 $ErrorActionPreference = 'Stop'
@@ -1508,6 +1509,7 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag, [switch]$Hi
         if ($ProductKeys) { $applyArgs += '--product-keys' }
         if ($SppTokens) { $applyArgs += '--spp-tokens' }
         if ($SkipMsa) { $applyArgs += '--skip-msa' }
+        if ($MachineSid) { $applyArgs += '--machine-sid' }
         if (-not (Test-Path -LiteralPath $DiskLoader)) { $applyArgs += '--skip-diskpnp' }
         $r = & $Hwidctl @applyArgs 2>&1 | Out-String
         $rc = $LASTEXITCODE
@@ -2533,6 +2535,7 @@ function Invoke-Repair {
     if ($ProductKeys) { $repairApply += '--product-keys' }
     if ($SppTokens) { $repairApply += '--spp-tokens' }
     if ($SkipMsa) { $repairApply += '--skip-msa' }
+    if ($MachineSid) { $repairApply += '--machine-sid' }
     if (-not (Test-Path -LiteralPath $DiskLoader)) { $repairApply += '--skip-diskpnp' }
     if (Test-Path -LiteralPath $HwidJournal) {
         if (-not (Test-Path -LiteralPath $Hwidctl)) { throw ('cfgctl.exe missing; cannot restore/repair journal at ' + $HwidJournal) }

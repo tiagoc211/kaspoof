@@ -509,6 +509,20 @@ licensing and local MSA/telemetry layer:
   `MSDM` key remain explicit residuals and cannot be changed locally; no online
   or server-side claims are made. Host tests only (no real-hardware E2E claimed).
 
+- [x] **Supplemental EAC/HWID surface additions (post-5.0.1)**: WAT
+  `AdminObject\Store\MachineId` (EAC `GetMachineId` hashes it) is derived/
+  journaled/scrubbed; Windows Update `SusClientId`, `PingID`,
+  `ClientId`/`ClientID`, `WUClientId`, `AccountDomainSid` native+WOW are
+  derived and `SusClientIdValidation` (348-byte blob bound to old
+  SusClientId) is dropped/kept deleted on scrub so Windows regenerates it;
+  `--machine-sid` opt-in derives SECURITY/SAM machine SID components and
+  moves local-machine ProfileList SID keys consistently (journaled keytree
+  moves, exact restore, high-risk opt-in); DUID/OneSettings caches already
+  covered. Residual: BCD object GUIDs are boot-critical (bootmgr/BCD element
+  references; renaming can leave Windows unbootable) and reported hash/count
+  only in consistency, not rewritten; encrypted physical store WMI state and
+  server-side MSA/activation identities impossible locally.
+
 ## V5.0.0 release notes and validation status
 
 Version defaults in `lab/final/build-release.ps1` and
@@ -802,3 +816,4 @@ Host vectors updated (`tests/test_kernel_runtime_vectors.c` normal + ASAN/UBSAN,
 contract tests); Windows x64 WDK/reproducibility/hardware validation for this
 supplement remains pending.
 kaspoof CLI exposes the activation opt-ins as `-ProductKeys`, `-SppTokens`, `-SppIdentifiers` and `-SkipMsa` (defaults unchanged; use with `-Mode new-identity` / `-Mode repair`).
+kaspoof CLI exposes the activation opt-ins as `-ProductKeys`, `-SppTokens`, `-SppIdentifiers` and `-SkipMsa`, `-MachineSid` (defaults unchanged; use with `-Mode new-identity` / `-Mode repair`).

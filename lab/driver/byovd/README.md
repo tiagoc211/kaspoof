@@ -622,3 +622,16 @@ installed; HWID-Privacy CPU items are aligned through registry/SMBIOS Type 4
 and the virtual CPUID IOCTL, and per-slot memory serials through Type 17 plus
 the virtual SPD cache IOCTL (direct SMBus reads still hardware).
 kaspoof CLI opt-ins: `-ProductKeys`, `-SppTokens`, `-SppIdentifiers`, `-SkipMsa`.
+kaspoof CLI opt-ins: `-ProductKeys`, `-SppTokens`, `-SppIdentifiers`, `-SkipMsa`, `-MachineSid`.
+
+**Supplemental EAC/HWID additions.** CfgCtl also derives/journals/scrubs the
+WAT `AdminObject\Store\MachineId` (EAC hashes it), Windows Update
+`SusClientId`, `PingID`, `ClientId`/`ClientID`, `WUClientId`, `AccountDomainSid`
+and drops `SusClientIdValidation` (348-byte blob bound to the old
+SusClientId; scrub keeps it removed so Windows regenerates it), and the
+existing DHCPv6 DUID/OneSettings caches. Opt-in `--machine-sid` derives
+SECURITY/SAM machine SID components and moves local-machine ProfileList SID
+keys with journaled restore (high risk: local account/profile ACLs; default
+skipped). BCD object GUIDs are boot-critical and only reported hash/count by
+consistency (not rewritten); server-side MSA/activation identities remain
+impossible locally.

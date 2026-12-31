@@ -1910,6 +1910,7 @@ struct JournalFile {
     bool tpmLayerActive = false;
     bool productKeysActive = false;
     bool sppTokensActive = false;
+    bool machineSidActive = false;
 };
 
 std::string CheckedField(const std::wstring& text) {
@@ -2009,7 +2010,7 @@ std::string JournalUnprotect(const std::string& enc, bool* ok) {
 
 std::string JournalEncode(const std::wstring& seed, const std::vector<JournalRec>& recs,
                           int tpmLayer = -1, bool productKeysActive = false,
-                          bool sppTokensActive = false) {
+                          bool sppTokensActive = false, bool machineSidActive = false) {
     const std::string seedUtf8 = WideToUtf8(seed);
     std::string body;
     for (const JournalRec& rec : recs) {
@@ -2035,6 +2036,7 @@ std::string JournalEncode(const std::wstring& seed, const std::vector<JournalRec
     else if (tpmLayer == 0) v2 += "# tpm-layer skipped\n";
     if (productKeysActive) v2 += "# activation-product-keys active\n";
     if (sppTokensActive) v2 += "# spp-tokens active\n";
+    if (machineSidActive) v2 += "# machine-sid active\n";
     v2 += JournalBase64(JournalXor(seedUtf8, body)) + "\n";
     bool ok = false;
     const std::string prot = JournalProtect(v2, &ok);
@@ -2093,6 +2095,8 @@ JournalFile JournalDecodeV1(const std::string& text) {
                 out.productKeysActive = true;
             } else if (line == "# spp-tokens active") {
                 out.sppTokensActive = true;
+            } else if (line == "# machine-sid active") {
+                out.machineSidActive = true;
             }
             continue;
         }
@@ -2179,7 +2183,7 @@ JournalFile JournalDecode(const std::string& text) {
                     seedHeader = line.substr(prefix.size());
                 } else if (line == "# tpm-layer active" || line == "# tpm-layer skipped" ||
                            line == "# activation-product-keys active" ||
-                           line == "# spp-tokens active") {
+                           line == "# spp-tokens active" || line == "# machine-sid active") {
                     extraHeaders += line + "\n";
                 }
             } else {
@@ -2430,7 +2434,7 @@ bool SetSppServiceRunning(bool run) {
 
 void WriteJournal(const std::wstring& seed, const std::vector<JournalRec>& recs,
                   int tpmLayer = -1, bool productKeysActive = false,
-                  bool sppTokensActive = false) {
+                  bool sppTokensActive = false, bool machineSidActive = false) {
     if (!CreateDirectoryW(kProgramDir, nullptr)) {
         DWORD err = GetLastError();
         if (err != ERROR_ALREADY_EXISTS) {
@@ -2439,7 +2443,7 @@ void WriteJournal(const std::wstring& seed, const std::vector<JournalRec>& recs,
     }
     const std::wstring tmp = std::wstring(kJournalPath) + L".tmp";
     WriteTextFileFlushed(tmp, JournalEncode(seed, recs, tpmLayer, productKeysActive,
-                                             sppTokensActive));
+                                             sppTokensActive, machineSidActive));
     if (!MoveFileExW(tmp.c_str(), kJournalPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DWORD err = GetLastError();
         DeleteFileW(tmp.c_str());
@@ -5117,6 +5121,16 @@ const wchar_t* const kActivationWatStoreWowKey =
     L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Windows Activation Technologies\\AdminObject\\Store";
 const wchar_t* const kActivationMsLicensingWowHardwareKey =
     L"SOFTWARE\\WOW6432Node\\Microsoft\\MSLicensing\\HardwareID";
+    L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows Activation Technologies\\AdminObject\\Store";
+const wchar_t* const kWindowsUpdateKey =
+    L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate";
+const wchar_t* const kWindowsUpdateWowKey =
+    L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate";
+const wchar_t* const kMachineSidSecurityKey = L"SECURITY\\Policy\\PolAcDmS";
+const wchar_t* const kMachineSidSamKeyA = L"SAM\\SAM\\Domains\\Account";
+const wchar_t* const kMachineSidSamKeyB = L"SAM\\Domains\\Account";
+const wchar_t* const kProfileListKey =
+    L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList";
 const wchar_t* const kSppTokenStoreV3Path =
     L"C:\\Windows\\System32\\spp\\store\\2.0\\tokens.dat";
 const wchar_t* const kSppPhysicalStoreV3Path =
@@ -5955,6 +5969,92 @@ std::string DeriveTelemetryDeviceIdText(const std::string& seed, const std::stri
     return DeriveFixedAsciiToken(seed, kTelemetryDeviceIdDomain, orig);
 }
 
+std::string DeriveWatMachineIdText(const std::string& seed, const std::string& orig) {
+    if (orig.empty()) return orig;
+    std::string out;
+    if (DeriveActivationGuidText(seed, "wat-admin-machine-id", orig, out)) return out;
+    return DeriveFixedAsciiToken(seed, "wat-admin-machine-id", orig);
+}
+
+bool ParseSid21Prefix(const std::string& sid, uint32_t& a, uint32_t& b, uint32_t& c,
+                      size_t& tailPos) {
+    unsigned int ua = 0, ub = 0, uc = 0;
+    int consumed = 0;
+    if (std::sscanf(sid.c_str(), "S-1-5-21-%u-%u-%u%n", &ua, &ub, &uc, &consumed) != 3) {
+        return false;
+    }
+    if (consumed <= 0 || static_cast<size_t>(consumed) > sid.size()) return false;
+    if (static_cast<size_t>(consumed) < sid.size() && sid[static_cast<size_t>(consumed)] != '-') {
+        return false;
+    }
+    a = static_cast<uint32_t>(ua);
+    b = static_cast<uint32_t>(ub);
+    c = static_cast<uint32_t>(uc);
+    tailPos = static_cast<size_t>(consumed);
+    return true;
+}
+
+void DeriveMachineSidComponents(const std::string& seed, uint32_t a, uint32_t b, uint32_t c,
+                                uint32_t& na, uint32_t& nb, uint32_t& nc) {
+    na = DeriveActivationU32(seed, "machine-sid-1", a);
+    nb = DeriveActivationU32(seed, "machine-sid-2", b);
+    nc = DeriveActivationU32(seed, "machine-sid-3", c);
+}
+
+bool DeriveSid21Text(const std::string& seed, const std::string& orig, std::string& out) {
+    uint32_t a = 0, b = 0, c = 0;
+    size_t tail = 0;
+    if (!ParseSid21Prefix(orig, a, b, c, tail)) return false;
+    uint32_t na = 0, nb = 0, nc = 0;
+    DeriveMachineSidComponents(seed, a, b, c, na, nb, nc);
+    char prefix[96];
+    std::snprintf(prefix, sizeof(prefix), "S-1-5-21-%u-%u-%u", na, nb, nc);
+    out = std::string(prefix) + orig.substr(tail);
+    return out != orig;
+}
+
+bool ParseSidBinaryComponents(const Bytes& data, uint32_t& a, uint32_t& b, uint32_t& c) {
+    if (data.size() < 24) return false;
+    if (data[0] != 1 || data[1] < 4) return false;
+    for (size_t i = 2; i < 7; ++i) {
+        if (data[i] != 0) return false;
+    }
+    if (data[7] != 5) return false;
+    if (ReadLe32At(data, 8) != 21) return false;
+    a = ReadLe32At(data, 12);
+    b = ReadLe32At(data, 16);
+    c = ReadLe32At(data, 20);
+    return true;
+}
+
+bool DeriveSidBinary(const std::string& seed, const Bytes& orig, Bytes& out) {
+    uint32_t a = 0, b = 0, c = 0;
+    if (!ParseSidBinaryComponents(orig, a, b, c)) return false;
+    uint32_t na = 0, nb = 0, nc = 0;
+    DeriveMachineSidComponents(seed, a, b, c, na, nb, nc);
+    out = orig;
+    WriteLe32At(out, 12, na);
+    WriteLe32At(out, 16, nb);
+    WriteLe32At(out, 20, nc);
+    return out != orig;
+}
+
+bool DeriveSamVLast12(const std::string& seed, const Bytes& orig, Bytes& out) {
+    if (orig.size() < 12) return false;
+    const size_t off = orig.size() - 12;
+    const uint32_t a = ReadLe32At(orig, off);
+    const uint32_t b = ReadLe32At(orig, off + 4);
+    const uint32_t c = ReadLe32At(orig, off + 8);
+    if (a == 0 || b == 0 || c == 0) return false;
+    uint32_t na = 0, nb = 0, nc = 0;
+    DeriveMachineSidComponents(seed, a, b, c, na, nb, nc);
+    out = orig;
+    WriteLe32At(out, off, na);
+    WriteLe32At(out, off + 4, nb);
+    WriteLe32At(out, off + 8, nc);
+    return out != orig;
+}
+
 // ---------------------------------------------------------------------------
 // CPU registry/WMI cosmetic caches
 // ---------------------------------------------------------------------------
@@ -6169,6 +6269,7 @@ struct ApplyOptions {
     bool productKeys = false;     // explicit opt-in: CDKeyBytes/BackupProductKeyDefault derivation
     bool sppTokens = false;       // explicit opt-in: journaled tokens.dat metadata rewrite
     bool skipMsa = false;         // opt out of default-on local MSA/GDID/telemetry caches
+    bool machineSid = false;      // explicit opt-in: machine SID + ProfileList SID keys (high risk)
     std::wstring seed;
     bool seedGiven = false;
 };
@@ -6698,6 +6799,104 @@ void AddSppTokenStorePlan(Plan& plan, const std::string& seedUtf8, bool includeP
     }
 }
 
+void AddMachineSidPlan(Plan& plan, const std::string& seedUtf8) {
+    uint32_t a = 0, b = 0, c = 0;
+    bool have = false;
+    RegValue pol;
+    try {
+        pol = RegQueryValue(kMachineSidSecurityKey, L"");
+    } catch (const std::exception&) {
+    }
+    if (pol.exists && pol.type == REG_BINARY && ParseSidBinaryComponents(pol.data, a, b, c)) {
+        have = true;
+    }
+    const wchar_t* samKeys[] = {kMachineSidSamKeyA, kMachineSidSamKeyB};
+    if (!have) {
+        for (const wchar_t* samKey : samKeys) {
+            RegValue v;
+            try {
+                v = RegQueryValue(samKey, L"V");
+            } catch (const std::exception&) {
+                continue;
+            }
+            if (!v.exists || v.type != REG_BINARY || v.data.size() < 12) continue;
+            const size_t off = v.data.size() - 12;
+            a = ReadLe32At(v.data, off);
+            b = ReadLe32At(v.data, off + 4);
+            c = ReadLe32At(v.data, off + 8);
+            if (a != 0 && b != 0 && c != 0) {
+                have = true;
+                break;
+            }
+        }
+    }
+    if (!have) {
+        Print(L"machine sid: skipped (machine SID not readable from SECURITY/SAM or not SYSTEM)");
+        return;
+    }
+    if (pol.exists && pol.type == REG_BINARY && RegKeyWritable(kMachineSidSecurityKey)) {
+        Bytes nd;
+        if (DeriveSidBinary(seedUtf8, pol.data, nd)) {
+            AddRegRawPlan(plan, kMachineSidSecurityKey, L"", REG_BINARY, nd);
+        }
+    }
+    for (const wchar_t* samKey : samKeys) {
+        RegValue v;
+        try {
+            v = RegQueryValue(samKey, L"V");
+        } catch (const std::exception&) {
+            continue;
+        }
+        if (!v.exists || v.type != REG_BINARY || v.data.size() < 12) continue;
+        if (!RegKeyWritable(samKey)) continue;
+        Bytes nd;
+        if (DeriveSamVLast12(seedUtf8, v.data, nd)) {
+            AddRegRawPlan(plan, samKey, L"V", REG_BINARY, nd);
+        }
+    }
+    const std::wstring profRoot = kProfileListKey;
+    std::vector<std::wstring> subs;
+    try {
+        subs = RegEnumSubkeys(profRoot);
+    } catch (const std::exception&) {
+    }
+    for (const std::wstring& sub : subs) {
+        const std::string sidText = WideToUtf8(sub);
+        uint32_t pa = 0, pb = 0, pc = 0;
+        size_t tail = 0;
+        if (!ParseSid21Prefix(sidText, pa, pb, pc, tail)) continue;
+        if (pa != a || pb != b || pc != c) continue;
+        std::string newSid;
+        if (!DeriveSid21Text(seedUtf8, sidText, newSid) || newSid == sidText) continue;
+        const std::wstring oldPath = profRoot + L"\\" + sub;
+        const std::wstring newPath = profRoot + L"\\" + Utf8ToWide(newSid);
+        if (RegKeyExists(newPath)) continue;
+        try {
+            RegTree oldTree = ReadRegTree(oldPath);
+            RegTree newTree = oldTree;
+            bool sidFound = false;
+            for (RegTreeValue& v : newTree.values) {
+                if (_wcsicmp(v.name.c_str(), L"Sid") == 0 && v.type == REG_BINARY) {
+                    Bytes nd;
+                    if (DeriveSidBinary(seedUtf8, v.data, nd)) {
+                        v.data = std::move(nd);
+                        sidFound = true;
+                    }
+                }
+            }
+            if (!sidFound) continue;
+            KeyOp op;
+            op.oldPath = oldPath;
+            op.newPath = newPath;
+            op.oldExists = true;
+            op.oldTree = std::move(oldTree);
+            op.newTree = std::move(newTree);
+            plan.keyOps.push_back(std::move(op));
+        } catch (const std::exception&) {
+        }
+    }
+}
+
 void AddActivationExtendedPlan(Plan& plan, const std::string& seedUtf8,
                                const ApplyOptions& options) {
     const bool includeProductKeys = ProductKeyLayerOptIn(options.productKeys, options.skipSpp);
@@ -6719,6 +6918,26 @@ void AddActivationExtendedPlan(Plan& plan, const std::string& seedUtf8,
                 }
             }
         }
+    }
+    {
+        // EAC GetMachineId reads this WAT AdminObject Store UNICODE value and
+        // hashes it; it is a local Windows Activation Technologies cache.
+        RegValue wat;
+        try {
+            wat = RegQueryValue(kActivationWatStoreKey, L"MachineId");
+        } catch (const std::exception&) {
+        }
+        if (wat.exists && (wat.type == REG_SZ || wat.type == REG_EXPAND_SZ) &&
+            RegKeyWritable(kActivationWatStoreKey)) {
+            const std::string orig = WideToUtf8(RegStringFromBytes(wat.data));
+            const std::string repl = DeriveWatMachineIdText(seedUtf8, orig);
+            if (!orig.empty() && !repl.empty() && repl != orig) {
+                AddRegTextSameTypePlan(plan, kActivationWatStoreKey, L"MachineId", Utf8ToWide(repl));
+            }
+        }
+    }
+    if (options.machineSid) {
+        AddMachineSidPlan(plan, seedUtf8);
     }
     if (!options.skipMsa) {
         std::vector<std::string> observedGdids;
@@ -9080,26 +9299,47 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
             }
         }
         {
-            const std::wstring wu = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate";
-            RegValue sus = RegQueryValue(wu, L"SusClientId");
-            if (sus.exists && sus.type == REG_SZ) {
-                const std::string newSus = FormatUuid(DeriveUuid(seedUtf8, "wu-susclientid"), false, false, true);
-                if (WideToUtf8(RegStringFromBytes(sus.data)) != newSus) AddRegPlan(plan, wu, L"SusClientId", newSus);
-            }
-            // SusClientIdValidation is a 348-byte validation blob bound to the
-            // old SusClientId; delete it (journaled) so Windows reissues it.
-            AddRegDeletePlan(plan, wu, L"SusClientIdValidation");
-            // EAC reads WAT AdminObject Store MachineId; derive a format-
-            // preserving value (journaled/restored) when present.
-            for (const std::wstring& watKey : {std::wstring(kActivationWatStoreKey),
-                                               std::wstring(kActivationWatStoreWowKey)}) {
-                RegValue wat = RegQueryValue(watKey, L"MachineId");
-                if (!wat.exists || wat.type != REG_SZ) continue;
-                const std::string origWat = WideToUtf8(RegStringFromBytes(wat.data));
-                if (origWat.empty()) continue;
-                const std::string derivedWat =
-                    DeriveFixedAsciiToken(seedUtf8, "wat-machine-id", origWat);
-                if (derivedWat != origWat) AddRegPlan(plan, watKey, L"MachineId", derivedWat);
+            for (const wchar_t* wu : {kWindowsUpdateKey, kWindowsUpdateWowKey}) {
+                RegValue sus = RegQueryValue(wu, L"SusClientId");
+                if (sus.exists && sus.type == REG_SZ) {
+                    const std::string newSus =
+                        FormatUuid(DeriveUuid(seedUtf8, "wu-susclientid"), false, false, true);
+                    if (WideToUtf8(RegStringFromBytes(sus.data)) != newSus) {
+                        AddRegTextSameTypePlan(plan, wu, L"SusClientId", Utf8ToWide(newSus));
+                    }
+                }
+                // SusClientIdValidation is a 348-byte validation blob bound to
+                // the old SusClientId; delete it (journaled) so Windows
+                // reissues it after SusClientId rotates.
+                AddRegDeletePlan(plan, wu, L"SusClientIdValidation");
+                for (const wchar_t* vn : {L"ClientId", L"ClientID", L"WUClientId", L"PingID"}) {
+                    RegValue v;
+                    try {
+                        v = RegQueryValue(wu, vn);
+                    } catch (const std::exception&) {
+                        continue;
+                    }
+                    if (!v.exists || (v.type != REG_SZ && v.type != REG_EXPAND_SZ)) continue;
+                    if (!RegKeyWritable(wu)) continue;
+                    const std::string orig = WideToUtf8(RegStringFromBytes(v.data));
+                    if (orig.empty()) continue;
+                    const std::wstring lname = ActivationLowerAscii(vn);
+                    std::string repl;
+                    std::string unused;
+                    if (!DeriveActivationGuidText(seedUtf8, "wu-" + WideToUtf8(lname), orig, repl)) {
+                        repl = DeriveFixedAsciiToken(seedUtf8, "wu-" + WideToUtf8(lname), orig);
+                    }
+                    if (repl != orig) AddRegTextSameTypePlan(plan, wu, vn, Utf8ToWide(repl));
+                }
+                RegValue ads = RegQueryValue(wu, L"AccountDomainSid");
+                if (ads.exists && (ads.type == REG_SZ || ads.type == REG_EXPAND_SZ) &&
+                    RegKeyWritable(wu)) {
+                    const std::string orig = WideToUtf8(RegStringFromBytes(ads.data));
+                    std::string repl;
+                    if (DeriveSid21Text(seedUtf8, orig, repl)) {
+                        AddRegTextSameTypePlan(plan, wu, L"AccountDomainSid", Utf8ToWide(repl));
+                    }
+                }
             }
         }
         {
@@ -9747,6 +9987,11 @@ bool IsActivationSensitiveLogKey(const std::wstring& subkey) {
     if (l.find(L"diagtrack") != std::wstring::npos) return true;
     if (l.find(L"sqmclient") != std::wstring::npos) return true;
     if (l.find(L"advertisinginfo") != std::wstring::npos) return true;
+    if (l.find(L"windows activation technologies") != std::wstring::npos) return true;
+    if (l.find(L"\\windowsupdate") != std::wstring::npos) return true;
+    if (l.find(L"security\\policy\\polacdms") != std::wstring::npos) return true;
+    if (l.find(L"\\sam\\") != std::wstring::npos) return true;
+    if (l.find(L"profilelist") != std::wstring::npos) return true;
     if (l.find(L"defaultproductkey") != std::wstring::npos) return true;
     if (l.find(L"digitalproductid") != std::wstring::npos) return true;
     if (l.find(L"internet explorer\\registration") != std::wstring::npos) return true;
@@ -9774,7 +10019,8 @@ int CmdApply(const ApplyOptions& options) {
     // Original single-marker call form: WriteJournal(seed, recs, TpmJournalMarker(options))
     WriteJournal(seed, recs, TpmJournalMarker(options),
                  ProductKeyLayerOptIn(options.productKeys, options.skipSpp),
-                 SppTokenRewriteOptIn(options.sppTokens, options.skipSpp));
+                 SppTokenRewriteOptIn(options.sppTokens, options.skipSpp),
+                 options.machineSid && !options.skipRegistry);
 
     // Optional failure injection for exercising the journal rollback path:
     // set CFGCTL_FAIL_AFTER=N to throw after the Nth applied step.
@@ -9977,6 +10223,7 @@ int CmdApply(const ApplyOptions& options) {
         Print(L"skipped: spp_tokens (default safe; opt in with --spp-tokens)");
     }
     if (options.skipMsa) Print(L"skipped: msa_telemetry");
+    if (!options.machineSid) Print(L"skipped: machine_sid (high-risk opt-in with --machine-sid; SAM/SECURITY/ProfileList SIDs)");
     if (options.skipTpm) {
         Print(L"skipped: tpm");
     } else if (!options.skipRegistry) {
@@ -10710,6 +10957,49 @@ int ScrubActivationExtendedCaches(const std::string& seedUtf8,
             }
             continue;
         }
+        // WAT AdminObject Store MachineId (EAC GetMachineId hashes this value).
+        if (keyLower == LowerAscii(kActivationWatStoreKey) && nameLower == L"machineid" &&
+            (origType == REG_SZ || origType == REG_EXPAND_SZ)) {
+            const std::string orig = WideToUtf8(RegStringFromBytes(rec.data));
+            const std::string derived = DeriveWatMachineIdText(seedUtf8, orig);
+            if (!orig.empty() && !derived.empty() && derived != orig) {
+                applyText(rec.a, rec.b, origType, Utf8ToWide(derived));
+            }
+            continue;
+        }
+        // Windows Update client IDs + SusClientIdValidation drop-on-rotate.
+        if (keyLower == LowerAscii(kWindowsUpdateKey) ||
+            keyLower == LowerAscii(kWindowsUpdateWowKey)) {
+            if (nameLower == L"susclientidvalidation") {
+                try {
+                    RegValue cur = RegQueryValue(rec.a, rec.b);
+                    if (cur.exists && RegDeleteValueIfExists(rec.a, rec.b)) ++updated;
+                } catch (const std::exception&) {
+                }
+                continue;
+            }
+            if (origType != REG_SZ && origType != REG_EXPAND_SZ) continue;
+            const std::string orig = WideToUtf8(RegStringFromBytes(rec.data));
+            if (orig.empty()) continue;
+            if (nameLower == L"susclientid") {
+                const std::wstring want = Utf8ToWide(
+                    FormatUuid(DeriveUuid(seedUtf8, "wu-susclientid"), false, false, true));
+                applyText(rec.a, rec.b, origType, want);
+            } else if (nameLower == L"clientid" || nameLower == L"wuclientid" ||
+                       nameLower == L"pingid") {
+                std::string repl;
+                if (!DeriveActivationGuidText(seedUtf8, "wu-" + WideToUtf8(nameLower), orig, repl)) {
+                    repl = DeriveFixedAsciiToken(seedUtf8, "wu-" + WideToUtf8(nameLower), orig);
+                }
+                if (repl != orig) applyText(rec.a, rec.b, origType, Utf8ToWide(repl));
+            } else if (nameLower == L"accountdomainsid") {
+                std::string repl;
+                if (DeriveSid21Text(seedUtf8, orig, repl)) {
+                    applyText(rec.a, rec.b, origType, Utf8ToWide(repl));
+                }
+            }
+            continue;
+        }
         // MSA / GDID local copies.
         if (keyLower.find(L"\\identitycrl\\") != std::wstring::npos) {
             if (keyLower.find(L"\\property") != std::wstring::npos &&
@@ -10884,6 +11174,80 @@ int ScrubSppTokenStore(const std::string& seedUtf8, const std::vector<JournalRec
         const bool wrote = WriteFileBytesFlushed(rec.a, out);
         if (wasRunning) SetSppServiceRunning(true);
         if (wrote) ++updated;
+    }
+    return updated;
+}
+
+int ScrubMachineSidLayer(const std::string& seedUtf8, const std::vector<JournalRec>& recs) {
+    int updated = 0;
+    const std::wstring polLower = LowerAscii(kMachineSidSecurityKey);
+    const std::wstring samALower = LowerAscii(kMachineSidSamKeyA);
+    const std::wstring samBLower = LowerAscii(kMachineSidSamKeyB);
+    const std::wstring profLower = LowerAscii(kProfileListKey) + L"\\";
+    for (const JournalRec& rec : recs) {
+        if (rec.kind == RecKind::Reg && rec.c != L"ABSENT") {
+            uint64_t typeValue = 0;
+            try {
+                typeValue = ParseUint64(rec.c);
+            } catch (const std::exception&) {
+                continue;
+            }
+            if (typeValue != REG_BINARY) continue;
+            const std::wstring keyLower = LowerAscii(rec.a);
+            const std::wstring nameLower = LowerAscii(rec.b);
+            try {
+                Bytes want;
+                bool ok = false;
+                bool match = false;
+                if (keyLower == polLower && rec.b.empty()) {
+                    ok = DeriveSidBinary(seedUtf8, rec.data, want);
+                    match = true;
+                } else if ((keyLower == samALower || keyLower == samBLower) &&
+                           nameLower == L"v") {
+                    ok = DeriveSamVLast12(seedUtf8, rec.data, want);
+                    match = true;
+                }
+                if (!match || !ok) continue;
+                RegValue cur = RegQueryValue(rec.a, rec.b);
+                if (!cur.exists || cur.type != REG_BINARY) continue;
+                if (cur.data == want) continue;
+                if (!RegKeyWritable(rec.a)) continue;
+                RegSetValueData(rec.a, rec.b, REG_BINARY, want);
+                ++updated;
+            } catch (const std::exception&) {
+            }
+        } else if (rec.kind == RecKind::KeyTree && rec.b == L"old" && rec.c == L"PRESENT") {
+            const std::wstring keyLower = LowerAscii(rec.a);
+            if (keyLower.compare(0, profLower.size(), profLower) != 0) continue;
+            const size_t slash = rec.a.rfind(L'\\');
+            if (slash == std::wstring::npos) continue;
+            const std::string oldSid = WideToUtf8(rec.a.substr(slash + 1));
+            uint32_t a = 0, b = 0, c = 0;
+            size_t tail = 0;
+            if (!ParseSid21Prefix(oldSid, a, b, c, tail)) continue;
+            std::string newSid;
+            if (!DeriveSid21Text(seedUtf8, oldSid, newSid) || newSid == oldSid) continue;
+            const std::wstring newPath = rec.a.substr(0, slash + 1) + Utf8ToWide(newSid);
+            try {
+                if (!RegKeyExists(rec.a) || RegKeyExists(newPath)) continue;
+                RegTree tree = DeserializeRegTree(rec.data);
+                bool sidFound = false;
+                for (RegTreeValue& v : tree.values) {
+                    if (_wcsicmp(v.name.c_str(), L"Sid") == 0 && v.type == REG_BINARY) {
+                        Bytes nd;
+                        if (DeriveSidBinary(seedUtf8, v.data, nd)) {
+                            v.data = std::move(nd);
+                            sidFound = true;
+                        }
+                    }
+                }
+                if (!sidFound) continue;
+                DeleteRegKeyTree(rec.a);
+                WriteRegTreeRecursive(newPath, tree);
+                ++updated;
+            } catch (const std::exception&) {
+            }
+        }
     }
     return updated;
 }
@@ -11374,6 +11738,9 @@ int CmdScrubNet(bool quiet) {
             activationExtUpdated = ScrubActivationExtendedCaches(seedUtf8, journalRecs);
             if (journal.sppTokensActive) {
                 activationTokensUpdated = ScrubSppTokenStore(seedUtf8, journalRecs);
+            }
+            if (journal.machineSidActive) {
+                activationExtUpdated += ScrubMachineSidLayer(seedUtf8, journalRecs);
             }
         } catch (const std::exception&) {
         }
@@ -13346,6 +13713,43 @@ int CmdSelftest() {
         check(IsHexText("0018A1B2C3D4E5F6", 16) && !IsHexText("0018A1B2C3D4E5F", 16) &&
                   !IsHexText("nothex", 0),
               "activation msa hex shape");
+        std::string sidDerived, sidOther, watDerived, watGuid;
+        check(DeriveSid21Text("test-seed", "S-1-5-21-111111111-222222222-333333333-1001",
+                              sidDerived) &&
+                  sidDerived == "S-1-5-21-4287480064-1541173385-3131267367-1001" &&
+                  DeriveSid21Text("other-seed", "S-1-5-21-111111111-222222222-333333333-1001",
+                                  sidOther) &&
+                  sidOther == "S-1-5-21-2945084882-1154519904-3667948595-1001",
+              "activation machine sid derive golden");
+        check(DeriveWatMachineIdText("test-seed", "0123456789ABCDEF0123456789ABCDEF") ==
+                      "2547176857CCBBFC7346701604EBEEEC" &&
+                  DeriveWatMachineIdText("test-seed", "{DF96023B-DCD9-4BE2-AFA0-C6C871159EBE}") ==
+                      "{6E8F8347-39DB-4786-81DA-3E7FFCCA9827}",
+              "activation wat machineid derive golden");
+        Bytes sidBin(24, 0);
+        sidBin[0] = 1;
+        sidBin[1] = 4;
+        sidBin[7] = 5;
+        WriteLe32At(sidBin, 8, 21);
+        WriteLe32At(sidBin, 12, 111111111u);
+        WriteLe32At(sidBin, 16, 222222222u);
+        WriteLe32At(sidBin, 20, 333333333u);
+        Bytes sidBinOut;
+        check(DeriveSidBinary("test-seed", sidBin, sidBinOut) &&
+                  ReadLe32At(sidBinOut, 12) == 4287480064u &&
+                  ReadLe32At(sidBinOut, 16) == 1541173385u &&
+                  ReadLe32At(sidBinOut, 20) == 3131267367u,
+              "activation machine sid binary golden");
+        Bytes samV(32, 0);
+        WriteLe32At(samV, 20, 111111111u);
+        WriteLe32At(samV, 24, 222222222u);
+        WriteLe32At(samV, 28, 333333333u);
+        Bytes samOut;
+        check(DeriveSamVLast12("test-seed", samV, samOut) &&
+                  ReadLe32At(samOut, 20) == 4287480064u &&
+                  ReadLe32At(samOut, 24) == 1541173385u &&
+                  ReadLe32At(samOut, 28) == 3131267367u,
+              "activation machine sid sam v golden");
         check(DeriveMsaIdentityText("test-seed", "0018A1B2C3D4E5F6") == "2032A2E8E4A8B8E4" &&
                   DeriveMsaIdentityText("other-seed", "0018A1B2C3D4E5F6") == "1909B4A7A0C4D0B8",
               "activation msa gdid derive golden");
@@ -13363,8 +13767,9 @@ int CmdSelftest() {
         markerRecs[0].b = L"V";
         markerRecs[0].c = L"ABSENT";
         const JournalFile jf =
-            JournalDecode(JournalEncode(L"seed", markerRecs, -1, true, true));
-        check(jf.productKeysActive && jf.sppTokensActive, "activation journal markers");
+            JournalDecode(JournalEncode(L"seed", markerRecs, -1, true, true, true));
+        check(jf.productKeysActive && jf.sppTokensActive && jf.machineSidActive,
+              "activation journal markers");
         JournalRec fileRec;
         fileRec.kind = RecKind::File;
         fileRec.a = L"C:\\Windows\\System32\\spp\\store\\2.0\\tokens.dat";
@@ -13700,7 +14105,7 @@ void PrintHelp() {
     Print(L"CfgCtl " + std::wstring(kVersion) + L" - OemCfg Phase 2 user-mode identifier layer");
     Print(L"");
     Print(L"usage:");
-    Print(L"  CfgCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-storagectrl] [--skip-nicpnp] [--skip-arp] [--skip-netprof] [--skip-spp] [--spp-identifiers] [--product-keys] [--spp-tokens] [--skip-msa] [--skip-tpm]");
+    Print(L"  CfgCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-storagectrl] [--skip-nicpnp] [--skip-arp] [--skip-netprof] [--skip-spp] [--spp-identifiers] [--product-keys] [--spp-tokens] [--skip-msa] [--machine-sid] [--skip-tpm]");
     Print(L"      Journal original values, then set MachineGuid, hardware profile GUID(s),");
     Print(L"      SQMClient MachineId, NetworkList profile/signature GUIDs/names/dates/");
     Print(L"      gateway MAC/DNS suffix, display consistency (catalog model/vendor for DeviceDesc/Mfg/DriverDesc/ChipType),");
@@ -13719,6 +14124,10 @@ void PrintHelp() {
     Print(L"      product key bytes (DPID3/DPID4 CDKeyBytes + SPP BackupProductKeyDefault)");
     Print(L"      are default-safe skipped: opt in with --product-keys; tokens.dat v3");
     Print(L"      metadata rewrite + exact journaled SPP store backup/restore (tokens.dat, ");
+    Print(L"      WAT AdminObject Store MachineId + Windows Update SusClientId/");
+    Print(L"      ClientId/AccountDomainSid and SusClientIdValidation drop are journaled;");
+    Print(L"      --machine-sid opts into SECURITY/SAM machine SID + local ProfileList SID");
+    Print(L"      key derivation (high risk, exact backup/restore; default-safe skipped);");
     Print(L"      data.dat, cache.dat; data.dat/cache.dat never rewritten) is default-safe");
     Print(L"      skipped: opt in with --spp-tokens; live WMI activation state is derived");
     Print(L"      from the signed/encrypted SPP physical store and cannot be changed safely");
@@ -13823,6 +14232,8 @@ int wmain(int argc, wchar_t** argv) {
                     options.sppTokens = true;
                 } else if (arg == L"--skip-msa") {
                     options.skipMsa = true;
+                } else if (arg == L"--machine-sid") {
+                    options.machineSid = true;
                 } else {
                     throw AppError("unknown apply argument: " + WideToUtf8(arg), 2);
                 }
