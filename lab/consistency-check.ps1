@@ -203,7 +203,7 @@ public static class HwCheck
             for (int k = 0; k < 8; k++)
                 crc = ((crc & 1u) != 0) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
         }
-        return crc ^ 0xFFFFFFFFu;
+        return crc;
     }
 
     public static string Utf16Z(byte[] b, int off, int len)

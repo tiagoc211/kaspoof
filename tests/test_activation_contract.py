@@ -142,7 +142,7 @@ def _dpid3(seed: str, orig: bytes) -> bytes:
         (156, "dpid3-video-bios-checksum-dynamic"),
     ):
         struct.pack_into("<I", b, off, _derive_u32(seed, dom, struct.unpack_from("<I", orig, off)[0]))
-    struct.pack_into("<I", b, 160, zlib.crc32(bytes(b[:160])) & 0xFFFFFFFF)
+    struct.pack_into("<I", b, 160, (zlib.crc32(bytes(b[:160])) & 0xFFFFFFFF) ^ 0xFFFFFFFF)
     return bytes(b)
 
 
@@ -187,7 +187,7 @@ def _synthetic_dpid3() -> bytes:
     struct.pack_into("<I", b, 148, 0x50607080)
     struct.pack_into("<I", b, 152, 0x80000000)
     struct.pack_into("<I", b, 156, 0xA1B2C3D4)
-    struct.pack_into("<I", b, 160, zlib.crc32(bytes(b[:160])) & 0xFFFFFFFF)
+    struct.pack_into("<I", b, 160, (zlib.crc32(bytes(b[:160])) & 0xFFFFFFFF) ^ 0xFFFFFFFF)
     return bytes(b)
 
 
@@ -250,8 +250,8 @@ def test_activation_cfgctl_selftest_golden_vectors() -> None:
     assert r3[132:140].split(b"\0")[0] == b"KK07KM44"
     assert struct.unpack_from("<I", r3, 116)[0] == 0x8E8BABF8
     assert struct.unpack_from("<I", r3, 156)[0] == 0x0A37F968
-    assert struct.unpack_from("<I", r3, 160)[0] == 0x7130F607
-    assert struct.unpack_from("<I", r3, 160)[0] == (zlib.crc32(r3[:160]) & 0xFFFFFFFF)
+    assert struct.unpack_from("<I", r3, 160)[0] == 0x8ECF09F8
+    assert struct.unpack_from("<I", r3, 160)[0] == ((zlib.crc32(r3[:160]) & 0xFFFFFFFF) ^ 0xFFFFFFFF)
     assert r3[112:116] == d3[112:116] and r3[140:144] == d3[140:144]
     assert r3[52:68] == d3[52:68]
 
@@ -292,7 +292,7 @@ def test_activation_cfgctl_selftest_golden_vectors() -> None:
         '"KK07KM44"',
         "0x8e8babf8u",
         "0x0a37f968u",
-        "0x7130f607u",
+        "0x8ecf09f8u",
         '"010000008a7143491e0888813ec5af6f87813c7f"',
         '"010000002e58d9e89f9108756b3679e9e3fb0f9e"',
         '"be237fb88b03eab2903421fb601bb490"',

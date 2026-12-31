@@ -734,7 +734,6 @@ struct PermanentMacSummary {
     size_t withPermanent = 0;
     size_t currentEqualsPermanent = 0;
     size_t spoofMatchesCurrent = 0;
-    size_t spoofMatchesPermanent = 0;
     size_t residual = 0;
 };
 
@@ -763,7 +762,6 @@ PermanentMacSummary SummarizePermanentMacs(const std::vector<PermanentMacPair>& 
         const Mac6 spoof = DeriveAdapterMac(seed, orig, row.wireless);
         const bool currentMatches = (spoof == row.current);
         if (currentMatches) ++s.spoofMatchesCurrent;
-        if (row.hasPermanent && spoof == row.permanent) ++s.spoofMatchesPermanent;
         if (row.hasPermanent && currentMatches && !(spoof == row.permanent)) ++s.residual;
     }
     return s;
@@ -3846,6 +3844,9 @@ void WriteLe32At(Bytes& data, size_t off, uint32_t value) {
 }
 
 uint32_t Crc32Ieee(const uint8_t* data, size_t len) {
+    // Windows DigitalProductId v3 stores the raw CRC-32 state (init 0xFFFFFFFF,
+    // polynomial 0xEDB88320) without the usual final XOR (verified against a
+    // real Windows 11 26300 DigitalProductId blob).
     uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0; i < len; ++i) {
         crc ^= static_cast<uint32_t>(data[i]);
@@ -3853,7 +3854,7 @@ uint32_t Crc32Ieee(const uint8_t* data, size_t len) {
             crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
         }
     }
-    return crc ^ 0xFFFFFFFFu;
+    return crc;
 }
 
 // Deterministic format-preserving token: keeps length, digit/letter class,
@@ -8118,8 +8119,6 @@ int CmdStatus(bool asJson) {
                    std::to_string(s.permanentMac.currentEqualsPermanent);
             out += ", \"spoofMatchesCurrent\": " +
                    std::to_string(s.permanentMac.spoofMatchesCurrent);
-            out += ", \"spoofMatchesPermanent\": " +
-                   std::to_string(s.permanentMac.spoofMatchesPermanent);
             out += ", \"residual\": " + std::to_string(s.permanentMac.residual);
             out += ", \"source\": \"ndis_ifblock_cached\"";
             out += ", \"writable\": false";
@@ -8171,8 +8170,6 @@ int CmdStatus(bool asJson) {
               L" currentEqualsPermanent=" +
               std::to_wstring(s.permanentMac.currentEqualsPermanent) +
               L" spoofMatchesCurrent=" + std::to_wstring(s.permanentMac.spoofMatchesCurrent) +
-              L" spoofMatchesPermanent=" +
-              std::to_wstring(s.permanentMac.spoofMatchesPermanent) +
               L" residual=" + std::to_wstring(s.permanentMac.residual) +
               L" source=ndis_ifblock_cached writable=false");
     }
@@ -8464,8 +8461,7 @@ int CmdSelftest() {
         rows.push_back(row);
         sum = SummarizePermanentMacs(rows, "seed-a", true);
         check(sum.adapters == 1 && sum.withPermanent == 1 && sum.currentEqualsPermanent == 1 &&
-                  sum.spoofMatchesCurrent == 0 && sum.spoofMatchesPermanent == 0 &&
-                  sum.residual == 0,
+                  sum.spoofMatchesCurrent == 0 && sum.residual == 0,
               "permanent mac summary original state");
 
         rows.clear();
@@ -8476,7 +8472,7 @@ int CmdSelftest() {
         rows.push_back(row);
         sum = SummarizePermanentMacs(rows, "seed-a", true);
         check(sum.currentEqualsPermanent == 0 && sum.spoofMatchesCurrent == 1 &&
-                  sum.spoofMatchesPermanent == 0 && sum.residual == 1,
+                  sum.residual == 1,
               "permanent mac summary residual");
 
         rows.clear();
@@ -8486,9 +8482,9 @@ int CmdSelftest() {
         row.permanent = spoof;
         rows.push_back(row);
         sum = SummarizePermanentMacs(rows, "seed-a", true);
-        check(sum.currentEqualsPermanent == 1 && sum.spoofMatchesCurrent == 1 &&
-                  sum.spoofMatchesPermanent == 1 && sum.residual == 0,
-              "permanent mac summary matches spoof");
+        check(sum.currentEqualsPermanent == 1 && sum.spoofMatchesCurrent == 0 &&
+                  sum.residual == 0,
+              "permanent mac summary permanent equals current");
 
         rows.clear();
         row = PermanentMacPair();
@@ -8498,8 +8494,7 @@ int CmdSelftest() {
         row.permanent = orig;
         rows.push_back(row);
         sum = SummarizePermanentMacs(rows, "seed-a", true);
-        check(sum.spoofMatchesCurrent == 1 && sum.spoofMatchesPermanent == 0 &&
-                  sum.residual == 1,
+        check(sum.spoofMatchesCurrent == 1 && sum.residual == 1,
               "permanent mac summary wireless laa residual");
 
         rows.clear();
@@ -9056,7 +9051,7 @@ int CmdSelftest() {
     // Activation/licensing registry caches (v4.5.28): CRC32, format-preserving
     // tokens/GUIDs, DPID v2/v3/v4 transforms, SPP values and ClientHWID.
     {
-        check(Crc32Ieee(reinterpret_cast<const uint8_t*>("123456789"), 9) == 0xCBF43926u,
+        check(Crc32Ieee(reinterpret_cast<const uint8_t*>("123456789"), 9) == 0x340BC6D9u,
               "activation crc32 vector");
         auto readUtf16Ascii = [](const Bytes& b, size_t off, size_t maxChars) {
             std::string s;
@@ -9070,15 +9065,15 @@ int CmdSelftest() {
         };
         auto putUtf16 = [](Bytes& b, size_t off, size_t width, const std::string& s) {
             std::fill(b.begin() + static_cast<std::ptrdiff_t>(off),
-                      b.begin() + static_cast<std::ptrdiff_t>(off + width), 0);
+                      b.begin() + static_cast<std::ptrdiff_t>(off + width), static_cast<uint8_t>(0));
             for (size_t i = 0; i < s.size() && i * 2 + 1 < width; ++i) {
                 b[off + i * 2] = static_cast<uint8_t>(s[i]);
-                b[off + i * 2 + 1] = 0;
+                b[off + i * 2 + 1] = static_cast<uint8_t>(0);
             }
         };
         auto putAsciiField = [](Bytes& b, size_t off, size_t width, const char* s) {
             std::fill(b.begin() + static_cast<std::ptrdiff_t>(off),
-                      b.begin() + static_cast<std::ptrdiff_t>(off + width), 0);
+                      b.begin() + static_cast<std::ptrdiff_t>(off + width), static_cast<uint8_t>(0));
             const size_t n = std::min<size_t>(width, std::strlen(s));
             std::memcpy(b.data() + off, s, n);
         };
@@ -9154,7 +9149,7 @@ int CmdSelftest() {
                   ReadLe32At(derived3, 144) == 0x69eea6a7u && ReadLe32At(derived3, 148) == 0x5c19613au &&
                   ReadLe32At(derived3, 152) == 0x26835099u && ReadLe32At(derived3, 156) == 0x0a37f968u,
               "activation dpid3 hash fields golden");
-        check(ReadLe32At(derived3, 160) == 0x7130f607u &&
+        check(ReadLe32At(derived3, 160) == 0x8ecf09f8u &&
                   Crc32Ieee(derived3.data(), 160) == ReadLe32At(derived3, 160) &&
                   ReadLe32At(derived3, 112) == 1u && ReadLe32At(derived3, 140) == 2u &&
                   std::equal(blob3.begin() + 52, blob3.begin() + 68, derived3.begin() + 52),

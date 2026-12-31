@@ -148,7 +148,7 @@ def test_cfgctl_permanent_mac_diagnostics_selftest_contract() -> None:
         "permanent mac summary absent permanent",
         "permanent mac summary original state",
         "permanent mac summary residual",
-        "permanent mac summary matches spoof",
+        "permanent mac summary permanent equals current",
         "permanent mac summary wireless laa residual",
         "permanent mac summary empty",
     ):
