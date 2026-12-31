@@ -1042,6 +1042,21 @@ function Invoke-Logged([string]$Label, [scriptblock]$Action) {
     return ("[" + $Label + "] `n" + $out.Trim())
 }
 
+function Invoke-NativeCapture([scriptblock]$Action) {
+    # Native stderr must not become a terminating error under EAP=Stop; the
+    # caller inspects rc explicitly (same pattern used by the apply path).
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $rc = 0
+    try {
+        $out = & $Action 2>&1 | Out-String
+        if ($null -ne $LASTEXITCODE) { $rc = $LASTEXITCODE }
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    return @{ rc = $rc; text = $out }
+}
+
 function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     $log = New-Object System.Collections.Generic.List[string]
     if (-not (Test-Admin)) { throw 'Administrator rights are required.' }
@@ -1066,8 +1081,12 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     $du = Invoke-UnloadDiskDriver -RemoveService
     if ($du.out -notmatch 'loader_missing') { $log.Add('[oemcfgfilter] detach skipped at runtime (filter stays attached until restart)') }
     if (Test-Path -LiteralPath $HwidJournal) {
-        $r = & $Hwidctl restore 2>&1 | Out-String
-        $log.Add('[cfgctl restore] rc=' + $LASTEXITCODE + ' ' + (($r -split "`r?`n" | Select-Object -Last 1)))
+        $r = Invoke-NativeCapture { & $Hwidctl restore }
+        $rTail = (($r.text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 1))
+        $log.Add('[cfgctl restore] rc=' + $r.rc + ' ' + $rTail)
+        if ($r.rc -ne 0) {
+            throw ('existing spoof restore failed before new identity (journal kept, rc=' + $r.rc + '): ' + $rTail)
+        }
     }
     # 1b) clean up any legacy V2 boot filter registration
     if (Remove-LegacyDiskFilter) { $log.Add('[legacy-filter] removed=True') }
@@ -1307,30 +1326,36 @@ function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
     Add-ProcCtlRestoreLog $log
     $legacyTaskRemoved = Remove-LegacyPhase2Task
     $log.Add('[phase2] legacy autoload task removed=' + $legacyTaskRemoved)
+    $cfgRestoreRc = 0
+    $cfgRestoreTail = ''
     if (Test-Path -LiteralPath $HwidJournal) {
-        $r = & $Hwidctl restore 2>&1 | Out-String
-        $log.Add('[cfgctl restore] rc=' + $LASTEXITCODE + ' ' + (($r -split "`r?`n" | Select-Object -Last 1)))
+        $r = Invoke-NativeCapture { & $Hwidctl restore }
+        $cfgRestoreRc = $r.rc
+        $cfgRestoreTail = (($r.text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 2) -join ' ')
+        $log.Add('[cfgctl restore] rc=' + $r.rc + ' ' + (($r.text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 1)))
     } else { $log.Add('[cfgctl restore] no journal - nothing to undo') }
     $scrubRemoved = Remove-NetScrubTask
     $log.Add('[net-scrub] task removed=' + $scrubRemoved)
     if (Test-Path -LiteralPath $MacSpoof) {
         $revertAdapters = @(Get-RestoreAdapterNames)
         if ($revertAdapters.Count -gt 0) {
-            $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action revert -Adapter ($revertAdapters -join ',') -NoRestart 2>&1 | Out-String
-            $log.Add('[mac-spoof revert] ' + (($r -split "`r?`n" | Where-Object { $_ -match '^adapter=' } | ForEach-Object { $_.Trim() }) -join ' | '))
+            $r = Invoke-NativeCapture { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action revert -Adapter ($revertAdapters -join ',') -NoRestart }
+            if ($r.rc -ne 0) { $log.Add('[mac-spoof revert] rc=' + $r.rc) }
+            $log.Add('[mac-spoof revert] ' + (($r.text -split "`r?`n" | Where-Object { $_ -match '^adapter=' } | ForEach-Object { $_.Trim() }) -join ' | '))
         } else {
             $log.Add('[mac-spoof revert] no adapters found; skipped')
         }
     }
     if (Test-Path -LiteralPath $EdidScript) {
-        $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action revert -Journal $EdidJournal 2>&1 | Out-String
-        $log.Add('[edid revert] ' + ((($r -split "`r?`n") | Where-Object { $_ -match '^(reverted:|journal_removed|pnp_)' } | ForEach-Object { $_.Trim() }) -join ' | '))
+        $r = Invoke-NativeCapture { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action revert -Journal $EdidJournal }
+        if ($r.rc -ne 0) { $log.Add('[edid revert] rc=' + $r.rc) }
+        $log.Add('[edid revert] ' + ((($r.text -split "`r?`n") | Where-Object { $_ -match '^(reverted:|journal_removed|pnp_)' } | ForEach-Object { $_.Trim() }) -join ' | '))
     }
     try {
         $stageUefi = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
         if (Test-Path -LiteralPath $stageUefi) {
-            $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stageUefi -Mode 'probe' -NoReport 2>&1 | Out-String
-            $log.Add('[smbios] staged via stage-uefi mode=probe no-seed (rc=' + $LASTEXITCODE + ') (UEFI app stops patching -> original SMBIOS after restart; seed removed from ESP config)')
+            $r = Invoke-NativeCapture { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stageUefi -Mode 'probe' -NoReport }
+            $log.Add('[smbios] staged via stage-uefi mode=probe no-seed (rc=' + $r.rc + ') (UEFI app stops patching -> original SMBIOS after restart; seed removed from ESP config)')
         } else {
             Set-SmbiosConfig -newMode 'probe' -newSeed ''
             $log.Add('[smbios] ESP config mode=probe no-seed (UEFI app stops patching -> original SMBIOS after restart; seed removed from ESP config)')
@@ -1345,6 +1370,9 @@ function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
     if (-not $NoRebootFlag) {
         $log.Add('')
         $log.Add('RESTART REQUIRED to finish restoring originals (SMBIOS, runtime disk filter, computer name, MACs).')
+    }
+    if ($cfgRestoreRc -ne 0) {
+        throw ('cfgctl restore incomplete (journal kept, rc=' + $cfgRestoreRc + '); re-run restore after resolving the failure: ' + $cfgRestoreTail)
     }
     return ($log -join [Environment]::NewLine)
 }
@@ -1483,9 +1511,16 @@ function Clear-DeepTraces {
     # original SKU/family/UUID hashes behind.
     try {
         $hcCur = 'HKLM:\SYSTEM\HardwareConfig\Current'
-        if (Test-Path -LiteralPath $hcCur) { Remove-Item -LiteralPath $hcCur -Recurse -Force -ErrorAction SilentlyContinue }
-        if (Test-Path -LiteralPath 'HKLM:\SYSTEM\HardwareConfig') { Remove-ItemProperty -LiteralPath 'HKLM:\SYSTEM\HardwareConfig' -Name 'LastConfig' -Force -ErrorAction SilentlyContinue }
-        $done.Add('hardwareconfig_profile_cleared=' + (-not (Test-Path -LiteralPath $hcCur)))
+        # While a spoof journal is active, Current holds restore targets and is
+        # rewritten by ScrubOemCaches; deleting it makes cfgctl restore fail to
+        # reopen the key. Skip until the spoof journal has been restored.
+        if (Test-Path -LiteralPath $HwidJournal) {
+            $done.Add('hardwareconfig_profile_cleared=skipped_active_journal')
+        } else {
+            if (Test-Path -LiteralPath $hcCur) { Remove-Item -LiteralPath $hcCur -Recurse -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath 'HKLM:\SYSTEM\HardwareConfig') { Remove-ItemProperty -LiteralPath 'HKLM:\SYSTEM\HardwareConfig' -Name 'LastConfig' -Force -ErrorAction SilentlyContinue }
+            $done.Add('hardwareconfig_profile_cleared=' + (-not (Test-Path -LiteralPath $hcCur)))
+        }
     } catch { $done.Add('hardwareconfig_profile_error=' + $_.Exception.Message) }
     foreach ($k in @('HKLM:\SYSTEM\Setup\Upgrade\PnP', 'HKLM:\SYSTEM\Setup\Upgrade\NetworkDriverBackup')) {
         $existed = Test-Path -LiteralPath $k

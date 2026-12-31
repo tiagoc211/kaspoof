@@ -150,3 +150,27 @@ def test_v500_docs_cover_layers_and_honest_validation_state() -> None:
     assert "V4.5.27 Windows x64/arm64 build + LAPTOP validation:" in release
     # Docs must not fabricate a V5 hardware PASS result.
     assert not re.search(r"V5\.0\.0 Windows x64/arm64 build \+ LAPTOP validation:", release)
+
+
+def test_v500_restore_survives_deepclean_hardwareconfig_and_native_stderr() -> None:
+    cpp = _read("lab/CfgCtl.cpp")
+    ps = _read("lab/final/kaspoof.ps1")
+    # Restore recreates Windows' self-healing HardwareConfig\Current key if the
+    # trace purge removed it after apply (the restore failure reported in V5).
+    assert "IsRestoreSelfHealingKey" in cpp
+    assert 'L"SYSTEM\\\\HardwareConfig\\\\Current"' in cpp
+    assert "bool createMissing = false" in cpp
+    assert "RegSetValueData(rec.a, rec.b, static_cast<DWORD>(typeValue), rec.data," in cpp
+    assert "recreate);" in cpp
+    # Deep-clean must not delete Current while a spoof journal still needs it.
+    guard = ps[ps.index("function Clear-DeepTraces") :]
+    assert "if (Test-Path -LiteralPath $HwidJournal) {" in guard
+    assert "hardwareconfig_profile_cleared=skipped_active_journal" in guard
+    # Restore wraps native tools so benign stderr cannot abort under EAP=Stop,
+    # and reports a non-zero cfgctl restore exit instead of silently continuing.
+    assert "function Invoke-NativeCapture" in ps
+    assert "$ErrorActionPreference = 'Continue'" in ps
+    assert "Invoke-NativeCapture { & $Hwidctl restore }" in ps
+    assert "cfgctl restore incomplete (journal kept" in ps
+    # Both existing-spoof restore (new identity) and full restore use it.
+    assert ps.count("Invoke-NativeCapture { & $Hwidctl restore }") == 2

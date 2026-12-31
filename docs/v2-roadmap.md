@@ -6,11 +6,13 @@ V5.0.0 is the post-4.5.27 release line. The build/verify scripts default to
 version `5.0.0`; no code logic changed for the version/docs update itself.
 Host-side contract/vector suites pass (`PYTHONPATH=src python3 -m pytest -q`),
 CfgCtl x64 MSVC selftest reports `315` checks PASS (VM), disk-serial prefix
-vectors pass normal + ASAN/UBSAN, and UEFI/SMBIOS vectors pass. Real-hardware
-V5 validation is **pending/not done**: the LAPTOP state was changed by the
+vectors pass normal + ASAN/UBSAN, and UEFI/SMBIOS vectors pass. Full real-hardware
+V5 E2E validation is **pending/not done**: the LAPTOP state was changed by the
 Sync run (hostname, `MachineGuid`, C:/D:/E: volume serials, plus `AsIO3.sys` /
-`Asusgio3` service) and must be re-baselined or reimaged before any V5
-hardware run; V4.5.27 remains the last real-laptop validated release. V5.0.0
+`Asusgio3` service) and must be re-baselined or reimaged before full V5
+hardware runs; V4.5.27 remains the last real-laptop validated release. Only the
+V5 restore-path hotfix was exercised on LAPTOP (apply before reboot, then
+restore; reboot verification pending). V5.0.0
 Windows x64/arm64 builds and `verify-reproducible-build.ps1` double-builds
 completed with `reproducible=True` for both architectures; local package hashes
 are recorded in `runs/release-5.0.0/SHA256SUMS.txt` (not pushed).
@@ -128,6 +130,14 @@ are recorded in `runs/release-5.0.0/SHA256SUMS.txt` (not pushed).
   registry cache (raw/cache mismatch no longer split-brain) and Type 127
   trailing padding is trimmed to the UEFI table shape; HVCI/VBS effective state
   is checked via Win32_DeviceGuard when explicit values are absent.
+- [x] **V5.0.0 restore hotfix (LAPTOP restore path validated)**: restore
+  recreates Windows' self-healing `HKLM\SYSTEM\HardwareConfig\Current` when
+  deep-clean removed it after apply (`IsRestoreSelfHealingKey`); deep-clean
+  skips deleting `Current`/`LastConfig` while `cfg-journal.dat` is active;
+  restore native calls use `EAP=Continue` and a non-zero `cfgctl restore` rc
+  is reported with the journal kept. LAPTOP restore undid 170 journal records,
+  removed the journal/task/netcfg-journal/service, recreated `Current`, and
+  staged ESP `mode=probe` no seed; reboot verification remains pending.
 - [ ] **Real-hardware validation (pending/not done)**: LAPTOP must be
   re-baselined or reimaged because the Sync run changed hostname, MachineGuid,
   C:/D:/E: volume serials, and left `AsIO3.sys`/`Asusgio3`; no V5 hardware E2E

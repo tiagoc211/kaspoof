@@ -301,16 +301,32 @@ pending):**
   registry values including key-existed state; baseline removed only after
   restore succeeds; no Defender real-time/IOAV/behavior/tamper changes.
 
-**V5.0.0 real-hardware validation:** **pending / not done.** The LAPTOP state
-was changed by the Sync run (hostname, `MachineGuid`, C:/D:/E: volume serials,
-plus `AsIO3.sys` / `Asusgio3` service installed) and must be re-baselined or
-reimaged before V5 hardware testing. Last real-laptop validated release remains
-4.5.27; no V5.0.0 LAPTOP E2E results exist.
+**V5.0.0 real-hardware validation:** **full E2E pending / not done.** The
+LAPTOP state was changed by the Sync run (hostname, `MachineGuid`, C:/D:/E:
+volume serials, plus `AsIO3.sys` / `Asusgio3` service installed) and must be
+re-baselined or reimaged before full V5 hardware testing. Last real-laptop
+validated release remains 4.5.27; no full V5.0.0 LAPTOP E2E results exist yet.
+Only the V5 restore-path regression below was exercised on LAPTOP (apply
+before reboot, then restore; reboot verification pending).
 
 **V5.0.0 review hardening:** consistency gates DPID3 ProductId check to active
 journal with non-empty field (ORIGINAL/empty reported as INFO), reports
 Bluetooth/virtual ignored-keyword adapters and non-v4/unwritable GPU UUIDs as
 INFO residual, and checks SMBIOS cache alignment as hashes/booleans only.
+
+**V5.0.0 restore hotfix (validated on LAPTOP):** running deep-clean/trace
+purge while a spoof journal was active deleted `HKLM\SYSTEM\HardwareConfig\
+Current`, so a later `cfgctl restore` failed with `open ... Current: file not
+found (2)` and PowerShell `EAP=Stop` aborted on the native stderr. Fixed:
+registry value restore recreates the self-healing `HardwareConfig\Current`
+key (`IsRestoreSelfHealingKey`), deep-clean skips deleting `Current`/
+`LastConfig` while `cfg-journal.dat` exists, and restore/apply native calls
+capture stderr with `EAP=Continue`, surfacing a non-zero `cfgctl restore` rc
+with the journal kept instead of silently aborting. LAPTOP recovery restored
+170 journal records (journal removed, `Current` recreated with 9 values,
+`OemCfgNetScrub`/`netcfg-journal`/`OemCfgFilter` removed, ESP staged
+`mode=probe` no seed); reboot verification of SMBIOS/MAC/original state is
+still required before counting full V5 hardware E2E.
 
 **V5.0.0 cross-layer gaps/residuals:** live kernel NDIS PermanentAddress and
 Bluetooth radio BD_ADDR, firmware raw SMBIOS/ACPI/MSDM, live GPU kernel-driver/

@@ -323,10 +323,13 @@ Version defaults in `lab/final/build-release.ps1` and
 `lab/final/verify-reproducible-build.ps1` are `5.0.0`. V5 adds registry/cache
 layers on top of the validated 4.5.27 surfaces; host contract/vector tests pass
 (full `PYTHONPATH=src python3 -m pytest -q`, CfgCtl x64 MSVC selftest 315 checks
-PASS on the VM, driver normal + ASAN/UBSAN vectors, UEFI/SMBIOS vectors). V5
-real-hardware validation is pending/not done: the LAPTOP was left changed by the
-Sync run (hostname, `MachineGuid`, C:/D:/E: volume serials, `AsIO3.sys` /
-`Asusgio3` service) and must be re-baselined or reimaged. V5.0.0 x64/arm64
+PASS on the VM, driver normal + ASAN/UBSAN vectors, UEFI/SMBIOS vectors). Full V5
+real-hardware E2E validation is pending/not done: the LAPTOP was left changed by
+the Sync run (hostname, `MachineGuid`, C:/D:/E: volume serials, `AsIO3.sys` /
+`Asusgio3` service) and must be re-baselined or reimaged. The V5 restore-path
+hotfix was validated on LAPTOP (apply before reboot, then restore; 170 records
+undone, journal/task/netcfg-journal/service removed, `HardwareConfig\Current`
+recreated, ESP staged `mode=probe` no seed); reboot verification is pending. V5.0.0 x64/arm64
 builds and `verify-reproducible-build.ps1` checks completed with
 `reproducible=True` for both architectures; local artifacts/hashes are recorded
 in `runs/release-5.0.0/SHA256SUMS.txt` (not pushed). Last validated hardware

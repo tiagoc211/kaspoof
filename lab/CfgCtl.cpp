@@ -974,9 +974,9 @@ bool DecodeRegText(const RegValue& v, std::wstring& out) {
 }
 
 void RegSetValueData(const std::wstring& subkey, const std::wstring& name, DWORD type,
-                     const Bytes& data) {
+                     const Bytes& data, bool createMissing = false) {
     HKEY key = nullptr;
-    LONG rc = OpenHklm(&key, subkey, KEY_SET_VALUE);
+    LONG rc = OpenHklm(&key, subkey, KEY_SET_VALUE, createMissing);
     if (rc != ERROR_SUCCESS) {
         throw AppError(WideToUtf8(Win32ErrorText(L"open HKLM\\" + subkey, static_cast<DWORD>(rc))));
     }
@@ -987,6 +987,13 @@ void RegSetValueData(const std::wstring& subkey, const std::wstring& name, DWORD
         throw AppError(WideToUtf8(Win32ErrorText(L"set HKLM\\" + subkey + L"\\" + name,
                                                  static_cast<DWORD>(rc))));
     }
+}
+
+// Windows rebuilds SYSTEM\HardwareConfig\Current at boot and the deep-clean
+// trace purge may drop it; restore recreates this one self-healing key so
+// journaled original values can still be written back.
+bool IsRestoreSelfHealingKey(const std::wstring& subkey) {
+    return _wcsicmp(subkey.c_str(), L"SYSTEM\\HardwareConfig\\Current") == 0;
 }
 
 // Returns true when a value was deleted, false when it was already absent.
@@ -7495,9 +7502,13 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                 } else {
                     uint64_t typeValue = ParseUint64(rec.c);
                     if (typeValue > 0xFFFFFFFFULL) throw AppError("registry type out of range", 1);
-                    RegSetValueData(rec.a, rec.b, static_cast<DWORD>(typeValue), rec.data);
+                    const bool recreate = IsRestoreSelfHealingKey(rec.a);
+                    RegSetValueData(rec.a, rec.b, static_cast<DWORD>(typeValue), rec.data,
+                                    recreate);
                     // Original value is restored silently: never echo it to logs.
-                    Print(L"restore registry: HKLM\\" + rec.a + L"\\" + shownName + L" = ok (original restored)");
+                    Print(L"restore registry: HKLM\\" + rec.a + L"\\" + shownName +
+                          (recreate ? L" = ok (original restored; self-healing key ensured)"
+                                    : L" = ok (original restored)"));
                 }
             } else if (rec.kind == RecKind::KeyTree) {
                 const bool opaque = IsTpmSensitivePath(rec.a);
