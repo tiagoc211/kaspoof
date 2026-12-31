@@ -136,6 +136,22 @@
 #   status  - tokens only: key found, value/subkey presence, matches journal,
 #             permanent_differs / permanent_matches_spoof residual booleans
 #
+# Live kernel network layer (v5):
+#   netplan.dat (encrypted, XOR-chained hwidlab/netplan/v1/ + seed) is written
+#   after the MAC journal on every apply/reapply/revert and consumed by the
+#   manually-mapped OemCfgFilter network helper (OemCfgLoader load/net-apply)
+#   to patch live NDIS miniport/IF-block/OID/WMI/MIB_IF_ROW2 addresses, NIC
+#   and Bluetooth driver-extension cached MAC/BD_ADDR copies, and optional
+#   opt-in InterfaceGuid entries. A Bluetooth radio record (discovered from
+#   PnP radio property or local BTHPORT\Parameters\Keys parent) derives an
+#   LAA unicast BD_ADDR coherent with Wi-Fi/PAN siblings, journals key parent
+#   rename/value scrubs and is restored by revert. -LiveGuid is opt-in
+#   (default off: live GUID rewrite can break NetCfg/Tcpip mappings); no
+#   vwifimp/wanarp service is stopped/restarted (memory-only live patch).
+#   -NoKernelPlan disables writing the sidecar (kernel layer feature gate).
+#   Every new copy/key rename is journaled before mutation; status/report
+#   prints only derived tokens/booleans/counts, never original raw IDs.
+#
 # Note: restarting the Wi-Fi adapter drops a T3/remote session carried over
 # Wi-Fi for a few seconds. Run apply/revert for Wi-Fi from a detached process
 # (Start-Process powershell ... -RedirectStandardOutput log) and read the log
@@ -147,7 +163,10 @@ param(
     [string]$Seed = 'phase4-net-laptop',
     [string[]]$Adapter = @('Wi-Fi 2', 'Ethernet 2'),
     [switch]$NoRestart,
-    [string]$Journal = 'C:\ProgramData\OemCfg\netcfg-journal.dat'
+    [switch]$LiveGuid,
+    [switch]$NoKernelPlan,
+    [string]$Journal = 'C:\ProgramData\OemCfg\netcfg-journal.dat',
+    [string]$NetPlan = 'C:\ProgramData\OemCfg\netplan.dat'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -242,6 +261,211 @@ function Save-Journal($entries) {
     $tmp = $Journal + '.tmp'
     [IO.File]::WriteAllText($tmp, $text, [Text.Encoding]::ASCII)
     Move-Item -LiteralPath $tmp -Destination $Journal -Force
+}
+
+# ---------------------------------------------------------------------------
+# Live kernel network plan sidecar (v5): loader reads this encrypted file and
+# sends it to the manually-mapped filter (OEMCFG_IOCTL_NET_APPLY). It carries
+# the derived plan only; raw originals stay encrypted at rest (same chain XOR
+# concept as the MAC journal, domain-separated) and are never printed.
+# ---------------------------------------------------------------------------
+function Convert-NetPlanXor([string]$seed, [byte[]]$data) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $key = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes("hwidlab/netplan/v1/$seed"))
+        $out = New-Object byte[] $data.Length
+        $pos = 0
+        while ($pos -lt $data.Length) {
+            for ($i = 0; $i -lt $key.Length -and $pos -lt $data.Length; $i++) {
+                $out[$pos] = [byte]($data[$pos] -bxor $key[$i]); $pos++
+            }
+            if ($pos -lt $data.Length) { $key = $sha.ComputeHash($key) }
+        }
+        return ,$out
+    } finally { $sha.Dispose() }
+}
+
+function Get-DerivedNetGuid([string]$seed, [string]$guid) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $norm = (([string]$guid).Trim().Trim([char[]]'{}').ToLowerInvariant())
+        $h = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes("hwidlab/net-guid/v1/net-interface:$norm:$seed"))
+        $b = New-Object byte[] 16
+        [Array]::Copy($h, 0, $b, 0, 16)
+        $b[6] = [byte](($b[6] -band 0x0F) -bor 0x40)
+        $b[8] = [byte](($b[8] -band 0x3F) -bor 0x80)
+        $hex = (($b | ForEach-Object { $_.ToString('x2') }) -join '').ToUpperInvariant()
+        return ('{' + $hex.Substring(0,8) + '-' + $hex.Substring(8,4) + '-' + $hex.Substring(12,4) + '-' + $hex.Substring(16,4) + '-' + $hex.Substring(20,12) + '}')
+    } finally { $sha.Dispose() }
+}
+
+function Get-DerivedNicToken([string]$seed, [string]$kind, [string]$origLower, [int]$hexLen, [bool]$upper) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        for ($attempt = 0; $attempt -lt 32; $attempt++) {
+            $dom = 'hwidlab/nicpnp/' + $kind + ':' + $origLower + ':' + $seed
+            if ($attempt -gt 0) { $dom += ':' + $attempt }
+            $h = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($dom))
+            $hex = (($h[0..($hexLen / 2 - 1)] | ForEach-Object { $_.ToString('x2') }) -join '')
+            if (-not $upper) { $hex = $hex.ToLowerInvariant() }
+            if ($hex -match '^0+$' -or $hex -match '^[fF]+$') { continue }
+            if ($hex.ToLowerInvariant() -eq $origLower.ToLowerInvariant()) { continue }
+            return $hex
+        }
+        $h = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes('hwidlab/nicpnp/fallback:' + $kind + ':' + $origLower + ':' + $seed))
+        $hex = (($h[0..($hexLen / 2 - 1)] | ForEach-Object { $_.ToString('x2') }) -join '')
+        if (-not $upper) { $hex = $hex.ToLowerInvariant() }
+        return $hex
+    } finally { $sha.Dispose() }
+}
+
+function Get-DerivedPnpId([string]$seed, [string]$pnp) {
+    if (-not $pnp) { return $pnp }
+    $rx = [regex]'(?i)(?<![A-Za-z0-9])(VEN_|VID_|DEV_|PID_|SUBSYS_|REV_)([0-9a-f]+)'
+    $sb = New-Object System.Text.StringBuilder
+    $pos = 0
+    foreach ($m in $rx.Matches($pnp)) {
+        $prefix = $m.Groups[1].Value
+        $val = $m.Groups[2].Value
+        $kind = $prefix.Substring(0, $prefix.Length - 1).ToLowerInvariant()
+        $wantLen = if ($kind -eq 'subsys') { 8 } elseif ($kind -eq 'rev') { 2 } else { 4 }
+        if ($kind -eq 'rev') {
+            if (($val.Length % 2) -ne 0) { $wantLen = 2 } else { $wantLen = [Math]::Min(8, $val.Length) }
+        }
+        if ($val.Length -lt $wantLen) { continue }
+        $upper = ($prefix -ceq $prefix.ToUpperInvariant())
+        $tok = Get-DerivedNicToken $seed $kind $val.Substring(0, $wantLen).ToLowerInvariant() $wantLen $upper
+        [void]$sb.Append($pnp.Substring($pos, $m.Index - $pos))
+        [void]$sb.Append($prefix)
+        [void]$sb.Append($tok)
+        $pos = $m.Index + $m.Length
+        if ($m.Length -gt $prefix.Length + $wantLen) {
+            [void]$sb.Append($val.Substring($wantLen))
+            $pos = $m.Index + $m.Length
+        }
+    }
+    [void]$sb.Append($pnp.Substring($pos))
+    return $sb.ToString()
+}
+
+function Get-BluetoothRadioAddresses {
+    # Local Bluetooth radio BD_ADDR candidates (OS-visible cached address).
+    # Rediscovered from PnP property when available, else BTHPORT Keys parent
+    # subkeys whose children are remote pairing records. Never prints raw IDs.
+    $out = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    $add = {
+        param([string]$addr, [string]$keyPath)
+        $norm = ($addr -replace '[^0-9A-Fa-f]', '').ToLowerInvariant()
+        if ($norm.Length -ne 12 -or $seen.ContainsKey($norm)) { return }
+        $seen[$norm] = $true
+        [void]$out.Add([pscustomobject]@{ Address = $norm; KeyPath = $keyPath })
+    }
+    try {
+        if (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue) {
+            foreach ($dev in @(Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue)) {
+                foreach ($keyName in @('DEVPKEY_Bluetooth_RadioAddress')) {
+                    try {
+                        $prop = Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName $keyName -ErrorAction Stop
+                        if ($null -ne $prop -and $null -ne $prop.Data) {
+                            $data = $prop.Data
+                            if ($data -is [byte[]] -and $data.Length -eq 6) {
+                                $hex = (($data | ForEach-Object { $_.ToString('x2') }) -join '')
+                                & $add $hex ''
+                            } elseif (([string]$data -replace '[^0-9A-Fa-f]', '').Length -eq 12) {
+                                & $add ([string]$data) ''
+                            }
+                        }
+                    } catch { }
+                }
+            }
+        }
+    } catch { }
+    try {
+        $keysRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters\Keys'
+        foreach ($k in @(Get-ChildItem -LiteralPath $keysRoot -ErrorAction SilentlyContinue)) {
+            $nm = [string]$k.PSChildName
+            if ($nm -notmatch '^[0-9A-Fa-f]{12}$') { continue }
+            $hasRemote = @(Get-ChildItem -LiteralPath $k.PSPath -ErrorAction SilentlyContinue | Where-Object {
+                $_.PSChildName -match '^[0-9A-Fa-f]{12}$' -and @(Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue).PSObject.Properties.Name.Count -gt 0
+            }).Count -gt 0
+            if (-not $hasRemote) { continue }
+            & $add $nm ([string]$k.PSPath)
+        }
+    } catch { }
+    return $out
+}
+
+function Get-NetPlanFlags($e) {
+    $f = 0
+    if ($e.wireless -eq $true) { $f = $f -bor 1 }
+    if ($e.bluetooth -eq $true) { $f = $f -bor 2 }
+    if ($e.virtual -eq $true) { $f = $f -bor 4 }
+    if ($e.sibling -eq $true) { $f = $f -bor 8 }
+    if ($e.adapterClass -eq 'bluetooth_radio' -or $e.kind -eq 'bluetooth_radio') { $f = $f -bor 16 }
+    return $f
+}
+
+function Save-NetPlan($entries, [string]$seed) {
+    if ($NoKernelPlan) {
+        if (Test-Path -LiteralPath $NetPlan) { Remove-Item -LiteralPath $NetPlan -Force -ErrorAction SilentlyContinue }
+        return
+    }
+    $arr = @($entries)
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($e in $arr) {
+        if ($null -eq $e) { continue }
+        $guidText = ''
+        if ($e.guid -and ([string]$e.guid) -match '^\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}?$') {
+            $guidText = [string]$e.guid
+        }
+        $flags = Get-NetPlanFlags $e
+        if ($e.kind -eq 'bluetooth_radio') {
+            $orig = ([string]$e.original).ToLowerInvariant()
+            $spoof = ([string]$e.spoof).ToLowerInvariant()
+            if ($orig -match '^[0-9a-f]{12}$' -and $spoof -match '^[0-9a-f]{12}$') {
+                $lines.Add('BT|' + $flags.ToString('x') + '|' + $orig + '|' + $spoof + '|-')
+            }
+            continue
+        }
+        $orig = ([string]$e.original).ToLowerInvariant()
+        $spoof = ([string]$e.spoof).ToLowerInvariant()
+        if ($orig -match '^[0-9a-f]{12}$' -and $spoof -match '^[0-9a-f]{12}$') {
+            $lines.Add('MAC|' + $flags.ToString('x') + '|' + $orig + '|' + $spoof + '|' + $guidText)
+        }
+        if ($LiveGuid -and $guidText) {
+            $gSeed = if ($e.seed) { [string]$e.seed } else { [string]$seed }
+            $derivedGuid = Get-DerivedNetGuid $gSeed $guidText
+            $normGuid = '{' + $guidText.Trim().Trim([char[]]'{}').ToUpperInvariant() + '}'
+            $lines.Add('GUID|0|' + $normGuid + '|' + $derivedGuid + '|' + $guidText)
+        }
+        if ($e.pnpOriginal -and $e.pnpSpoof -and ([string]$e.pnpOriginal).Length -eq ([string]$e.pnpSpoof).Length) {
+            $po = [string]$e.pnpOriginal
+            $ps = [string]$e.pnpSpoof
+            if ($po.Length -le 96 -and $po -cne $ps -and $po -notmatch '[|\r\n]' -and $ps -notmatch '[|\r\n]') {
+                $lines.Add('PNP|' + $flags.ToString('x') + '|' + $po + '|' + $ps + '|' + $guidText)
+            }
+        }
+    }
+    if ($lines.Count -eq 0) {
+        if (Test-Path -LiteralPath $NetPlan) { Remove-Item -LiteralPath $NetPlan -Force -ErrorAction SilentlyContinue }
+        return
+    }
+    $effSeed = [string]$seed
+    foreach ($e in $arr) { if ($null -ne $e -and $e.seed) { $effSeed = [string]$e.seed; break } }
+    $plain = ($lines -join "`n")
+    $enc = Convert-NetPlanXor $effSeed ([Text.Encoding]::UTF8.GetBytes($plain))
+    $seedHex = (([Text.Encoding]::UTF8.GetBytes($effSeed)) | ForEach-Object { $_.ToString('x2') }) -join ''
+    $text = "# netplan v1`n# seed $seedHex`n" + [Convert]::ToBase64String($enc) + "`n"
+    $dir = Split-Path -Parent $NetPlan
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    $tmp = $NetPlan + '.tmp'
+    [IO.File]::WriteAllText($tmp, $text, [Text.Encoding]::ASCII)
+    Move-Item -LiteralPath $tmp -Destination $NetPlan -Force
+}
+
+function Remove-NetPlan {
+    if (Test-Path -LiteralPath $NetPlan) { Remove-Item -LiteralPath $NetPlan -Force -ErrorAction SilentlyContinue }
 }
 
 function Find-ClassKey($a) {
@@ -534,6 +758,7 @@ function Get-SiblingMacPlan([string]$seed, $entries) {
     }
     foreach ($j in @($entries)) {
         if ($null -eq $j) { continue }
+        if ([string]$j.kind -eq 'bluetooth_radio') { continue }
         $g = Normalize-NetGuid ([string]$j.guid)
         if ($g -and $seenGuid.ContainsKey($g)) { continue }
         $orig = ([string]$j.original).ToLowerInvariant()
@@ -544,6 +769,17 @@ function Get-SiblingMacPlan([string]$seed, $entries) {
         elseif ($j.wireless -eq $true) { $cls = 'wireless' }
         [void]$records.Add([pscustomobject]@{
             guid = $g; name = [string]$j.name; orig = $orig; laa = [bool]$j.wireless; cls = $cls
+        })
+    }
+    foreach ($r in @(Get-BluetoothRadioAddresses)) {
+        if ($null -eq $r) { continue }
+        $orig = ([string]$r.Address).ToLowerInvariant()
+        if ($orig -notmatch '^[0-9a-f]{12}$') { continue }
+        if ($seenGuid.ContainsKey($orig)) { continue }
+        $seenGuid[$orig] = $true
+        $rkey = Normalize-NetGuid ('radio:' + $orig)
+        [void]$records.Add([pscustomobject]@{
+            guid = $rkey; name = 'Bluetooth Radio'; orig = $orig; laa = $true; cls = 'bluetooth_radio'
         })
     }
     $groups = @{}
@@ -891,6 +1127,7 @@ $entries = @(Get-Journal)
 if ($Action -eq 'status') {
     Out ("journal_entries=" + $entries.Count)
     Out "interface_guid_rotation_safe=False reason=miniport_binding_preserved (NetCfgInstanceId/InterfaceGuid kept)"
+    Out ("kernel_plan_present=" + (Test-Path -LiteralPath $NetPlan) + " kernel_plan_enabled=" + (-not [bool]$NoKernelPlan) + " live_guid_opt_in=" + [bool]$LiveGuid)
     foreach ($name in $adapterNames) {
         $a = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
         if (-not $a) { Out ("adapter=$name present=False"); continue }
@@ -1046,6 +1283,8 @@ if ($Action -eq 'apply') {
             virtual         = [bool]$virtual
             adapterClass    = $adapterClass
             sibling         = [bool]$isSibling
+            pnpOriginal     = $(if ($a.PNPDeviceID) { [string]$a.PNPDeviceID } else { '' })
+            pnpSpoof        = $(if ($a.PNPDeviceID) { Get-DerivedPnpId $Seed ([string]$a.PNPDeviceID) } else { '' })
             scrubs          = @($scrubPlan.Scrubs)
         }
         if ($guidNorm) {
@@ -1054,6 +1293,7 @@ if ($Action -eq 'apply') {
             $entries = @($entries | Where-Object { $_.guid -ne $a.InterfaceGuid }) + @($rec)
         }
         Save-Journal $entries
+        Save-NetPlan $entries $Seed
 
         $madeParam = Ensure-ParamKey $ck.Path $spoof
         if ($madeParam -and -not $paramKeyExisted) { $createdParam = $true }
@@ -1096,6 +1336,77 @@ if ($Action -eq 'apply') {
              " status=" + $(if ($a2) { $a2.Status } else { 'missing' }) +
              " ipv4_count=" + $(if ($a2) { @(Get-NetIPAddress -InterfaceIndex $a2.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).Count } else { 0 }))
     }
+    # Bluetooth radio BD_ADDR plan (OS-visible cached address + BTHPORT key
+    # parent rename/value scrub, all journaled; firmware controller address is
+    # hardware-only). Siblings of Wi-Fi/PAN adapters share the derived prefix.
+    foreach ($r in @(Get-BluetoothRadioAddresses)) {
+        if ($null -eq $r) { continue }
+        $orig = ([string]$r.Address).ToLowerInvariant()
+        if ($orig -notmatch '^[0-9a-f]{12}$') { continue }
+        $rkey = Normalize-NetGuid ('radio:' + $orig)
+        $rplan = $null
+        if ($rkey -and $siblingPlan.Plan.ContainsKey($rkey)) { $rplan = $siblingPlan.Plan[$rkey] }
+        $rj = @($entries | Where-Object {
+            $null -ne $_ -and [string]$_.kind -eq 'bluetooth_radio' -and
+            ([string]$_.original).ToLowerInvariant() -eq $orig
+        } | Select-Object -First 1)
+        $spoof = ''
+        if ($rj -and ([string]$rj.spoof) -match '^[0-9a-fA-F]{12}$') { $spoof = ([string]$rj.spoof).ToLowerInvariant() }
+        elseif ($rplan) { $spoof = [string]$rplan.spoof }
+        else {
+            $avoidList = New-Object System.Collections.Generic.List[string]
+            foreach ($k in @($usedSpoofs.Keys)) { $avoidList.Add([string]$k) }
+            foreach ($k in @($siblingPlan.KnownOriginals.Keys)) {
+                if ([string]$k -ne $orig) { $avoidList.Add([string]$k) }
+            }
+            $spoof = Get-DerivedMac $Seed $orig -Wireless -Avoid @($avoidList.ToArray())
+            if (-not $spoof) { $spoof = Get-DerivedMac $Seed $orig -Wireless }
+            $usedSpoofs[$spoof] = $true
+        }
+        $priorScrubs = @()
+        if ($rj -and ($rj.PSObject.Properties.Name -contains 'scrubs')) { $priorScrubs = @($rj.scrubs) }
+        $radioRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters'
+        $scrubPlan = Get-MacRegistryScrubPlan @($radioRoot) $orig $spoof $priorScrubs
+        $rec = [pscustomobject]@{
+            kind         = 'bluetooth_radio'
+            guid         = ('radio:' + $orig)
+            name         = 'Bluetooth Radio'
+            original     = $orig
+            spoof        = $spoof
+            seed         = $Seed
+            wireless     = $true
+            bluetooth    = $true
+            virtual      = $false
+            adapterClass = 'bluetooth_radio'
+            sibling      = [bool]$rplan
+            radioKey     = [string]$r.KeyPath
+            scrubs       = @($scrubPlan.Scrubs)
+        }
+        $entries = @($entries | Where-Object {
+            -not ($null -ne $_ -and [string]$_.kind -eq 'bluetooth_radio' -and
+                  ([string]$_.original).ToLowerInvariant() -eq $orig)
+        }) + @($rec)
+        Save-Journal $entries
+        Save-NetPlan $entries $Seed
+        $keyRenamed = $false
+        if ($rec.radioKey) {
+            try {
+                $psParent = $rec.radioKey.Substring(0, $rec.radioKey.LastIndexOf('\'))
+                $existing = @(Get-ChildItem -LiteralPath $psParent -ErrorAction SilentlyContinue | Where-Object {
+                    $_.PSChildName -ieq $spoof.ToUpperInvariant()
+                } | Select-Object -First 1)
+                if ($existing) { $keyRenamed = $true }
+                elseif (Test-Path -LiteralPath $rec.radioKey) {
+                    Rename-Item -LiteralPath $rec.radioKey -NewName $spoof.ToUpperInvariant() -ErrorAction Stop
+                    $keyRenamed = $true
+                }
+            } catch { $keyRenamed = $false }
+        }
+        $updated = Invoke-MacRegistryScrubApply $scrubPlan.Updates
+        Out ("bluetooth_radio=True spoof_set=True wireless=True sibling=" + [bool]$rplan +
+             " registry_copies_updated=" + $updated + " radio_key_renamed=" + $keyRenamed)
+    }
+    Save-NetPlan $entries $Seed
     exit 0
 }
 
@@ -1104,7 +1415,7 @@ if ($Action -eq 'reapply') {
     # Does not restart adapters; every new scrub record is written to the
     # journal BEFORE mutating the registry (write-ahead), and revert restores
     # all recorded originals. No-op when no journal exist or adapter absent.
-    if ($entries.Count -eq 0) { Out 'reapply journal_entries=0'; exit 0 }
+    if ($entries.Count -eq 0) { Remove-NetPlan; Out 'reapply journal_entries=0'; exit 0 }
     foreach ($j in @($entries)) {
         if ($null -eq $j) { continue }
         $name = [string]$j.name
@@ -1112,6 +1423,43 @@ if ($Action -eq 'reapply') {
         $guidNorm = Normalize-NetGuid $guid
         $orig = [string]$j.original
         $spoof = [string]$j.spoof
+        if ([string]$j.kind -eq 'bluetooth_radio') {
+            if ($orig -notmatch '^[0-9a-fA-F]{12}$' -or $spoof -notmatch '^[0-9a-fA-F]{12}$') {
+                Out ("bluetooth_radio=True reapply_skipped=True reason=bad_journal")
+                continue
+            }
+            $priorScrubs = @()
+            if ($j.PSObject.Properties.Name -contains 'scrubs') { $priorScrubs = @($j.scrubs) }
+            $scrubPlan = Get-MacRegistryScrubPlan @('HKLM:\SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters') $orig.ToLowerInvariant() $spoof.ToLowerInvariant() $priorScrubs
+            $newScrubs = @()
+            $priorKeys = @{}
+            foreach ($s in $priorScrubs) { if ($s -and $s.path -and $s.name) { $priorKeys[([string]$s.path).ToLower() + '|' + ([string]$s.name).ToLower()] = $true } }
+            foreach ($s in @($scrubPlan.Scrubs)) {
+                if ($null -eq $s -or -not $s.path -or -not $s.name) { continue }
+                $k = ([string]$s.path).ToLower() + '|' + ([string]$s.name).ToLower()
+                if (-not $priorKeys.ContainsKey($k)) { $priorKeys[$k] = $true; $newScrubs += $s }
+            }
+            if ($newScrubs.Count -gt 0) {
+                if ($j.PSObject.Properties.Name -contains 'scrubs') { $j.scrubs = @($priorScrubs + $newScrubs) }
+                else { $j | Add-Member -NotePropertyName scrubs -NotePropertyValue @($newScrubs) -Force }
+                Save-Journal $entries
+            }
+            $updated = Invoke-MacRegistryScrubApply $scrubPlan.Updates
+            $keyRenamed = $false
+            if ($j.radioKey) {
+                try {
+                    $psParent = ([string]$j.radioKey).Substring(0, ([string]$j.radioKey).LastIndexOf('\'))
+                    $existing = @(Get-ChildItem -LiteralPath $psParent -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -ieq $spoof.ToUpperInvariant() } | Select-Object -First 1)
+                    if ($existing) { $keyRenamed = $true }
+                    elseif (Test-Path -LiteralPath ([string]$j.radioKey)) {
+                        Rename-Item -LiteralPath ([string]$j.radioKey) -NewName $spoof.ToUpperInvariant() -ErrorAction Stop
+                        $keyRenamed = $true
+                    }
+                } catch { $keyRenamed = $false }
+            }
+            Out ("bluetooth_radio=True reapply=True new_scrubs=" + $newScrubs.Count + " registry_copies_updated=" + $updated + " radio_key_renamed=" + $keyRenamed)
+            continue
+        }
         if (-not $guidNorm -or $orig -notmatch '^[0-9a-fA-F]{12}$' -or $spoof -notmatch '^[0-9a-fA-F]{12}$') {
             Out ("adapter=$name reapply_skipped=True reason=bad_journal")
             continue
@@ -1177,12 +1525,56 @@ if ($Action -eq 'reapply') {
              $newScrubs.Count + " registry_copies_updated=$updated permanent_present=$permPresent" +
              " permanent_matches_spoof=$permMatches permanent_residual=" + ($permPresent -and -not $permMatches))
     }
+    Save-NetPlan $entries $Seed
     exit 0
 }
 
 if ($Action -eq 'revert') {
     # Revert only the adapters requested via -Adapter (name or wildcard); do
-    # not implicitly revert other journaled adapters.
+    # not implicitly revert other journaled adapters. Bluetooth radio records
+    # are reverted too (they are not net adapters but belong to the MAC layer).
+    foreach ($rj in @($entries | Where-Object { $null -ne $_ -and [string]$_.kind -eq 'bluetooth_radio' })) {
+        $rorig = ([string]$rj.original).ToLowerInvariant()
+        $rspoof = ([string]$rj.spoof).ToLowerInvariant()
+        $rRestored = 0
+        if ($rj.PSObject.Properties.Name -contains 'scrubs') {
+            $rRestored = Restore-MacRegistryScrubs @($rj.scrubs)
+        }
+        $keyRestored = $false
+        if ($rj.radioKey -and $rorig -match '^[0-9a-f]{12}$' -and $rspoof -match '^[0-9a-f]{12}$') {
+            try {
+                $rkPath = [string]$rj.radioKey
+                $psParent = $rkPath.Substring(0, $rkPath.LastIndexOf('\'))
+                $origLeaf = $rkPath.Substring($rkPath.LastIndexOf('\') + 1)
+                $spoofLeaf = $rspoof.ToUpperInvariant()
+                $spoofPs = $psParent + '\' + $spoofLeaf
+                if (-not (Test-Path -LiteralPath $spoofPs)) {
+                    $cand = @(Get-ChildItem -LiteralPath $psParent -ErrorAction SilentlyContinue | Where-Object {
+                        $_.PSChildName -ieq $spoofLeaf
+                    } | Select-Object -First 1)
+                    if ($cand) { $spoofPs = [string]$cand.PSPath }
+                }
+                if ((Test-Path -LiteralPath $spoofPs) -and -not (Test-Path -LiteralPath $rkPath)) {
+                    Rename-Item -LiteralPath $spoofPs -NewName $origLeaf -ErrorAction Stop
+                    $keyRestored = $true
+                } elseif (Test-Path -LiteralPath $rkPath) {
+                    $keyRestored = $true
+                }
+            } catch { $keyRestored = $false }
+        }
+        $radioRemoved = $true
+        if ($rj.radioKey -and -not $keyRestored) { $radioRemoved = $false }
+        if ($radioRemoved) {
+            $entries = @($entries | Where-Object {
+                -not ($null -ne $_ -and [string]$_.kind -eq 'bluetooth_radio' -and
+                      ([string]$_.original).ToLowerInvariant() -eq $rorig)
+            })
+            $radioJournalDirty = $true
+        }
+        Out ("bluetooth_radio=True restored_registry_copies=" + $rRestored +
+             " key_restored=" + $keyRestored + " journal_present=" + (-not $radioRemoved))
+    }
+    if ($radioJournalDirty) { Save-Journal $entries }
     foreach ($name in $adapterNames) {
         $jHint = @($entries | Where-Object { $_ -and ([string]$_.name -ieq $name) } | Select-Object -First 1)
         $a = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
@@ -1269,5 +1661,6 @@ if ($Action -eq 'revert') {
              " permanent_matches_current=" + [bool]($after -and ($permAfter -eq $after.ToUpper())) +
              " status=" + $(if ($a2) { $a2.Status } else { 'missing' }))
     }
+    if (@($entries).Count -eq 0) { Remove-NetPlan } else { Save-NetPlan $entries $Seed }
     exit 0
 }

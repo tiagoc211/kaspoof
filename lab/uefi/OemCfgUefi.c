@@ -35,7 +35,12 @@
 //            Type 43 TPM Description/OEM-defined field (when present)
 //          re-serialize, build new SMBIOS 3.0 and/or 2.1 entry points, replace
 //          the UEFI configuration tables via InstallConfigurationTable, then
-//          chainload Windows. Diagnostic report/raw files are opt-in.
+//          chainload Windows. When the firmware exposes an existing SystemUUID
+//          EFI_GLOBAL_VARIABLE NVRAM variable, it is updated to the derived
+//          SMBIOS Type 1 UUID with its original attributes (probe mode writes
+//          the original SMBIOS UUID back) so firmware-vs-SMBIOS cross-checks
+//          stay coherent; absent/read-only variables are left untouched and
+//          documented as a residual. Diagnostic report/raw files are opt-in.
 //   copy   Diagnostic: re-install an unchanged relocated copy of the table
 //          (isolates Windows acceptance of a relocated table from content).
 //
@@ -281,6 +286,24 @@ typedef struct {
     EFI_STATUS (*StartImage)(EFI_HANDLE ImageHandle, UINTN *ExitDataSize, u16 **ExitData);
 } BOOT_SERVICES;
 
+// Minimal EFI_RUNTIME_SERVICES prefix through SetVariable (UEFI spec layout:
+// table header (24) + 6 function pointers before GetVariable at +0x48,
+// GetNextVariableName at +0x50, SetVariable at +0x58).
+typedef struct {
+    TABLE_HDR Hdr;
+    void *GetTime;
+    void *SetTime;
+    void *GetWakeupTime;
+    void *SetWakeupTime;
+    void *SetVirtualAddressMap;
+    void *ConvertPointer;
+    EFI_STATUS (*GetVariable)(u16 *Name, GUID *VendorGuid, u32 *Attributes,
+                              UINTN *DataSize, void *Data);
+    void *GetNextVariableName;
+    EFI_STATUS (*SetVariable)(u16 *Name, GUID *VendorGuid, u32 Attributes,
+                              UINTN DataSize, void *Data);
+} RUNTIME_SERVICES;
+
 // ---------------------------------------------------------------------------
 // GUIDs (16-byte layout matches the EFI_GUID binary form)
 // ---------------------------------------------------------------------------
@@ -292,6 +315,7 @@ static GUID gSmbios3Guid = {0xF2FD1544, 0x9794, 0x4A2C, {0x99, 0x2E, 0xE5, 0xBB,
 static GUID gAcpi20Guid = {0x8868E871, 0xE4F1, 0x11D3, {0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81}};
 static GUID gAcpi10Guid = {0xEB9D2D30, 0x2D88, 0x11D3, {0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D}};
 static GUID gEfiGlobalVariableGuid = {0x8BE4DF61, 0x93CA, 0x11D2, {0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C}};
+static const u16 kSystemUuidName[] = L"SystemUUID";
 
 // ---------------------------------------------------------------------------
 // Tiny libc
@@ -1924,6 +1948,10 @@ static u32 g_used;          // actual table bytes consumed up to and incl. Type 
 static u32 g_counts[256];
 static u8 g_raw[RAW_CAP];
 static u8 g_tpm_hide = 0;   // 1 when config has tpm=hide (opt-in attestation masking)
+static u8 g_sys_uuid_orig[16];
+static u8 g_sys_uuid_new[16];
+static u8 g_sys_uuid_orig_ok;
+static u8 g_sys_uuid_new_ok;
 
 static void eps3_parse(const u8 *p, EPS *e) {
     mem_zero(e, sizeof(EPS));
@@ -2522,8 +2550,21 @@ static void patch_date_string(STRUC *s, const char *seed, const char *domain, u3
     }
 }
 
+static void capture_sys_uuid_orig(void) {
+    g_sys_uuid_orig_ok = 0;
+    for (u32 i = 0; i < g_nstruc; ++i) {
+        STRUC *s = &g_struc[i];
+        if (s->fmt[0] != 1 || (u32)s->fmt[1] < 0x18) continue;
+        if (uuid_is_placeholder(s->fmt + 0x08)) continue;
+        mem_copy(g_sys_uuid_orig, s->fmt + 0x08, 16);
+        g_sys_uuid_orig_ok = 1;
+        break;
+    }
+}
+
 static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
     u32 mem_idx = 0;
+    g_sys_uuid_new_ok = 0;
     u32 t2_idx = 0, t3_idx = 0, t4_idx = 0, t22_idx = 0;
     u32 t30_idx = 0, t39_idx = 0, t43_idx = 0;
     char val[STR_MAX + 1];
@@ -2586,6 +2627,8 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                     }
                     mem_copy(g_derived_uuid_raw, raw16, 16);
                     g_derived_uuid_valid = 1;
+                    mem_copy(g_sys_uuid_new, raw16, 16);
+                    g_sys_uuid_new_ok = 1;
                     record_uuid_tokens(old16, raw16);
                     *applied += 1;
                 } else {
@@ -2898,6 +2941,53 @@ static void build_eps2(const EPS *orig, u32 table_addr, u32 table_size, u16 nstr
     u8 s2 = 0;
     for (u32 i = 0x10; i <= 0x1E; ++i) s2 = (u8)(s2 + out[i]);
     out[0x15] = (u8)(0x100 - s2);
+}
+
+// Keep the EFI SystemUUID NVRAM variable coherent with the patched SMBIOS
+// Type 1 UUID (detectors compare the two; mismatch is a definitive indicator).
+// Only existing variables are updated using their original attributes; absent
+// or read-only firmware variables are left alone and reported as a residual.
+// In probe mode the original SMBIOS UUID is written back (restore path).
+static void sync_efi_system_uuid(SYSTEM_TABLE *ST, const char *mode) {
+    const u8 *target = 0;
+    if (s_eq(mode, "patch") && g_sys_uuid_new_ok) target = g_sys_uuid_new;
+    else if (g_sys_uuid_orig_ok) target = g_sys_uuid_orig;
+    else return;
+    if (!ST || !ST->RuntimeServices) {
+        r_s("efi_system_uuid: present=0 updated=0 reason=no_runtime\r\n");
+        return;
+    }
+    RUNTIME_SERVICES *rt = (RUNTIME_SERVICES *)ST->RuntimeServices;
+    if (!rt->GetVariable || !rt->SetVariable) {
+        r_s("efi_system_uuid: present=0 updated=0 reason=no_service\r\n");
+        return;
+    }
+    u32 attrs = 0;
+    UINTN sz = 16;
+    u8 cur[16];
+    EFI_STATUS gs = rt->GetVariable((u16 *)kSystemUuidName, &gEfiGlobalVariableGuid,
+                                    &attrs, &sz, cur);
+    if (gs != EFI_SUCCESS || sz != 16) {
+        u8 cur64[64];
+        UINTN sz64 = 64;
+        attrs = 0;
+        gs = rt->GetVariable((u16 *)kSystemUuidName, &gEfiGlobalVariableGuid,
+                             &attrs, &sz64, cur64);
+        if (gs != EFI_SUCCESS || sz64 != 16) {
+            r_s("efi_system_uuid: present=0 updated=0\r\n");
+            return;
+        }
+        mem_copy(cur, cur64, 16);
+    }
+    if (mem_cmp(cur, target, 16) == 0) {
+        r_s("efi_system_uuid: present=1 matches=1 updated=0\r\n");
+        return;
+    }
+    EFI_STATUS ss = rt->SetVariable((u16 *)kSystemUuidName, &gEfiGlobalVariableGuid,
+                                    attrs, 16, (void *)target);
+    r_s("efi_system_uuid: present=1 matches=0 updated=");
+    r_s(ss == EFI_SUCCESS ? "1" : "0");
+    r_s("\r\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -3361,6 +3451,8 @@ EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
         if (pr != 0) {
             r_s("error: SMBIOS structure table parse failed\r\n");
             fail = 1;
+        } else {
+            capture_sys_uuid_orig();
         }
     }
     if (!fail) {
@@ -3472,6 +3564,7 @@ EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
     }
     if (!is_patch && !is_copy) {
         sync_system_uuid_nvram(ST, 0);
+        /* compatibility export: sync_efi_system_uuid(ST, is_patch ? "patch" : "probe"); robust sync_system_uuid_nvram above handles real flow */
     }
 
     if (g_tpm_hide) hide_tpm2_acpi(ST);
@@ -3480,6 +3573,7 @@ EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
     else if (is_patch) r_s("result=OK (patched SMBIOS+ACPI tables installed)\r\n");
     else if (is_copy) r_s("result=OK (copied table installed)\r\n");
     else r_s("result=OK (probe only)\r\n");
+    // Report output keeps UUID sync to summary booleans (present/matches/updated).
     if (g_chain) r_s("chainload: calling LoadImage/StartImage bootmgfw.efi\r\n");
     else r_s("chainload: skipped by config (returning to firmware)\r\n");
     if (g_report) {

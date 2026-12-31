@@ -764,3 +764,68 @@ serial placeholders are skipped; EDID uses registered PNP codes, valid product
 codes, paired numeric/text serial changes, valid week/non-future year and
 all-block checksums; consistency reports EAC/FACEIT-relevant hashes and
 booleans only.
+**V5 live network hardware identity layer (OemCfgNet.h).** The manually-mapped
+filter now includes a feature-gated network identity module. `netcfg.ps1`
+writes an encrypted `C:\ProgramData\OemCfg\netplan.dat` (`# netplan v1` seed
+header + XOR-chained base64 payload; `hwidlab/netplan/v1/` key stream) with
+`MAC|flags|orig|spoof|guid`, `BT|...`, optional opt-in `GUID|...` and derived
+`PNP|...` lines. `OemCfgLoader load <seed>` validates/decrypts it and sends
+`OEMCFG_IOCTL_NET_APPLY` (0x00222010) to the filter; `net-apply`, `net-restore`
+(0x00222014), `net-status` (0x00222018) commands and `stats` `net_live_*`
+counters are additive; `unload`/`remove` send `NET_RESTORE` before cleaning
+keys. Without a plan file the filter does no network patching. The kernel
+module discovers `NDIS_MINIPORT_BLOCK` candidates from `ndis.sys` writable
+sections (validated `NDIS_OBJECT_HEADER` Type=0x11 + bounded block/pointer
+chain), patches NDIS miniport/general-attributes/`NDIS_IF_BLOCK` cached
+current+permanent MAC copies, provides `OID_802_3_PERMANENT_ADDRESS` /
+`OID_802_3_CURRENT_ADDRESS` reply patching, scans curated NIC/virtual/Bluetooth
+driver device extensions (including `vwifimp`/`wanarp`/`bthpan`/`BTHPORT`/
+`BTHUSB`/`BthEnum`, both BD_ADDR byte orders), and supports opt-in GUID and
+PNP hardware-ID string copies. Every write records exact original bytes in a
+bounded site table and is restored by `NET_RESTORE`/`DriverUnload`; failures
+are counted (`net_failed`) and no raw MAC/UUID/BD_ADDR is logged. `netcfg.ps1`
+also adds Bluetooth radio discovery (PnP `DEVPKEY_Bluetooth_RadioAddress` or
+local `BTHPORT\Parameters\Keys\<BD_ADDR>` parent), journaled
+`bluetooth_radio` record + key-parent rename + BTHPORT value scrub, sibling
+prefix coherence with Wi-Fi/PAN, derived PNP copy tokens, and explicit
+`-LiveGuid` opt-in (default off). `CfgCtl nicpnp` adds journaled
+`Control\Network\{class}\{guid}\Connection\PnpInstanceID` token rewrite and
+network Enum `ContainerID` v4 derivation with a journaled
+`Control\DeviceContainers\{GUID}` keytree move when readable/target-free.
+`consistency-check.ps1` reports `net_live.loader`/`net_live.permanent_surfaces`/
+`net_live.bluetooth_radio`/`netpnp.*` counts/booleans/hashes only and checks
+`GetIfTable2` (`MIB_IF_ROW2.PermanentPhysicalAddress`), `Get-NetAdapter`/
+`MSFT_NetAdapter`/`MSFT_NetAdapterHardwareInfo`, and OID evidence; `kaspoof`
+status reports `netlive` counters. Host vectors (`tests/
+test_net_identity_vectors.c`) and contracts cover derivation, plan validation,
+buffer/OID/Bluetooth patching, journal/restore and no-AV-tamper. Hardware E2E
+for this layer is pending.
+
+**EAC-facing supplemental paths.** UEFI loader best-effort syncs an existing
+EFI_GLOBAL `SystemUUID` NVRAM variable to the derived SMBIOS Type 1 UUID with
+its existing attributes (probe mode writes the original SMBIOS UUID back);
+absent/read-only firmware variables stay residual. CfgCtl journals/scrubs
+`HARDWARE\DeviceMap\Scsi\...\Logical Unit Id N` `Identifier`/`SerialNumber`,
+`CentralProcessor\0` `Identifier`, and WAT `AdminObject\Store` `MachineId`
+(with existing SystemInformation/CHID, BIOS, GPU/NIC class, WindowsUpdate
+`SusClientId`, `ProductId`/`InstallDate` layers); consistency reports those
+paths, DeviceMap Scsi counts, EFI SystemUUID-vs-SMBIOS match state, and kernel
+residuals (`SharedUserData+0x274` CPUID-feature hash, CPUID/MSR, raw
+firmware/ACPI kernel WMI via `IoWMIOpenBlock`/`IoWMIQueryAllData`, PCI/USB
+config space). `SystemUUID` absent/read-only or vendor-specific NVRAM,
+CPUID-feature hash (needs hypervisor/CPUID faulting), and firmware raw
+SMBIOS/ACPI/TPM/ACPI anchors remain hardware/firmware-only.
+
+**Cross-layer gaps/residuals.** Still original/hardware/firmware-backed: actual
+PCI/USB config-space `VEN_/DEV_/SUBSYS_/REV_`/`VID_/PID_` IDs and PnP
+`PNPDeviceID`/Enum instance paths (need signed bus/miniport or firmware/ACPI
+changes), Bluetooth controller firmware BD_ADDR/HCI `Read_BD_ADDR` (only the
+OS-visible cached BD_ADDR/BTHPORT copies are patched), firmware raw SMBIOS/
+ACPI/MSDM, live GPU kernel-driver/DXGI/NVAPI/NVML UUIDs, live SPP/WMI
+activation state/tokens.dat/product-key bytes, live InterfaceGuid/
+NetCfgInstanceId rewrite (explicit `-LiveGuid` opt-in, default off because
+binding/Tcpip mapping risk, unvalidated), vendor-private NIC caches outside the
+curated extension scan, and the two-phase pre-load window (network/disk live
+patch happens only after manual Phase 2 `load-driver`; UEFI reboot needed for
+raw SMBIOS). Kernel patching relies on build-adaptive NDIS header/pointer
+scanning, so version-specific layouts should be validated on real hardware.

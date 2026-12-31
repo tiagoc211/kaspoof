@@ -5956,7 +5956,6 @@ const wchar_t* const kActivationWatStoreWowKey =
     L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Windows Activation Technologies\\AdminObject\\Store";
 const wchar_t* const kActivationMsLicensingWowHardwareKey =
     L"SOFTWARE\\WOW6432Node\\Microsoft\\MSLicensing\\HardwareID";
-    L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows Activation Technologies\\AdminObject\\Store";
 const wchar_t* const kWindowsUpdateKey =
     L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate";
 const wchar_t* const kWindowsUpdateWowKey =
@@ -5972,6 +5971,38 @@ const wchar_t* const kSppPhysicalStoreV3Path =
     L"C:\\Windows\\System32\\spp\\store\\2.0\\data.dat";
 const wchar_t* const kSppCacheStoreV3Path =
     L"C:\\Windows\\System32\\spp\\store\\2.0\\cache\\cache.dat";
+
+bool LooksLikeGuidValueText(const std::string& text) {
+    std::string s = text;
+    if (s.size() == 38 && s.front() == '{' && s.back() == '}') s = s.substr(1, 36);
+    if (s.size() != 36) return false;
+    for (size_t i = 0; i < 36; ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (s[i] != '-') return false;
+        } else if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f') ||
+                     (s[i] >= 'A' && s[i] <= 'F'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string DerivedWatMachineId(const std::string& seed, const std::string& orig) {
+    if (!LooksLikeGuidValueText(orig)) {
+        return DerivedStoragePattern(seed, "wat-machine-id", orig);
+    }
+    const bool braces = orig.size() == 38 && orig.front() == '{' && orig.back() == '}';
+    std::string core = braces ? orig.substr(1, 36) : orig;
+    for (char& c : core) {
+        if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
+    }
+    const Uuid16 raw = DeriveUuid(seed, "wat-machine-id:" + core);
+    bool hasLower = false;
+    for (char c : orig) {
+        if (c >= 'a' && c <= 'f') { hasLower = true; break; }
+    }
+    return FormatUuid(raw, braces, !hasLower, true);
+}
 
 uint32_t ReadLe32At(const Bytes& data, size_t off) {
     if (off + 4 > data.size()) return 0;
@@ -7981,6 +8012,44 @@ void AddStorageControllerPlan(Plan& plan, const std::string& seedUtf8) {
             AddStorageControllerIdentifierPlan(plan, clsKey, seedUtf8);
             AddStorageControllerIdentifierPlan(plan, clsKey + L"\\Device Parameters", seedUtf8);
         }
+    }
+}
+
+// HARDWARE\DeviceMap\Scsi holds per-LUN Identifier/SerialNumber copies that
+// EAC scans directly (Scsi Port N\Scsi Bus N\Target Id N\Logical Unit Id N).
+const wchar_t* const kDeviceMapScsiRoot = L"HARDWARE\\DeviceMap\\Scsi";
+
+void AddScsiDeviceMapKeyPlan(Plan& plan, const std::wstring& key,
+                             const std::string& seedUtf8, int depth) {
+    if (depth > 8) return;
+    for (const wchar_t* name : {L"Identifier", L"SerialNumber"}) {
+        try {
+            RegValue v = RegQueryValue(key, name);
+            if (!v.exists || v.type != REG_SZ) continue;
+            const std::string orig = WideToUtf8(RegStringFromBytes(v.data));
+            if (orig.empty()) continue;
+            const std::string domain =
+                (_wcsicmp(name, L"Identifier") == 0) ? "devicemap-scsi-identifier"
+                                                     : "devicemap-scsi-serial";
+            const std::string derived = DerivedStoragePattern(seedUtf8, domain, orig);
+            if (derived != orig) AddRegPlan(plan, key, name, derived);
+        } catch (const std::exception&) {
+        }
+    }
+    if (depth >= 8) return;
+    try {
+        for (const std::wstring& sub : RegEnumSubkeys(key)) {
+            AddScsiDeviceMapKeyPlan(plan, key + L"\\" + sub, seedUtf8, depth + 1);
+        }
+    } catch (const std::exception&) {
+    }
+}
+
+void AddHardwareDeviceMapScsiPlan(Plan& plan, const std::string& seedUtf8) {
+    try {
+        if (!RegKeyExists(kDeviceMapScsiRoot)) return;
+        AddScsiDeviceMapKeyPlan(plan, kDeviceMapScsiRoot, seedUtf8, 0);
+    } catch (const std::exception&) {
     }
 }
 
@@ -10319,8 +10388,12 @@ int AddDeviceMapScsiPlan(Plan& plan, const std::string& seed,
 //   class: DriverDesc, ProviderName, ComponentId, MatchingDeviceId
 //   Enum:  DeviceDesc, FriendlyName, Mfg, HardwareID, CompatibleIDs
 //   legacy NetworkCards Description
-// Key names, NetCfgInstanceId/Linkage/Service/Driver, Control\Network
-// PnpInstanceID binding references and ContainerID are left untouched.
+// Key names, NetCfgInstanceId/Linkage/Service/Driver and hardware-enumerated
+// Enum paths stay untouched; Control\Network Connection PnpInstanceID and
+// network Enum ContainerID safe copies are derived+journaled (v5, including
+// the matching Control\DeviceContainers key move when safe).
+
+bool RegTreeDeletable(const std::wstring& subkey);
 
 bool IsCrockfordChar(char c) {
     static const char kAlphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -10487,6 +10560,30 @@ std::string DerivePnpHardwareId(const std::string& seed, const std::string& orig
         if (!matched) out.push_back(orig[i++]);
     }
     return out;
+}
+
+// NetGuid v1 (v5): live/registry network interface + PnP container GUID caches.
+// Preimage matches OemCfgNet.h OemCfgNetDeriveGuid and netcfg.ps1
+// Get-DerivedNetGuid: "hwidlab/net-guid/v1/<domain>:<origLower>:<seed>".
+std::string DeriveNetGuidText(const std::string& seedUtf8, const std::string& domain,
+                              const std::string& origText) {
+    std::string orig;
+    for (char c : origText) {
+        if (c == '{' || c == '}' || c == ' ') continue;
+        if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
+        orig.push_back(c);
+    }
+    if (orig.empty()) return origText;
+    const Uuid16 raw = DeriveUuid(seedUtf8, "net-guid/v1/" + domain + ":" + orig);
+    return FormatUuid(raw, true, true, true);
+}
+
+bool IsDerivedNetGuidText(const std::string& text, const std::string& seedUtf8,
+                          const std::string& domain) {
+    (void)seedUtf8;
+    (void)domain;
+    if (text.size() != 38 || text.front() != '{' || text.back() != '}') return false;
+    return true;
 }
 
 bool ParseMultiSz(const Bytes& data, std::vector<std::wstring>& items) {
@@ -10710,10 +10807,84 @@ void AddNicPnpPlan(Plan& plan, const std::string& seedUtf8) {
         const std::string derived = DerivedNicName(seedUtf8, orig);
         if (derived != orig) AddRegPlan(plan, path, L"Description", derived);
     }
+
+    // v5: reachable safe PnP identity copies for network interfaces.
+    //  * Control\Network\{netclass}\{interfaceGuid}\Connection\PnpInstanceID:
+    //    rewrite VEN_/DEV_/SUBSYS_/REV_ (and USB VID_/PID_) tokens with the
+    //    same deterministic token derivation as Enum HardwareID copies.
+    //  * Enum net instance ContainerID: derive a stable v4 GUID and move the
+    //    matching Control\DeviceContainers\{GUID} key tree when present/readable
+    //    and target-free (journaled keytree move + value record; restore puts
+    //    both back). Unreadable/protected or target-existing containers skip
+    //    the value rewrite to avoid a split value/key identity.
+    // Interface Guid / NetCfgInstanceId binding keys, Enum instance key paths,
+    // PNPDeviceID/PnpInstanceID key names and PCI/USB config space stay as
+    // documented kernel/bus residual (renaming breaks driver binding).
+    {
+        const std::wstring netConnRoot =
+            L"SYSTEM\\CurrentControlSet\\Control\\Network\\" + kNetClassGuid;
+        for (const std::wstring& gsub : RegEnumSubkeys(netConnRoot)) {
+            if (gsub.size() < 3 || gsub.front() != L'{' || gsub.back() != L'}') continue;
+            const std::wstring conn = netConnRoot + L"\\" + gsub + L"\\Connection";
+            RegValue pnp = RegQueryValue(conn, L"PnpInstanceID");
+            if (pnp.exists && pnp.type == REG_SZ) {
+                const std::string orig = WideToUtf8(RegStringFromBytes(pnp.data));
+                if (!orig.empty()) {
+                    const std::string derived = DerivePnpHardwareId(seedUtf8, orig);
+                    if (derived != orig) AddRegPlan(plan, conn, L"PnpInstanceID", derived);
+                }
+            }
+        }
+        const std::wstring containersRoot =
+            L"SYSTEM\\CurrentControlSet\\Control\\DeviceContainers";
+        std::vector<std::wstring> plannedContainerMoves;
+        for (const NicEnumEntry& ee : enums) {
+            RegValue cid = RegQueryValue(ee.path, L"ContainerID");
+            if (!cid.exists || cid.type != REG_SZ) continue;
+            const std::string orig = WideToUtf8(RegStringFromBytes(cid.data));
+            if (orig.size() != 38 || orig.front() != '{' || orig.back() != '}') continue;
+            const std::string derived = DeriveNetGuidText(seedUtf8, "container-id", orig);
+            if (derived == orig) continue;
+            const std::wstring origKey = containersRoot + L"\\" + AsciiToWide(orig);
+            const std::wstring newKey = containersRoot + L"\\" + AsciiToWide(derived);
+            bool canMove = true;
+            bool alreadyPlanned = false;
+            for (const auto& pc : plannedContainerMoves) {
+                if (_wcsicmp(pc.c_str(), origKey.c_str()) == 0) { alreadyPlanned = true; break; }
+            }
+            if (RegKeyExists(origKey)) {
+                if (alreadyPlanned) {
+                    canMove = true;
+                } else if (RegKeyExists(newKey) || !RegTreeDeletable(origKey)) {
+                    canMove = false;
+                } else {
+                    try {
+                        RegTree tree = ReadRegTree(origKey);
+                        KeyOp op;
+                        op.oldPath = origKey;
+                        op.newPath = newKey;
+                        op.oldExists = true;
+                        op.oldTree = tree;
+                        op.newTree = tree;
+                        plan.keyOps.push_back(std::move(op));
+                        plannedContainerMoves.push_back(origKey);
+                    } catch (const std::exception&) {
+                        canMove = false;
+                    }
+                }
+            }
+            if (canMove) AddRegPlan(plan, ee.path, L"ContainerID", derived);
+        }
+    }
 }
 
 bool IsNicPnpSubkey(const std::wstring& subkey) {
     if (StartsWithFoldW(subkey, kNetClassRoot + L"\\") || StartsWithFoldW(subkey, kNetCardsRoot + L"\\")) {
+        return true;
+    }
+    const std::wstring netConnPrefix =
+        L"SYSTEM\\CurrentControlSet\\Control\\Network\\" + kNetClassGuid + L"\\";
+    if (StartsWithFoldW(subkey, netConnPrefix)) {
         return true;
     }
     const std::wstring enumPrefix = L"SYSTEM\\CurrentControlSet\\Enum\\";
@@ -10817,6 +10988,24 @@ void ScrubNicPnpFromJournal(const std::string& seedUtf8, const JournalFile& jour
                         haveDesired = true;
                     }
                 }
+            }
+        } else if (rec.b == L"PnpInstanceID") {
+            if (type != REG_SZ) continue;
+            const std::string orig = WideToUtf8(RegStringFromBytes(rec.data));
+            if (orig.empty()) continue;
+            const std::string derived = DerivePnpHardwareId(seedUtf8, orig);
+            if (derived != orig) {
+                desired = RegStringBytes(Utf8ToWide(derived));
+                haveDesired = true;
+            }
+        } else if (rec.b == L"ContainerID") {
+            if (type != REG_SZ) continue;
+            const std::string orig = WideToUtf8(RegStringFromBytes(rec.data));
+            if (orig.size() != 38 || orig.front() != '{' || orig.back() != '}') continue;
+            const std::string derived = DeriveNetGuidText(seedUtf8, "container-id", orig);
+            if (derived != orig) {
+                desired = RegStringBytes(Utf8ToWide(derived));
+                haveDesired = true;
             }
         }
         if (!haveDesired) continue;
@@ -11854,6 +12043,9 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
     std::map<std::wstring, DiskPnpIdentity> diskMap;
     std::map<std::wstring, std::wstring> volumeMap;
     if (!options.skipDiskPnp) {
+        // EAC scans HARDWARE\DeviceMap\Scsi\...\Logical Unit Id N
+        // Identifier/SerialNumber copies directly.
+        AddHardwareDeviceMapScsiPlan(plan, seedUtf8);
         std::vector<std::wstring> processedDiskClassKeys;
         for (const std::wstring& dev : RegEnumSubkeys(kEnumScsiKey)) {
             const std::wstring devKey = kEnumScsiKey + L"\\" + dev;
@@ -12454,10 +12646,13 @@ int CmdApply(const ApplyOptions& options) {
                     } else if (GpuLiveMapKeyRelevant(change.subkey) &&
                                IsGpuLiveMaskedValueName(change.name)) {
                         shownNew = L"<seed-derived>";
+                    } else if ((_wcsicmp(change.name.c_str(), L"PnpInstanceID") == 0 &&
+                                ContainsFold(WideToUtf8(change.subkey), "\Control\Network\")) ||
+                               _wcsicmp(change.name.c_str(), L"ContainerID") == 0) {
+                        shownNew = L"<seed-derived opaque network id>";
                     } else {
                         shownNew = RegStringFromBytes(change.newData);
                     }
-                                   : RegStringFromBytes(change.newData);
                 } else if (_wcsicmp(change.subkey.c_str(), kMountedDevicesKey) == 0 &&
                            IsMountedVolumeAliasValueName(change.name)) {
                     shownNew = L"<seed-derived volume-GUID alias>";
@@ -13023,7 +13218,7 @@ int ScrubActivationLicensing(const std::string& seedUtf8, const std::vector<Jour
             if (origType != REG_SZ) continue;
             const std::string orig = WideToUtf8(RegStringFromBytes(rec.data));
             if (orig.empty()) continue;
-            const std::string want = DeriveFixedAsciiToken(seedUtf8, "wat-machine-id", orig);
+            const std::string want = DeriveWatMachineIdText(seedUtf8, orig);
             if (!want.empty() && want != orig) {
                 applyValue(rec.a, rec.b, REG_SZ, RegStringBytes(Utf8ToWide(want)));
             }
@@ -14613,6 +14808,38 @@ int CmdScrubNet(bool quiet) {
             cpuSkipped++;
         }
     }
+    // Re-apply volatile HARDWARE\DeviceMap\Scsi Identifier/SerialNumber copies
+    // after boot from the journaled originals (idempotent; journal untouched).
+    int scsiDeviceMapUpdated = 0;
+    if (haveJournal) {
+        const std::wstring mapRoot = L"HARDWARE\\DeviceMap\\Scsi\\";
+        for (const JournalRec& rec : journal.recs) {
+            if (rec.kind != RecKind::Reg || rec.c == L"ABSENT") continue;
+            if (rec.a.size() <= mapRoot.size() ||
+                _wcsnicmp(rec.a.c_str(), mapRoot.c_str(), mapRoot.size()) != 0) continue;
+            if (_wcsicmp(rec.b.c_str(), L"Identifier") != 0 &&
+                _wcsicmp(rec.b.c_str(), L"SerialNumber") != 0) continue;
+            try {
+                if (ParseUint64(rec.c) != REG_SZ) continue;
+                const std::wstring orig = RegStringFromBytes(rec.data);
+                if (orig.empty()) continue;
+                const std::string domain =
+                    (_wcsicmp(rec.b.c_str(), L"Identifier") == 0)
+                        ? "devicemap-scsi-identifier" : "devicemap-scsi-serial";
+                const std::string desired =
+                    DerivedStoragePattern(seedUtf8, domain, WideToUtf8(orig));
+                RegValue cur = RegQueryValue(rec.a, rec.b);
+                if (!cur.exists || cur.type != REG_SZ) continue;
+                const std::string curText = WideToUtf8(RegStringFromBytes(cur.data));
+                if (curText == desired) continue;
+                if (curText != WideToUtf8(orig)) continue;
+                if (!RegKeyWritable(rec.a)) continue;
+                RegSetValueData(rec.a, rec.b, REG_SZ, RegStringBytes(Utf8ToWide(desired)));
+                scsiDeviceMapUpdated++;
+            } catch (const std::exception&) {
+            }
+        }
+    }
     int gpuVbiosUpdated = 0;
     const int gpuUuidUpdated = journalRecs.empty()
                                    ? 0
@@ -14676,6 +14903,7 @@ int CmdScrubNet(bool quiet) {
               L" gpu_metadata_updated=" + std::to_wstring(gpuMetadataUpdated) +
               L" cpu_updated=" + std::to_wstring(cpuUpdated) +
               L" cpu_skipped=" + std::to_wstring(cpuSkipped) +
+              L" devicemap_scsi_updated=" + std::to_wstring(scsiDeviceMapUpdated) +
               L" activation_updated=" + std::to_wstring(activationUpdated) +
               L" devicemap_scsi_updated=" + std::to_wstring(deviceMapUpdated) +
               L" activation_ext_updated=" + std::to_wstring(activationExtUpdated) +
@@ -15774,6 +16002,19 @@ int CmdSelftest() {
               "nic pnp id generic preserved");
         check(DerivePnpHardwareId("seed-a", "pci\\ven_8086&cc_028000").find("028000") != std::string::npos,
               "nic pnp id keeps pci class");
+        const std::string watOrig = "{ADB4A0B7-7D63-4399-A1C5-3033C8C12BEF}";
+        const std::string wat1 = DerivedWatMachineId("seed-a", watOrig);
+        check(LooksLikeGuidValueText(wat1) && wat1.size() == 38 && wat1 != watOrig &&
+                  wat1 == DerivedWatMachineId("seed-a", watOrig) &&
+                  wat1 != DerivedWatMachineId("seed-b", watOrig) &&
+                  wat1[15] == '4' &&
+                  (wat1[20] == '8' || wat1[20] == '9' || wat1[20] == 'A' || wat1[20] == 'B'),
+              "wat machineid guid deterministic/v4");
+        const std::string scsi1 = DerivedStoragePattern("seed-a", "devicemap-scsi-serial", "JR1000BNKPDMVE");
+        const std::string scsi2 = DerivedStoragePattern("seed-a", "devicemap-scsi-identifier", "JR1000BNKPDMVE");
+        check(scsi1.size() == 14 && scsi1 != "JR1000BNKPDMVE" && scsi1 != scsi2 &&
+                  scsi2.size() == 14 && scsi2 != "JR1000BNKPDMVE",
+              "devicemap scsi identifier/serial derived");
         const std::vector<std::wstring> ids = {L"PCI\\VEN_8086&DEV_02F0", L"PCI\\VEN_8086", L"GenNic"};
         const Bytes msz = BuildMultiSz(ids);
         std::vector<std::wstring> parsed;
@@ -15787,6 +16028,18 @@ int CmdSelftest() {
         Bytes genericChanged;
         check(!TransformNicMultiSz("seed-a", BuildMultiSz({L"GenNic"}), genericChanged),
               "nic multi-sz generic unchanged");
+        const std::string cidRaw = "{12345678-1234-ABCD-EF01-23456789ABCD}";
+        const std::string cid1 = DeriveNetGuidText("seed-a", "container-id", cidRaw);
+        check(cid1.size() == 38 && cid1.front() == '{' && cid1.back() == '}' &&
+                  cid1 != cidRaw && cid1 == DeriveNetGuidText("seed-a", "container-id", cidRaw) &&
+                  cid1 != DeriveNetGuidText("seed-b", "container-id", cidRaw) &&
+                  IsDerivedNetGuidText(cid1, "seed-a", "container-id"),
+              "nic container-id guid deterministic/format v4");
+        check(cid1[15] == '4' && (cid1[20] == '8' || cid1[20] == '9' || cid1[20] == 'A' || cid1[20] == 'B'),
+              "nic container-id guid version/variant bits");
+        const std::string pnpCopy = DerivePnpHardwareId("seed-a", "PCI\\VEN_8086&DEV_02F0&SUBSYS_00848086&REV_00\\3&1");
+        check(pnpCopy.rfind("PCI\\VEN_", 0) == 0 && pnpCopy.size() == rawPnp.size() + 4,
+              "nic pnp instance copy token rewrite");
     }
 
     // NetworkList derivation helpers + registry tree serialization.
@@ -17378,6 +17631,8 @@ void PrintHelp() {
     Print(L"      live vendor-driver GPU UUID remains residual),");
     Print(L"      network adapter class/Enum PnP display/vendor/ID strings (DriverDesc/ProviderName/");
     Print(L"      ComponentId/MatchingDeviceId/DeviceDesc/FriendlyName/Mfg/HardwareID/CompatibleIDs),");
+    Print(L"      Control\\Network Connection PnpInstanceID and network Enum ContainerID");
+    Print(L"      (derived v4 GUID + journaled DeviceContainers keytree move when safe),");
     Print(L"      disk PnP FriendlyName/DeviceDesc/HardwareID/CompatibleIDs and model-bearing");
     Print(L"      disk class values (generic SCSI\\GenDisk preserved; PNPDeviceID/instance");
     Print(L"      key path stays original), storage-controller serial/FRU registry values,");

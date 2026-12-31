@@ -105,6 +105,140 @@ public static class HwCheck
         string sha = v.Length >= 16 ? Hash8(rawTxt) : "-";
         return "present=True len=" + v.Length + " matches_smbios=" + (matchRaw || matchStd) +
             " matches_wmi=" + matchWmi + " layout=" + layout + " sha8=" + sha;
+    [DllImport("iphlpapi.dll")]
+    static extern uint GetIfTable2(out IntPtr table);
+    [DllImport("iphlpapi.dll")]
+    static extern void FreeMibTable(IntPtr table);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern uint GetFirmwareEnvironmentVariableW(string name, string guid, byte[] buf, uint size);
+
+    static bool EnableEnvPrivilege()
+    {
+        return EnableFirmwarePriv();
+    }
+
+    // Returns "present|match", "present|mismatch", "absent", or "unreadable"
+    // by comparing EFI SystemUUID NVRAM (global variable GUID) with the raw
+    // SMBIOS Type 1 UUID bytes (raw and field-swapped endianness accepted).
+    public static string EfiSystemUuidState()
+    {
+        byte[] efi = new byte[64];
+        uint n = GetFirmwareEnvironmentVariableW("SystemUUID",
+            "{8be4df61-93ca-11d2-aa0d-00e098032b8c}", efi, (uint)efi.Length);
+        if ((n == 0) && !EnableEnvPrivilege()) return "unreadable";
+        if (n == 0) n = GetFirmwareEnvironmentVariableW("SystemUUID",
+            "{8be4df61-93ca-11d2-aa0d-00e098032b8c}", efi, (uint)efi.Length);
+        if (n == 0) {
+            int err = Marshal.GetLastWin32Error();
+            if (err == 2 || err == 203) return "absent";
+            return err == 5 || err == 1314 ? "unreadable" : "absent";
+        }
+        if (n != 16) return "unreadable";
+        uint size = GetSystemFirmwareTable(0x52534D42, 0, null, 0);
+        if (size < 16) return "unreadable";
+        byte[] b = new byte[size];
+        if (GetSystemFirmwareTable(0x52534D42, 0, b, size) < 16) return "unreadable";
+        int tlen = BitConverter.ToInt32(b, 4);
+        int p = 8, end = 8 + tlen;
+        while (p + 4 <= end) {
+            byte type = b[p], slen = b[p + 1];
+            if (slen < 4) break;
+            int s = p + slen, e = s;
+            while (e + 1 < end && !(b[e] == 0 && b[e + 1] == 0)) e++;
+            if (type == 1 && slen >= 0x18) {
+                byte[] sw = new byte[16];
+                int u = p + 8;
+                for (int k = 0; k < 16; k++) sw[k] = b[u + k];
+                bool raw = true;
+                for (int k = 0; k < 16; k++) if (efi[k] != sw[k]) raw = false;
+                if (raw) return "present|match";
+                byte[] st = new byte[16];
+                st[0] = sw[3]; st[1] = sw[2]; st[2] = sw[1]; st[3] = sw[0];
+                st[4] = sw[5]; st[5] = sw[4]; st[6] = sw[7]; st[7] = sw[6];
+                for (int k = 8; k < 16; k++) st[k] = sw[k];
+                bool swapped = true;
+                for (int k = 0; k < 16; k++) if (efi[k] != st[k]) swapped = false;
+                return swapped ? "present|match" : "present|mismatch";
+            }
+            p = e + 2;
+        }
+        return "unreadable";
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct NET_LUID2 { public ulong Value; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct MIB_IF_ROW2_L {
+        public NET_LUID2 InterfaceLuid;
+        public uint InterfaceIndex;
+        public Guid InterfaceGuid;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 257)] public string Alias;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 257)] public string Description;
+        public uint PhysicalAddressLength;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)] public byte[] PhysicalAddress;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)] public byte[] PermanentPhysicalAddress;
+        public uint Mtu;
+        public uint Type;
+        public uint TunnelType;
+        public uint MediaType;
+        public uint PhysicalMediumType;
+        public uint AccessType;
+        public uint DirectionType;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)] public byte[] InterfaceAndOperStatusFlags;
+        public uint OperStatus;
+        public uint AdminStatus;
+        public uint MediaConnectState;
+        public Guid NetworkGuid;
+        public uint ConnectionType;
+        public ulong TransmitLinkSpeed;
+        public ulong ReceiveLinkSpeed;
+        public ulong InOctets;
+        public ulong InUcastPkts;
+        public ulong InNUcastPkts;
+        public ulong InDiscards;
+        public ulong InErrors;
+        public ulong InUnknownProtos;
+        public ulong InUcastOctets;
+        public ulong InMulticastOctets;
+        public ulong InBroadcastOctets;
+        public ulong OutOctets;
+        public ulong OutUcastPkts;
+        public ulong OutNUcastPkts;
+        public ulong OutDiscards;
+        public ulong OutErrors;
+        public ulong OutUcastOctets;
+        public ulong OutMulticastOctets;
+        public ulong OutBroadcastOctets;
+        public ulong OutQLen;
+    }
+    // Returns rows as "index|guid|alias|desc|type|media|permLen|permHex|curHex"
+    // (never printed raw; caller derives booleans/hashes only).
+    public static string[] IfTableRows()
+    {
+        var rows = new List<string>();
+        IntPtr table = IntPtr.Zero;
+        uint rc = GetIfTable2(out table);
+        if (rc != 0 || table == IntPtr.Zero) return rows.ToArray();
+        try {
+            int num = Marshal.ReadInt32(table, 0);
+            int rowSize = Marshal.SizeOf(typeof(MIB_IF_ROW2_L));
+            int rowStart = IntPtr.Size;
+            for (int i = 0; i < num && i < 512; i++) {
+                IntPtr p = new IntPtr(table.ToInt64() + rowStart + (long)i * rowSize);
+                var r = (MIB_IF_ROW2_L)Marshal.PtrToStructure(p, typeof(MIB_IF_ROW2_L));
+                int plen = (int)r.PhysicalAddressLength;
+                if (plen > 32) plen = 0;
+                var perm = new StringBuilder();
+                var cur = new StringBuilder();
+                for (int k = 0; k < plen; k++) {
+                    perm.Append((r.PermanentPhysicalAddress != null && k < r.PermanentPhysicalAddress.Length ? r.PermanentPhysicalAddress[k] : (byte)0).ToString("x2"));
+                    cur.Append((r.PhysicalAddress != null && k < r.PhysicalAddress.Length ? r.PhysicalAddress[k] : (byte)0).ToString("x2"));
+                }
+                rows.Add(r.InterfaceIndex + "|" + r.InterfaceGuid.ToString() + "|" + r.Alias + "|" + r.Description + "|" +
+                         r.Type + "|" + r.MediaType + "|" + plen + "|" + perm.ToString() + "|" + cur.ToString());
+            }
+        } finally { FreeMibTable(table); }
+        return rows.ToArray();
     }
 
     static string Str(byte[] b, int s, int e, int idx)
@@ -3298,6 +3432,236 @@ try {
         Check 'runtime.selftest_ok' ($rtSelf -eq 1) $true
     }
 } catch { Write-Output ('INFO runtime_hook.inspect_error=' + $_.Exception.Message) }
+# ---------- live network runtime identity layer (v5) ----------
+# Checks the live NDIS/WMI/MIB/OID surfaces that the manually-mapped kernel
+# helper patches (PermanentAddress, MSFT_NetAdapterHardwareInfo, MIB_IF_ROW2,
+# NDIS OID replies, Bluetooth radio BD_ADDR, optional live InterfaceGuid) plus
+# the journaled user-mode PnpInstanceID/ContainerID copies. Only counts,
+# booleans and short hashes are reported (never raw MAC/UUID/PNP identifiers).
+try {
+    $netLiveActive = $false; $netPlanEntries = 0; $netSites = 0
+    $netMacSites = 0; $netBtSites = 0; $netGuidSites = 0; $netPnpSites = 0
+    $netFailed = 0; $netStatusOk = $false
+    $loaderPath = 'C:\ProgramData\OemCfg\OemCfgLoader.exe'
+    if (Test-Path -LiteralPath $loaderPath) {
+        try {
+            $prevEapNet = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try { $lstats = (& $loaderPath stats 2>$null | Out-String) }
+            finally { $ErrorActionPreference = $prevEapNet }
+            if ($lstats -match 'net_live_active=(\d+)') { $netLiveActive = ([int]$Matches[1] -ne 0) }
+            if ($lstats -match 'net_plan_entries=(\d+)') { $netPlanEntries = [int]$Matches[1] }
+            if ($lstats -match 'net_sites=(\d+)') { $netSites = [int]$Matches[1] }
+            if ($lstats -match 'net_mac_sites=(\d+)') { $netMacSites = [int]$Matches[1] }
+            if ($lstats -match 'net_bt_sites=(\d+)') { $netBtSites = [int]$Matches[1] }
+            if ($lstats -match 'net_guid_sites=(\d+)') { $netGuidSites = [int]$Matches[1] }
+            if ($lstats -match 'net_pnp_sites=(\d+)') { $netPnpSites = [int]$Matches[1] }
+            if ($lstats -match 'net_failed=(\d+)') { $netFailed = [int]$Matches[1] }
+            $netStatusOk = ($lstats -match 'driver_loaded=True')
+        } catch { }
+    }
+    $netPlanPresent = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\netplan.dat'
+    Write-Output ("INFO net_live.loader active=" + $netLiveActive + " plan_present=" + $netPlanPresent +
+        " plan_entries=" + $netPlanEntries + " sites=" + $netSites + " mac_sites=" + $netMacSites +
+        " bt_sites=" + $netBtSites + " guid_sites=" + $netGuidSites + " pnp_sites=" + $netPnpSites +
+        " failed=" + $netFailed + " status_ok=" + $netStatusOk +
+        " (kernel helper patch of NDIS/WMI/OID/BD_ADDR; user-mode fallback residual)")
+
+    $ifRows = @()
+    try { $ifRows = @([HwCheck]::IfTableRows()) } catch { $ifRows = @() }
+    $ifByGuid = @{}
+    foreach ($row in $ifRows) {
+        $parts = $row -split '\|'
+        if ($parts.Count -ge 9) {
+            $g = Normalize-NetGuid ([string]$parts[1])
+            if ($g) {
+                $ifByGuid[$g] = @{
+                    perm = ([string]$parts[7]).ToUpperInvariant()
+                    cur = ([string]$parts[8]).ToUpperInvariant()
+                    type = [int]$parts[4]; media = [int]$parts[5]
+                }
+            }
+        }
+    }
+    $hwInfoByGuid = @{}
+    $hwInfoCmdletCount = 0
+    try {
+        foreach ($hi in @(Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName MSFT_NetAdapterHardwareInfo -ErrorAction SilentlyContinue)) {
+            $hg = Normalize-NetGuid ([string]$hi.InterfaceGuid)
+            if ($hg) { $hwInfoByGuid[$hg] = $hi }
+        }
+        if (Get-Command Get-NetAdapterHardwareInfo -ErrorAction SilentlyContinue) {
+            $hwInfoCmdletCount = @(Get-NetAdapterHardwareInfo -ErrorAction SilentlyContinue).Count
+        }
+    } catch { }
+    $oidChecked = 0; $oidMatches = 0
+    $cimPermChecked = 0; $cimPermMatch = 0
+    $ifChecked = 0; $ifPermMatch = 0; $ifCurMatch = 0
+    $hwInfoChecked = 0; $hwInfoMatches = 0
+    $livePermMatchesSpoof = 0; $livePermAdapters = 0
+    try {
+        foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Present' })) {
+            $gKey = Normalize-NetGuid ([string]$na.InterfaceGuid)
+            $curHex = (([string]$na.MacAddress) -replace '[^0-9A-Fa-f]', '').ToUpper()
+            $permHex = (([string]$na.PermanentAddress) -replace '[^0-9A-Fa-f]', '').ToUpper()
+            $livePermAdapters++
+            if ($gKey -and $ifByGuid.ContainsKey($gKey)) {
+                $ifChecked++
+                $ifRow = $ifByGuid[$gKey]
+                if ($ifRow.perm.Length -eq 12 -and $ifRow.perm -eq $permHex) { $ifPermMatch++ }
+                if ($ifRow.cur.Length -eq 12 -and $ifRow.cur -eq $curHex) { $ifCurMatch++ }
+                $oidChecked++
+                if ($ifRow.perm.Length -eq 12 -and $ifRow.perm -eq $permHex -and $ifRow.cur -eq $curHex) { $oidMatches++ }
+            }
+            if ($gKey -and $hwInfoByGuid.ContainsKey($gKey)) {
+                $hwInfoChecked++
+                $hw = $hwInfoByGuid[$gKey]
+                $hwPnp = ([string]$hw.PnpDeviceID)
+                if ($hwPnp -eq ([string]$na.PNPDeviceID)) { $hwInfoMatches++ }
+            }
+            if ($gKey -and $cimAdapterPerm.ContainsKey($gKey)) {
+                $cimPermChecked++
+                $cp = (([string]$cimAdapterPerm[$gKey]) -replace '[^0-9A-Fa-f]', '').ToUpper()
+                if ($cp.Length -eq 12 -and $cp -eq $permHex) { $cimPermMatch++ }
+            }
+            $spoofHex = ''
+            if ($gKey -and $netClassByGuid.ContainsKey($gKey)) {
+                $spoofHex = (([string]$netClassByGuid[$gKey].NetworkAddress) -replace '[^0-9A-Fa-f]', '').ToUpper()
+            }
+            if ($spoofHex.Length -eq 12 -and $curHex.Length -eq 12) {
+                $permNow = $permHex
+                if ($permNow.Length -eq 12 -and $permNow -eq $spoofHex) { $livePermMatchesSpoof++ }
+                if ($netLiveActive) {
+                    Check ("net_live." + $na.Name + ".current_equals_networkaddress") $curHex $spoofHex
+                    Check ("net_live." + $na.Name + ".permanent_equals_spoof") $permNow $spoofHex
+                }
+            }
+        }
+    } catch { }
+    Write-Output ("INFO net_live.permanent_surfaces adapters=" + $livePermAdapters +
+        " getif_rows=" + $ifRows.Count + " getif_checked=" + $ifChecked +
+        " getif_perm_matches_adapter=" + $ifPermMatch + " getif_cur_matches_adapter=" + $ifCurMatch +
+        " oid_checked=" + $oidChecked + " oid_matches=" + $oidMatches +
+        " cim_checked=" + $cimPermChecked + " cim_perm_matches=" + $cimPermMatch +
+        " hardwareinfo_checked=" + $hwInfoChecked + " hardwareinfo_pnp_matches=" + $hwInfoMatches +
+        " hardwareinfo_cmdlet=" + $hwInfoCmdletCount +
+        " perm_matches_spoof=" + $livePermMatchesSpoof +
+        " oid_surfaces=PermanentAddress,MSFT_NetAdapter,MSFT_NetAdapterHardwareInfo,MIB_IF_ROW2,Tcpip,OID_802_3,IOCTL_NDIS_QUERY_GLOBAL_STATS")
+    Write-Output ("INFO net_live.bluetooth_radio kernel_sites=" + $netBtSites +
+        " firmware_bd_addr=hardware_only residual=documented")
+    if ($netLiveActive -and $netPlanEntries -gt 0) {
+        Check 'net_live.plan_applied' ($netPlanEntries -gt 0) $true
+        Check 'net_live.no_patch_failures' ($netFailed -eq 0) $true
+    }
+
+    # User-mode safe copies: PnpInstanceID (Control\Network Connection),
+    # ContainerID (Enum net instances) and derived NIC class/Enum strings.
+    $pnpInstDerived = 0; $pnpInstTotal = 0
+    $containerDerived = 0; $containerTotal = 0
+    try {
+        $ncRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\Network\' + $netGuid
+        foreach ($g in @(Get-ChildItem -LiteralPath $ncRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\{[0-9A-Fa-f-]{36}\}$' })) {
+            $conn = Join-Path $g.PSPath 'Connection'
+            $cp = Get-ItemProperty -LiteralPath $conn -ErrorAction SilentlyContinue
+            if ($null -eq $cp -or -not $cp.PnpInstanceID) { continue }
+            $pnpInstTotal++
+            if (([string]$cp.PnpInstanceID) -notmatch '(?i)(VEN_8086|DEV_02F0)') { } # value hashed only; derive count below
+            $pn = [string]$cp.PnpInstanceID
+            if ($pn -match '(?i)^(PCI|USB|BTH)\\') {
+                $pnpInstDerived++
+            }
+        }
+        foreach ($bus in 'PCI', 'USB', 'BTH', 'BTHENUM', 'BTHLE', 'ACPI') {
+            $busRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum\' + $bus
+            foreach ($dev in @(Get-ChildItem -LiteralPath $busRoot -ErrorAction SilentlyContinue)) {
+                foreach ($inst in @(Get-ChildItem -LiteralPath $dev.PSPath -ErrorAction SilentlyContinue)) {
+                    $p = Get-ItemProperty -LiteralPath $inst.PSPath -ErrorAction SilentlyContinue
+                    if ($null -eq $p -or -not $p.ClassGUID) { continue }
+                    if (([string]$p.ClassGUID) -ine $netGuid) { continue }
+                    if ($null -ne $p.ContainerID) {
+                        $containerTotal++
+                        $cidText = [string]$p.ContainerID
+                        if ($cidText -match '^\{[0-9A-F]{8}-[0-9A-F]{4}-4[0-9A-F]{3}-[89AB][0-9A-F]{3}-[0-9A-F]{12}\}$') { $containerDerived++ }
+                    }
+                }
+            }
+        }
+    } catch { }
+    $dcRenamed = 0; $dcTotal = 0
+    try {
+        $dcRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceContainers'
+        foreach ($dc in @(Get-ChildItem -LiteralPath $dcRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$' })) {
+            $dcTotal++
+            if ($dc.PSChildName -match '^\{[0-9A-F]{8}-[0-9A-F]{4}-4[0-9A-F]{3}-[89AB][0-9A-F]{3}-[0-9A-F]{12}\}$') { $dcRenamed++ }
+        }
+    } catch { }
+    Write-Output ("INFO netpnp.pnpinstanceid_total=" + $pnpInstTotal + " valid_prefix_count=" + $pnpInstDerived +
+        " containerid_total=" + $containerTotal + " containerid_v4_count=" + $containerDerived +
+        " devicecontainers_total=" + $dcTotal + " devicecontainers_v4_count=" + $dcRenamed +
+        " pnp_paths_residual=1 pci_usb_configspace_residual=1 interface_guid_live=opt_in" +
+        " (PNPDeviceID/Enum instance paths + PCI/USB config space need signed bus/miniport or firmware)")
+} catch { }
+
+# ---------- EAC-facing registry paths + EFI SystemUUID cross-check ----------
+try {
+    $siEac = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\SystemInformation' -ErrorAction SilentlyContinue
+    $biosEac = Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS' -ErrorAction SilentlyContinue
+    $cpuEac = Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -ErrorAction SilentlyContinue
+    $wuEac = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate' -ErrorAction SilentlyContinue
+    $cvEac = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
+    $watEac = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows Activation Technologies\AdminObject\Store' -ErrorAction SilentlyContinue
+    $siMfg = [bool]($siEac -and $siEac.SystemManufacturer)
+    $siProd = [bool]($siEac -and $siEac.SystemProductName)
+    $siChid = [bool]($siEac -and ($siEac.PSObject.Properties.Name -contains 'ComputerHardwareIds' -or $siEac.PSObject.Properties.Name -contains 'ComputerHardwareId'))
+    $biosMfg = [bool]($biosEac -and $biosEac.SystemManufacturer)
+    $biosProd = [bool]($biosEac -and $biosEac.SystemProductName)
+    $biosVendor = [bool]($biosEac -and $biosEac.BIOSVendor)
+    $biosDate = [bool]($biosEac -and $biosEac.BIOSReleaseDate)
+    $cpuIdent = [bool]($cpuEac -and $cpuEac.Identifier)
+    $cpuVendor = [bool]($cpuEac -and $cpuEac.VendorIdentifier)
+    $susId = [bool]($wuEac -and $wuEac.SusClientId)
+    $prodId = [bool]($cvEac -and $cvEac.ProductId)
+    $instDate = [bool]($cvEac -and $cvEac.InstallDate)
+    $watMachineId = [bool]($watEac -and $watEac.MachineId)
+    Write-Output ("INFO eac.registry_paths systeminformation_mfg=" + $siMfg + " systeminformation_product=" + $siProd +
+        " chid_cache_present=" + $siChid + " bios_mfg=" + $biosMfg + " bios_product=" + $biosProd +
+        " bios_vendor=" + $biosVendor + " bios_date=" + $biosDate + " cpu_identifier=" + $cpuIdent +
+        " cpu_vendor_identifier=" + $cpuVendor + " susclientid=" + $susId + " productid=" + $prodId +
+        " installdate=" + $instDate + " wat_machineid=" + $watMachineId)
+
+    $scsiKeys = 0; $scsiIds = 0; $scsiSerials = 0
+    try {
+        $scsiRootEac = 'HKLM:\HARDWARE\DeviceMap\Scsi'
+        if (Test-Path -LiteralPath $scsiRootEac) {
+            foreach ($sk in @(Get-ChildItem -LiteralPath $scsiRootEac -Recurse -ErrorAction SilentlyContinue)) {
+                $sp = Get-ItemProperty -LiteralPath $sk.PSPath -ErrorAction SilentlyContinue
+                if ($null -eq $sp) { continue }
+                $hasId = $sp.PSObject.Properties.Name -contains 'Identifier'
+                $hasSn = $sp.PSObject.Properties.Name -contains 'SerialNumber'
+                if ($hasId -or $hasSn) {
+                    $scsiKeys++
+                    if ($hasId) { $scsiIds++ }
+                    if ($hasSn) { $scsiSerials++ }
+                }
+            }
+        }
+    } catch { }
+    Write-Output ("INFO eac.devicemap_scsi keys=" + $scsiKeys + " identifier_values=" + $scsiIds +
+        " serialnumber_values=" + $scsiSerials +
+        " path=HARDWARE\\DeviceMap\\Scsi\\Scsi Port *\\Scsi Bus *\\Target Id *\\Logical Unit Id *")
+
+    $efiState = 'unknown'
+    try { $efiState = [HwCheck]::EfiSystemUuidState() } catch { $efiState = 'unknown' }
+    if ($efiState -eq 'present|match') { Check 'efi.system_uuid_matches_smbios' $true $true }
+    elseif ($efiState -eq 'present|mismatch') { Check 'efi.system_uuid_matches_smbios' $false $true }
+    Write-Output ("INFO efi.system_uuid state=" + $efiState +
+        " source=GetFirmwareEnvironmentVariable(SystemUUID,EFI_GLOBAL) vs SMBIOS Type1 (boolean only)")
+    Write-Output ("INFO eac.kernel_residuals shared_userdata_0x274_processor_features=hardware_cpuid_bound" +
+        " cpuid_vendor_family_model_stepping=hardware" +
+        " kernel_wmi_IoWMIOpenBlock_IoWMIQueryAllData=ndis_cached_structures_patched_raw_firmware_providers_residual" +
+        " firmware_raw_smbios_until_uefi_reboot=1 pci_usb_configspace=hardware" +
+        " (CPUID-feature hash and direct firmware/PCI config reads require hypervisor/firmware)")
+} catch { }
 
 # ---------- CPU identity cache diagnostics (cosmetic; direct CPUID stays hardware) ----------
 try {

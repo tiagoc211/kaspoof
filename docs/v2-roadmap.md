@@ -117,6 +117,114 @@ Host-side implementation integrated into `lab/uefi/OemCfgUefi.c`,
 - [x] **Plausibility hardening**: NVIDIA `GPU-<uuid>` uses NVIDIA's SHA1 v5 algorithm with derived PDI + mapped catalog chip ID (no random v4); AMD `unique_id` only rewritten when existing 16-hex (GFX9+ rule, never invented); board-serial placeholders skipped; EDID registered-PNP-only vendor list, product code validation, numeric+text serial pair change, week/year validation and all-block checksum validation; consistency adds EAC-scanned display class `0000` DriverDesc and CPU `CentralProcessor\0` checks plus FACEIT NVIDIA-UUID/EDID summaries.
 - [x] **Docs/consistency/diagnostics**: consistency reports hashes/counts/booleans only (driver version/date WMI-registry checks, board serial hashes, kernel map/attach/patch counters, optional `nvidia-smi` UUID/serial/driver hashes, monitor WMI matches); never raw GPU/monitor identifiers. `docs/release-steps.md` and BYOVD README updated.
 - [ ] **Real-hardware validation**: pending re-baselined LAPTOP; host pytest + C vectors (normal/ASAN/UBSAN) pass only. Residuals: active boot-enumerated PNP key paths (`PNPDeviceID`/Enum path) because the runtime BYOVD filter loads after boot enumeration (re-enumerated/hotplug devices and live PCI config/vendor IOCTL/monitor EDID queries covered), opaque vendor binary formats not represented by the derived map, firmware VBIOS ROM/attested firmware identifiers, and EDID extension descriptors (block 0 only).
+## V5 live network hardware identity layer (kernel/runtime, 5.0.x)
+
+- [x] **Live NDIS/miniport/IF-block runtime patching (`OemCfgFilter` +
+  `OemCfgNet.h`)**: the existing manually-mapped BYOVD filter now hosts a
+  feature-gated network identity module loaded through the existing loader
+  path (no boot service, no UpperFilters, no signing, DSE stays ON). A plan
+  from the encrypted `C:\ProgramData\OemCfg\netplan.dat` sidecar is sent via
+  `OEMCFG_IOCTL_NET_APPLY`; without a plan the layer is a complete no-op.
+  The helper discovers `NDIS_MINIPORT_BLOCK` candidates from `ndis.sys`
+  writable sections (validated NDIS object header + bounded pointer chain),
+  patches miniport block/general-attributes/NDIS_IF_BLOCK cached current and
+  permanent MAC copies, NDIS OID reply buffers (`OID_802_3_PERMANENT_ADDRESS`
+  / `OID_802_3_CURRENT_ADDRESS` helpers) and curated NIC/virtual-adapter
+  (`e1iexpress`, `e1dexpress`, `e1rexpress`, `igc`, `rt640x64`, `rt68cx21`,
+  `rtwlane*`, `Netwtw*`, Broadcom/Mellanox/Hyper-V/VMware, `vwifimp`,
+  `wanarp`, `bthpan`, `usb8023`) driver device-extension MAC copies. This
+  covers `Get-NetAdapter.PermanentAddress`, `MSFT_NetAdapter.PermanentAddress`
+  / `MSFT_NetAdapterHardwareInfo` address fields, `MIB_IF_ROW2.
+  PermanentPhysicalAddress` via `GetIfTable2`, and live OID queries while the
+  filter is loaded. `vwifimp`/`wanarp` service state is never stopped,
+  restarted or reconfigured (memory-only patches; connectivity preserved).
+  Every write is snapshot-first in a bounded site table and restored exactly
+  by `OEMCFG_IOCTL_NET_RESTORE` (loader `unload`/`remove`) and `DriverUnload`.
+- [x] **Bluetooth radio BD_ADDR and PAN adapter runtime coverage**: netcfg
+  discovers local radio addresses from the PnP radio property or local
+  `BTHPORT\Parameters\Keys\<BD_ADDR>` parent keys, derives a coherent LAA
+  unicast address (sharing the Wi-Fi/PAN sibling prefix derivation), journals
+  an encrypted `bluetooth_radio` record, renames the local BTHPORT key parent
+  (journaled, restored by revert) and scrubs BTHPORT value copies. The kernel
+  helper scans BTHPORT/BTHUSB/BthEnum/bthpan driver extensions for the
+  original BD_ADDR in both byte orders. Bluetooth PAN adapters that ignore
+  the registry NetworkAddress keyword are covered by the NDIS/miniport patch
+  using the same journaled plan (live MAC/current/permanent change without
+  touching adapter services).
+- [x] **Encrypted runtime netplan + journal/restore**: `netcfg.ps1` writes an
+  XOR-chained encrypted sidecar (`# netplan v1`, seed header, base64 payload)
+  after the MAC journal write-ahead and removes it with the last journal
+  entry; lines carry only plan entries (`MAC`, `BT`, optional opt-in `GUID`,
+  derived `PNP` hardware-ID copy tokens). `OemCfgLoader` adds `net-plan`
+  validation/decrypt (`hwidlab/netplan/v1/` domain), `net-apply`,
+  `net-restore`, `net-status`, appends `net_live_*` counters to `stats`, and
+  restores live bytes on `unload`/`remove`; `kaspoof` reports `netlive`
+  counts/booleans only (no raw IDs).
+- [x] **NIC PNP/Container/HardwareID safe copies (CfgCtl `nicpnp` + kernel
+  PNP string plan)**: journaled derived `Control\Network\{class}\{guid}\
+  Connection\PnpInstanceID` (`VEN_/DEV_/SUBSYS_/REV_`, USB `VID_/PID_` token
+  rewrite), journaled derived network Enum `ContainerID` v4 GUID values with
+  a journaled `Control\DeviceContainers\{GUID}` keytree move when readable
+  and target-free, plus kernel plan support for PNP hardware-ID string copies
+  in adapter/BT driver extensions. Boot `scrub-net` re-derives PnpInstanceID
+  and ContainerID values from journal originals idempotently.
+- [x] **Adapter InterfaceGuid / NetCfgInstanceId opt-in live path**: derived
+  v4 interface GUIDs and kernel plan `GUID` entries exist behind explicit
+  `netcfg.ps1 -LiveGuid` opt-in (default off because live GUID rewrite can
+  break user-mode NetCfg/Tcpip mappings; user-mode registry binding keys are
+  never renamed). `Get-DerivedNetGuid` and `OemCfgNetDeriveGuid` share the
+  `hwidlab/net-guid/v1/<domain>:<orig>:<seed>` v4 derivation; consistency
+  reports `interface_guid_live=opt_in` and residual status honestly.
+- [x] **Consistency checks + host vectors**: `consistency-check.ps1` adds
+  `net_live.loader`, `net_live.permanent_surfaces` (`GetIfTable2`/
+  `MIB_IF_ROW2.PermanentPhysicalAddress`, `MSFT_NetAdapter`,
+  `MSFT_NetAdapterHardwareInfo`, OID evidence), `net_live.bluetooth_radio`,
+  and `netpnp.pnpinstanceid_total`/`containerid_v4_count`/
+  `devicecontainers_v4_count` with counts/booleans/hashes only; new host
+  vectors (`tests/test_net_identity_vectors.c`) cover MAC/GUID/PNP
+  derivations, plan validation, NDIS IF/miniport buffer patching, OID replies,
+  Bluetooth endian handling and header validation (normal + ASAN/UBSAN).
+  `tests/test_net_identity_contract.py` locks the integration/journal/restore
+  and no-AV-tamper contract.
+- [x] **EAC/firmware supplemental paths**: UEFI loader best-effort syncs an
+  existing EFI_GLOBAL_VARIABLE `SystemUUID` NVRAM variable to the derived
+  SMBIOS Type 1 UUID with original variable attributes (probe mode writes the
+  original SMBIOS UUID back) so firmware-vs-SMBIOS cross-checks stay coherent;
+  absent/read-only variables remain documented residual. CfgCtl journals and
+  derives `HARDWARE\DeviceMap\Scsi\...\Logical Unit Id N` `Identifier`/
+  `SerialNumber` copies (scrub-net replays from journaled originals),
+  `HARDWARE\DESCRIPTION\System\CentralProcessor\0` `Identifier` (in addition
+  to `ProcessorNameString`/microcode caches), and the WAT
+  `Windows Activation Technologies\AdminObject\Store` `MachineId` value
+  (v4 GUID). Existing SystemInformation (incl. CHID cache delete), BIOS, GPU
+  `Control\Class\{4d36e968}\0000`, NIC class (`{4d36e972}`), WindowsUpdate
+  `SusClientId`, and `CurrentVersion` `ProductId`/`InstallDate` coverage is
+  unchanged and reported by consistency checks. Live NDIS/WMI kernel queries
+  (including `IoWMIOpenBlock`/`IoWMIQueryAllData` for NDIS classes) are served
+  by the patched cached NDIS structures; `SharedUserData+0x274`
+  processor-feature hash, CPUID/MSR values, direct kernel WMI calls for
+  raw firmware/ACPI providers, and final TPM/ACPI identities remain
+  hardware/firmware-backed residuals (patching the shared page or faking CPUID
+  requires hypervisor/CPUID-faulting, not done).
+- [ ] **Hardware/firmware-only residuals (exact reasons)**: actual PCI/USB
+  config space `VEN_/DEV_/SUBSYS_/REV_`/`VID_/PID_` reads and PnP bus
+  re-enumeration (`PNPDeviceID`/`Enum` instance paths) are generated by the
+  PCI/USB/ACPI bus drivers/firmware; changing them needs a signed bus filter/
+  NDIS miniport or firmware/ACPI table changes, so only persisted/registered
+  HardwareID/PnpInstanceID copies and live NDIS/WMI address caches are
+  covered; `MSFT_NetAdapterHardwareInfo` PCI VendorId/DeviceId/SubsystemId/
+  Revision numeric properties remain bus/config-space-backed (the provider's
+  PNPDeviceID and NDIS address surfaces are checked/patched). The
+  Bluetooth controller's firmware BD_ADDR/HCI `Read_BD_ADDR` and vendor
+  firmware remain hardware-backed; only the OS-visible cached BD_ADDR and
+  BTHPORT key/value copies are patched. Live `InterfaceGuid`/`NetCfgInstanceId`
+  is opt-in and unvalidated on real hardware (default off to preserve
+  connectivity); vendor-specific NIC driver private caches outside the
+  curated extension scan or miniport blocks bypass the patch. Kernel network
+  patching happens only after manual Phase 2 `load-driver` (pre-load window
+  remains original), has not yet been hardware-validated in this cycle, and
+  relies on Windows build-specific NDIS block offsets detected by pattern/
+  header scanning; restore is exact for recorded sites only.
 
 ## V5.0.1 hotfix (5.0.1)
 
@@ -665,9 +773,12 @@ are recorded in `runs/release-5.0.0/SHA256SUMS.txt` (not pushed).
   services are intentionally left untouched (no stop/restart/service-state
   mutation). Shared-prefix Wi-Fi/Bluetooth PAN sibling adapters keep a coherent
   derived 5-byte prefix and preserve their original last-byte delta (LAA/global
-  class rules honored; ordinary Ethernet derivation unchanged). Residual: live
-  NDIS cached `PermanentAddress` (`Get-NetAdapter`, `MSFT_NetAdapter`,
-  `MIB_IF_ROW2`) and Bluetooth radio BD_ADDR remain hardware/firmware backed.
+  class rules honored; ordinary Ethernet derivation unchanged). Residual in
+  user mode: live NDIS cached `PermanentAddress` (`Get-NetAdapter`,
+  `MSFT_NetAdapter`, `MIB_IF_ROW2`) and OS-visible Bluetooth radio BD_ADDR
+  remain hardware/firmware backed until the V5 live network runtime helper
+  (`OemCfgNet.h`) is loaded in Phase 2; firmware/controller BD_ADDR and PCI/USB
+  config space remain hardware-only.
 - [x] **128-bit default seed**: `new-identity` without `-Seed` generates 16
   random bytes (128-bit) -> `master-` + 32 hex chars = 39 printable ASCII
   characters, inside the strict 1-63 printable-ASCII seed contract; custom
@@ -1706,6 +1817,19 @@ validated in the same combined cycle (see below).
   version-1 BCD object GUIDs (boot-critical to rename), read-only SystemUUID
   NVRAM variables and real-hardware validation pending (see V5.0.1 firmware
   section above).
+- [x] Bluetooth radio OS-visible `BD_ADDR` / BTHPORT copies (V5 netcfg
+  `bluetooth_radio` journal record + local BTHPORT key parent rename/value
+  scrub + kernel helper scans BTHPORT/BTHUSB/BthEnum/bthpan extensions in both
+  byte orders). Residual: controller firmware BD_ADDR/HCI `Read_BD_ADDR` and
+  standalone Bluetooth/USB PnP paths/config IDs remain hardware/firmware/bus
+  enumerated (4.5.8 scrubs network-class/Enum display, vendor and HardwareID
+  registry copies).
+- [ ] ACPI tables / `MSDM` / ACPI PnP OEM IDs / firmware NVRAM copies — 4.5.14
+  and 4.5.17 cover SMBIOS Type 2/3/4/11/22 fields, OEM-string token copies,
+  cached Windows OEM/UUID registry values and the generic UEFI boot entry
+  description; actual ACPI XSDT/RSDP/MSDM/SLIC/AML table replacement is not
+  implemented (boot-critical) and the ESP path `\EFI\OemCfg\oemcfg.efi`
+  remains visible in firmware NVRAM/`bcdedit /enum firmware` (4.5.17).
 - [ ] Direct RAM SPD EEPROM reads over SMBus/I2C (0x50–0x57): SMBIOS Type 17 is
   spoofed (4.5.16) and V5.0.1 adds a safe virtualized DDR4 SPD cache in the
   x64 BYOVD helper built from the patched Type 17 records (control IOCTL
@@ -1741,15 +1865,35 @@ validated in the same combined cycle (see below).
   and leaves `vwifimp`/`wanarp` untouched; live NDIS `PermanentAddress` still
   cannot change without a signed miniport/IM driver or WMI provider)
 - [ ] Adapter interface GUIDs / `NetCfgInstanceId` (renaming breaks NDIS miniport add in VM test; not enabled)
+- [x] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` /
+  `MSFT_NetAdapterHardwareInfo` / `MIB_IF_ROW2.PermanentPhysicalAddress` /
+  NDIS OIDs: V5 adds the manually-mapped kernel network helper (`OemCfgNet.h`)
+  loaded through the existing BYOVD loader, patching NDIS miniport/IF-block/
+  driver-extension cached addresses and OID replies with exact restore
+  snapshots and encrypted journaled netplan (no service stop/restart). Still
+  residual before manual Phase 2 load / without the helper: signed-miniport
+  or WMI-provider path is not needed for the runtime patch, but kernel offset
+  discovery is build-adaptive and hardware E2E validation is pending. Registry
+  copy scrub/journal/reapply and sibling/Bluetooth PAN/vwifimp/wanarp handling
+  remain as in V5.0.0 (services untouched).
+- [~] Adapter interface GUIDs / `NetCfgInstanceId` (V5 derives v4 GUIDs and
+  kernel plan `GUID` entries behind explicit `-LiveGuid` opt-in; default off
+  because user-mode key renaming broke NDIS miniport add in VM test and live
+  GUID rewrite can break NetCfg/Tcpip mappings; binding keys untouched)
 - [ ] Disk `PNPDeviceID` / `Enum\SCSI` instance key path and
   `Services\disk|partmgr|EhStorClass\Enum` (kernel/bus-enumerated; 4.5.2
   derives the `Enum\SCSI` value surfaces, 4.5.6 derives
   controller identifier-named registry values, runtime filter intercepts
   storage IOCTLs only; renaming instance keys breaks PnP/binding)
-- [ ] NIC/Wi-Fi `PNPDeviceID` / Enum key paths / PCI & USB VEN_DEV config-space
-  IDs / `Control\Network\...\PnpInstanceID` / `ContainerID` (4.5.8 `nicpnp`
-  derives class/Enum display, vendor and HardwareID copies only; instance
-  paths are kernel-enumerated)
+- [~] NIC/Wi-Fi `PNPDeviceID` / Enum key paths / PCI & USB VEN_DEV config-space
+  IDs / `Control\Network\...\PnpInstanceID` / `ContainerID`: 4.5.8 `nicpnp`
+  derives class/Enum display, vendor and HardwareID copies; V5 also derives
+  journaled `Connection\PnpInstanceID` and network Enum `ContainerID` v4 GUID
+  values + safe `Control\DeviceContainers` keytree move, and the kernel plan
+  can patch PNP hardware-ID string copies in NIC/BT driver extensions.
+  Residual: live Enum key paths/`PNPDeviceID`/PCI+USB config space VEN_DEV IDs
+  remain kernel/bus/firmware-enumerated (need signed bus filter/miniport or
+  firmware/ACPI changes).
 - [ ] GPU/monitor active PnP key paths and live kernel `PNPDeviceID`
   (`Enum\PCI`, `Enum\DISPLAY\<hwid>\<instance>`), `Win32_VideoController` and
   WMI monitor fields; 4.5.10/4.5.12 mitigate only persisted registry copies.
@@ -1785,6 +1929,18 @@ validated in the same combined cycle (see below).
   UEFI (user-mode SMBIOS cache only until reboot; manual disk filter load after
   reboot). Public plaintext ESP `config.txt`/registry seed storage remains a
   documented residual.
+- [~] Cross-layer residuals (V5.0.x): live kernel NDIS `PermanentAddress` and
+  Bluetooth radio OS-visible `BD_ADDR` are covered by the optional
+  manually-mapped network helper after Phase 2 `load-driver` (before load and
+  without the helper they remain original; controller firmware BD_ADDR/HCI
+  remains hardware-backed); firmware raw SMBIOS/ACPI/MSDM (Windows cache is
+  patched immediately, raw firmware table original until UEFI reboot), live GPU
+  kernel-driver/DXGI/NVAPI/NVML UUIDs, live activation/SPP WMI state,
+  `tokens.dat` and product-key bytes, PCI/USB config space/PnP instance paths,
+  and the temporary two-phase flow without UEFI (user-mode SMBIOS cache only
+  until reboot; manual disk/network filter load after reboot) remain
+  documented residuals. Public plaintext ESP `config.txt`/registry seed storage
+  remains a documented residual.
 - [x] Windows validation status: combined `4.5.17` x64/arm64 builds and
   reproducibility pass; real x64 LAPTOP E2E validated (ORIGINAL 100/0 →
   apply/reboot/load-driver → SPOOF ACTIVE verify+consistency 94/0 → restore +

@@ -56,6 +56,14 @@
 //       Topology/health properties (Location, Attributes, ManagementStatus,
 //       Endurance) are intentionally preserved (no identifier payload).
 //
+// Live network runtime identity (v5, OemCfgNet.h): feature-gated NDIS
+// miniport/IF-block/OID/WMI/MIB_IF_ROW2 cached MAC patcher + Bluetooth radio
+// BD_ADDR (OS-visible cached copies), NIC/virtual/BT driver-extension cached
+// copies, opt-in InterfaceGuid and PNP hardware-ID string copies. Loaded via
+// the existing manual-map loader control IOCTLs (NET_APPLY/NET_RESTORE/
+// NET_STATUS); exact original-byte snapshots are restored on unload/restore.
+// No plan => no network patching; vwifimp/wanarp service state is untouched.
+//
 // String realism (v9): disk models come from real vendor model catalogs matched
 // by media class (HDD/SSD) and exact original length (mirrored in CfgCtl's
 // DiskProductToken); serials are format-preserving derivations of the trimmed
@@ -335,6 +343,18 @@ typedef struct _OEMCFG_STATS {
     ULONG pci_config_patched;
     ULONG monitor_edid_patched;
     ULONG gpu_attach_retries;
+    /* v5 live network runtime identity layer (appended, ABI prefix stable). */
+    ULONG net_live_active;
+    ULONG net_plan_entries;
+    ULONG net_plan_flags;
+    ULONG net_sites;
+    ULONG net_mac_sites;
+    ULONG net_bt_sites;
+    ULONG net_guid_sites;
+    ULONG net_pnp_sites;
+    ULONG net_restore_writes;
+    ULONG net_failed;
+    ULONG net_scan_blocks;
 } OEMCFG_STATS, *POEMCFG_STATS;
 static OEMCFG_STATS g_Stats = { 0x4F454D53u, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0 };
 static OEMCFG_CPU_PROFILE g_CpuProfile;
@@ -2841,6 +2861,11 @@ static void OemCfgFilterPatchIdentifierList(u8 *b, ULONG Length, ULONG off,
         cur += nextOff;
     }
 }
+
+/* Live network hardware identity layer (NDIS/OID/WMI/Bluetooth/GUID/PNP
+ * runtime cache patcher with exact restore snapshots). Host-testable helpers
+ * and kernel entry points live in OemCfgNet.h. */
+#include "OemCfgNet.h"
 
 #ifdef OEMCFG_HOST_TEST
 static char OemCfgFilterUpperHex(u8 v)
@@ -5493,6 +5518,17 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
             snap.runtime_guard_rejects = rt.guard_rejects;
             snap.runtime_restore_all_ok = rt.restore_all_ok;
             snap.runtime_last_status = rt.last_status;
+            snap.net_live_active = g_NetState.Active;
+            snap.net_plan_entries = g_NetState.PlanEntries;
+            snap.net_plan_flags = g_NetState.PlanFlags;
+            snap.net_sites = g_NetState.SiteCount;
+            snap.net_mac_sites = g_NetState.MacSites;
+            snap.net_bt_sites = g_NetState.BluetoothSites;
+            snap.net_guid_sites = g_NetState.GuidSites;
+            snap.net_pnp_sites = g_NetState.PnpSites;
+            snap.net_restore_writes = g_NetState.RestoreWrites;
+            snap.net_failed = g_NetState.Failed;
+            snap.net_scan_blocks = g_NetState.ScanBlocks;
             if (need > outCap) need = outCap;
             if (Irp->AssociatedIrp.SystemBuffer != NULL && need >= sizeof(ULONG)) {
                 RtlCopyMemory(Irp->AssociatedIrp.SystemBuffer, &snap, need);
@@ -5617,6 +5653,34 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
             Irp->IoStatus.Information = 0;
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
             return mapStatus;
+        }
+        if (code == OEMCFG_IOCTL_NET_APPLY) {
+            NTSTATUS nst = OemCfgNetHandleApply(Irp->AssociatedIrp.SystemBuffer,
+                                                irpSp->Parameters.DeviceIoControl.InputBufferLength);
+            Irp->IoStatus.Status = nst;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_SUCCESS;
+        }
+        if (code == OEMCFG_IOCTL_NET_RESTORE) {
+            Irp->IoStatus.Status = OemCfgNetHandleRestore();
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_SUCCESS;
+        }
+        if (code == OEMCFG_IOCTL_NET_STATUS) {
+            ULONG outCap = irpSp->Parameters.DeviceIoControl.OutputBufferLength;
+            OEMCFG_NET_STATUS st;
+            ULONG copyLen = (ULONG)sizeof(st);
+            OemCfgNetFillStatus(&st, copyLen);
+            if (copyLen > outCap) copyLen = outCap;
+            if (Irp->AssociatedIrp.SystemBuffer != NULL && copyLen > 0) {
+                RtlCopyMemory(Irp->AssociatedIrp.SystemBuffer, &st, copyLen);
+                Irp->IoStatus.Information = copyLen;
+            }
+            Irp->IoStatus.Status = STATUS_SUCCESS;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_SUCCESS;
         }
         Irp->IoStatus.Status = STATUS_SUCCESS;
         Irp->IoStatus.Information = 0;
@@ -6279,6 +6343,10 @@ static VOID OemCfgFilterUnload(PDRIVER_OBJECT DriverObject)
     UNREFERENCED_PARAMETER(DriverObject);
 
     (void)OemCfgFilterRestoreProcessorFeatures();
+    /* Restore every live network cache byte snapshot before teardown (safe
+     * when no plan was ever applied: a no-op). */
+    (void)OemCfgNetHandleRestore();
+
     InterlockedExchange(&g_ShuttingDown, 1);
     OemCfgRuntimeShutdown();
     KeAcquireSpinLock(&g_RetryLock, &oldIrql);
@@ -6548,6 +6616,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     g_DriverObject = DriverObject;
     OemCfgFilterRawCacheReset();
     KeInitializeSpinLock(&g_RawCacheLock);
+    OemCfgNetInit();
     OemCfgFilterTrackerInit(&g_AttachTracker);
     KeInitializeSpinLock(&g_AttachTrackLock);
     KeInitializeMutex(&g_AttachMutex, 0);

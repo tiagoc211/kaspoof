@@ -363,6 +363,27 @@ function Get-MacSeed {
 function Get-MacEntries {
     return @((Get-MacJournalState).entries)
 }
+function Get-NetLiveRuntimeInfo {
+    # Live kernel network identity layer diagnostics (counts/booleans only).
+    $r = @{ active = $false; plan_present = $false; plan_entries = 0; sites = 0; mac_sites = 0; bt_sites = 0; guid_sites = 0; pnp_sites = 0; failed = 0 }
+    $r.plan_present = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\netplan.dat'
+    if (-not (Test-Path -LiteralPath $DiskLoader)) { return $r }
+    try {
+        $prevEapNet = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try { $out = (& $DiskLoader stats 2>$null | Out-String) }
+        finally { $ErrorActionPreference = $prevEapNet }
+        if ($out -match 'net_live_active=(\d+)') { $r.active = ([int]$Matches[1] -ne 0) }
+        if ($out -match 'net_plan_entries=(\d+)') { $r.plan_entries = [int]$Matches[1] }
+        if ($out -match 'net_sites=(\d+)') { $r.sites = [int]$Matches[1] }
+        if ($out -match 'net_mac_sites=(\d+)') { $r.mac_sites = [int]$Matches[1] }
+        if ($out -match 'net_bt_sites=(\d+)') { $r.bt_sites = [int]$Matches[1] }
+        if ($out -match 'net_guid_sites=(\d+)') { $r.guid_sites = [int]$Matches[1] }
+        if ($out -match 'net_pnp_sites=(\d+)') { $r.pnp_sites = [int]$Matches[1] }
+        if ($out -match 'net_failed=(\d+)') { $r.failed = [int]$Matches[1] }
+    } catch { }
+    return $r
+}
 function Get-NetPermanentResidualInfo {
     # Report only counts/booleans: PermanentAddress is the original hardware MAC
     # cached in the NDIS miniport/IF block (not a live OID query) and cannot be
@@ -914,7 +935,12 @@ function Invoke-LoadDiskDriver([string]$seedText) {
         }
         $cacheLine = Invoke-RefreshStorageCache
         $match = if ([string]$di.seed -eq $seedText) { 'True' } else { 'unknown' }
-        return ('driver_loaded=True driver_already_loaded=True seed_match=' + $match + [Environment]::NewLine + $cacheLine)
+        $netLine = ''
+        try {
+            $nr = Invoke-DiskLoader @('net-apply')
+            if ($nr.rc -eq 0 -and $nr.out -match 'net_live_active') { $netLine = [Environment]::NewLine + $nr.out }
+        } catch { }
+        return ('driver_loaded=True driver_already_loaded=True seed_match=' + $match + [Environment]::NewLine + $cacheLine + $netLine)
     }
     $r = Invoke-DiskLoader @('load', $seedText)
     if ($r.rc -ne 0) {
@@ -1339,9 +1365,15 @@ function Get-StatusReport {
         $L.Add('network  : ' + (($nics | ForEach-Object { $_.Name + '=' + $_.MacAddress }) -join '  '))
     } catch { }
     $permInfo = Get-NetPermanentResidualInfo
+    $netLive = Get-NetLiveRuntimeInfo
     $L.Add('permanent: differs=' + $permInfo.differing + '/' + $permInfo.total +
            ' present=' + $permInfo.present + ' matches_spoof=' + $permInfo.matches_spoof + '/' + $permInfo.spoof_checked +
            ' writable=False (hardware/NDIS cached PermanentAddress; unchanged by NetworkAddress; documented residual)')
+    $L.Add('netlive  : active=' + $netLive.active + ' net_live.plan_present=' + $netLive.plan_present +
+           ' plan_entries=' + $netLive.plan_entries + ' sites=' + $netLive.sites +
+           ' mac_sites=' + $netLive.mac_sites + ' bt_sites=' + $netLive.bt_sites +
+           ' guid_sites=' + $netLive.guid_sites + ' pnp_sites=' + $netLive.pnp_sites +
+           ' failed=' + $netLive.failed + ' (kernel NDIS/OID/BD_ADDR patch; firmware BD_ADDR + PCI config space residual)')
     try {
         $disks = @(Get-Disk -ErrorAction Stop | Sort-Object Number)
         foreach ($d in $disks) { $L.Add('disk' + $d.Number + '    : serial=' + $d.SerialNumber + ' uniqueId=' + $d.UniqueId + ' model=' + $d.Model) }
@@ -2678,6 +2710,7 @@ function Get-StatusJson {
     $staleProbe = Test-StaleUefiProbeEntry $fwSt $smb
     $macStateName = if (-not $macSt.exists) { 'absent' } elseif ($macSt.valid) { 'valid' } elseif ($macSt.empty) { 'empty' } else { 'corrupt' }
     $ctlStateName = if (-not $ctlSt.exists) { 'absent' } elseif ($ctlSt.parsed) { 'valid' } else { 'unreadable' }
+    $netLive = Get-NetLiveRuntimeInfo
     $obj = [ordered]@{
         format = 'oemcfg-status-v1'
         timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -2690,7 +2723,8 @@ function Get-StatusJson {
         disk = @{ loaded = (Get-DiskDriverInfo).loaded; seed = (Get-DiskSeed); loader_present = (Test-Path -LiteralPath $DiskLoader) }
         cfgctl = @{ journal = [bool]($ctlSt.exists -and $ctlSt.parsed); journal_exists = $ctlSt.exists; journal_state = $ctlStateName; journal_error = $ctlSt.error; records = $ctlSt.records; seed = $(if ($ctlSt.parsed) { [string]$ctlSt.seed } else { '' }) }
         procctl = @{ present = (Test-Path -LiteralPath $ProcCtl); journal = $procInfo.exists; records = $procInfo.records; error = $procInfo.error }
-        mac = @{ journal = [bool]$macSt.valid; journal_exists = $macSt.exists; journal_state = $macStateName; journal_error = $macSt.error; entries = @($macSt.entries).Count; seed = $(if ($macSt.valid) { [string]$macSt.seed } else { '' }); permanent_differs = $permInfo.differing; permanent_present = $permInfo.present; permanent_matches_spoof = $permInfo.matches_spoof; permanent_writable = $false; adapters = $permInfo.total; permanent_residual = 'hardware_ndis_miniport_cache' }
+        mac = @{ journal = [bool]$macSt.valid; journal_exists = $macSt.exists; journal_state = $macStateName; journal_error = $macSt.error; entries = @($macSt.entries).Count; seed = $(if ($macSt.valid) { [string]$macSt.seed } else { '' }); permanent_differs = $permInfo.differing; permanent_present = $permInfo.present; permanent_matches_spoof = $permInfo.matches_spoof; permanent_writable = $false; adapters = $permInfo.total; permanent_residual = 'hardware_ndis_miniport_cache'; net_live_plan_present = $netLive.plan_present }
+        net_live = @{ active = $netLive.active; plan_present = $netLive.plan_present; plan_entries = $netLive.plan_entries; sites = $netLive.sites; mac_sites = $netLive.mac_sites; bt_sites = $netLive.bt_sites; guid_sites = $netLive.guid_sites; pnp_sites = $netLive.pnp_sites; failed = $netLive.failed }
         edid = @{ journal = (Test-Path -LiteralPath $EdidJournal); seed = (Get-EdidSeed) }
         uefi = @{ entry_present = [bool]$fwSt.entryId; entry_path_ok = [bool]($fwSt.entryId -and ($fwSt.entryPath -ieq $UefiEntryPath)); in_order = $fwSt.oursInOrder; first = $fwSt.oursFirst; entries = $fwSt.entryIds.Count; duplicates = $fwSt.duplicates; bootsequence_armed = $fwSt.bootSeqIsOurs; stale_bootsequence = $fwSt.staleBootSeq; stale_probe_entry = $staleProbe }
         version = @{ app = $verSt.app; repo = $verSt.repo_version; repo_present = $verSt.repo_present; data = $verSt.data_version; data_present = $verSt.data_present; mixed = $verSt.mixed; mismatch = @($verSt.mismatch) }

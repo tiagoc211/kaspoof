@@ -765,12 +765,63 @@ with the journal kept instead of silently aborting. LAPTOP recovery restored
 `mode=probe` no seed); reboot verification of SMBIOS/MAC/original state is
 still required before counting full V5 hardware E2E.
 
-**V5.0.0 cross-layer gaps/residuals:** live kernel NDIS PermanentAddress and
-Bluetooth radio BD_ADDR, firmware raw SMBIOS/ACPI/MSDM, live GPU kernel-driver/
-DXGI/NVAPI/NVML UUIDs, live activation/SPP WMI state/tokens.dat/product-key
-bytes, and the temporary two-phase flow without UEFI (user-mode SMBIOS cache
-only until reboot; manual disk filter load after reboot) stay documented
-residuals.
+**V5.0.x live network hardware identity layer (host tests done, hardware E2E
+pending):** `OemCfgFilter.c` includes `OemCfgNet.h`, a feature-gated kernel
+network patcher driven by the encrypted `C:\ProgramData\OemCfg\netplan.dat`
+sidecar written by `netcfg.ps1` and sent by `OemCfgLoader` via
+`OEMCFG_IOCTL_NET_APPLY` / `NET_RESTORE` / `NET_STATUS`. It patches NDIS
+miniport/IF-block/general-attributes cached current/permanent MAC copies,
+OID reply helpers (`OID_802_3_PERMANENT_ADDRESS`/`OID_802_3_CURRENT_ADDRESS`),
+curated NIC/virtual-adapter/BT driver extensions, Bluetooth radio BD_ADDR
+(both endian orders in BTHPORT/BTHUSB/BthEnum/bthpan), opt-in live interface
+GUID, and PNP hardware-ID string copies, with exact original-byte snapshots
+restored on `unload`/`remove`/`DriverUnload`. `netcfg.ps1` adds encrypted
+netplan writing, Bluetooth radio discovery (PnP property or local BTHPORT
+Keys parent), journaled `bluetooth_radio` records/key-parent rename/value
+scrub, sibling coherence, derived PNP copy tokens and explicit `-LiveGuid`
+opt-in; `CfgCtl nicpnp` adds journaled `Control\Network Connection\
+PnpInstanceID` token rewrite, network Enum `ContainerID` v4 derivation and
+safe `Control\DeviceContainers` keytree move, with idempotent `scrub-net`
+repair. `consistency-check.ps1` reports `net_live.*` (GetIfTable2 MIB_IF_ROW2
+PermanentPhysicalAddress, MSFT_NetAdapter/MSFT_NetAdapterHardwareInfo,
+loader counters) and `netpnp.*` counts/booleans/hashes only; `kaspoof` status
+shows `netlive`/`net_live.plan_present` and loader `load`/`net-apply` output
+includes `net_live_plan`/`net_live_active`/site counts only. Host vectors
+cover MAC/GUID/PNP derivations, plan validation, NDIS IF/attrs/OID/Bluetooth
+patchers and header validation (normal + ASAN/UBSAN) and contract tests cover
+journal/restore/no-AV-tamper/no-raw-ID. No hardware E2E was run in this
+cycle; residuals and exact hardware/firmware-only limits (PCI/USB config
+space/PnP instance paths, `MSFT_NetAdapterHardwareInfo` PCI numeric
+VendorId/DeviceId/SubsystemId/Revision properties, controller firmware
+BD_ADDR/HCI, default-off live GUID rewrite, pre-load window, vendor-private
+caches, build-adaptive NDIS offsets) are documented in `docs/v2-roadmap.md`
+and `lab/driver/byovd/README.md`.
+
+**V5.0.x EAC/firmware supplemental coverage (host tests done, hardware E2E
+pending):** UEFI loader attempts to sync an existing EFI_GLOBAL
+`SystemUUID` NVRAM variable to the derived SMBIOS Type 1 UUID using its
+existing attributes (probe mode restores the original SMBIOS UUID); absent or
+read-only firmware variables are left untouched and reported residual. CfgCtl
+adds journaled/scrubbed `HARDWARE\DeviceMap\Scsi\...` `Identifier`/`SerialNumber`,
+`CentralProcessor\0` `Identifier`, and WAT `AdminObject\Store` `MachineId`
+derivation; existing SystemInformation/CHID/BIOS/GPU/NIC/SusClientId/ProductId/
+InstallDate coverage remains. `consistency-check.ps1` reports EAC registry
+paths, DeviceMap Scsi counts, EFI SystemUUID-vs-SMBIOS cross-check state, and
+explicit kernel residuals (`SharedUserData+0x274` CPUID-feature hash, CPUID/
+vendor IDs, raw firmware/ACPI kernel WMI, PCI/USB config space). Remaining
+hardware/firmware-only limits: CPUID/MSR/`SharedUserData+0x274` feature hash
+(requires hypervisor/CPUID faulting), raw firmware SMBIOS/ACPI/MSDM and kernel
+WMI `IoWMIOpenBlock`/`IoWMIQueryAllData` raw firmware/ACPI providers until
+UEFI reload, TPM/ACPI anchors, and absent/read-only vendor NVRAM variables.
+
+**V5.0.0 cross-layer gaps/residuals:** firmware raw SMBIOS/ACPI/MSDM, live GPU
+kernel-driver/DXGI/NVAPI/NVML UUIDs, live activation/SPP WMI
+state/tokens.dat/product-key bytes, PCI/USB config space + PNP instance paths,
+controller firmware BD_ADDR/HCI, and the temporary two-phase flow without UEFI
+(user-mode SMBIOS cache only until reboot; manual disk/network filter load
+after reboot) stay documented residuals; live NDIS PermanentAddress and
+OS-visible Bluetooth BD_ADDR are now covered by the optional V5 kernel
+network helper once Phase 2 is loaded.
 
 ## V3 BYOVD disk residual
 

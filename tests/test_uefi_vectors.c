@@ -1239,7 +1239,71 @@ static void test_cpu_profile_and_cache_fields(void) {
     }
 }
 
+static u8 g_fake_efi_uuid[16];
+static int g_fake_efi_present;
+static int g_fake_efi_set_calls;
+static EFI_STATUS fake_get_var(u16 *name, GUID *guid, u32 *attrs, UINTN *size, void *data) {
+    (void)name; (void)guid;
+    if (!g_fake_efi_present) return 0x800000000000000EULL;
+    if (*size < 16) { *size = 16; return 0x8000000000000005ULL; }
+    mem_copy(data, g_fake_efi_uuid, 16);
+    *size = 16;
+    if (attrs) *attrs = 7;
+    return 0;
+}
+static EFI_STATUS fake_set_var(u16 *name, GUID *guid, u32 attrs, UINTN size, void *data) {
+    (void)name; (void)guid;
+    if (attrs != 7 || size != 16) return 1;
+    mem_copy(g_fake_efi_uuid, data, 16);
+    g_fake_efi_set_calls++;
+    return 0;
+}
+
+static void test_efi_system_uuid_sync(void) {
+    SYSTEM_TABLE st;
+    RUNTIME_SERVICES rt;
+    u8 orig[16], derived[16];
+    mem_zero(&st, sizeof(st));
+    mem_zero(&rt, sizeof(rt));
+    st.RuntimeServices = &rt;
+    rt.GetVariable = fake_get_var;
+    rt.SetVariable = fake_set_var;
+    for (int i = 0; i < 16; ++i) { orig[i] = (u8)(0x10 + i); derived[i] = (u8)(0x80 + i); }
+    g_sys_uuid_orig_ok = 1; g_sys_uuid_new_ok = 1;
+    mem_copy(g_sys_uuid_orig, orig, 16);
+    mem_copy(g_sys_uuid_new, derived, 16);
+    g_fake_efi_present = 1;
+    g_fake_efi_set_calls = 0;
+    mem_copy(g_fake_efi_uuid, orig, 16);
+
+    sync_efi_system_uuid(&st, "patch");
+    CHECK(mem_cmp(g_fake_efi_uuid, derived, 16) == 0 && g_fake_efi_set_calls == 1,
+          "efi SystemUUID patch sync");
+    sync_efi_system_uuid(&st, "patch");
+    CHECK(g_fake_efi_set_calls == 1, "efi SystemUUID already matched no-op");
+    sync_efi_system_uuid(&st, "probe");
+    CHECK(mem_cmp(g_fake_efi_uuid, orig, 16) == 0 && g_fake_efi_set_calls == 2,
+          "efi SystemUUID probe restore");
+    g_fake_efi_present = 0;
+    sync_efi_system_uuid(&st, "patch");
+    CHECK(g_fake_efi_set_calls == 2, "efi SystemUUID absent skipped");
+
+    /* capture_sys_uuid_orig reads the first valid Type 1 UUID. */
+    mem_zero(&g_struc[0], sizeof(g_struc[0]));
+    mem_zero(g_sys_uuid_orig, 16);
+    g_sys_uuid_orig_ok = 0;
+    g_nstruc = 1;
+    g_struc[0].fmt[0] = 1;
+    g_struc[0].fmt[1] = 0x18;
+    mem_copy(g_struc[0].fmt + 0x08, orig, 16);
+    capture_sys_uuid_orig();
+    CHECK(g_sys_uuid_orig_ok && mem_cmp(g_sys_uuid_orig, orig, 16) == 0,
+          "efi SystemUUID captures SMBIOS Type 1 UUID");
+    g_nstruc = 0;
+}
+
 int main(void) {
+    test_efi_system_uuid_sync();
     test_identity_patches();
     test_placeholders_kept();
     test_empty_new_fields_kept();

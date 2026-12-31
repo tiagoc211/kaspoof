@@ -1,6 +1,8 @@
 # Build the DiskDrive upper-filter driver lab/driver/OemCfgFilter.c in the work
 # guest with MSVC + WDK 10.0.26100 (plain WDM, no KMDF/WDF libs).
-# Push OemCfgFilter.c to C:\ProgramData\OemCfg\driver\OemCfgFilter.c first.
+# OemCfgFilter.c includes lab/driver/OemCfgNet.h from the same directory (the
+# live network runtime identity layer); keep both files together.
+# Push OemCfgFilter.c + OemCfgNet.h to C:\ProgramData\OemCfg\driver\ first.
 # -Arch arm64 builds for the work VM; -Arch x64 builds for the HP OMEN laptop.
 param(
     [string]$Src = 'C:\ProgramData\OemCfg\driver\OemCfgFilter.c',

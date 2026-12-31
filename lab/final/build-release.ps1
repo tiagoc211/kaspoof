@@ -6,7 +6,7 @@
 # ARM64 keeps the user-mode-only V3 Free payload (no x64 vulnerable driver).
 # Built from source under -Repo:
 #   lab\CfgCtl.cpp, lab\ProcCtl.cpp, lab\uefi\OemCfgUefi.c
-#   x64: lab\driver\OemCfgFilter.c, lab\driver\byovd\OemCfgLoader.cpp
+#   x64: lab\driver\OemCfgFilter.c, lab\driver\OemCfgNet.h, lab\driver\byovd\OemCfgLoader.cpp
 # Use -UsePrebuilt to package existing binaries instead (or pass explicit paths).
 #
 # Layout of kaspoof-<version>\ (deployed by install-release.ps1):
@@ -78,6 +78,10 @@ if ($UsePrebuilt) {
         $srcLoader = Join-Path $Repo 'lab\driver\byovd\OemCfgLoader.cpp'
         $srcVuln = Join-Path $Repo 'lab\driver\byovd\iqvw64e.sys'
         foreach ($p in @($srcFilter, $srcRuntime, $srcRuntimeHdr, $srcLoader, $srcVuln)) { Require-File $p }
+        $srcFilterHeader = Join-Path $Repo 'lab\driver\OemCfgNet.h'
+        $srcLoader = Join-Path $Repo 'lab\driver\byovd\OemCfgLoader.cpp'
+        $srcVuln = Join-Path $Repo 'lab\driver\byovd\iqvw64e.sys'
+        foreach ($p in @($srcFilter, $srcFilterHeader, $srcLoader, $srcVuln)) { Require-File $p }
         $buildScripts += @(
             (Join-Path $Repo 'lab\driver\build-filter.ps1'),
             (Join-Path $Repo 'lab\driver\byovd\build-loader.ps1')
@@ -217,6 +221,7 @@ foreach ($vrel in @('VERSION.txt', 'OemCfgLab\VERSION.txt', 'OemCfgData\VERSION.
 $sourceHashLines = @()
 $sourceList = @('lab\CfgCtl.cpp', 'lab\ProcCtl.cpp', 'lab\uefi\OemCfgUefi.c', 'lab\final\kaspoof.ps1', 'lab\final\kaspoof.ico', 'lab\netcfg.ps1', 'lab\edid-override.ps1', 'lab\consistency-check.ps1')
 if ($byovd) { $sourceList += @('lab\driver\OemCfgFilter.c', 'lab\driver\OemCfgRuntime.c', 'lab\driver\OemCfgRuntime.h', 'lab\driver\byovd\OemCfgLoader.cpp', 'lab\driver\byovd\iqvw64e.sys') }
+if ($byovd) { $sourceList += @('lab\driver\OemCfgFilter.c', 'lab\driver\OemCfgNet.h', 'lab\driver\byovd\OemCfgLoader.cpp', 'lab\driver\byovd\iqvw64e.sys') }
 foreach ($s in $sourceList) {
     $sp = Join-Path $Repo $s
     if (Test-Path -LiteralPath $sp) {

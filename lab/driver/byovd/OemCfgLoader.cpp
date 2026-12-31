@@ -40,6 +40,7 @@
 #include <winsvc.h>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -84,6 +85,106 @@ static const unsigned char kEncAExAllocatePoolWithTag[] = { 0x1F, 0x22, 0x1B, 0x
 static const unsigned char kEncAExFreePoolWithTag[] = { 0x1F, 0x22, 0x1C, 0x28, 0x3F, 0x3F, 0x0A, 0x35, 0x35, 0x36, 0x0D, 0x33, 0x2E, 0x32, 0x0E, 0x3B, 0x3D };
 static const unsigned char kEncAIoCreateDriver[] = { 0x13, 0x35, 0x19, 0x28, 0x3F, 0x3B, 0x2E, 0x3F, 0x1E, 0x28, 0x33, 0x2C, 0x3F, 0x28 };
 static const unsigned char kEncAKwctl[] = { 0x31, 0x2D, 0x39, 0x2E, 0x36, 0x60 };
+static const unsigned char kEncNetPlanPath[] = { 0x19, 0x5A, 0x60, 0x5A, 0x06, 0x5A, 0x0A, 0x5A, 0x28, 0x5A, 0x35, 0x5A, 0x3D, 0x5A, 0x28, 0x5A, 0x3B, 0x5A, 0x37, 0x5A, 0x1E, 0x5A, 0x3B, 0x5A, 0x2E, 0x5A, 0x3B, 0x5A, 0x06, 0x5A, 0x15, 0x5A, 0x3F, 0x5A, 0x37, 0x5A, 0x19, 0x5A, 0x3C, 0x5A, 0x3D, 0x5A, 0x06, 0x5A, 0x34, 0x5A, 0x3F, 0x5A, 0x2E, 0x5A, 0x2A, 0x5A, 0x36, 0x5A, 0x3B, 0x5A, 0x34, 0x5A, 0x74, 0x5A, 0x3E, 0x5A, 0x3B, 0x5A, 0x2E, 0x5A, 0x5A, 0x5A };
+
+/* Minimal SHA-256 + base64 helpers for the encrypted netplan file. */
+struct NetSha256 {
+    uint32_t h[8];
+    uint64_t total;
+    uint8_t buf[64];
+    size_t used;
+    static uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
+    void block(const uint8_t* p) {
+        static const uint32_t k[64] = {
+            0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+            0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+            0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+            0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+            0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+            0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+            0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+            0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u };
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) w[i] = ((uint32_t)p[i*4]<<24)|((uint32_t)p[i*4+1]<<16)|((uint32_t)p[i*4+2]<<8)|p[i*4+3];
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = rotr(w[i-15],7) ^ rotr(w[i-15],18) ^ (w[i-15]>>3);
+            uint32_t s1 = rotr(w[i-2],17) ^ rotr(w[i-2],19) ^ (w[i-2]>>10);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+            uint32_t ch = (e & f) ^ (~e & g);
+            uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+            uint32_t S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+        }
+        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+    }
+    void init() {
+        h[0]=0x6a09e667u; h[1]=0xbb67ae85u; h[2]=0x3c6ef372u; h[3]=0xa54ff53au;
+        h[4]=0x510e527fu; h[5]=0x9b05688cu; h[6]=0x1f83d9abu; h[7]=0x5be0cd19u;
+        total = 0; used = 0;
+    }
+    void update(const void* data, size_t len) {
+        const uint8_t* p = (const uint8_t*)data;
+        total += len;
+        while (len) {
+            size_t take = 64 - used; if (take > len) take = len;
+            memcpy(buf + used, p, take); used += take; p += take; len -= take;
+            if (used == 64) { block(buf); used = 0; }
+        }
+    }
+    void finish(uint8_t out[32]) {
+        uint64_t bits = total * 8;
+        uint8_t pad = 0x80; update(&pad, 1);
+        uint8_t z = 0; while (used != 56) update(&z, 1);
+        uint8_t lenb[8]; for (int i = 0; i < 8; ++i) lenb[i] = (uint8_t)(bits >> (56 - i * 8));
+        update(lenb, 8);
+        for (int i = 0; i < 8; ++i) {
+            out[i*4] = (uint8_t)(h[i] >> 24); out[i*4+1] = (uint8_t)(h[i] >> 16);
+            out[i*4+2] = (uint8_t)(h[i] >> 8); out[i*4+3] = (uint8_t)h[i];
+        }
+    }
+};
+static std::vector<uint8_t> Sha256Bytes(const uint8_t* data, size_t len) {
+    NetSha256 s; s.init(); s.update(data, len);
+    std::vector<uint8_t> out(32); s.finish(out.data()); return out;
+}
+static bool Base64Decode(const std::string& in, std::vector<uint8_t>& out) {
+    static const int8_t kInv[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 };
+    out.clear();
+    int val = 0, bits = -8;
+    for (char ch : in) {
+        if (ch == '=' || ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t') continue;
+        int d = kInv[(uint8_t)ch];
+        if (d < 0) return false;
+        val = (val << 6) | d; bits += 6;
+        if (bits >= 0) { out.push_back((uint8_t)((val >> bits) & 0xFF)); bits -= 8; }
+    }
+    return true;
+}
+static std::vector<uint8_t> NetPlanXor(const std::string& seed, const std::vector<uint8_t>& data) {
+    std::string keyStr = "hwidlab/netplan/v1/" + seed;
+    std::vector<uint8_t> key = Sha256Bytes((const uint8_t*)keyStr.data(), keyStr.size());
+    std::vector<uint8_t> out(data.size());
+    size_t pos = 0;
+    while (pos < data.size()) {
+        for (size_t i = 0; i < key.size() && pos < data.size(); ++i, ++pos) out[pos] = data[pos] ^ key[i];
+        if (pos < data.size()) key = Sha256Bytes(key.data(), key.size());
+    }
+    return out;
+}
 
 static std::wstring WDec(const unsigned char* enc, size_t n) {
     std::wstring out;
@@ -126,6 +227,7 @@ static std::wstring g_vulnTempPath;
 static size_t g_vulnRawSize = 0;
 static void CleanDriverTraces(const std::vector<uint8_t>& raw);
 static std::wstring g_filterCtlPath;
+static std::wstring g_netPlanPath;
 static std::wstring g_seedRegPath, g_oldFilterRegPath, g_legacySeedKey, g_vulnDevicePath, g_servicesPrefix;
 static std::wstring g_nativeServicesPrefix, g_loaderLogPath, g_ntosName, g_ciName, g_wdFilterName;
 static std::wstring g_cmdTestTraces;
@@ -217,6 +319,17 @@ typedef struct _OEMCFG_STATS {
     uint32_t pci_config_patched;
     uint32_t monitor_edid_patched;
     uint32_t gpu_attach_retries;
+    uint32_t net_live_active;
+    uint32_t net_plan_entries;
+    uint32_t net_plan_flags;
+    uint32_t net_sites;
+    uint32_t net_mac_sites;
+    uint32_t net_bt_sites;
+    uint32_t net_guid_sites;
+    uint32_t net_pnp_sites;
+    uint32_t net_restore_writes;
+    uint32_t net_failed;
+    uint32_t net_scan_blocks;
 } OEMCFG_STATS;
 
 #define OEMCFG_IOCTL_GPU_MAP 0x00222018u
@@ -240,6 +353,55 @@ typedef struct _OEMCFG_GPU_MAP {
     uint32_t NvidiaChipId;
     OEMCFG_GPU_MAP_ENTRY Entries[OEMCFG_GPU_MAP_MAX];
 } OEMCFG_GPU_MAP;
+
+#define OEMCFG_IOCTL_NET_APPLY    0x0022201Cu
+#define OEMCFG_IOCTL_NET_RESTORE  0x00222020u
+#define OEMCFG_IOCTL_NET_STATUS   0x00222024u
+#define OEMCFG_NET_MAGIC          0x4E455450u
+#define OEMCFG_NET_VERSION        1u
+#define OEMCFG_NET_MAX_ENTRIES    32u
+#define OEMCFG_NET_STR_MAX        96u
+#define OEMCFG_NET_KIND_MAC             1u
+#define OEMCFG_NET_KIND_BLUETOOTH_RADIO 2u
+#define OEMCFG_NET_KIND_GUID            3u
+#define OEMCFG_NET_KIND_PNP             4u
+#define OEMCFG_NET_PLAN_FLAG_MAC        0x0001u
+#define OEMCFG_NET_PLAN_FLAG_BLUETOOTH  0x0002u
+#define OEMCFG_NET_PLAN_FLAG_GUID       0x0004u
+#define OEMCFG_NET_PLAN_FLAG_PNP        0x0008u
+#define OEMCFG_NET_PLAN_FLAG_DRY_RUN    0x0010u
+#define OEMCFG_NET_STATUS_MAGIC   0x4E535447u
+
+typedef struct _OEMCFG_NET_PLAN_HEADER {
+    uint32_t Magic;
+    uint32_t Version;
+    uint32_t Flags;
+    uint32_t Count;
+} OEMCFG_NET_PLAN_HEADER;
+typedef struct _OEMCFG_NET_ENTRY {
+    uint32_t Kind;
+    uint32_t Flags;
+    uint8_t Original[OEMCFG_NET_STR_MAX];
+    uint8_t Spoof[OEMCFG_NET_STR_MAX];
+    uint8_t Guid[16];
+    uint8_t OriginalLen;
+    uint8_t SpoofLen;
+    uint8_t Reserved[6];
+} OEMCFG_NET_ENTRY;
+typedef struct _OEMCFG_NET_STATUS {
+    uint32_t Magic;
+    uint32_t Active;
+    uint32_t PlanEntries;
+    uint32_t PlanFlags;
+    uint32_t Sites;
+    uint32_t MacSites;
+    uint32_t BluetoothSites;
+    uint32_t GuidSites;
+    uint32_t PnpSites;
+    uint32_t RestoreWrites;
+    uint32_t Failed;
+    uint32_t ScanBlocks;
+} OEMCFG_NET_STATUS;
 
 typedef struct _COPY_MEMORY_BUFFER_INFO {
     uint64_t case_number;
@@ -349,6 +511,7 @@ static void InitLoaderStrings() {
     g_sExFreePoolWithTag = ADec(kEncAExFreePoolWithTag, sizeof(kEncAExFreePoolWithTag));
     g_sIoCreateDriver = ADec(kEncAIoCreateDriver, sizeof(kEncAIoCreateDriver));
     g_sKwctl = ADec(kEncAKwctl, sizeof(kEncAKwctl));
+    g_netPlanPath = WDec(kEncNetPlanPath, sizeof(kEncNetPlanPath));
 }
 
 static bool EnablePrivilege(const wchar_t* name) {
@@ -1589,6 +1752,219 @@ static bool ConfigureGpuLiveMap(const std::wstring& seed, std::wstring* err) {
     return true;
 }
 
+static bool SendFilterIoctl(ULONG code, const void* in, DWORD inLen, void* out, DWORD outLen, DWORD* ret) {
+    if (g_filterCtlPath.empty()) return false;
+    HANDLE h = CreateFileW(g_filterCtlPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE || !h) return false;
+    DWORD bytes = 0;
+    BOOL ok = DeviceIoControl(h, code, const_cast<void*>(in), inLen, out, outLen, &bytes, nullptr);
+    CloseHandle(h);
+    if (ret) *ret = bytes;
+    return ok != FALSE;
+}
+
+static bool HexDecodeString(const std::string& hex, std::vector<uint8_t>& out) {
+    out.clear();
+    if (hex.size() % 2 != 0) return false;
+    for (size_t i = 0; i < hex.size(); i += 2) {
+        auto nib = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        int hi = nib(hex[i]), lo = nib(hex[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out.push_back((uint8_t)((hi << 4) | lo));
+    }
+    return true;
+}
+
+static bool ParseMac12Bytes(const std::string& text, uint8_t out[6]) {
+    std::string hex;
+    for (char c : text) { if (c != ':' && c != '-') hex.push_back(c); }
+    std::vector<uint8_t> raw;
+    if (hex.size() != 12 || !HexDecodeString(hex, raw) || raw.size() != 6) return false;
+    memcpy(out, raw.data(), 6);
+    return true;
+}
+
+static bool ParseGuidTextMem(const std::string& in, uint8_t out[16]) {
+    std::string s = in;
+    if (!s.empty() && s.front() == '{') s.erase(s.begin());
+    if (!s.empty() && s.back() == '}') s.pop_back();
+    if (s.size() != 36) return false;
+    uint8_t canonical[16]{};
+    int nib = 0, hi = 0, bi = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) { if (c != '-') return false; continue; }
+        int v = -1;
+        if (c >= '0' && c <= '9') v = c - '0';
+        else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+        if (v < 0) return false;
+        if ((nib & 1) == 0) hi = v;
+        else { if (bi >= 16) return false; canonical[bi++] = (uint8_t)((hi << 4) | v); }
+        ++nib;
+    }
+    if (bi != 16) return false;
+    out[0] = canonical[3]; out[1] = canonical[2]; out[2] = canonical[1]; out[3] = canonical[0];
+    out[4] = canonical[5]; out[5] = canonical[4];
+    out[6] = canonical[7]; out[7] = canonical[6];
+    memcpy(out + 8, canonical + 8, 8);
+    return true;
+}
+
+static std::vector<std::string> SplitLines(const std::string& text) {
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t end = text.find('\n', pos);
+        if (end == std::string::npos) end = text.size();
+        std::string line = text.substr(pos, end - pos);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        lines.push_back(line);
+        if (end == text.size()) break;
+        pos = end + 1;
+    }
+    return lines;
+}
+
+static std::string WideAscii(const std::wstring& w) {
+    std::string out;
+    for (wchar_t c : w) { if (c < 0x20 || c > 0x7E) return std::string(); out.push_back((char)c); }
+    return out;
+}
+
+/* Read and validate the encrypted netplan sidecar written by netcfg.ps1.
+ * Format:
+ *   # netplan v1
+ *   # seed <hex UTF-8 seed bytes>
+ *   <base64(XOR-chained(plaintext lines))>
+ * Plaintext line: TYPE|flagsHex|original|spoof|guid
+ *   MAC/BT: 12-hex addresses; GUID: canonical text; PNP: ASCII hardware id. */
+static bool ParseNetPlanFile(const std::wstring& path, const std::wstring& seed,
+                             std::vector<OEMCFG_NET_ENTRY>& entries, uint32_t& planFlags) {
+    entries.clear();
+    planFlags = 0;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE || !h) return true;  // no plan => no live net patch
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 1024 * 1024) {
+        CloseHandle(h);
+        return false;
+    }
+    std::string raw((size_t)sz.QuadPart, '\0');
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, raw.data(), (DWORD)raw.size(), &got, nullptr);
+    CloseHandle(h);
+    if (!ok || got != raw.size()) return false;
+    auto lines = SplitLines(raw);
+    if (lines.size() < 3 || lines[0] != "# netplan v1") return false;
+    if (lines[1].rfind("# seed ", 0) != 0) return false;
+    std::vector<uint8_t> seedBytes;
+    if (!HexDecodeString(lines[1].substr(7), seedBytes)) return false;
+    std::string seedAscii = WideAscii(seed);
+    if (seedAscii.empty() ||
+        std::string(seedBytes.begin(), seedBytes.end()) != seedAscii) return false;
+    std::string blob;
+    for (size_t i = 2; i < lines.size(); ++i) blob += lines[i];
+    std::vector<uint8_t> decoded;
+    if (!Base64Decode(blob, decoded) || decoded.empty()) return false;
+    std::vector<uint8_t> plain = NetPlanXor(seedAscii, decoded);
+    std::string text(plain.begin(), plain.end());
+    auto plines = SplitLines(text);
+    for (const std::string& line : plines) {
+        if (line.empty()) continue;
+        std::vector<std::string> f;
+        size_t start = 0;
+        while (true) {
+            size_t p = line.find('|', start);
+            if (p == std::string::npos) { f.push_back(line.substr(start)); break; }
+            f.push_back(line.substr(start, p - start));
+            start = p + 1;
+        }
+        if (f.size() < 5) return false;
+        if (entries.size() >= OEMCFG_NET_MAX_ENTRIES) break;
+        OEMCFG_NET_ENTRY e{};
+        e.Flags = (uint32_t)strtoul(f[1].c_str(), nullptr, 16);
+        if (f[0] == "MAC" || f[0] == "BT") {
+            if (f[2].size() != 12 || f[3].size() != 12) return false;
+            if (!ParseMac12Bytes(f[2], e.Original) || !ParseMac12Bytes(f[3], e.Spoof)) return false;
+            e.Kind = (f[0] == "BT") ? OEMCFG_NET_KIND_BLUETOOTH_RADIO : OEMCFG_NET_KIND_MAC;
+            e.OriginalLen = 6;
+            e.SpoofLen = 6;
+            if (e.Kind == OEMCFG_NET_KIND_BLUETOOTH_RADIO) planFlags |= OEMCFG_NET_PLAN_FLAG_BLUETOOTH;
+            else planFlags |= OEMCFG_NET_PLAN_FLAG_MAC;
+        } else if (f[0] == "GUID") {
+            if (!ParseGuidTextMem(f[2], e.Original) || !ParseGuidTextMem(f[3], e.Spoof)) return false;
+            e.Kind = OEMCFG_NET_KIND_GUID;
+            e.OriginalLen = 16;
+            e.SpoofLen = 16;
+            planFlags |= OEMCFG_NET_PLAN_FLAG_GUID;
+        } else if (f[0] == "PNP") {
+            if (f[2].empty() || f[2].size() != f[3].size() || f[2].size() > OEMCFG_NET_STR_MAX) return false;
+            memcpy(e.Original, f[2].data(), f[2].size());
+            memcpy(e.Spoof, f[3].data(), f[3].size());
+            e.Kind = OEMCFG_NET_KIND_PNP;
+            e.OriginalLen = (uint8_t)f[2].size();
+            e.SpoofLen = (uint8_t)f[3].size();
+            planFlags |= OEMCFG_NET_PLAN_FLAG_PNP;
+        } else {
+            return false;
+        }
+        if (f[4].size() >= 36 && (f[4].size() == 36 || f[4].size() == 38)) {
+            (void)ParseGuidTextMem(f[4], e.Guid);
+        }
+        entries.push_back(e);
+    }
+    return true;
+}
+
+static bool ApplyNetPlanFromFile(const std::wstring& seed, uint32_t* outCount, uint32_t* outFlags) {
+    if (outCount) *outCount = 0;
+    if (outFlags) *outFlags = 0;
+    if (g_netPlanPath.empty()) return true;
+    std::vector<OEMCFG_NET_ENTRY> entries;
+    uint32_t flags = 0;
+    if (!ParseNetPlanFile(g_netPlanPath, seed, entries, flags)) return false;
+    if (entries.empty()) return true;
+    OEMCFG_NET_PLAN_HEADER hdr{};
+    hdr.Magic = OEMCFG_NET_MAGIC;
+    hdr.Version = OEMCFG_NET_VERSION;
+    hdr.Flags = flags;
+    hdr.Count = (uint32_t)entries.size();
+    std::vector<uint8_t> buf(sizeof(hdr) + entries.size() * sizeof(OEMCFG_NET_ENTRY));
+    memcpy(buf.data(), &hdr, sizeof(hdr));
+    memcpy(buf.data() + sizeof(hdr), entries.data(), entries.size() * sizeof(OEMCFG_NET_ENTRY));
+    DWORD ret = 0;
+    if (!SendFilterIoctl(OEMCFG_IOCTL_NET_APPLY, buf.data(), (DWORD)buf.size(), nullptr, 0, &ret))
+        return false;
+    if (outCount) *outCount = (uint32_t)entries.size();
+    if (outFlags) *outFlags = flags;
+    return true;
+}
+
+static bool RestoreNetLive() {
+    if (g_filterCtlPath.empty()) return true;
+    DWORD ret = 0;
+    return SendFilterIoctl(OEMCFG_IOCTL_NET_RESTORE, nullptr, 0, nullptr, 0, &ret);
+}
+
+static bool GetNetStatus(OEMCFG_NET_STATUS* out) {
+    OEMCFG_NET_STATUS st{};
+    DWORD ret = 0;
+    if (g_filterCtlPath.empty()) return false;
+    if (!SendFilterIoctl(OEMCFG_IOCTL_NET_STATUS, nullptr, 0, &st, sizeof(st), &ret)) return false;
+    if (st.Magic != OEMCFG_NET_STATUS_MAGIC) return false;
+    if (out) *out = st;
+    return true;
+}
+
 static bool LoadFilter(const std::wstring& /*driverPath*/, const std::wstring& seed, std::wstring* err) {
     if (!IsValidSeedW(seed)) {
         *err = L"invalid seed: must be 1-63 printable ASCII characters (no control/newline/NUL)";
@@ -1634,6 +2010,19 @@ static bool LoadFilter(const std::wstring& /*driverPath*/, const std::wstring& s
     if (!ConfigureGpuLiveMap(seed, err)) return false;
     std::wstring mapFmt = WDec(kEncManualMapFmt, sizeof(kEncManualMapFmt));
     wprintf(mapFmt.c_str(), (unsigned long long)mappedBase);
+    {
+        uint32_t netCount = 0, netFlags = 0;
+        if (!ApplyNetPlanFromFile(seed, &netCount, &netFlags)) {
+            *err = L"netplan apply failed (invalid plan or filter rejected patch)";
+            return false;
+        }
+        OEMCFG_NET_STATUS ns{};
+        bool haveNs = GetNetStatus(&ns);
+        wprintf(L"net_live_plan=%u net_live_flags=0x%X net_live_active=%ls net_live_sites=%u\n",
+                netCount, netFlags,
+                (haveNs && ns.Active) ? L"True" : L"False",
+                haveNs ? ns.Sites : 0u);
+    }
     return true;
 }
 
@@ -1659,6 +2048,11 @@ static bool UnloadFilter(bool removeService) {
     // Runtime hooks/data patches are restored live via the control device when
     // present (they are independent of the storage stack and guard-checked).
     RestoreRuntimeHooks();
+    // Live network cache patches are restore-safe and are reverted now.
+    if (!g_filterCtlPath.empty()) {
+        DWORD ret = 0;
+        (void)SendFilterIoctl(OEMCFG_IOCTL_NET_RESTORE, nullptr, 0, nullptr, 0, &ret);
+    }
     if (removeService) {
         DeleteRegTree(HKEY_LOCAL_MACHINE, g_oldFilterRegPath.c_str());
         DeleteRegTree(HKEY_LOCAL_MACHINE, g_legacySeedKey.c_str());
@@ -1741,7 +2135,46 @@ int wmain(int argc, wchar_t** argv) {
                 st.monitor_pnp_ids_patched, st.pci_config_reads,
                 st.pci_config_patched, st.monitor_edid_patched,
                 st.gpu_attach_retries);
+        wprintf(L" net_live_active=%u net_plan_entries=%u net_plan_flags=0x%X net_sites=%u net_mac_sites=%u net_bt_sites=%u net_guid_sites=%u net_pnp_sites=%u net_restore_writes=%u net_failed=%u net_scan_blocks=%u\n",
+                st.net_live_active, st.net_plan_entries, st.net_plan_flags, st.net_sites,
+                st.net_mac_sites, st.net_bt_sites, st.net_guid_sites, st.net_pnp_sites,
+                st.net_restore_writes, st.net_failed, st.net_scan_blocks);
         return st.attached_count > 0 ? 0 : 1;
+    }
+    if (cmd == L"net-status") {
+        RefreshFilterCtlPath();
+        OEMCFG_NET_STATUS ns{};
+        if (!GetNetStatus(&ns)) { wprintf(L"net_live_active=False net_status_ok=False\n"); return 1; }
+        wprintf(L"net_live_active=%ls net_plan_entries=%u net_plan_flags=0x%X net_sites=%u net_mac_sites=%u net_bt_sites=%u net_guid_sites=%u net_pnp_sites=%u net_restore_writes=%u net_failed=%u net_scan_blocks=%u\n",
+                ns.Active ? L"True" : L"False", ns.PlanEntries, ns.PlanFlags, ns.Sites,
+                ns.MacSites, ns.BluetoothSites, ns.GuidSites, ns.PnpSites,
+                ns.RestoreWrites, ns.Failed, ns.ScanBlocks);
+        return ns.Active ? 0 : 1;
+    }
+    if (cmd == L"net-restore") {
+        RefreshFilterCtlPath();
+        bool ok = RestoreNetLive();
+        wprintf(L"net_restore_ok=%ls\n", ok ? L"True" : L"False");
+        return ok ? 0 : 1;
+    }
+    if (cmd == L"net-apply") {
+        std::wstring seed;
+        std::wstring valName = WDec(kEncSeedValue, sizeof(kEncSeedValue));
+        if (!RegGetString(HKEY_LOCAL_MACHINE, g_seedRegPath.c_str(), valName.c_str(), &seed) || !IsValidSeedW(seed)) {
+            wprintf(L"error: no active seed for netplan\n");
+            return 1;
+        }
+        RefreshFilterCtlPath();
+        uint32_t count = 0, flags = 0;
+        if (!ApplyNetPlanFromFile(seed, &count, &flags)) {
+            wprintf(L"error: netplan apply failed\n");
+            return 1;
+        }
+        OEMCFG_NET_STATUS ns{};
+        bool haveNs = GetNetStatus(&ns);
+        wprintf(L"net_live_plan=%u net_live_flags=0x%X net_live_active=%ls net_live_sites=%u\n",
+                count, flags, (haveNs && ns.Active) ? L"True" : L"False", haveNs ? ns.Sites : 0u);
+        return 0;
     }
     if (cmd == L"unload" || cmd == L"remove") {
         RefreshFilterCtlPath();
