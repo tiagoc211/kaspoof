@@ -345,48 +345,138 @@ function Add-ProcCtlRestoreLog([System.Collections.Generic.List[string]]$Log) {
 function Get-DiskSeed {
     try { return [string](Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile' -Name LastProfileUpdate -ErrorAction Stop).LastProfileUpdate } catch { return '' }
 }
-function Get-RegOriginalState([string]$Path, [string]$Name) {
+function Get-SecurityRegState([string]$Path, [string]$Name) {
     $keyExisted = Test-Path -LiteralPath $Path
     $existed = $false
     $val = $null
     if ($keyExisted) {
         try {
             $p = Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop
-            $existed = $null -ne $p.PSObject.Properties[$Name]
-            if ($existed) { $val = $p.$Name }
+            if ($null -ne $p.PSObject.Properties[$Name]) { $existed = $true; $val = $p.$Name }
         } catch { }
     }
-    return [ordered]@{ path = $Path; name = $Name; key_existed = [bool]$keyExisted; existed = [bool]$existed; value = $val }
+    return @{ key_existed = [bool]$keyExisted; existed = [bool]$existed; value = $val }
+}
+function Test-SecurityRegNonZero($Value) {
+    if ($null -eq $Value) { return $false }
+    $s = ([string]$Value).Trim()
+    if ($s -eq '' -or $s -eq '0' -or $s -ieq 'false') { return $false }
+    return $true
+}
+function Get-RegOriginalState([string]$Path, [string]$Name) {
+    $st = Get-SecurityRegState $Path $Name
+    $kind = ''
+    if ($st.existed) {
+        try { $kind = [string](Get-Item -LiteralPath $Path).GetValueKind($Name) } catch { $kind = '' }
+    }
+    return [ordered]@{ path = $Path; name = $Name; key_existed = [bool]$st.key_existed; existed = [bool]$st.existed; value = $st.value; kind = $kind }
+}
+function Get-SecurityDefenderExclusions {
+    $list = @()
+    try { $list = @((Get-MpPreference -ErrorAction Stop).ExclusionPath | Where-Object { $_ }) } catch { $list = @() }
+    return @($list)
+}
+function Test-SecurityPathExcluded($Excl, [string]$Path) {
+    $norm = $Path.TrimEnd('\')
+    foreach ($x in @($Excl)) {
+        if ($x -and ($x.ToString().TrimEnd('\') -ieq $norm)) { return $true }
+    }
+    return $false
+}
+function Read-SecurityBaseline {
+    if (-not (Test-Path -LiteralPath $SecurityBaseline)) { return $null }
+    try {
+        $b = Get-Content -LiteralPath $SecurityBaseline -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ($b -and $b.format -eq 'oemcfg-security-baseline-v1') { return $b }
+    } catch { }
+    return $null
+}
+function Write-SecurityBaseline($Doc) {
+    $dir = Split-Path -Parent $SecurityBaseline
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    $tmp = $SecurityBaseline + '.tmp'
+    [IO.File]::WriteAllText($tmp, ($Doc | ConvertTo-Json -Depth 6), [Text.Encoding]::UTF8)
+    Move-Item -LiteralPath $tmp -Destination $SecurityBaseline -Force
+}
+function Set-SecurityBaselineExclusionAdded([string]$Path, [bool]$Added) {
+    $b = Read-SecurityBaseline
+    if ($null -eq $b) { return }
+    $changed = $false
+    $exclusions = @($b.exclusions)
+    foreach ($e in $exclusions) {
+        if ($null -eq $e -or -not $e.path) { continue }
+        if ($e.path.ToString().TrimEnd('\') -ieq $Path.TrimEnd('\')) {
+            $curAdded = $false
+            if ($null -ne $e.PSObject.Properties['added'] -and $null -ne $e.added) { $curAdded = [bool]$e.added }
+            if ($curAdded -ne $Added) {
+                $e | Add-Member -NotePropertyName added -NotePropertyValue ([bool]$Added) -Force
+                $changed = $true
+            }
+        }
+    }
+    if ($changed) {
+        $b | Add-Member -NotePropertyName exclusions -NotePropertyValue @($exclusions) -Force
+        Write-SecurityBaseline $b
+    }
 }
 
 function Save-SecurityBaseline([System.Collections.Generic.List[string]]$Log) {
+    $specs = @(
+        @{ path = 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config'; name = 'VulnerableDriverBlocklistEnable' },
+        @{ path = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity'; name = 'Enabled' },
+        @{ path = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity'; name = 'Locked' },
+        @{ path = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard'; name = 'EnableVirtualizationBasedSecurity' }
+    )
+    $curExcl = @(Get-SecurityDefenderExclusions)
     if (Test-Path -LiteralPath $SecurityBaseline) {
         if ($Log) { $Log.Add('[env] security baseline already present (kept)') }
+        $existing = Read-SecurityBaseline
+        if ($null -eq $existing) {
+            if ($Log) { $Log.Add('[env] security baseline unreadable (not overwritten)') }
+            return $false
+        }
+        $changed = $false
+        $values = @($existing.values)
+        foreach ($spec in $specs) {
+            $found = $false
+            foreach ($v in $values) {
+                if ($v -and ([string]$v.path -eq $spec.path) -and ([string]$v.name -eq $spec.name)) { $found = $true; break }
+            }
+            if (-not $found) { $values += (Get-RegOriginalState $spec.path $spec.name); $changed = $true }
+        }
+        $exclusions = @($existing.exclusions)
+        foreach ($p in @($Repo, 'C:\ProgramData\OemCfg')) {
+            $found = $false
+            foreach ($e in $exclusions) {
+                if ($e -and $e.path -and ($e.path.ToString().TrimEnd('\') -ieq $p.TrimEnd('\'))) { $found = $true; break }
+            }
+            if (-not $found) {
+                $pre = Test-SecurityPathExcluded $curExcl $p
+                $exclusions += [ordered]@{ path = $p; preexisted = [bool]$pre; added = $false }
+                $changed = $true
+            }
+        }
+        if ($changed) {
+            $existing | Add-Member -NotePropertyName values -NotePropertyValue @($values) -Force
+            $existing | Add-Member -NotePropertyName exclusions -NotePropertyValue @($exclusions) -Force
+            Write-SecurityBaseline $existing
+        }
         return $false
     }
-    $dir = Split-Path -Parent $SecurityBaseline
-    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
     $excl = @()
-    $curExcl = @()
-    try { $curExcl = @((Get-MpPreference -ErrorAction Stop).ExclusionPath) } catch { $curExcl = @() }
     foreach ($p in @($Repo, 'C:\ProgramData\OemCfg')) {
-        $pre = @($curExcl | Where-Object { $_ -and ($_.ToString().TrimEnd('\') -ieq $p.TrimEnd('\')) }).Count -gt 0
-        $excl += [ordered]@{ path = $p; preexisted = [bool]$pre }
+        $pre = Test-SecurityPathExcluded $curExcl $p
+        $excl += [ordered]@{ path = $p; preexisted = [bool]$pre; added = $false }
     }
+    $vals = @()
+    foreach ($spec in $specs) { $vals += (Get-RegOriginalState $spec.path $spec.name) }
     $obj = [ordered]@{
         format = 'oemcfg-security-baseline-v1'
         createdUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-        values = @(
-            (Get-RegOriginalState 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' 'VulnerableDriverBlocklistEnable'),
-            (Get-RegOriginalState 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Enabled'),
-            (Get-RegOriginalState 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Locked'),
-            (Get-RegOriginalState 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard' 'EnableVirtualizationBasedSecurity')
-        )
+        values = @($vals)
         exclusions = @($excl)
     }
-    $tmp = $SecurityBaseline + '.tmp'
-    [IO.File]::WriteAllText($tmp, ($obj | ConvertTo-Json -Depth 6), [Text.Encoding]::UTF8)
-    Move-Item -LiteralPath $tmp -Destination $SecurityBaseline -Force
+    Write-SecurityBaseline $obj
     if ($Log) { $Log.Add('[env] security baseline saved') }
     return $true
 }
@@ -413,22 +503,48 @@ function Restore-ByovdEnvironment([System.Collections.Generic.List[string]]$Log)
             $name = [string]$v.name
             if ([bool]$v.existed) {
                 if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force | Out-Null }
-                Set-ItemProperty -LiteralPath $path -Name $name -Value ([int]$v.value) -Type DWord -ErrorAction Stop
+                $kind = 'DWord'
+                if ($null -ne $v.PSObject.Properties['kind'] -and [string]$v.kind) { $kind = [string]$v.kind }
+                if (@('String', 'ExpandString', 'Binary', 'DWord', 'MultiString', 'QWord') -notcontains $kind) { $kind = 'DWord' }
+                if ($kind -eq 'DWord') {
+                    Set-ItemProperty -LiteralPath $path -Name $name -Value ([int]$v.value) -Type DWord -ErrorAction Stop
+                } else {
+                    Set-ItemProperty -LiteralPath $path -Name $name -Value $v.value -Type $kind -ErrorAction Stop
+                }
             } else {
                 if (Test-Path -LiteralPath $path) {
-                    Remove-ItemProperty -LiteralPath $path -Name $name -ErrorAction SilentlyContinue
+                    $present = $false
+                    try {
+                        $p = Get-ItemProperty -LiteralPath $path -Name $name -ErrorAction Stop
+                        $present = $null -ne $p.PSObject.Properties[$name]
+                    } catch { $present = $false }
+                    if ($present) { Remove-ItemProperty -LiteralPath $path -Name $name -ErrorAction Stop }
+                    if (-not [bool]$v.key_existed) {
+                        try {
+                            $k = Get-Item -LiteralPath $path -ErrorAction Stop
+                            if (@($k.GetValueNames()).Count -eq 0 -and @($k.GetSubKeyNames()).Count -eq 0) {
+                                Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+                            }
+                        } catch { }
+                    }
                 }
             }
             $valRestored++
         } catch { $valFailed++ }
     }
     $excRemoved = 0; $excKept = 0; $excFailed = 0
+    $curExcl = @(Get-SecurityDefenderExclusions)
     foreach ($e in @($b.exclusions)) {
         if ($null -eq $e) { continue }
         if ([bool]$e.preexisted) { $excKept++; continue }
+        $wasAdded = $true
+        if ($null -ne $e.PSObject.Properties['added']) { $wasAdded = [bool]$e.added }
+        if (-not $wasAdded) { $excKept++; continue }
         try {
-            Remove-MpPreference -ExclusionPath ([string]$e.path) -ErrorAction Stop
-            $excRemoved++
+            if (Test-SecurityPathExcluded $curExcl ([string]$e.path)) {
+                Remove-MpPreference -ExclusionPath ([string]$e.path) -ErrorAction Stop
+                $excRemoved++
+            }
         } catch { $excFailed++ }
     }
     if ($valFailed -eq 0 -and $excFailed -eq 0) {
@@ -444,25 +560,65 @@ function Restore-ByovdEnvironment([System.Collections.Generic.List[string]]$Log)
 function Set-ByovdEnvironment([System.Collections.Generic.List[string]]$Log) {
     if (-not (Test-Path -LiteralPath $DiskLoader)) { return }
     $null = Save-SecurityBaseline $Log
+    $bDoc = Read-SecurityBaseline
+    if ($null -eq $bDoc) {
+        $Log.Add('[env] security baseline unavailable; security changes skipped')
+        return
+    }
     try {
         $ciKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config'
-        if (-not (Test-Path -LiteralPath $ciKey)) { New-Item -Path $ciKey -Force | Out-Null }
-        Set-ItemProperty -Path $ciKey -Name 'VulnerableDriverBlocklistEnable' -Value ([int]0) -Type DWord
-        $Log.Add('[env] VulnerableDriverBlocklistEnable=0 (active after restart)')
+        $blState = Get-SecurityRegState $ciKey 'VulnerableDriverBlocklistEnable'
+        $was = if ($blState.existed) { [string]$blState.value } else { 'unset' }
+        if ($blState.existed -and -not (Test-SecurityRegNonZero $blState.value)) {
+            $Log.Add('[env] VulnerableDriverBlocklistEnable=0 was=' + $was + ' action=noop (already 0)')
+        } else {
+            if (-not $blState.key_existed) { New-Item -Path $ciKey -Force | Out-Null }
+            Set-ItemProperty -Path $ciKey -Name 'VulnerableDriverBlocklistEnable' -Value ([int]0) -Type DWord
+            $Log.Add('[env] VulnerableDriverBlocklistEnable=0 was=' + $was + ' action=set (active after restart)')
+        }
     } catch { $Log.Add('[env] blocklist set failed: ' + $_.Exception.Message) }
     try {
         $hvciKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity'
-        if (-not (Test-Path -LiteralPath $hvciKey)) { New-Item -Path $hvciKey -Force | Out-Null }
-        Set-ItemProperty -Path $hvciKey -Name 'Enabled' -Value ([int]0) -Type DWord
-        try { Set-ItemProperty -Path $hvciKey -Name 'Locked' -Value ([int]0) -Type DWord -ErrorAction SilentlyContinue } catch { }
         $dgKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard'
-        if (-not (Test-Path -LiteralPath $dgKey)) { New-Item -Path $dgKey -Force | Out-Null }
-        Set-ItemProperty -Path $dgKey -Name 'EnableVirtualizationBasedSecurity' -Value ([int]0) -Type DWord
-        $Log.Add('[env] HVCI/VBS disabled (active after restart)')
+        $hvciChanged = 0
+        $en = Get-SecurityRegState $hvciKey 'Enabled'
+        if ($en.existed -and (Test-SecurityRegNonZero $en.value)) {
+            Set-ItemProperty -Path $hvciKey -Name 'Enabled' -Value ([int]0) -Type DWord
+            $hvciChanged++
+        }
+        $lo = Get-SecurityRegState $hvciKey 'Locked'
+        if ($lo.existed -and (Test-SecurityRegNonZero $lo.value)) {
+            Set-ItemProperty -Path $hvciKey -Name 'Locked' -Value ([int]0) -Type DWord
+            $hvciChanged++
+        }
+        $vbs = Get-SecurityRegState $dgKey 'EnableVirtualizationBasedSecurity'
+        if ($vbs.existed -and (Test-SecurityRegNonZero $vbs.value)) {
+            Set-ItemProperty -Path $dgKey -Name 'EnableVirtualizationBasedSecurity' -Value ([int]0) -Type DWord
+            $hvciChanged++
+        }
+        if ($hvciChanged -gt 0) {
+            $Log.Add('[env] hvci_vbs=disabled_pending_restart changed=' + $hvciChanged + ' (active after restart)')
+        } else {
+            $Log.Add('[env] hvci_vbs=already_off')
+        }
     } catch { $Log.Add('[env] HVCI/VBS set failed: ' + $_.Exception.Message) }
     try {
-        Add-MpPreference -ExclusionPath $Repo, 'C:\ProgramData\OemCfg' -ErrorAction Stop
-        $Log.Add('[env] Defender exclusions=True')
+        $curExcl = @(Get-SecurityDefenderExclusions)
+        $added = 0; $failed = 0
+        foreach ($p in @($Repo, 'C:\ProgramData\OemCfg')) {
+            if (Test-SecurityPathExcluded $curExcl $p) { continue }
+            try {
+                Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+                $after = @(Get-SecurityDefenderExclusions)
+                if (Test-SecurityPathExcluded $after $p) {
+                    Set-SecurityBaselineExclusionAdded $p $true
+                    $added++
+                } else { $failed++ }
+            } catch { $failed++ }
+        }
+        $preCount = 0
+        foreach ($e in @($bDoc.exclusions)) { if ($e -and [bool]$e.preexisted) { $preCount++ } }
+        $Log.Add('[env] Defender exclusions=' + ($failed -eq 0) + ' added=' + $added + ' preexisting=' + $preCount + ' failed=' + $failed + ' (real-time/tamper untouched)')
     } catch { $Log.Add('[env] Defender exclusions=False: ' + $_.Exception.Message) }
 }
 
@@ -1087,11 +1243,15 @@ function Invoke-Uninstall([switch]$NoRebootFlag) {
     }
     $log.Add('[uninstall] certs_removed=' + $certRemoved)
 
-    $cleanup = 'ping 127.0.0.1 -n 4 >nul & rmdir /s /q "C:\OemCfgLab" & rmdir /s /q "C:\ProgramData\OemCfg"'
-    try {
-        Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', $cleanup -WindowStyle Hidden | Out-Null
-        $log.Add('[uninstall] cleanup_scheduled=True')
-    } catch { $log.Add('[uninstall] cleanup_schedule_error=' + $_.Exception.Message) }
+    if (Test-Path -LiteralPath $SecurityBaseline) {
+        $log.Add('[uninstall] security_baseline_present=True; cleanup_scheduled=False (restore incomplete; baseline kept for retry)')
+    } else {
+        $cleanup = 'ping 127.0.0.1 -n 4 >nul & rmdir /s /q "C:\OemCfgLab" & rmdir /s /q "C:\ProgramData\OemCfg"'
+        try {
+            Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', $cleanup -WindowStyle Hidden | Out-Null
+            $log.Add('[uninstall] cleanup_scheduled=True')
+        } catch { $log.Add('[uninstall] cleanup_schedule_error=' + $_.Exception.Message) }
+    }
     $log.Add('uninstall_staged=True')
     return ($log -join [Environment]::NewLine)
 }
@@ -1676,6 +1836,7 @@ function Invoke-Preflight {
     $L.Add('disk_driver_loaded=' + $di.loaded)
     try { $L.Add('blocklist_enable=' + [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' -Name VulnerableDriverBlocklistEnable -ErrorAction SilentlyContinue).VulnerableDriverBlocklistEnable) } catch { $L.Add('blocklist_enable=unknown') }
     try { $L.Add('hvci_registry_enable=' + [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' -Name Enabled -ErrorAction SilentlyContinue).Enabled) } catch { $L.Add('hvci_registry_enable=unknown') }
+    $L.Add('security_baseline_present=' + (Test-Path -LiteralPath $SecurityBaseline))
     $L.Add('cfgctl_journal=' + (Test-Path -LiteralPath $HwidJournal))
     $tpmPre = Get-TpmStateInfo
     $L.Add('tpm_present=' + $tpmPre.present + ' tpm_ready=' + $tpmPre.ready + ' tpm_off=' + $tpmPre.off + ' tpm_probe=' + $tpmPre.probe)
@@ -1837,6 +1998,7 @@ function Get-StatusJson {
         procctl = @{ present = (Test-Path -LiteralPath $ProcCtl); journal = $procInfo.exists; records = $procInfo.records; error = $procInfo.error }
         mac = @{ journal = (Test-Path -LiteralPath $MacJournal); entries = @(Get-MacEntries).Count; seed = (Get-MacSeed); permanent_differs = $permInfo.differing; permanent_present = $permInfo.present; permanent_matches_spoof = $permInfo.matches_spoof; permanent_writable = $false; adapters = $permInfo.total; permanent_residual = 'hardware_ndis_miniport_cache' }
         edid = @{ journal = (Test-Path -LiteralPath $EdidJournal); seed = (Get-EdidSeed) }
+        security = @{ baseline_present = (Test-Path -LiteralPath $SecurityBaseline); blocklist_enable = [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' -Name VulnerableDriverBlocklistEnable -ErrorAction SilentlyContinue).VulnerableDriverBlocklistEnable; hvci_registry_enable = [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' -Name Enabled -ErrorAction SilentlyContinue).Enabled }
         verify = (Get-LastVerifySummary)
         leak_audit = (Get-LeakAuditSummary)
         report = $text

@@ -64,70 +64,205 @@ if ((Test-Path -LiteralPath (Join-Path $Pd 'cfg-journal.dat')) -or (Test-Path -L
 
 # Security environment baseline (v4.5.20): save original registry values and
 # Defender exclusion existence once (never overwrite) so kaspoof restore/
-# uninstall can put them back exactly.
+# uninstall can put them back exactly. Baseline tracks whether each exclusion
+# preexisted and whether we actually added it across repeated install/update.
 $SecurityBaseline = Join-Path $Pd 'security-baseline.json'
-function Get-InstallRegOriginal([string]$Path, [string]$Name) {
+function Get-InstallRegState([string]$Path, [string]$Name) {
     $keyExisted = Test-Path -LiteralPath $Path
     $existed = $false; $val = $null
     if ($keyExisted) {
         try {
             $p = Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop
-            $existed = $null -ne $p.PSObject.Properties[$Name]
-            if ($existed) { $val = $p.$Name }
+            if ($null -ne $p.PSObject.Properties[$Name]) { $existed = $true; $val = $p.$Name }
         } catch { }
     }
-    return [ordered]@{ path = $Path; name = $Name; key_existed = [bool]$keyExisted; existed = [bool]$existed; value = $val }
+    return @{ key_existed = [bool]$keyExisted; existed = [bool]$existed; value = $val }
+}
+function Test-InstallRegNonZero($Value) {
+    if ($null -eq $Value) { return $false }
+    $s = ([string]$Value).Trim()
+    if ($s -eq '' -or $s -eq '0' -or $s -ieq 'false') { return $false }
+    return $true
+}
+function Get-InstallRegOriginal([string]$Path, [string]$Name) {
+    $st = Get-InstallRegState $Path $Name
+    $kind = ''
+    if ($st.existed) {
+        try { $kind = [string](Get-Item -LiteralPath $Path).GetValueKind($Name) } catch { $kind = '' }
+    }
+    return [ordered]@{ path = $Path; name = $Name; key_existed = [bool]$st.key_existed; existed = [bool]$st.existed; value = $st.value; kind = $kind }
+}
+function Get-InstallDefenderExclusions {
+    $list = @()
+    try { $list = @((Get-MpPreference -ErrorAction Stop).ExclusionPath | Where-Object { $_ }) } catch { $list = @() }
+    return @($list)
+}
+function Test-InstallPathExcluded($Excl, [string]$Path) {
+    $norm = $Path.TrimEnd('\')
+    foreach ($x in @($Excl)) {
+        if ($x -and ($x.ToString().TrimEnd('\') -ieq $norm)) { return $true }
+    }
+    return $false
+}
+function Read-InstallSecurityBaseline {
+    if (-not (Test-Path -LiteralPath $SecurityBaseline)) { return $null }
+    try {
+        $b = Get-Content -LiteralPath $SecurityBaseline -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ($b -and $b.format -eq 'oemcfg-security-baseline-v1') { return $b }
+    } catch { }
+    return $null
+}
+function Write-InstallSecurityBaseline($Doc) {
+    if (-not (Test-Path -LiteralPath $Pd)) { New-Item -ItemType Directory -Force -Path $Pd | Out-Null }
+    $tmp = $SecurityBaseline + '.tmp'
+    [IO.File]::WriteAllText($tmp, ($Doc | ConvertTo-Json -Depth 6), [Text.Encoding]::UTF8)
+    Move-Item -LiteralPath $tmp -Destination $SecurityBaseline -Force
+}
+function Set-InstallBaselineExclusionAdded([string]$Path, [bool]$Added) {
+    $b = Read-InstallSecurityBaseline
+    if ($null -eq $b) { return }
+    $changed = $false
+    $exclusions = @($b.exclusions)
+    foreach ($e in $exclusions) {
+        if ($null -eq $e -or -not $e.path) { continue }
+        if ($e.path.ToString().TrimEnd('\') -ieq $Path.TrimEnd('\')) {
+            $curAdded = $false
+            if ($null -ne $e.PSObject.Properties['added'] -and $null -ne $e.added) { $curAdded = [bool]$e.added }
+            if ($curAdded -ne $Added) {
+                $e | Add-Member -NotePropertyName added -NotePropertyValue ([bool]$Added) -Force
+                $changed = $true
+            }
+        }
+    }
+    if ($changed) {
+        $b | Add-Member -NotePropertyName exclusions -NotePropertyValue @($exclusions) -Force
+        Write-InstallSecurityBaseline $b
+    }
 }
 function Save-InstallSecurityBaseline {
-    if (Test-Path -LiteralPath $SecurityBaseline) { Say 'security_baseline_preexisting=True (kept)'; return }
-    if (-not (Test-Path -LiteralPath $Pd)) { New-Item -ItemType Directory -Force -Path $Pd | Out-Null }
-    $excl = @(); $curExcl = @()
-    try { $curExcl = @((Get-MpPreference -ErrorAction Stop).ExclusionPath) } catch { $curExcl = @() }
-    foreach ($p in @($Repo, $Pd)) {
-        $pre = @($curExcl | Where-Object { $_ -and ($_.ToString().TrimEnd('\') -ieq $p.TrimEnd('\')) }).Count -gt 0
-        $excl += [ordered]@{ path = $p; preexisted = [bool]$pre }
+    $specs = @(
+        @{ path = 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config'; name = 'VulnerableDriverBlocklistEnable' },
+        @{ path = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity'; name = 'Enabled' },
+        @{ path = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity'; name = 'Locked' },
+        @{ path = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard'; name = 'EnableVirtualizationBasedSecurity' }
+    )
+    $curExcl = @(Get-InstallDefenderExclusions)
+    if (Test-Path -LiteralPath $SecurityBaseline) {
+        Say 'security_baseline_preexisting=True (kept)'
+        $existing = Read-InstallSecurityBaseline
+        if ($null -eq $existing) { Say 'security_baseline_unreadable=True (not overwritten)'; return }
+        $changed = $false
+        $values = @($existing.values)
+        foreach ($spec in $specs) {
+            $found = $false
+            foreach ($v in $values) {
+                if ($v -and ([string]$v.path -eq $spec.path) -and ([string]$v.name -eq $spec.name)) { $found = $true; break }
+            }
+            if (-not $found) { $values += (Get-InstallRegOriginal $spec.path $spec.name); $changed = $true }
+        }
+        $exclusions = @($existing.exclusions)
+        foreach ($p in @($Repo, $Pd)) {
+            $found = $false
+            foreach ($e in $exclusions) {
+                if ($e -and $e.path -and ($e.path.ToString().TrimEnd('\') -ieq $p.TrimEnd('\'))) { $found = $true; break }
+            }
+            if (-not $found) {
+                $pre = Test-InstallPathExcluded $curExcl $p
+                $exclusions += [ordered]@{ path = $p; preexisted = [bool]$pre; added = $false }
+                $changed = $true
+            }
+        }
+        if ($changed) {
+            $existing | Add-Member -NotePropertyName values -NotePropertyValue @($values) -Force
+            $existing | Add-Member -NotePropertyName exclusions -NotePropertyValue @($exclusions) -Force
+            Write-InstallSecurityBaseline $existing
+        }
+        return
     }
+    $excl = @()
+    foreach ($p in @($Repo, $Pd)) {
+        $pre = Test-InstallPathExcluded $curExcl $p
+        $excl += [ordered]@{ path = $p; preexisted = [bool]$pre; added = $false }
+    }
+    $vals = @()
+    foreach ($spec in $specs) { $vals += (Get-InstallRegOriginal $spec.path $spec.name) }
     $obj = [ordered]@{
         format = 'oemcfg-security-baseline-v1'
         createdUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-        values = @(
-            (Get-InstallRegOriginal 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' 'VulnerableDriverBlocklistEnable'),
-            (Get-InstallRegOriginal 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Enabled'),
-            (Get-InstallRegOriginal 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Locked'),
-            (Get-InstallRegOriginal 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard' 'EnableVirtualizationBasedSecurity')
-        )
+        values = @($vals)
         exclusions = @($excl)
     }
-    $tmp = $SecurityBaseline + '.tmp'
-    [IO.File]::WriteAllText($tmp, ($obj | ConvertTo-Json -Depth 6), [Text.Encoding]::UTF8)
-    Move-Item -LiteralPath $tmp -Destination $SecurityBaseline -Force
+    Write-InstallSecurityBaseline $obj
     Say 'security_baseline_created=True'
 }
 
 # 0a) x64 BYOVD prerequisites: configure automatically (takes effect after restart)
 if ($arch -eq 'x64') {
-    try { Save-InstallSecurityBaseline } catch { Say ('security_baseline_save_failed=' + $_.Exception.Message) }
+    $baselineOk = $false
+    try {
+        Save-InstallSecurityBaseline
+        $baselineOk = ($null -ne (Read-InstallSecurityBaseline))
+    } catch { Say ('security_baseline_save_failed=' + $_.Exception.Message) }
+    if (-not $baselineOk) {
+        Say 'security_env_skipped=baseline_unavailable'
+    } else {
     try {
         $ciKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config'
-        if (-not (Test-Path -LiteralPath $ciKey)) { New-Item -Path $ciKey -Force | Out-Null }
-        $oldBl = (Get-ItemProperty -Path $ciKey -Name 'VulnerableDriverBlocklistEnable' -ErrorAction SilentlyContinue).VulnerableDriverBlocklistEnable
-        Set-ItemProperty -Path $ciKey -Name 'VulnerableDriverBlocklistEnable' -Value ([int]0) -Type DWord
-        Say ("vulnerable_driver_blocklist=0 (was " + $(if ($null -eq $oldBl) { 'unset' } else { [string]$oldBl }) + "; active after restart)")
+        $blState = Get-InstallRegState $ciKey 'VulnerableDriverBlocklistEnable'
+        $was = if ($blState.existed) { [string]$blState.value } else { 'unset' }
+        if ($blState.existed -and -not (Test-InstallRegNonZero $blState.value)) {
+            Say ('vulnerable_driver_blocklist=0 was=' + $was + ' action=noop (already 0)')
+        } else {
+            if (-not $blState.key_existed) { New-Item -Path $ciKey -Force | Out-Null }
+            Set-ItemProperty -Path $ciKey -Name 'VulnerableDriverBlocklistEnable' -Value ([int]0) -Type DWord
+            Say ('vulnerable_driver_blocklist=0 was=' + $was + ' action=set (active after restart)')
+        }
     } catch { Say ('vulnerable_driver_blocklist_set_failed=' + $_.Exception.Message) }
     try {
         $hvciKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity'
-        if (-not (Test-Path -LiteralPath $hvciKey)) { New-Item -Path $hvciKey -Force | Out-Null }
-        Set-ItemProperty -Path $hvciKey -Name 'Enabled' -Value ([int]0) -Type DWord
-        try { Set-ItemProperty -Path $hvciKey -Name 'Locked' -Value ([int]0) -Type DWord -ErrorAction SilentlyContinue } catch { }
         $dgKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard'
-        if (-not (Test-Path -LiteralPath $dgKey)) { New-Item -Path $dgKey -Force | Out-Null }
-        Set-ItemProperty -Path $dgKey -Name 'EnableVirtualizationBasedSecurity' -Value ([int]0) -Type DWord
-        Say 'hvci_vbs=disabled_pending_restart (Memory Integrity/VBS OFF after restart)'
+        $hvciChanged = 0
+        $en = Get-InstallRegState $hvciKey 'Enabled'
+        if ($en.existed -and (Test-InstallRegNonZero $en.value)) {
+            Set-ItemProperty -Path $hvciKey -Name 'Enabled' -Value ([int]0) -Type DWord
+            $hvciChanged++
+        }
+        $lo = Get-InstallRegState $hvciKey 'Locked'
+        if ($lo.existed -and (Test-InstallRegNonZero $lo.value)) {
+            Set-ItemProperty -Path $hvciKey -Name 'Locked' -Value ([int]0) -Type DWord
+            $hvciChanged++
+        }
+        $vbs = Get-InstallRegState $dgKey 'EnableVirtualizationBasedSecurity'
+        if ($vbs.existed -and (Test-InstallRegNonZero $vbs.value)) {
+            Set-ItemProperty -Path $dgKey -Name 'EnableVirtualizationBasedSecurity' -Value ([int]0) -Type DWord
+            $hvciChanged++
+        }
+        if ($hvciChanged -gt 0) {
+            Say ('hvci_vbs=disabled_pending_restart changed=' + $hvciChanged + ' (Memory Integrity/VBS OFF after restart)')
+        } else {
+            Say 'hvci_vbs=already_off'
+        }
     } catch { Say ('hvci_vbs_set_failed=' + $_.Exception.Message) }
     try {
-        Add-MpPreference -ExclusionPath $Repo, $Pd -ErrorAction Stop
-        Say 'defender_exclusions=True'
+        $curExcl = @(Get-InstallDefenderExclusions)
+        $added = 0; $failed = 0
+        foreach ($p in @($Repo, $Pd)) {
+            if (Test-InstallPathExcluded $curExcl $p) { continue }
+            try {
+                Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+                $after = @(Get-InstallDefenderExclusions)
+                if (Test-InstallPathExcluded $after $p) {
+                    Set-InstallBaselineExclusionAdded $p $true
+                    $added++
+                } else { $failed++ }
+            } catch { $failed++ }
+        }
+        $preCount = 0
+        $bDoc = Read-InstallSecurityBaseline
+        foreach ($e in @($bDoc.exclusions)) { if ($e -and [bool]$e.preexisted) { $preCount++ } }
+        Say ('defender_exclusions=' + ($failed -eq 0) + ' added=' + $added + ' preexisting=' + $preCount + ' failed=' + $failed)
     } catch { Say ('defender_exclusions=False error=' + $_.Exception.Message) }
+    }
 }
 
 # 0) stop an existing runtime filter (BYOVD loader) before refreshing payload
