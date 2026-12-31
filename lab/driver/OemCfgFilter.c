@@ -653,6 +653,63 @@ static void Sha256(const u8 *data, u32 len, u8 out[32])
 }
 
 
+static void OemCfgFilterSha1Block(u32 h[5], const u8 p[64])
+{
+    u32 w[80];
+    u32 a, b, c, d, e, f, k, temp;
+    int i;
+    for (i = 0; i < 16; ++i) {
+        w[i] = ((u32)p[i * 4] << 24) | ((u32)p[i * 4 + 1] << 16) |
+               ((u32)p[i * 4 + 2] << 8) | (u32)p[i * 4 + 3];
+    }
+    for (i = 16; i < 80; ++i) {
+        u32 x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+        w[i] = (x << 1) | (x >> 31);
+    }
+    a = h[0]; b = h[1]; c = h[2]; d = h[3]; e = h[4];
+    for (i = 0; i < 80; ++i) {
+        if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5A827999u; }
+        else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1u; }
+        else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+        else { f = b ^ c ^ d; k = 0xCA62C1D6u; }
+        temp = ((a << 5) | (a >> 27)) + f + e + k + w[i];
+        e = d; d = c; c = (b << 30) | (b >> 2); b = a; a = temp;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+}
+
+static void OemCfgFilterSha1(const u8 *data, u32 len, u8 out[20])
+{
+    u32 h[5] = { 0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u };
+    u8 block[64];
+    u32 i = 0;
+    while (i + 64 <= len) {
+        OemCfgFilterSha1Block(h, data + i);
+        i += 64;
+    }
+    {
+        u32 rem = len - i;
+        RtlZeroMemory(block, sizeof(block));
+        if (rem > 0) RtlCopyMemory(block, data + i, rem);
+        block[rem] = 0x80;
+        if (rem >= 56) {
+            OemCfgFilterSha1Block(h, block);
+            RtlZeroMemory(block, sizeof(block));
+        }
+        {
+            u64 bits = (u64)len * 8u;
+            for (i = 0; i < 8; ++i) block[63 - i] = (u8)(bits >> (8 * i));
+        }
+        OemCfgFilterSha1Block(h, block);
+    }
+    for (i = 0; i < 5; ++i) {
+        out[i * 4] = (u8)(h[i] >> 24);
+        out[i * 4 + 1] = (u8)(h[i] >> 16);
+        out[i * 4 + 2] = (u8)(h[i] >> 8);
+        out[i * 4 + 3] = (u8)h[i];
+    }
+}
+
 // Obfuscated runtime strings (XOR 0x5A) for the mapped filter image.
 static const u8 kEncPrefixPattern[] = { 0x32, 0x2D, 0x33, 0x3E, 0x36, 0x3B, 0x38, 0x75, 0x3E, 0x33, 0x29, 0x31, 0x77, 0x2A, 0x3B, 0x2E, 0x2E, 0x3F, 0x28, 0x34, 0x75, 0x2C, 0x6B, 0x75 };
 static const u8 kEncPrefixField[] = { 0x32, 0x2D, 0x33, 0x3E, 0x36, 0x3B, 0x38, 0x75, 0x3E, 0x33, 0x29, 0x31, 0x77, 0x3C, 0x33, 0x3F, 0x36, 0x3E, 0x75, 0x2C, 0x6B, 0x75 };
@@ -1508,6 +1565,7 @@ typedef struct _OEMCFG_GPU_MAP_ENTRY {
 
 typedef struct _OEMCFG_GPU_MAP {
     ULONG Count;
+    ULONG NvidiaChipId;
     OEMCFG_GPU_MAP_ENTRY Entries[OEMCFG_GPU_MAP_MAX];
 } OEMCFG_GPU_MAP;
 
@@ -1520,6 +1578,7 @@ static int OemCfgFilterHexNibble(char c)
 }
 
 static OEMCFG_GPU_MAP g_GpuMap = { 0 };
+static ULONG g_NvidiaChipId = 0;
 #define OEMCFG_DERIVED_UUID_CACHE_MAX 128u
 #define OEMCFG_DERIVED_EDID_CACHE_MAX 8u
 static u8 g_DerivedUuidCache[OEMCFG_DERIVED_UUID_CACHE_MAX][16];
@@ -1702,13 +1761,25 @@ static int OemCfgFilterStartsWithCI(const char *text, const char *prefix, ULONG 
     return 1;
 }
 
-/* Mirror CfgCtl DeriveGpuUuidCanonical (hwidlab/gpu-uuid/v1). */
+/* NVIDIA open-gpu-kernel-modules gpu_uuid.c algorithm (V5 SHA1 UUID).
+ * Golden vector (seed-a, chipId 0x0136, PDI derived): 1269e37d-4e29-5320-859b-88e39ac45b43.
+ *
+ * fixed 16-byte header + "NVIDIA GPU" + 0x02 + chipId LE16 + 0x08 + PDI LE64.
+ * PDI mirrors CfgCtl DeriveNvidiaPdi (SHA256 first 8 bytes of
+ * hwidlab/nvidia-pdi/v1/<seed>:<original-lower>). */
 static void OemCfgFilterDeriveGpuUuidCanonical(const char *uuidText, int upper, char out[37])
 {
     char key[40];
     char material[256];
     u8 digest[32];
+    u8 sha1[20];
+    u8 msg[38];
+    static const u8 kHead[16] = {
+        0xc8, 0x16, 0xc9, 0xa3, 0x52, 0x24, 0x56, 0xbf,
+        0x9d, 0x9a, 0xac, 0x7e, 0xa7, 0x03, 0xfb, 0x5b};
+    static const u8 kName[10] = {'N','V','I','D','I','A',' ','G','P','U'};
     ULONG i;
+    unsigned int chip = g_NvidiaChipId ? g_NvidiaChipId : 0x0136u;
     int attempt;
 
     if (uuidText == NULL || OemCfgFilterStrLen(uuidText, 64) != 36) {
@@ -1726,8 +1797,7 @@ static void OemCfgFilterDeriveGpuUuidCanonical(const char *uuidText, int upper, 
         static const char kHexLo[] = "0123456789abcdef";
         static const char kHexUp[] = "0123456789ABCDEF";
         const char *hx = upper ? kHexUp : kHexLo;
-        u8 b[16];
-        m = OemCfgFilterAppendStr(material, sizeof(material), m, "hwidlab/gpu-uuid/v1/");
+        m = OemCfgFilterAppendStr(material, sizeof(material), m, "hwidlab/nvidia-pdi/v1/");
         m = OemCfgFilterAppendStr(material, sizeof(material), m, g_Seed);
         material[m++] = ':';
         m = OemCfgFilterAppendStr(material, sizeof(material), m, key);
@@ -1737,30 +1807,36 @@ static void OemCfgFilterDeriveGpuUuidCanonical(const char *uuidText, int upper, 
         }
         material[m] = 0;
         OemCfgFilterHashText(material, digest);
-        for (i = 0; i < 16; ++i) b[i] = digest[i];
-        b[6] = (u8)((b[6] & 0x0F) | 0x40);
-        b[8] = (u8)((b[8] & 0x3F) | 0x80);
-        for (i = 0; i < 16; ++i) {
-            out[i * 2] = hx[b[i] >> 4];
-            out[i * 2 + 1] = hx[b[i] & 0xF];
-        }
-        out[36] = 0;
+        RtlCopyMemory(msg, kHead, 16);
+        RtlCopyMemory(msg + 16, kName, 10);
+        msg[26] = 0x02;
+        msg[27] = (u8)(chip & 0xFF);
+        msg[28] = (u8)((chip >> 8) & 0xFF);
+        msg[29] = 0x08;
+        for (i = 0; i < 8; ++i) msg[30 + i] = digest[i];
+        OemCfgFilterSha1(msg, 38, sha1);
+        sha1[6] = (u8)((sha1[6] & 0x0F) | 0x50);
+        sha1[8] = (u8)((sha1[8] & 0x3F) | 0x80);
         {
-            char final[37];
-            ULONG p = 0;
-            ULONG k;
-            for (k = 0; k < 36; ++k) final[k] = out[k];
-            final[36] = 0;
-            for (k = 0; k < 8; ++k) out[p++] = final[k];
-            out[p++] = '-';
-            for (k = 8; k < 12; ++k) out[p++] = final[k];
-            out[p++] = '-';
-            for (k = 12; k < 16; ++k) out[p++] = final[k];
-            out[p++] = '-';
-            for (k = 16; k < 20; ++k) out[p++] = final[k];
-            out[p++] = '-';
-            for (k = 20; k < 32; ++k) out[p++] = final[k];
-            out[p] = 0;
+            char raw[33];
+            for (i = 0; i < 16; ++i) {
+                raw[i * 2] = hx[sha1[i] >> 4];
+                raw[i * 2 + 1] = hx[sha1[i] & 0xF];
+            }
+            raw[32] = 0;
+            out[0] = raw[0]; out[1] = raw[1]; out[2] = raw[2]; out[3] = raw[3];
+            out[4] = raw[4]; out[5] = raw[5]; out[6] = raw[6]; out[7] = raw[7];
+            out[8] = '-';
+            out[9] = raw[8]; out[10] = raw[9]; out[11] = raw[10]; out[12] = raw[11];
+            out[13] = '-';
+            out[14] = raw[12]; out[15] = raw[13]; out[16] = raw[14]; out[17] = raw[15];
+            out[18] = '-';
+            out[19] = raw[16]; out[20] = raw[17]; out[21] = raw[18]; out[22] = raw[19];
+            out[23] = '-';
+            out[24] = raw[20]; out[25] = raw[21]; out[26] = raw[22]; out[27] = raw[23];
+            out[28] = raw[24]; out[29] = raw[25]; out[30] = raw[26]; out[31] = raw[27];
+            out[32] = raw[28]; out[33] = raw[29]; out[34] = raw[30]; out[35] = raw[31];
+            out[36] = 0;
         }
         {
             int same = 1;
@@ -1984,9 +2060,10 @@ void OemCfgFilterDeriveBoardSerial(const char *orig, char *out, ULONG cap)
     }
 }
 
+/* Registered EDID/LGPN PNP manufacturer IDs only (UEFI PNP ID registry). */
 static const char *const kEdidVendors[] = {
-    "AUO", "BOE", "LGD", "CMN", "IVO", "CSO", "SHP", "SDC", "HWP", "LEN",
-    "DEL", "ACR", "ACI", "AUS", "PAN", "HKC", "TCL", "XMI", "VSC", "MSI"
+    "AUO", "BOE", "CMN", "LGD", "SDC", "SHP", "IVO", "DEL", "ACR", "ACI",
+    "AUS", "HWP", "HKC", "LEN", "MSI", "SAM", "PHL", "VSC", "BNQ", "AOC"
 };
 
 static u32 OemCfgFilterReadBe32(const u8 *p)
@@ -5512,12 +5589,12 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
             ULONG inLen = irpSp->Parameters.DeviceIoControl.InputBufferLength;
             PVOID sys = Irp->AssociatedIrp.SystemBuffer;
             NTSTATUS mapStatus = STATUS_INVALID_PARAMETER;
-            if (sys != NULL && inLen >= sizeof(ULONG) && inLen <= sizeof(OEMCFG_GPU_MAP) &&
+            if (sys != NULL && inLen >= 2 * sizeof(ULONG) && inLen <= sizeof(OEMCFG_GPU_MAP) &&
                 OemCfgFilterSeedValid()) {
                 const OEMCFG_GPU_MAP *src = (const OEMCFG_GPU_MAP *)sys;
                 ULONG n = src->Count, i, kept = 0;
                 if (n > OEMCFG_GPU_MAP_MAX) n = OEMCFG_GPU_MAP_MAX;
-                if (sizeof(ULONG) + n * sizeof(OEMCFG_GPU_MAP_ENTRY) <= inLen) {
+                if (2 * sizeof(ULONG) + n * sizeof(OEMCFG_GPU_MAP_ENTRY) <= inLen) {
                     for (i = 0; i < n; ++i) {
                         const OEMCFG_GPU_MAP_ENTRY *e = &src->Entries[i];
                         if (e->Kind != OEMCFG_GPU_MAP_KIND_TEXT &&
@@ -5531,6 +5608,7 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
                         kept++;
                     }
                     g_GpuMap.Count = kept;
+                    g_NvidiaChipId = src->NvidiaChipId ? src->NvidiaChipId : 0x0136u;
                     g_Stats.gpu_map_entries = kept;
                     mapStatus = STATUS_SUCCESS;
                 }

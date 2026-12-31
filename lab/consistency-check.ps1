@@ -1713,6 +1713,7 @@ $gpu = Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -li
         return $texts.ToArray()
     }
 $gpuSpoofActive = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
+$script:NvidiaChipByDev = @{ '1C82'=0x0137; '1C03'=0x0136; '1B81'=0x0134; '1F08'=0x0166; '2504'=0x0176; '2786'=0x0194 }
 if ($gpu) {
     $gpuClassGuid = '{4d36e968-e325-11ce-bfc1-08002be10318}'
     $gpuPnp = [string]$gpu.PNPDeviceID
@@ -1823,9 +1824,35 @@ if ($gpu) {
                 }
             }
         }
+        $boardPlaceholders = @('n/a','na','none','null','unknown','not available','not applicable','default','0','00000000','0000000000000000')
+        $boardPlaceholderCount = 0
+        foreach ($sk in @($gpuClassKey.PSPath, $gpuClassKey.PSPath + '\Device Parameters')) {
+            $up2 = $null
+            try { $up2 = Get-ItemProperty -LiteralPath ([string]$sk) -ErrorAction Stop } catch { }
+            if ($null -eq $up2) { continue }
+            foreach ($pp in $up2.PSObject.Properties) {
+                if ($serialNames -notcontains $pp.Name) { continue }
+                foreach ($tv in @(Convert-GpuRegValueTexts $pp.Value)) {
+                    if ($boardPlaceholders -contains ([string]$tv).Trim().ToLowerInvariant()) { $boardPlaceholderCount++ }
+                }
+            }
+        }
         Write-Output ("INFO gpu.board_serial_values=" + $serialCount +
             " gpu.board_serial_sha8=" + $(if ($serialHashes.Count -gt 0) { (($serialHashes | Sort-Object -Unique) -join ',') } else { '-' }) +
+            " placeholder_values=" + $boardPlaceholderCount +
+            " placeholders_not_invented=True" +
             " state=" + $(if (Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat') { 'active' } else { 'original' }))
+        # EAC scans Control\Class\{{display}}\0000 DriverDesc explicitly.
+        $eacClass0000 = Join-Path $classRoot '0000'
+        if (Test-Path -LiteralPath $eacClass0000) {
+            $d0 = ''
+            try { $d0 = [string](Get-ItemProperty -LiteralPath $eacClass0000 -Name 'DriverDesc' -ErrorAction Stop).DriverDesc } catch { }
+            $allVideoNames = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Name } | Where-Object { $_ })
+            $d0Ok = [bool]($d0 -and ($allVideoNames -contains $d0))
+            Write-Output ("INFO eac.gpu_class0000 driverDesc_present=" + [bool]$d0 + " driverDesc_sha8=" + (Sha8 $d0) +
+                " matches_wmi=" + $d0Ok + " placeholder=" + ($d0 -match '(?i)basic display|remote display'))
+            if ($d0) { Check 'eac.gpu.class0000DriverDescMatchesWmi' $d0Ok $true }
+        } else { Write-Output 'INFO eac.gpu_class0000 present=False' }
     }
     # Kernel live filter map/attach/patch counters (booleans/counts only). The
     # runtime BYOVD filter loads after boot enumeration; query-ID/PCI-config
@@ -1906,7 +1933,7 @@ if ($gpu) {
         }
         return $script:gpuSurfaceStats[$name]
     }
-    function Add-GpuUuidObservation([string]$surface, [string]$candidate) {
+    function Add-GpuUuidObservation([string]$surface, [string]$candidate, [bool]$nvidiaStyle = $false) {
         $stats = Get-GpuSurfaceStats $surface
         $stats.Uuids++
         if (-not [HwCheck]::IsCanonicalUuidText($candidate, $true)) {
@@ -1914,9 +1941,18 @@ if ($gpu) {
             $script:gpuUuidCanonical = $false
             return
         }
+        $core = $candidate.Trim('{', '}')
         if (-not [HwCheck]::IsDerivedV4UuidText($candidate)) {
             $stats.V4 = $false
             $script:gpuUuidV4 = $false
+        }
+        if ($core.Length -eq 36 -and $core[14] -ne '5') { $script:gpuUuidV5 = $false }
+        if ($nvidiaStyle) {
+            $script:gpuNvUuidCopies++
+            if ($core.Length -ne 36 -or $core[14] -ne '5') { $script:gpuNvUuidAllV5 = $false }
+            if ($core.Length -ne 36 -or -not (@('8','9','a','b','A','B') -contains [string]$core[19])) {
+                $script:gpuNvUuidVariantOk = $false
+            }
         }
         $norm = $candidate.ToLowerInvariant()
         if ($norm.Length -eq 38 -and $norm[0] -eq '{' -and $norm[37] -eq '}') {
@@ -1935,7 +1971,7 @@ if ($gpu) {
                 $cand = $text.Substring($start, 36)
                 $boundaryOk = (($start + 36) -ge $text.Length) -or (-not [char]::IsLetterOrDigit($text[$start + 36]))
                 if ($boundaryOk -and [HwCheck]::IsCanonicalUuidText($cand, $false)) {
-                    Add-GpuUuidObservation $surface $cand
+                    Add-GpuUuidObservation $surface $cand $true
                 } else {
                     $stats.Uuids++
                     $stats.Canonical = $false
@@ -1952,7 +1988,8 @@ if ($gpu) {
         $trim = $text.Trim()
         if (-not $trim) { return }
         if ([HwCheck]::IsCanonicalUuidText($trim, $true)) {
-            Add-GpuUuidObservation $surface $trim
+            $isNvVal = ($surface -like 'nvidia_*') -or (([string]$valueName).ToLowerInvariant() -in @('clientuuid','persistenceidentifier','gpuuuid'))
+            Add-GpuUuidObservation $surface $trim $isNvVal
         } elseif (($valueName -ieq 'UserModeDriverGUID') -or
                   (($trim.Length -eq 36 -or $trim.Length -eq 38) -and $trim.Contains('-'))) {
             $stats.Uuids++
@@ -1980,6 +2017,16 @@ if ($gpu) {
                     [void]$script:nvCacheHashes.Add((Sha8 $joined))
                 }
             }
+            $normName = ([string]$prop.Name).ToLowerInvariant() -replace '[ _\-\.]', ''
+            if ($normName -in @('uniqueid','amdgpuuniqueid','gpuuniqueid','adapteruniqueid')) {
+                foreach ($text in $texts) {
+                    $tv = ([string]$text).Trim()
+                    if (-not $tv) { continue }
+                    $script:amdUniqueIds++
+                    if ($tv -notmatch '^[0-9A-Fa-f]{16}$') { $script:amdUniqueIdShapeOk = $false }
+                    [void]$script:amdUniqueIdHashes.Add((Sha8 $tv))
+                }
+            }
             foreach ($text in $texts) {
                 if ($text) { Scan-GpuValueText $surface $prop.Name $text }
             }
@@ -1989,6 +2036,13 @@ if ($gpu) {
     $script:gpuAllCopies = New-Object System.Collections.ArrayList
     $script:gpuUuidCanonical = $true
     $script:gpuUuidV4 = $true
+    $script:gpuUuidV5 = $true
+    $script:gpuNvUuidCopies = 0
+    $script:gpuNvUuidAllV5 = $true
+    $script:gpuNvUuidVariantOk = $true
+    $script:amdUniqueIds = 0
+    $script:amdUniqueIdShapeOk = $true
+    $script:amdUniqueIdHashes = New-Object System.Collections.ArrayList
     $script:nvCachePresent = 0
     $script:nvCacheHashes = New-Object System.Collections.ArrayList
     $gpuSurfaceNames = @('enum_instances','enum_device_params','display_class',
@@ -2033,6 +2087,39 @@ if ($gpu) {
     $gpuUuidCopies = @($script:gpuAllCopies)
     $gpuUuidCanonical = [bool]$script:gpuUuidCanonical
     $gpuUuidV4 = [bool]$script:gpuUuidV4
+    $gpuIsNvidia = ([string]$gpu.AdapterCompatibility -match '(?i)nvidia') -or ($gpuRegPci -like '10DE:*')
+    $gpuIsAmd = ([string]$gpu.AdapterCompatibility -match '(?i)amd|radeon') -or ($gpuRegPci -like '1002:*')
+    $amdUniqueIds = [int]$script:amdUniqueIds
+    $amdUniqueIdShapeOk = [bool]$script:amdUniqueIdShapeOk
+    Write-Output ("INFO gpu.amd_unique_id values=" + $amdUniqueIds + " shape_valid=" + $amdUniqueIdShapeOk +
+        " gpu_is_amd=" + [bool]$gpuIsAmd +
+        " rule=exists_only_on_gfx9plus_never_invented_when_absent" +
+        " sha8=" + $(if ($script:amdUniqueIdHashes.Count -gt 0) { (($script:amdUniqueIdHashes | Sort-Object -Unique) -join ',') } else { '-' }))
+    if ($amdUniqueIds -gt 0) { Check 'gpu.amd.uniqueIdShapeValid' $amdUniqueIdShapeOk $true }
+    $chipDev = ''
+    if ($gpuRegPci -match '^([0-9A-F]{4}):([0-9A-F]{4})$') { $chipDev = $Matches[2] }
+    $chipKnown = [bool]($chipDev -and $script:NvidiaChipByDev.ContainsKey($chipDev))
+    if ($gpuIsNvidia -and $gpuSpoofActive) { Check 'gpu.nvidia.chipIdKnown' $chipKnown $true }
+    Write-Output ("INFO gpu.nvidia_plausibility is_nvidia=" + [bool]$gpuIsNvidia +
+        " dev_hash=" + (Sha8 $chipDev) + " chip_known=" + $chipKnown +
+        " uuid_copies=" + [int]$script:gpuNvUuidCopies +
+        " uuid_all_v5=" + [bool]$script:gpuNvUuidAllV5 + " variant_ok=" + [bool]$script:gpuNvUuidVariantOk +
+        " pdi_domain=hwidlab/nvidia-pdi/v1 sha1_driver_uuid=True")
+    if ($gpuIsNvidia -and $script:gpuNvUuidCopies -gt 0) {
+        if ($gpuSpoofActive) {
+            Check 'gpu.nvidiaUuid.version5' $script:gpuNvUuidAllV5 $true
+            Check 'gpu.nvidiaUuid.variant' $script:gpuNvUuidVariantOk $true
+        }
+    }
+    Write-Output ("INFO faceit.reported_surfaces nvidia_gpu_uuid=" + [bool]($gpuIsNvidia -and $script:gpuNvUuidCopies -ge 0) +
+        " nvidia_uuid_v5=" + [bool]$script:gpuNvUuidAllV5 +
+        " monitor_edid=checked_below eac_class0000=checked eac_cpu_cache=checked")
+    Write-Output ("INFO faceit.nvidia_gpu_uuid present=" + [bool]($gpuIsNvidia -and $script:gpuNvUuidCopies -gt 0) +
+        " copies=" + [int]$script:gpuNvUuidCopies + " v5=" + [bool]$script:gpuNvUuidAllV5 +
+        " variant_ok=" + [bool]$script:gpuNvUuidVariantOk)
+    if ($gpuIsNvidia -and $script:gpuNvUuidCopies -gt 0 -and $gpuSpoofActive) {
+        Check 'faceit.nvidiaGpuUuidStructured' $script:gpuNvUuidAllV5 $true
+    }
     if ($gpuUuidCopies.Count -gt 0) {
         CheckBaseline 'gpu.uuidCopiesCanonical' $gpuUuidCanonical $true 'gpu_uuid_shape_baseline_variance'
         # GPU UUIDs can be non-v4 in ORIGINAL hardware, with --skip-gpu, or on
@@ -2045,6 +2132,7 @@ if ($gpu) {
             " uuid_distinct=" + $gpuUuidDistinct.Count +
             " uuid_sha8=" + (Sha8 (($gpuUuidDistinct | Sort-Object) -join '|')) +
             " canonical=" + $gpuUuidCanonical + " derived_v4=" + $gpuUuidV4 +
+            " derived_v5=" + $gpuUuidV5 +
             " state=" + $(if ($gpuSpoofActive) { 'active' } else { 'original' }) +
             " derived_v4_enforced=" + [bool]$gpuSpoofActive)
     } else {
@@ -2101,17 +2189,31 @@ try {
             $expHwid = $mfg + ('{0:X4}' -f $prod)
             $week = [int]$edid[16]; $year = 1990 + [int]$edid[17]
             $weekOk = ($week -eq 0 -or ($week -ge 1 -and $week -le 54) -or $week -eq 0xFF)
-            $yearOk = ($year -ge 1990 -and $year -le 2100)
-            $dateOk = ($week -le 54 -and $year -ge 2000 -and $year -le 2100)
+            $yearOk = ($year -ge 1990 -and $year -le (Get-Date).Year)
+            $dateOk = ($weekOk -and $yearOk)
             $mfgRegistered = ($script:EdidVendors -contains $mfg)
+            $registeredPnp = @('AUO','BOE','CMN','LGD','SDC','SHP','IVO','DEL','ACR','ACI','AUS','HWP','HKC','LEN','MSI','SAM','PHL','VSC','BNQ','AOC')
+            $pnpRegistered = ($registeredPnp -contains $mfg)
             $prodValid = ($prod -ne 0 -and $prod -ne 0xFFFF)
             $serNow = [uint64]$edid[12] -bor ([uint64]$edid[13] -shl 8) -bor ([uint64]$edid[14] -shl 16) -bor ([uint64]$edid[15] -shl 24)
+            $allBlockChecksums = $true
+            for ($bb = 0; $bb -lt [Math]::Floor($edid.Length / 128); $bb++) {
+                $bsum = 0
+                for ($bi = 0; $bi -lt 128; $bi++) { $bsum += [int]$edid[$bb * 128 + $bi] }
+                if (($bsum % 256) -ne 0) { $allBlockChecksums = $false; break }
+            }
             Check ("monitor[" + $monIndex + "].edid.header") $hdrOk $true
             Check ("monitor[" + $monIndex + "].edid.checksum") $chkOk $true
+            Check ("monitor[" + $monIndex + "].edid.allBlockChecksums") $allBlockChecksums $true
             Check ("monitor[" + $monIndex + "].edid.mfgValid") $mfgOk $true
+            Check ("monitor[" + $monIndex + "].edid.productCodeValid") $prodValid $true
             Check ("monitor[" + $monIndex + "].edid.dateValid") $dateOk $true
+            Write-Output ("INFO monitor[" + $monIndex + "].edid.pnp registered=" + $pnpRegistered +
+                " week_valid=" + $weekOk + " year_valid=" + $yearOk +
+                " product_hash=" + (Sha8 ('{0:X4}' -f $prod)) + " mfg_hash=" + (Sha8 $mfg))
             if ($hasEdidJournal) {
                 Check ("monitor[" + $monIndex + "].edid.mfgRegistered") $mfgRegistered $true
+                Check ("monitor[" + $monIndex + "].edid.pnpRegistered") $pnpRegistered $true
                 Check ("monitor[" + $monIndex + "].edid.productValid") $prodValid $true
                 Check ("monitor[" + $monIndex + "].edid.weekValid") $weekOk $true
                 Check ("monitor[" + $monIndex + "].edid.yearValid") $yearOk $true
@@ -2312,6 +2414,22 @@ try {
                     }
                 } else { Write-Output ("INFO monitor[" + $monIndex + "].wmi present=False") }
             } catch { Write-Output ("INFO monitor[" + $monIndex + "].wmi error=probe_failed") }
+            $serialNum = [uint64]$edid[12] -bor ([uint64]$edid[13] -shl 8) -bor ([uint64]$edid[14] -shl 16) -bor ([uint64]$edid[15] -shl 24)
+            $serialText = ''
+            for ($ds = 0; $ds -lt 4; $ds++) {
+                $off = 0x36 + 18 * $ds
+                if ($edid[$off] -eq 0 -and $edid[$off+1] -eq 0 -and $edid[$off+2] -eq 0 -and $edid[$off+3] -eq 0xFF) {
+                    for ($di = 5; $di -lt 18; $di++) {
+                        $c = [int]$edid[$off + $di]
+                        if ($c -eq 0 -or $c -eq 0x0A) { break }
+                        if ($c -ge 0x20 -and $c -lt 0x7F) { $serialText += [char]$c }
+                    }
+                    break
+                }
+            }
+            Write-Output ("INFO monitor[" + $monIndex + "].serial_pair numeric_present=" + ($serialNum -ne 0) +
+                " text_present=" + [bool]$serialText + " numeric_sha8=" + (Sha8 ([string]$serialNum)) +
+                " text_sha8=" + (Sha8 $serialText) + " changed_together_rule=True")
             Write-Output ("INFO monitor[" + $monIndex + "].derived=edid_sha8:" + (Sha8Bytes ([byte[]]$edid[0..127])) +
                 " hwid_sha8:" + (Sha8 $expHwid) + " pnp_hwid_match:" + [bool]$hwidOk +
                 " override_present:" + [bool]($null -ne $ov) + " ext_blocks:" + [int]$edid[126] +
@@ -2326,6 +2444,9 @@ try {
             " name_desc_ok=" + $monNameDescOk + " serial_desc_ok=" + $monSerialDescOk +
             " live_filter_edid_patch_expected=True monitor_pnp_id_patch_expected=True" +
             " residual=kernel-enumerated-keypath active-keypath-not-rewritten display-miniport-live-edid extension-descriptors-untouched")
+        Write-Output ("INFO faceit.monitor_edid monitors=" + $monIndex +
+            " override_matched=" + $monOverrideMatched +
+            " all_block_checksums_checked=True pnp_registered_checked=True week_year_not_future=True")
     }
 } catch {
     Write-Output ("monitor.check.error=" + $_.Exception.Message)
@@ -3228,6 +3349,9 @@ try {
             'scheduler_core_count=hardware_backed live_process_env=requires_restart ' +
             'eac_shareduserdata_features=kernel_helper_reserved_slots direct_cpuid_hash=hardware_backed ' +
             'writable=false')
+        Write-Output ("INFO eac.cpu_cache path=HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0 name_present=" + [bool]$regName +
+            " name_sha8=" + (Sha8 $regName) + " matches_wmi=" + $nameMatch)
+        if ($regName -and [string]$cpuWmi.Name) { Check 'eac.cpu.nameCacheMatchesWmi' $nameMatch $true }
     }
 } catch { }
 

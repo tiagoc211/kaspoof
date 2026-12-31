@@ -673,6 +673,20 @@ Hash32 Sha256(const std::string& data) {
 void Sha256Into(const std::string& data, Hash32& out) {
     out = Sha256(data);
 }
+using Hash20 = std::array<uint8_t, 20>;
+
+Hash20 Sha1(const std::string& data) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    NTSTATUS st = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA1_ALGORITHM, nullptr, 0);
+    if (st < 0) throw AppError("BCryptOpenAlgorithmProvider(SHA1) failed", 1);
+    Hash20 out{};
+    st = BCryptHash(alg, nullptr, 0, reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())),
+                    static_cast<ULONG>(data.size()), out.data(), static_cast<ULONG>(out.size()));
+    BCryptCloseAlgorithmProvider(alg, 0);
+    if (st < 0) throw AppError("BCryptHash(SHA1) failed", 1);
+    return out;
+}
+
 
 Bytes Derive(const std::string& seed, const std::string& domain, size_t len) {
     if (len > 32) throw AppError("Derive length too large", 1);
@@ -4050,6 +4064,31 @@ GpuPciId DeriveGpuPciIdentity(const std::string& seed, const GpuPciId& orig,
     return out;
 }
 
+// NVIDIA chip ID (arch + implementation) for the curated catalog device IDs.
+// Mirrors OpenRM GPU UUID generation (chipId + PDI -> SHA1-based UUID v5).
+unsigned int NvidiaChipIdForDev(const std::string& dev) {
+    static const struct { const char* dev; unsigned int chipId; } kMap[] = {
+        {"1C82", 0x0137u},  // GP107 (GTX 1050 Ti)
+        {"1C03", 0x0136u},  // GP106 (GTX 1060)
+        {"1B81", 0x0134u},  // GP104 (GTX 1070)
+        {"1F08", 0x0166u},  // TU106 (RTX 2060)
+        {"2504", 0x0176u},  // GA106 (RTX 3060)
+        {"2786", 0x0194u},  // AD104 (RTX 4070)
+    };
+    for (const auto& e : kMap) {
+        if (AsciiEqualsFold(dev, e.dev)) return e.chipId;
+    }
+    return 0;
+}
+
+unsigned int NvidiaDefaultChipId() { return 0x0136u; }
+
+struct GpuUuidContext {
+    bool isNvidia = false;
+    bool isAmd = false;
+    unsigned int nvidiaChipId = 0;
+};
+
 struct GpuDisplaySelection {
     bool valid = false;
     const GpuCatalogEntry* entry = nullptr;
@@ -4057,6 +4096,9 @@ struct GpuDisplaySelection {
     GpuPciId derived;
     std::string model;
     std::string vendor;
+    bool isNvidia = false;
+    bool isAmd = false;
+    unsigned int nvidiaChipId = 0;
 };
 
 GpuDisplaySelection SelectGpuDisplay(const std::string& seed, const GpuPciId& orig,
@@ -4076,7 +4118,24 @@ GpuDisplaySelection SelectGpuDisplay(const std::string& seed, const GpuPciId& or
         sel.vendor = DerivedGpuMfg(seed, origMfg, origDesc);
     }
     sel.valid = sel.derived.valid;
+    if (sel.valid) {
+        sel.isNvidia = (sel.derived.ven == "10DE");
+        sel.isAmd = (sel.derived.ven == "1002");
+        if (sel.isNvidia) {
+            sel.nvidiaChipId = NvidiaChipIdForDev(sel.derived.dev);
+            if (sel.nvidiaChipId == 0) sel.nvidiaChipId = NvidiaDefaultChipId();
+        }
+    }
     return sel;
+}
+
+GpuUuidContext GpuContextFromSelection(const GpuDisplaySelection& sel) {
+    GpuUuidContext ctx;
+    if (!sel.valid) return ctx;
+    ctx.isNvidia = sel.isNvidia;
+    ctx.isAmd = sel.isAmd;
+    ctx.nvidiaChipId = sel.nvidiaChipId;
+    return ctx;
 }
 
 std::wstring StyleHexWide(const std::string& upperHex, bool lower) {
@@ -4576,6 +4635,27 @@ bool DeriveGpuDriverDateFileTime(const std::string& seed, uint64_t original, uin
     return false;
 }
 
+bool IsGpuBoardSerialPlaceholder(const std::string& text) {
+    const std::string t = TrimAsciiWhitespace(text);
+    if (t.empty()) return true;
+    const std::string low = [&]() {
+        std::string x = t;
+        for (char& c : x) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return x;
+    }();
+    if (low == "n/a" || low == "na" || low == "none" || low == "null" ||
+        low == "unknown" || low == "not available" || low == "not applicable" ||
+        low == "not supported" || low == "default" || low == "0" ||
+        low == "00000000" || low == "0000000000000000") return true;
+    bool allZero = true;
+    for (char c : low) {
+        if (c != '0' && c != ' ') { allZero = false; break; }
+    }
+    return allZero;
+}
+
 bool BuildDerivedGpuMetadataData(const std::string& seedUtf8, const std::wstring& name,
                                  const RegValue& original, DWORD& outType, Bytes& outData) {
     if (!original.exists || !IsGpuMetadataValueName(name)) return false;
@@ -4601,9 +4681,13 @@ bool BuildDerivedGpuMetadataData(const std::string& seedUtf8, const std::wstring
         for (const std::wstring& item : items) {
             const std::string orig = WideToUtf8(item);
             std::string repl = orig;
-            if (IsGpuBoardSerialValueName(name)) repl = DeriveGpuBoardSerial(seedUtf8, orig);
-            else if (dateName) repl = DeriveGpuDriverDate(seedUtf8, orig);
-            else repl = DeriveGpuDriverVersion(seedUtf8, orig);
+            if (IsGpuBoardSerialValueName(name)) {
+                if (!IsGpuBoardSerialPlaceholder(orig)) repl = DeriveGpuBoardSerial(seedUtf8, orig);
+            } else if (dateName) {
+                repl = DeriveGpuDriverDate(seedUtf8, orig);
+            } else {
+                repl = DeriveGpuDriverVersion(seedUtf8, orig);
+            }
             if (repl != orig) changed = true;
             derived.push_back(Utf8ToWide(repl));
         }
@@ -4617,7 +4701,10 @@ bool BuildDerivedGpuMetadataData(const std::string& seedUtf8, const std::wstring
         if (!DecodeRegText(original, text) || text.empty()) return false;
         const std::string orig = WideToUtf8(text);
         std::string repl;
-        if (IsGpuBoardSerialValueName(name)) repl = DeriveGpuBoardSerial(seedUtf8, orig);
+        if (IsGpuBoardSerialValueName(name)) {
+            if (IsGpuBoardSerialPlaceholder(orig)) return false;
+            repl = DeriveGpuBoardSerial(seedUtf8, orig);
+        }
         else if (dateName) repl = DeriveGpuDriverDate(seedUtf8, orig);
         else repl = DeriveGpuDriverVersion(seedUtf8, orig);
         if (repl == orig) return false;
@@ -7017,6 +7104,7 @@ struct Plan {
     int tpmMeasuredLogs = 0;
     int tpmSkipped = 0;
     std::vector<GpuLiveMapPair> gpuLivePairs;
+    unsigned int gpuNvidiaChipId = 0;
 };
 
 struct ApplyOptions {
@@ -8231,7 +8319,21 @@ bool IsGpuUuidValueName(const std::wstring& name) {
            norm == L"deviceguid" || norm == L"usermodedriverguid" ||
            norm == L"clientuuid" || norm == L"persistenceidentifier" ||
            norm == L"chipsetmatchid" || norm == L"hardwareinformationgpuuid" ||
-           norm == L"hardwareinformationadapteruuid" || norm == L"hardwareinformationdeviceuuid";
+           norm == L"hardwareinformationadapteruuid" || norm == L"hardwareinformationdeviceuuid" ||
+           norm == L"uniqueid" || norm == L"amdgpuuniqueid" ||
+           norm == L"gpuuniqueid" || norm == L"adapteruniqueid";
+}
+
+bool IsGpuAmdUniqueIdValueName(const std::wstring& name) {
+    std::wstring norm;
+    norm.reserve(name.size());
+    for (wchar_t c : name) {
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+        if (c == L' ' || c == L'_' || c == L'-' || c == L'.') continue;
+        norm.push_back(c);
+    }
+    return norm == L"uniqueid" || norm == L"amdgpuuniqueid" ||
+           norm == L"gpuuniqueid" || norm == L"adapteruniqueid";
 }
 
 bool IsGpuUuidProtectedValueName(const std::wstring& name) {
@@ -8341,9 +8443,57 @@ std::string DeriveGpuUuidCanonical(const std::string& seed, const std::string& o
     return FormatCanonicalUuidText(parsed, upper);
 }
 
+uint64_t DeriveNvidiaPdi(const std::string& seed, const std::string& originalUuid,
+                         unsigned int attempt = 0) {
+    std::string key = originalUuid;
+    for (char& c : key) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    std::string input = "hwidlab/nvidia-pdi/v1/" + seed + ":" + key;
+    if (attempt > 0) input += ":" + std::to_string(attempt);
+    const Hash32 h = Sha256(input);
+    uint64_t pdi = 0;
+    for (int i = 0; i < 8; ++i) pdi |= static_cast<uint64_t>(h[i]) << (8 * i);
+    return pdi;
+}
+
+// NVIDIA open-gpu-kernel-modules gpu_uuid.c algorithm: SHA1 over the fixed
+// 38-byte message containing chipId (16-bit LE) and PDI (64-bit LE), first 16
+// bytes with RFC4122 v5 + variant-1 bits, canonical lowercase 8-4-4-4-12.
+std::string DeriveNvidiaGpuUuidCanonical(const std::string& seed, const std::string& originalUuid,
+                                         unsigned int chipId, bool upper) {
+    Uuid16 parsed{};
+    if (!ParseCanonicalUuidBytes(originalUuid, parsed)) return originalUuid;
+    unsigned int chip = chipId ? chipId : NvidiaDefaultChipId();
+    for (unsigned int attempt = 0; attempt < 32; ++attempt) {
+        const uint64_t pdi = DeriveNvidiaPdi(seed, originalUuid, attempt);
+        static const uint8_t kHead[16] = {
+            0xc8, 0x16, 0xc9, 0xa3, 0x52, 0x24, 0x56, 0xbf,
+            0x9d, 0x9a, 0xac, 0x7e, 0xa7, 0x03, 0xfb, 0x5b};
+        std::string msg(reinterpret_cast<const char*>(kHead), 16);
+        msg += "NVIDIA GPU";
+        msg.push_back(static_cast<char>(0x02));
+        msg.push_back(static_cast<char>(chip & 0xFF));
+        msg.push_back(static_cast<char>((chip >> 8) & 0xFF));
+        msg.push_back(static_cast<char>(0x08));
+        for (int i = 0; i < 8; ++i) {
+            msg.push_back(static_cast<char>((pdi >> (8 * i)) & 0xFF));
+        }
+        const Hash20 h = Sha1(msg);
+        Uuid16 out{};
+        for (size_t i = 0; i < 16; ++i) out[i] = h[i];
+        out[6] = static_cast<uint8_t>((out[6] & 0x0F) | 0x50);
+        out[8] = static_cast<uint8_t>((out[8] & 0x3F) | 0x80);
+        const std::string formatted = FormatCanonicalUuidText(out, upper);
+        if (!AsciiEqualIgnoreCase(formatted, originalUuid)) return formatted;
+    }
+    return FormatCanonicalUuidText(parsed, upper);
+}
+
 // Rewrite every NVIDIA-style GPU-<canonical UUID> token inside text while
 // preserving prefix case, surrounding text and UUID hex case style.
-std::string RewriteGpuUuidTokens(const std::string& seed, const std::string& text, bool& changed) {
+std::string RewriteGpuUuidTokens(const std::string& seed, const std::string& text,
+                                 const GpuUuidContext& ctx, bool& changed) {
     changed = false;
     std::string out;
     out.reserve(text.size());
@@ -8361,7 +8511,8 @@ std::string RewriteGpuUuidTokens(const std::string& seed, const std::string& tex
         if (boundaryOk) {
             const std::string inner = text.substr(i + 4, 36);
             const bool upper = UuidTextPrefersUpper(inner);
-            const std::string repl = DeriveGpuUuidCanonical(seed, inner, upper);
+            const std::string repl = DeriveNvidiaGpuUuidCanonical(
+                seed, inner, ctx.nvidiaChipId ? ctx.nvidiaChipId : NvidiaDefaultChipId(), upper);
             if (repl != inner) changed = true;
             out.append(text, i, 4);
             out += repl;
@@ -8379,27 +8530,60 @@ std::string RewriteGpuUuidTokens(const std::string& seed, const std::string& tex
 // covered). Known UUID/GUID cache value names also derive canonical UUIDs
 // (preserving braces/case) and numeric vendor identifiers format-preservingly.
 // Placeholders/empty/unsupported text stays unchanged.
+bool IsSixteenHexText(const std::string& text) {
+    if (text.size() != 16) return false;
+    for (char c : text) {
+        if (!IsHexAsciiChar(c)) return false;
+    }
+    return true;
+}
+
 std::string DeriveGpuIdentifierText(const std::string& seed, const std::wstring& valueName,
-                                    const std::string& original) {
+                                    const std::string& original,
+                                    const GpuUuidContext& ctx = GpuUuidContext()) {
     if (original.empty()) return original;
+    if (IsGpuAmdUniqueIdValueName(valueName) && (ctx.isAmd || IsSixteenHexText(original))) {
+        if (!IsSixteenHexText(original)) return original;  // AMD unique_id is 16 hex only
+        const std::string repl = DeriveGpuFormatPreserving(seed, "gpu-amd-unique-id", original);
+        return repl == original ? original : repl;
+    }
     bool changed = false;
-    const std::string tokenRewritten = RewriteGpuUuidTokens(seed, original, changed);
+    const std::string tokenRewritten = RewriteGpuUuidTokens(seed, original, ctx, changed);
     if (changed) return tokenRewritten;
     if (!IsGpuUuidValueName(valueName)) return original;
+    std::wstring lowerName;
+    lowerName.reserve(valueName.size());
+    for (wchar_t c : valueName) {
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+        lowerName.push_back(c);
+    }
+    const bool nvidiaCacheName = lowerName == L"clientuuid" || lowerName == L"persistenceidentifier";
     if (IsCanonicalUuidText(original)) {
-        return DeriveGpuUuidCanonical(seed, original, UuidTextPrefersUpper(original));
+        const bool upper = UuidTextPrefersUpper(original);
+        if (ctx.isNvidia || nvidiaCacheName) {
+            return DeriveNvidiaGpuUuidCanonical(
+                seed, original, ctx.nvidiaChipId ? ctx.nvidiaChipId : NvidiaDefaultChipId(), upper);
+        }
+        return DeriveGpuUuidCanonical(seed, original, upper);
     }
     if (original.size() == 38 && original.front() == '{' && original.back() == '}' &&
         IsCanonicalUuidText(original.substr(1, 36))) {
         const std::string inner = original.substr(1, 36);
-        return "{" + DeriveGpuUuidCanonical(seed, inner, UuidTextPrefersUpper(inner)) + "}";
+        const bool upper = UuidTextPrefersUpper(inner);
+        if (ctx.isNvidia || nvidiaCacheName) {
+            return "{" + DeriveNvidiaGpuUuidCanonical(
+                             seed, inner, ctx.nvidiaChipId ? ctx.nvidiaChipId : NvidiaDefaultChipId(), upper) + "}";
+        }
+        return "{" + DeriveGpuUuidCanonical(seed, inner, upper) + "}";
     }
     const std::string repl = DeriveGpuFormatPreserving(seed, "gpu-uuid", original);
     return repl == original ? original : repl;
 }
 
 bool BuildDerivedGpuUuidData(const std::string& seedUtf8, const std::wstring& name,
-                             const RegValue& original, DWORD& outType, Bytes& outData) {
+                             const RegValue& original,
+                             const GpuUuidContext& ctx,
+                             DWORD& outType, Bytes& outData) {
     if (!original.exists) return false;
     if (original.type == REG_MULTI_SZ) {
         const std::vector<std::wstring> items = ParseMultiSzBytes(original.data);
@@ -8409,7 +8593,7 @@ bool BuildDerivedGpuUuidData(const std::string& seedUtf8, const std::wstring& na
         bool changed = false;
         for (const std::wstring& item : items) {
             const std::string orig = WideToUtf8(item);
-            const std::string repl = DeriveGpuIdentifierText(seedUtf8, name, orig);
+            const std::string repl = DeriveGpuIdentifierText(seedUtf8, name, orig, ctx);
             if (repl != orig) changed = true;
             derived.push_back(Utf8ToWide(repl));
         }
@@ -8422,7 +8606,7 @@ bool BuildDerivedGpuUuidData(const std::string& seedUtf8, const std::wstring& na
         std::wstring text;
         if (!DecodeRegText(original, text) || text.empty()) return false;
         const std::string orig = WideToUtf8(text);
-        const std::string repl = DeriveGpuIdentifierText(seedUtf8, name, orig);
+        const std::string repl = DeriveGpuIdentifierText(seedUtf8, name, orig, ctx);
         if (repl == orig) return false;
         if (!EncodeStringLikeBytes(original, Utf8ToWide(repl), outType, outData)) return false;
         return outData != original.data;
@@ -8430,7 +8614,8 @@ bool BuildDerivedGpuUuidData(const std::string& seedUtf8, const std::wstring& na
     return false;
 }
 
-bool AddGpuUuidValuesInKey(Plan& plan, const std::wstring& subkey, const std::string& seedUtf8) {
+bool AddGpuUuidValuesInKey(Plan& plan, const std::wstring& subkey, const std::string& seedUtf8,
+                           const GpuUuidContext& ctx = GpuUuidContext()) {
     if (!RegKeyWritable(subkey)) return false;
     std::vector<RegEnumEntry> entries;
     try {
@@ -8451,7 +8636,7 @@ bool AddGpuUuidValuesInKey(Plan& plan, const std::wstring& subkey, const std::st
         old.data = e.data;
         DWORD wantType = REG_NONE;
         Bytes wantData;
-        if (!BuildDerivedGpuUuidData(seedUtf8, e.name, old, wantType, wantData)) continue;
+        if (!BuildDerivedGpuUuidData(seedUtf8, e.name, old, ctx, wantType, wantData)) continue;
         if (wantType == e.type && wantData == e.data) continue;
         bool duplicate = false;
         for (const RegChange& existing : plan.regs) {
@@ -8576,6 +8761,165 @@ bool RegKeyHasDisplayClassGuid(const std::wstring& key) {
            _wcsicmp(RegStringFromBytes(cls.data).c_str(), kDisplayClassGuid.c_str()) == 0;
 }
 
+bool DecodeJournalRegText(const JournalRec& rec, RegValue& out, std::wstring& text) {
+    uint64_t typeValue = 0;
+    try {
+        typeValue = ParseUint64(rec.c);
+    } catch (const std::exception&) {
+        return false;
+    }
+    if (typeValue > 0xFFFFFFFFULL) return false;
+    out.exists = true;
+    out.type = static_cast<DWORD>(typeValue);
+    out.data = rec.data;
+    return DecodeRegText(out, text);
+}
+
+bool FindGpuJournalOriginal(const std::vector<JournalRec>& recs, const std::wstring& key,
+                            const std::wstring& name, RegValue& out) {
+    for (const JournalRec& rec : recs) {
+        if (rec.kind != RecKind::Reg || rec.c == L"ABSENT") continue;
+        if (_wcsicmp(rec.a.c_str(), key.c_str()) != 0) continue;
+        if (_wcsicmp(rec.b.c_str(), name.c_str()) != 0) continue;
+        uint64_t typeValue = 0;
+        try {
+            typeValue = ParseUint64(rec.c);
+        } catch (const std::exception&) {
+            continue;
+        }
+        if (typeValue > 0xFFFFFFFFULL) continue;
+        out.exists = true;
+        out.type = static_cast<DWORD>(typeValue);
+        out.data = rec.data;
+        return true;
+    }
+    return false;
+}
+
+bool ParseGpuPciFromRegValue(const RegValue& v, GpuPciId& out) {
+    if (!v.exists) return false;
+    if (v.type == REG_SZ || v.type == REG_EXPAND_SZ) {
+        out = ParseGpuPciIdentity(RegStringFromBytes(v.data));
+        return out.valid;
+    }
+    if (v.type == REG_MULTI_SZ) {
+        try {
+            for (const std::wstring& item : RegMultiStringFromBytes(v.data)) {
+                out = ParseGpuPciIdentity(item);
+                if (out.valid) return true;
+            }
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+    return false;
+}
+
+std::string JournalOrCurrentGpuText(const std::vector<JournalRec>& recs,
+                                    const std::wstring& key, const wchar_t* name) {
+    RegValue v;
+    std::wstring text;
+    if (FindGpuJournalOriginal(recs, key, name, v) && DecodeRegText(v, text)) {
+        return WideToUtf8(text);
+    }
+    try {
+        RegValue cur = RegQueryValue(key, name);
+        if (DecodeRegText(cur, text)) return WideToUtf8(text);
+    } catch (const std::exception&) {
+    }
+    return std::string();
+}
+
+GpuPciId JournalOrCurrentGpuPci(const std::vector<JournalRec>& recs,
+                                const std::wstring& key, const wchar_t* name,
+                                const std::wstring& fallbackKey) {
+    RegValue v;
+    if (FindGpuJournalOriginal(recs, key, name, v)) {
+        GpuPciId id;
+        if (ParseGpuPciFromRegValue(v, id)) return id;
+    }
+    // Fallback: original hardware ID stored on the Enum instance.
+    if (!fallbackKey.empty() && FindGpuJournalOriginal(recs, fallbackKey, L"HardwareID", v)) {
+        GpuPciId id;
+        if (ParseGpuPciFromRegValue(v, id)) return id;
+    }
+    try {
+        RegValue cur = RegQueryValue(key, name);
+        GpuPciId id;
+        if (ParseGpuPciFromRegValue(cur, id)) return id;
+    } catch (const std::exception&) {
+    }
+    return GpuPciId();
+}
+
+GpuUuidContext ResolveGpuUuidContextForKey(const std::string& seed,
+                                           const std::vector<JournalRec>& recs,
+                                           const std::wstring& rawKey,
+                                           const GpuUuidContext& canonical) {
+    std::wstring key = rawKey;
+    const std::wstring suffix = L"\\Device Parameters";
+    if (key.size() > suffix.size() &&
+        _wcsicmp(key.c_str() + key.size() - suffix.size(), suffix.c_str()) == 0) {
+        key = key.substr(0, key.size() - suffix.size());
+    }
+    const std::wstring enumPrefix = kEnumPciKey + L"\\";
+    if (WideStartsWithFold(key, enumPrefix)) {
+        const std::wstring rest = key.substr(enumPrefix.size());
+        const size_t slash = rest.find(L'\\');
+        const std::wstring devName = (slash == std::wstring::npos) ? rest : rest.substr(0, slash);
+        GpuPciId orig = ParseGpuPciIdentity(std::wstring(devName.begin(), devName.end()));
+        if (!orig.valid) orig = JournalOrCurrentGpuPci(recs, key, L"HardwareID", key);
+        if (orig.valid) {
+            const std::string desc = JournalOrCurrentGpuText(recs, key, L"DeviceDesc");
+            const std::string mfg = JournalOrCurrentGpuText(recs, key, L"Mfg");
+            const GpuDisplaySelection sel = SelectGpuDisplay(seed, orig, mfg, desc);
+            if (sel.valid) return GpuContextFromSelection(sel);
+        }
+        return canonical;
+    }
+    const std::wstring classPrefix =
+        std::wstring(L"SYSTEM\\CurrentControlSet\\Control\\Class\\") + kDisplayClassGuid + L"\\";
+    if (WideStartsWithFold(key, classPrefix)) {
+        GpuPciId orig = JournalOrCurrentGpuPci(recs, key, L"MatchingDeviceId", L"");
+        if (orig.valid) {
+            const std::string desc = JournalOrCurrentGpuText(recs, key, L"DriverDesc");
+            const std::string mfg = JournalOrCurrentGpuText(recs, key, L"ProviderName");
+            const GpuDisplaySelection sel = SelectGpuDisplay(seed, orig, mfg, desc);
+            if (sel.valid) return GpuContextFromSelection(sel);
+        }
+    }
+    return canonical;
+}
+
+GpuUuidContext ResolveCanonicalGpuContext(const std::string& seed,
+                                          const std::vector<JournalRec>& recs) {
+    GpuUuidContext first;
+    bool haveFirst = false;
+    const std::wstring enumPrefix = kEnumPciKey + L"\\";
+    std::map<std::wstring, bool> seen;
+    for (const JournalRec& rec : recs) {
+        if (rec.kind != RecKind::Reg || rec.c == L"ABSENT") continue;
+        if (!WideStartsWithFold(rec.a, enumPrefix)) continue;
+        std::wstring key = rec.a;
+        const std::wstring suffix = L"\\Device Parameters";
+        if (key.size() > suffix.size() &&
+            _wcsicmp(key.c_str() + key.size() - suffix.size(), suffix.c_str()) == 0) {
+            key = key.substr(0, key.size() - suffix.size());
+        }
+        if (seen.count(key)) continue;
+        seen[key] = true;
+        const GpuUuidContext ctx = ResolveGpuUuidContextForKey(seed, recs, key, GpuUuidContext());
+        if (ctx.nvidiaChipId != 0) {
+            if (ctx.isNvidia) return ctx;
+            if (!haveFirst) {
+                first = ctx;
+                haveFirst = true;
+            }
+        }
+    }
+    return haveFirst ? first : GpuUuidContext();
+}
+
 // Boot scrub for GPU UUID cache values: replay the same derivation from the
 // journaled originals so PnP/driver re-enumeration after boot cannot leak an
 // original UUID copy. Only journaled target keys are touched; current values
@@ -8583,6 +8927,8 @@ bool RegKeyHasDisplayClassGuid(const std::wstring& key) {
 int ScrubGpuUuidRegistry(const std::string& seedUtf8, const std::vector<JournalRec>& recs) {
     int updated = 0;
     const std::wstring enumPrefix = kEnumPciKey + L"\\";
+    const GpuUuidContext canonicalCtx = ResolveCanonicalGpuContext(seedUtf8, recs);
+    std::map<std::wstring, GpuUuidContext> ctxCache;
     for (const JournalRec& rec : recs) {
         if (rec.kind != RecKind::Reg || rec.c == L"ABSENT") continue;
         if (!IsGpuUuidScrubKey(rec.a)) continue;
@@ -8600,8 +8946,18 @@ int ScrubGpuUuidRegistry(const std::string& seedUtf8, const std::vector<JournalR
         orig.data = rec.data;
         DWORD wantType = REG_NONE;
         Bytes wantData;
+        std::wstring cacheKey = rec.a;
+        for (wchar_t& ch : cacheKey) {
+            if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+        auto ctxIt = ctxCache.find(cacheKey);
+        if (ctxIt == ctxCache.end()) {
+            GpuUuidContext c = ResolveGpuUuidContextForKey(seedUtf8, recs, rec.a, canonicalCtx);
+            ctxIt = ctxCache.emplace(cacheKey, c).first;
+        }
+        const GpuUuidContext& recCtx = ctxIt->second;
         try {
-            if (!BuildDerivedGpuUuidData(seedUtf8, rec.b, orig, wantType, wantData)) continue;
+            if (!BuildDerivedGpuUuidData(seedUtf8, rec.b, orig, recCtx, wantType, wantData)) continue;
             RegValue current = RegQueryValue(rec.a, rec.b);
             if (!current.exists) continue;
             if (current.type == wantType && current.data == wantData) continue;
@@ -8798,7 +9154,8 @@ void GpuLiveMapXor(Bytes& data, const std::string& seed) {
 
 void RemoveGpuLiveMap();
 
-bool WriteGpuLiveMap(const std::wstring& seed, const std::vector<GpuLiveMapPair>& pairs) {
+bool WriteGpuLiveMap(const std::wstring& seed, const std::vector<GpuLiveMapPair>& pairs,
+                     unsigned int nvidiaChipId) {
     if (pairs.empty()) {
         RemoveGpuLiveMap();
         return true;
@@ -8830,7 +9187,7 @@ bool WriteGpuLiveMap(const std::wstring& seed, const std::vector<GpuLiveMapPair>
     fileU32(1u);
     fileU32(static_cast<uint32_t>(pairs.size()));
     fileU32(crc);
-    fileU32(0u);
+    fileU32(nvidiaChipId);
     file.insert(file.end(), body.begin(), body.end());
     std::wstring tmp = std::wstring(kGpuLiveMapPath) + L".tmp";
     HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
@@ -11370,6 +11727,9 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
     if (!options.skipGpu) {
         std::map<std::string, GpuDisplaySelection> gpuByVenDev;
         std::string canonicalGpu;
+        GpuUuidContext canonicalGpuCtx;
+        bool canonicalHasNvidia = false;
+        bool canonicalHasAny = false;
         for (const std::wstring& dev : RegEnumSubkeys(kEnumPciKey)) {
             const std::wstring devKey = kEnumPciKey + L"\\" + dev;
             for (const std::wstring& inst : RegEnumSubkeys(devKey)) {
@@ -11391,6 +11751,14 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                         AddGpuInstancePciPlan(plan, instKey, sel);
                     }
                 }
+                const GpuUuidContext instCtx = GpuContextFromSelection(sel);
+                if (sel.valid) {
+                    if (!canonicalHasAny || (sel.isNvidia && !canonicalHasNvidia)) {
+                        canonicalGpuCtx = instCtx;
+                        canonicalHasAny = true;
+                        canonicalHasNvidia = sel.isNvidia;
+                    }
+                }
                 const std::string name = sel.valid ? sel.model : DerivedGpuName(seedUtf8, origDesc);
                 const std::string vendor = sel.valid ? sel.vendor : DerivedGpuMfg(seedUtf8, origMfg, origDesc);
                 if (canonicalGpu.empty() && !origDesc.empty() &&
@@ -11401,8 +11769,8 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 if (!origMfg.empty() && vendor != origMfg)
                     AddRegStringLikePlan(plan, instKey, L"Mfg", Utf8ToWide(vendor));
                 // GPU UUID cache copies on the display Enum instance/device key.
-                AddGpuUuidValuesInKey(plan, instKey, seedUtf8);
-                AddGpuUuidValuesInKey(plan, instKey + L"\\Device Parameters", seedUtf8);
+                AddGpuUuidValuesInKey(plan, instKey, seedUtf8, instCtx);
+                AddGpuUuidValuesInKey(plan, instKey + L"\\Device Parameters", seedUtf8, instCtx);
                 // Board serial / driver version/date copies.
                 AddGpuMetadataValuesInKey(plan, instKey, seedUtf8);
                 AddGpuMetadataValuesInKey(plan, instKey + L"\\Device Parameters", seedUtf8);
@@ -11421,7 +11789,17 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                                       L"VideoBiosVersion", L"VideoBiosDate"}) {
                 AddRegGpuVbiosPlan(plan, clsKey, vn, seedUtf8);
             }
-            AddGpuUuidValuesInKey(plan, clsKey, seedUtf8);
+            GpuUuidContext classCtx = canonicalGpuCtx;
+            {
+                RegValue md = RegQueryValue(clsKey, L"MatchingDeviceId");
+                GpuPciId origMd;
+                if (md.exists && md.type == REG_SZ) origMd = ParseGpuPciIdentity(RegStringFromBytes(md.data));
+                if (origMd.valid) {
+                    auto it = gpuByVenDev.find(origMd.ven + ":" + origMd.dev);
+                    if (it != gpuByVenDev.end()) classCtx = GpuContextFromSelection(it->second);
+                }
+            }
+            AddGpuUuidValuesInKey(plan, clsKey, seedUtf8, classCtx);
             AddGpuMetadataValuesInKey(plan, clsKey, seedUtf8);
         }
         // Per-adapter device keys (Control\Video\{GUID}\0000) carry the same
@@ -11433,7 +11811,7 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 const std::wstring vidKey = videoRoot + L"\\" + vid;
                 for (const std::wstring& sub : RegEnumSubkeys(vidKey)) {
                     if (sub.empty() || sub[0] < L'0' || sub[0] > L'9') continue;
-                    AddGpuUuidValuesInKey(plan, vidKey + L"\\" + sub, seedUtf8);
+                    AddGpuUuidValuesInKey(plan, vidKey + L"\\" + sub, seedUtf8, canonicalGpuCtx);
                     AddGpuMetadataValuesInKey(plan, vidKey + L"\\" + sub, seedUtf8);
                 }
             }
@@ -11447,7 +11825,12 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                  L"SOFTWARE\\NVIDIA Corporation\\Global\\CoProcManager",
                  L"SOFTWARE\\WOW6432Node\\NVIDIA Corporation\\Global",
                  L"SOFTWARE\\WOW6432Node\\NVIDIA Corporation\\Global\\CoProcManager"}) {
-            AddGpuUuidValuesInKey(plan, nvKey, seedUtf8);
+            GpuUuidContext nvCtx = canonicalGpuCtx;
+            if (nvCtx.nvidiaChipId == 0) {
+                nvCtx.isNvidia = true;
+                nvCtx.nvidiaChipId = NvidiaDefaultChipId();
+            }
+            AddGpuUuidValuesInKey(plan, nvKey, seedUtf8, nvCtx);
             AddGpuMetadataValuesInKey(plan, nvKey, seedUtf8);
         }
         const std::wstring hwSys = L"HARDWARE\\DESCRIPTION\\System";
@@ -11456,6 +11839,7 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 AddRegGpuVbiosPlan(plan, hwSys, vn, seedUtf8);
             }
         }
+        plan.gpuNvidiaChipId = canonicalGpuCtx.nvidiaChipId;
         // Collect journaled live-visible GPU pairs for gpu-live-map.dat.
         CollectGpuLiveMapPairs(plan);
     }
@@ -12015,7 +12399,7 @@ int CmdApply(const ApplyOptions& options) {
     bool failed = false;
     std::wstring failure;
     try {
-        if (!WriteGpuLiveMap(seed, plan.gpuLivePairs)) {
+        if (!WriteGpuLiveMap(seed, plan.gpuLivePairs, plan.gpuNvidiaChipId)) {
             throw AppError("failed to write GPU live map", 1);
         }
         for (const KeyOp& op : plan.keyOps) {
@@ -15936,7 +16320,7 @@ int CmdSelftest() {
         const std::string gpuUuidSeedB = DeriveGpuIdentifierText("seed-b", L"GpuUuid", gpuUuidOrig);
         const std::string gpuUuidOtherOrig = DeriveGpuIdentifierText(
             "seed-a", L"GpuUuid", "GPU-12345678-1234-4234-8234-123456789abc");
-        check(gpuUuid1 == "GPU-d0776788-2d8c-48b8-98f0-b05f08a82728",
+        check(gpuUuid1 == "GPU-1269e37d-4e29-5320-859b-88e39ac45b43",
               "gpu uuid canonical vector");
         check(IsCanonicalUuidText("4f91f58f-f3ea-d414-d4ce-faf587c5c4d4") &&
                   !IsCanonicalUuidText("4f91f58f-f3ea-d414-d4ce-faf587c5c4d") &&
@@ -15944,11 +16328,23 @@ int CmdSelftest() {
                   !IsCanonicalUuidText("4f91f58ff3ead414d4cefaf587c5c4d4"),
               "gpu uuid canonical shape validation");
         check(gpuUuid1.rfind("GPU-", 0) == 0 && gpuUuid1.size() == 40 &&
-                  gpuUuid1[4 + 14] == '4' &&
+                  gpuUuid1[4 + 14] == '5' &&
                   (gpuUuid1[4 + 19] == '8' || gpuUuid1[4 + 19] == '9' ||
                    gpuUuid1[4 + 19] == 'a' || gpuUuid1[4 + 19] == 'b') &&
                   gpuUuid1.find_first_of("ABCDEF") == std::string::npos,
               "gpu uuid canonical derived format");
+        {
+            const uint64_t pdi = DeriveNvidiaPdi("seed-a", "4f91f58f-f3ea-d414-d4ce-faf587c5c4d4");
+            check(pdi == 0xbd347a60da186563ULL &&
+                      DeriveNvidiaGpuUuidCanonical("seed-a", "4f91f58f-f3ea-d414-d4ce-faf587c5c4d4",
+                                                   0x0136u, false) ==
+                          "1269e37d-4e29-5320-859b-88e39ac45b43" &&
+                      DeriveNvidiaGpuUuidCanonical("seed-a", "4f91f58f-f3ea-d414-d4ce-faf587c5c4d4",
+                                                   0x0137u, false) !=
+                          DeriveNvidiaGpuUuidCanonical("seed-a", "4f91f58f-f3ea-d414-d4ce-faf587c5c4d4",
+                                                       0x0136u, false),
+                  "gpu uuid nvidia v5 pdi chip consistent");
+        }
         check(gpuUuid1 == DeriveGpuIdentifierText("seed-a", L"GpuUuid", gpuUuidOrig),
               "gpu uuid deterministic");
         check(gpuUuid1 != gpuUuidSeedB, "gpu uuid seed separated");
@@ -16001,12 +16397,12 @@ int CmdSelftest() {
         guOrig.data = RegStringBytes(Utf8ToWide(gpuUuidOrig));
         DWORD guType = REG_NONE;
         Bytes guData;
-        check(BuildDerivedGpuUuidData("seed-a", L"GpuUuid", guOrig, guType, guData) &&
+        check(BuildDerivedGpuUuidData("seed-a", L"GpuUuid", guOrig, GpuUuidContext(), guType, guData) &&
                   guType == REG_SZ && WideToUtf8(RegStringFromBytes(guData)) == gpuUuid1,
               "gpu uuid plan/scrub parity sz");
         guOrig.type = REG_MULTI_SZ;
         guOrig.data = RegMultiStringBytes({Utf8ToWide(gpuUuidOrig), L"secondary"});
-        check(BuildDerivedGpuUuidData("seed-a", L"GpuUuid", guOrig, guType, guData) &&
+        check(BuildDerivedGpuUuidData("seed-a", L"GpuUuid", guOrig, GpuUuidContext(), guType, guData) &&
                   guType == REG_MULTI_SZ &&
                   RegMultiStringFromBytes(guData).size() == 2 &&
                   WideToUtf8(RegMultiStringFromBytes(guData)[0]) == gpuUuid1 &&
@@ -16016,10 +16412,34 @@ int CmdSelftest() {
         guOrig.data = WStringToBytes(Utf8ToWide(gpuUuidOrig));
         guOrig.data.push_back(0);
         guOrig.data.push_back(0);
-        check(BuildDerivedGpuUuidData("seed-a", L"GpuUuid", guOrig, guType, guData) &&
+        check(BuildDerivedGpuUuidData("seed-a", L"GpuUuid", guOrig, GpuUuidContext(), guType, guData) &&
                   guType == REG_BINARY && WideToUtf8(RegStringFromBytes(guData)) == gpuUuid1 &&
                   guData.size() == guOrig.data.size(),
               "gpu uuid plan/scrub parity binary utf16");
+        {
+            GpuUuidContext amdCtx;
+            amdCtx.isAmd = true;
+            check(DeriveGpuIdentifierText("seed-a", L"unique_id", "a1b2c3d4e5f60718", amdCtx) ==
+                      "d4c0c8c3b3f01958" &&
+                      DeriveGpuIdentifierText("seed-a", L"unique_id", "a1b2c3d4e5f60718", amdCtx) ==
+                          DeriveGpuIdentifierText("seed-a", L"unique_id", "a1b2c3d4e5f60718", amdCtx) &&
+                      DeriveGpuIdentifierText("seed-b", L"unique_id", "a1b2c3d4e5f60718", amdCtx) !=
+                          "d4c0c8c3b3f01958" &&
+                      DeriveGpuIdentifierText("seed-a", L"unique_id", "N/A", amdCtx) == "N/A" &&
+                      IsGpuAmdUniqueIdValueName(L"unique_id"),
+                  "gpu amd unique_id golden shape");
+            check(IsGpuBoardSerialPlaceholder("N/A") && IsGpuBoardSerialPlaceholder("not available") &&
+                      IsGpuBoardSerialPlaceholder("0") && !IsGpuBoardSerialPlaceholder("N1234567890"),
+                  "gpu board serial placeholder policy");
+            RegValue ph;
+            ph.exists = true;
+            ph.type = REG_SZ;
+            ph.data = RegStringBytes(L"N/A");
+            DWORD pht = REG_NONE;
+            Bytes phd;
+            check(!BuildDerivedGpuMetadataData("seed-a", L"BoardSerialNumber", ph, pht, phd),
+                  "gpu board serial placeholder skipped");
+        }
         Plan guPlan;
         RegChange guChange;
         guChange.subkey = L"SYSTEM\\CurrentControlSet\\Control\\Class\\" +

@@ -82,6 +82,30 @@ def _format_preserving(seed: str, domain: str, orig: str) -> str:
     return "".join(out) if changed else orig
 
 
+def _derive_nvidia_uuid(seed: str, orig_uuid: str, chip_id: int = 0x0136) -> str:
+    import struct
+
+    key = orig_uuid.lower()
+    pdi = hashlib.sha256(f"hwidlab/nvidia-pdi/v1/{seed}:{key}".encode()).digest()[:8]
+    msg = (
+        bytes.fromhex("c816c9a3522456bf9d9aac7ea703fb5b")
+        + b"NVIDIA GPU"
+        + bytes([0x02])
+        + struct.pack("<H", chip_id)
+        + bytes([0x08])
+        + pdi
+    )
+    d = bytearray(hashlib.sha1(msg).digest()[:16])
+    d[6] = (d[6] & 0x0F) | 0x50
+    d[8] = (d[8] & 0x3F) | 0x80
+    h = d.hex()
+    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
+
+
+def _derive_amd_unique_id(seed: str, orig: str) -> str:
+    return _format_preserving(seed, "gpu-amd-unique-id", orig)
+
+
 def _derive_board_serial(seed: str, orig: str) -> str:
     return _format_preserving(seed, "gpu-board-serial", orig)
 
@@ -166,8 +190,8 @@ def _derive_driver_date(seed: str, orig: str) -> str:
 
 
 def _derive_edid(orig: bytes, seed: str) -> bytes:
-    vendors = ["AUO", "BOE", "LGD", "CMN", "IVO", "CSO", "SHP", "SDC", "HWP", "LEN",
-               "DEL", "ACR", "ACI", "AUS", "PAN", "HKC", "TCL", "XMI", "VSC", "MSI"]
+    vendors = ["AUO", "BOE", "CMN", "LGD", "SDC", "SHP", "IVO", "DEL", "ACR", "ACI",
+               "AUS", "HWP", "HKC", "LEN", "MSI", "SAM", "PHL", "VSC", "BNQ", "AOC"]
     alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
     def pnp_dec(b: bytes) -> str:
@@ -282,6 +306,14 @@ def test_gpu_live_vectors_match_implementations() -> None:
     assert _derive_driver_date("seed-a", "6-21-2024") == "3-05-2019"
     assert _derive_driver_date("seed-a", "06/21/2024") == "05/11/2020"
     assert _derive_driver_date("seed-a", "2024-06-21") == "2019-01-23"
+    assert _derive_nvidia_uuid("seed-a", "4f91f58f-f3ea-d414-d4ce-faf587c5c4d4") == \
+        "1269e37d-4e29-5320-859b-88e39ac45b43"
+    assert _derive_nvidia_uuid("seed-a", "4f91f58f-f3ea-d414-d4ce-faf587c5c4d4", 0x0137) == \
+        "e9277d8f-5e70-517d-b169-1aa1bb19d5d5"
+    assert _derive_nvidia_uuid("seed-a", "4f91f58f-f3ea-d414-d4ce-faf587c5c4d4") != \
+        _derive_nvidia_uuid("seed-a", "4f91f58f-f3ea-d414-d4ce-faf587c5c4d4", 0x0134)
+    assert _derive_amd_unique_id("seed-a", "a1b2c3d4e5f60718") == "d4c0c8c3b3f01958"
+    assert _derive_amd_unique_id("seed-a", "a1b2c3d4e5f60718") != "a1b2c3d4e5f60718"
 
     orig = _test_edid_orig()
     der = _derive_edid(orig, "seed-a")
@@ -307,6 +339,9 @@ def test_gpu_live_vectors_match_implementations() -> None:
     assert "gpu-board-serial" in cfg and "gpu-board-serial" in drv
     assert "hwidlab/gpu-live/v1/driver-version:" in cfg
     assert "hwidlab/gpu-live/v1/driver-date:" in cfg
+    assert "hwidlab/nvidia-pdi/v1/" in cfg and "hwidlab/nvidia-pdi/v1/" in drv
+    assert "1269e37d-4e29-5320-859b-88e39ac45b43" in cfg and "1269e37d-4e29-5320-859b-88e39ac45b43" in drv
+    assert "gpu-amd-unique-id" in cfg
     assert "hwidlab/edid/v1/vendor:" in drv
     assert "hwidlab/edid/v1/product:" in drv
     assert "hwidlab/edid/v1/serial:" in drv
@@ -351,7 +386,7 @@ def test_cfgctl_gpu_live_metadata_and_map_contract() -> None:
         "CollectGpuLiveMapPairs(plan);",
     ):
         assert token in block, token
-    assert "WriteGpuLiveMap(seed, plan.gpuLivePairs)" in cfg
+    assert "WriteGpuLiveMap(seed, plan.gpuLivePairs, plan.gpuNvidiaChipId)" in cfg
     assert "putU32(static_cast<uint32_t>(p.orig.size()));" in cfg
     assert "putU32(static_cast<uint32_t>(p.derived.size()));" in cfg
     assert "RemoveGpuLiveMap();" in cfg
@@ -373,6 +408,10 @@ def test_cfgctl_gpu_live_metadata_and_map_contract() -> None:
         "gpu live map collects uuid binary and pci pairs",
         "gpu live map journal restore parity",
         "gpu live map key scope and log masking",
+        "gpu uuid nvidia v5 pdi chip consistent",
+        "gpu amd unique_id golden shape",
+        "gpu board serial placeholder policy",
+        "gpu board serial placeholder skipped",
     ):
         assert label in cfg, label
 
@@ -417,6 +456,12 @@ def test_driver_loader_gpu_monitor_live_hooks_contract() -> None:
         "monitor_pnp_ids_patched",
         "pci_config_patched",
         "monitor_edid_patched",
+        "g_NvidiaChipId",
+        "OemCfgFilterSha1",
+        "NVIDIA GPU",
+        "hwidlab/nvidia-pdi/v1/",
+        "NvidiaChipId",
+        "kEdidVendors",
     ):
         assert token in drv, token
     for token in (
@@ -451,6 +496,11 @@ def test_monitor_edid_and_consistency_live_contract() -> None:
         "live-edid-block0=True",
         "monitor-pnp-id-filter=True",
         "EDID_OVERRIDE",
+        "Test-EdidAllBlockChecksums",
+        "blocks_checksum_valid=",
+        "serialpair",
+        "registered_pnp=",
+        "'BNQ', 'AOC'",
     ):
         assert token in edid, token
     cons = _read("lab/consistency-check.ps1")
@@ -475,6 +525,25 @@ def test_monitor_edid_and_consistency_live_contract() -> None:
         "active_keypath_residual=boot_devnode_enumerated_before_runtime_filter",
         "live_filter_edid_patch_expected=True",
         "monitor_pnp_id_patch_expected=True",
+        "gpu.nvidia.chipIdKnown",
+        "gpu.nvidiaUuid.version5",
+        "gpu.nvidiaUuid.variant",
+        "gpu.nvidia_plausibility",
+        "gpu.amd.uniqueIdShapeValid",
+        "gpu.amd_unique_id",
+        "gpu.board_serial_values=",
+        "placeholders_not_invented=True",
+        "eac.gpu.class0000DriverDescMatchesWmi",
+        "eac.cpu.nameCacheMatchesWmi",
+        "faceit.reported_surfaces",
+        "faceit.nvidia_gpu_uuid",
+        "faceit.monitor_edid",
+        "faceit.nvidiaGpuUuidStructured",
+        'monitor[" + $monIndex + "].edid.allBlockChecksums',
+        'monitor[" + $monIndex + "].edid.productCodeValid',
+        'monitor[" + $monIndex + "].edid.pnpRegistered',
+        "serial_pair numeric_present=",
+        "changed_together_rule=True",
     ):
         assert token in cons, token
     # New consistency output must not echo raw identifiers: only hashes,

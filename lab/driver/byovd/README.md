@@ -755,3 +755,12 @@ kernel/bus-enumerated until re-enumeration (live config/EDID/vendor IOCTL
 queries and re-enumerated/hotplug devices are covered); opaque vendor-only
 binary reply formats not in the derived map, firmware VBIOS ROM contents and
 EDID extension descriptors remain vendor/firmware-backed.
+
+Plausibility hardening (2026 research): NVIDIA GPU UUID generation mirrors the
+open-gpu-kernel-modules `gpu_uuid.c` SHA1 v5 message using a derived PDI and the
+catalog GPU chip ID (no random v4 `GPU-` UUIDs); AMD `unique_id` is a 16-hex
+format-preserving transform only when the value already exists (GFX9+); board
+serial placeholders are skipped; EDID uses registered PNP codes, valid product
+codes, paired numeric/text serial changes, valid week/non-future year and
+all-block checksums; consistency reports EAC/FACEIT-relevant hashes and
+booleans only.

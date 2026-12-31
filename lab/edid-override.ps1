@@ -82,7 +82,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
 
 $DisplayRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum\DISPLAY'
-$Vendors = @('AUO', 'BOE', 'LGD', 'CMN', 'IVO', 'CSO', 'SHP', 'SDC', 'HWP', 'LEN', 'DEL', 'ACR', 'ACI', 'AUS', 'PAN', 'HKC', 'TCL', 'XMI', 'VSC', 'MSI')
+$Vendors = @('AUO', 'BOE', 'CMN', 'LGD', 'SDC', 'SHP', 'IVO', 'DEL', 'ACR', 'ACI', 'AUS', 'HWP', 'HKC', 'LEN', 'MSI', 'SAM', 'PHL', 'VSC', 'BNQ', 'AOC')  # UEFI/LGPN registered PNP IDs
 $SerialAlphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'
 
 function Get-Sha([string]$text) {
@@ -764,8 +764,38 @@ function Test-DerivedBlock([byte[]]$orig, [byte[]]$b) {
     # bytes outside identity header and descriptor slots must match
     for ($i = 18; $i -lt 0x36; $i++) { if ($b[$i] -ne $orig[$i]) { $errs += 'timing'; break } }
     if (($b[126]) -ne ($orig[126])) { $errs += 'extcount' }
+    $vmfg = ([int]$b[8] -shl 8) -bor [int]$b[9]
+    $vm = '' + [char](64 + (($vmfg -shr 10) -band 0x1F)) + [char](64 + (($vmfg -shr 5) -band 0x1F)) + [char](64 + ($vmfg -band 0x1F))
+    if ($Vendors -notcontains $vm) { $errs += 'pnp' }
+    $vprod = [int]$b[10] -bor ([int]$b[11] -shl 8)
+    if ($vprod -eq 0 -or $vprod -eq 0xFFFF) { $errs += 'product' }
+    $vweek = [int]$b[16]; $vyear = 1990 + [int]$b[17]
+    if (-not ($vweek -eq 0 -or ($vweek -ge 1 -and $vweek -le 54) -or $vweek -eq 0xFF)) { $errs += 'week' }
+    if ($vyear -lt 1990 -or $vyear -gt (Get-Date).Year) { $errs += 'year' }
+    # numeric and text serials must change together when a 0xFF descriptor exists
+    $on = [uint64]$orig[12] -bor ([uint64]$orig[13] -shl 8) -bor ([uint64]$orig[14] -shl 16) -bor ([uint64]$orig[15] -shl 24)
+    $dn = [uint64]$b[12] -bor ([uint64]$b[13] -shl 8) -bor ([uint64]$b[14] -shl 16) -bor ([uint64]$b[15] -shl 24)
+    $ot = Get-EdidTextDescriptor $orig 0xFF
+    $dt = Get-EdidTextDescriptor $b 0xFF
+    if ($ot -and $on -ne $dn -and (-not $dt -or $dt -eq $ot)) { $errs += 'serialpair' }
     return ($errs -join ',')
 }
+function Test-EdidAllBlockChecksums([byte[]]$data) {
+    if ($null -eq $data -or $data.Length -lt 128) { return $false }
+    $blocks = [int][Math]::Floor($data.Length / 128)
+    for ($b = 0; $b -lt $blocks; $b++) {
+        $sum = 0
+        for ($i = 0; $i -lt 128; $i++) { $sum += [int]$data[$b * 128 + $i] }
+        if (($sum % 256) -ne 0) { return $false }
+    }
+    if ($data.Length -ge 127) {
+        $declared = [int]$data[126] + 1
+        if ($declared -gt $blocks) { return $false }
+        if ($data.Length -ne 128 -and $data.Length -ne 256 -and $data.Length -ne 384 -and $data.Length -ne 512) { return $false }
+    }
+    return $true
+}
+
 function Protect-Journal([string]$json) {
     $ent = [Text.Encoding]::UTF8.GetBytes('hwidlab-edid-v1')
     $enc = [System.Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($json), $ent, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
@@ -897,7 +927,7 @@ if ($Action -eq 'preview') {
     $chk = Test-DerivedBlock $ob $block
     $sum = 0; foreach ($x in $block) { $sum += [int]$x }
     $prevSha8 = ([BitConverter]::ToString((Get-ShaBytes $block)).Replace('-', '').ToLower()).Substring(0, 8)
-    Write-Output ("preview: block_valid=" + (-not $chk) + " errs=" + $chk + " sum_mod256=" + ($sum % 256) + " block_sha8=" + $prevSha8 + " mfg_sha8=" + (([BitConverter]::ToString((Get-Sha $der.mfg)).Replace('-', '').ToLower()).Substring(0, 8)) + " product_shape=True serial_nonzero=" + ($der.serial -ne 0) + " week=" + $der.week + " year=" + $der.year + " name_len=" + $der.name.Length + " serial_text_len=" + $der.serialText.Length + " name_desc=" + $der.nameDesc + " serial_desc=" + $der.serialDesc)
+    Write-Output ("preview: block_valid=" + (-not $chk) + " registered_pnp=" + ($Vendors -contains $der.mfg) + " blocks_checksum_valid=" + (Test-EdidAllBlockChecksums $raw) + " errs=" + $chk + " sum_mod256=" + ($sum % 256) + " block_sha8=" + $prevSha8 + " mfg_sha8=" + (([BitConverter]::ToString((Get-Sha $der.mfg)).Replace('-', '').ToLower()).Substring(0, 8)) + " product_shape=True serial_nonzero=" + ($der.serial -ne 0) + " week=" + $der.week + " year=" + $der.year + " name_len=" + $der.name.Length + " serial_text_len=" + $der.serialText.Length + " name_desc=" + $der.nameDesc + " serial_desc=" + $der.serialDesc)
     if ($Out) { [IO.File]::WriteAllBytes($Out, $block); Write-Output ("wrote=" + $Out + " bytes=" + $block.Length) }
     exit 0
 }
@@ -1098,7 +1128,9 @@ if ($Action -eq 'apply') {
         Save-EdidJournal $obj
     }
     Write-Output ("pnp_scrub: value_edits=" + $pnpScrubCount + " journaled_values=" + $pnpValueEdits.Count + " orphan_keys_deleted=" + $pnpDeletedCount + " orphan_delete_failed=" + $pnpDeleteFailed + " orphan_scan_skipped=" + [bool]$orphans.skipped + " binary_cache_scrub=True live_edid_block0=True monitor_pnp_id_filter=True active_keypath_rewritten=False kernel_pnp_residual=True")
-    Write-Output ("override_written=True entries=" + $entries.Count + " reboot_required=True")
+    $allBlocksOk = $true
+    foreach ($mp in $monPlans) { if (-not (Test-EdidAllBlockChecksums $mp.derFull)) { $allBlocksOk = $false } }
+    Write-Output ("override_written=True entries=" + $entries.Count + " blocks_checksum_valid=" + $allBlocksOk + " reboot_required=True")
     exit 0
 }
 

@@ -237,6 +237,7 @@ typedef struct _OEMCFG_GPU_MAP_ENTRY {
 
 typedef struct _OEMCFG_GPU_MAP {
     uint32_t Count;
+    uint32_t NvidiaChipId;
     OEMCFG_GPU_MAP_ENTRY Entries[OEMCFG_GPU_MAP_MAX];
 } OEMCFG_GPU_MAP;
 
@@ -1529,6 +1530,7 @@ static bool ConfigureGpuLiveMap(const std::wstring& seed, std::wstring* err) {
     const uint32_t version = rd32(8);
     const uint32_t count = rd32(12);
     const uint32_t crc = rd32(16);
+    const uint32_t nvidiaChipId = rd32(20);
     if (version != 1 || count > OEMCFG_GPU_MAP_MAX) {
         if (err) *err = L"gpu live map bad header";
         return false;
@@ -1554,6 +1556,7 @@ static bool ConfigureGpuLiveMap(const std::wstring& seed, std::wstring* err) {
     }
     static OEMCFG_GPU_MAP map{};
     map.Count = 0;
+    map.NvidiaChipId = nvidiaChipId ? nvidiaChipId : 0x0136u;
     for (uint32_t i = 0; i < count && i < OEMCFG_GPU_MAP_MAX; ++i) {
         OEMCFG_GPU_MAP_ENTRY e{};
         memcpy(&e, body.data() + (size_t)i * sizeof(e), sizeof(e));
@@ -1576,7 +1579,7 @@ static bool ConfigureGpuLiveMap(const std::wstring& seed, std::wstring* err) {
         return false;
     }
     DWORD ret = 0;
-    const DWORD inSize = (DWORD)(sizeof(uint32_t) + (size_t)map.Count * sizeof(OEMCFG_GPU_MAP_ENTRY));
+    const DWORD inSize = (DWORD)(2 * sizeof(uint32_t) + (size_t)map.Count * sizeof(OEMCFG_GPU_MAP_ENTRY));
     BOOL sent = DeviceIoControl(ctl, OEMCFG_IOCTL_GPU_MAP, &map, inSize, nullptr, 0, &ret, nullptr);
     CloseHandle(ctl);
     if (!sent) {

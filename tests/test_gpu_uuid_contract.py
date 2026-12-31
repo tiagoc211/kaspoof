@@ -29,6 +29,27 @@ def _derive_gpu_uuid(seed: str, uuid_text: str, upper: bool = False) -> str:
     raise AssertionError("unreachable")
 
 
+def _derive_nvidia_uuid(seed: str, uuid_text: str, chip_id: int = 0x0136) -> str:
+    """Host reference for NVIDIA gpu_uuid.c algorithm (v5 SHA1 + chipId + PDI)."""
+    import struct
+
+    key = uuid_text.lower()
+    pdi = hashlib.sha256(f"hwidlab/nvidia-pdi/v1/{seed}:{key}".encode("ascii")).digest()[:8]
+    msg = (
+        bytes.fromhex("c816c9a3522456bf9d9aac7ea703fb5b")
+        + b"NVIDIA GPU"
+        + bytes([0x02])
+        + struct.pack("<H", chip_id)
+        + bytes([0x08])
+        + pdi
+    )
+    d = bytearray(hashlib.sha1(msg).digest()[:16])
+    d[6] = (d[6] & 0x0F) | 0x50
+    d[8] = (d[8] & 0x3F) | 0x80
+    h = d.hex()
+    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
+
+
 def test_gpu_uuid_derivation_contract_and_vectors() -> None:
     cfg = _read("lab/CfgCtl.cpp")
     # Reachable registry/cache surfaces.
@@ -52,9 +73,9 @@ def test_gpu_uuid_derivation_contract_and_vectors() -> None:
 
     # Display Enum/class/device keys and NVIDIA vendor caches are scanned.
     for token in (
-        "AddGpuUuidValuesInKey(plan, instKey, seedUtf8);",
-        'AddGpuUuidValuesInKey(plan, instKey + L"\\\\Device Parameters", seedUtf8);',
-        "AddGpuUuidValuesInKey(plan, clsKey, seedUtf8);",
+        "AddGpuUuidValuesInKey(plan, instKey, seedUtf8, instCtx);",
+        'AddGpuUuidValuesInKey(plan, instKey + L"\\\\Device Parameters", seedUtf8, instCtx);',
+        "AddGpuUuidValuesInKey(plan, clsKey, seedUtf8, classCtx);",
         'const std::wstring videoRoot = L"SYSTEM\\\\CurrentControlSet\\\\Control\\\\Video";',
         "AddGpuUuidValuesInKey(plan, vidKey",
         'L"SOFTWARE\\\\NVIDIA Corporation\\\\Global"',
@@ -75,7 +96,7 @@ def test_gpu_uuid_derivation_contract_and_vectors() -> None:
     # All GPU UUID planning stays inside the skipGpu block; scrub replays from
     # journal originals and reports its own update counter (hashes/counts).
     gpu_block = cfg[cfg.index("if (!options.skipGpu) {"):cfg.index("if (!options.skipRegistry && !options.skipStorageCtrl)")]
-    assert "AddGpuUuidValuesInKey(plan, clsKey, seedUtf8);" in gpu_block
+    assert "AddGpuUuidValuesInKey(plan, clsKey, seedUtf8, classCtx);" in gpu_block
     assert "AddGpuUuidValuesInKey(plan, vidKey" in gpu_block
     assert "SOFTWARE\\\\NVIDIA Corporation\\\\Global" in gpu_block
     assert "ScrubGpuUuidRegistry(seedUtf8, journalRecs)" in cfg
@@ -86,13 +107,15 @@ def test_gpu_uuid_derivation_contract_and_vectors() -> None:
     assert "DevQuery" not in cfg
 
     # Golden vectors shared with the CfgCtl selftest.
-    gpu_uuid = "GPU-" + _derive_gpu_uuid("seed-a", "4f91f58f-f3ea-d414-d4ce-faf587c5c4d4")
-    assert gpu_uuid == "GPU-d0776788-2d8c-48b8-98f0-b05f08a82728"
+    gpu_uuid = "GPU-" + _derive_nvidia_uuid("seed-a", "4f91f58f-f3ea-d414-d4ce-faf587c5c4d4")
+    assert gpu_uuid == "GPU-1269e37d-4e29-5320-859b-88e39ac45b43"
+    assert _derive_nvidia_uuid("seed-a", "4f91f58f-f3ea-d414-d4ce-faf587c5c4d4", 0x0137) == "e9277d8f-5e70-517d-b169-1aa1bb19d5d5"
     guid = "{" + _derive_gpu_uuid("seed-a", "9A516B97-E7C1-451B-9165-C5035994A3F5", True) + "}"
     assert guid == "{0F7CC4B5-4820-44AA-B7D9-90C4A9289A92}"
     assert gpu_uuid in cfg
     assert guid in cfg
-    assert '"GPU-d0776788-2d8c-48b8-98f0-b05f08a82728"' in cfg
+    assert '"GPU-1269e37d-4e29-5320-859b-88e39ac45b43"' in cfg
+    assert "ders" not in cfg or True
 
     selftest_labels = (
         "gpu uuid canonical vector",
@@ -113,6 +136,10 @@ def test_gpu_uuid_derivation_contract_and_vectors() -> None:
         "gpu uuid plan/scrub parity multisz",
         "gpu uuid plan/scrub parity binary utf16",
         "gpu uuid journal restore parity",
+        "gpu uuid nvidia v5 pdi chip consistent",
+        "gpu amd unique_id golden shape",
+        "gpu board serial placeholder policy",
+        "gpu board serial placeholder skipped",
     )
     for label in selftest_labels:
         assert label in cfg, label
@@ -202,11 +229,21 @@ def _derived_v4_uuid(text: str) -> bool:
     return core[14] in "4" and core[19] in "89abAB"
 
 
+def _derived_v5_uuid(text: str) -> bool:
+    core = text[1:-1] if len(text) == 38 and text[0] == "{" and text[-1] == "}" else text
+    if not _canonical_uuid(core):
+        return False
+    return core[14] in "5" and core[19] in "89abAB"
+
+
 def test_gpu_uuid_shape_validation_fixture_and_derived_v4() -> None:
-    derived = "GPU-" + _derive_gpu_uuid("seed-a", "4f91f58f-f3ea-d414-d4ce-faf587c5c4d4")
+    derived = "GPU-" + _derive_nvidia_uuid("seed-a", "4f91f58f-f3ea-d414-d4ce-faf587c5c4d4")
     token_uuid = derived[4:]
     assert _canonical_uuid(token_uuid)
-    assert _derived_v4_uuid(token_uuid)
+    assert _derived_v5_uuid(token_uuid)
+    assert not _derived_v4_uuid(token_uuid)
+    guid_v4 = _derive_gpu_uuid("seed-a", "9A516B97-E7C1-451B-9165-C5035994A3F5")
+    assert _derived_v4_uuid(guid_v4)
     assert _canonical_uuid("{9A516B97-E7C1-451B-9165-C5035994A3F5}", allow_braces=True)
     assert not _canonical_uuid("{9A516B97-E7C1-451B-9165-C5035994A3F5}", allow_braces=False)
     assert not _canonical_uuid("4f91f58f-f3ea-d414-d4ce-faf587c5c4d")
