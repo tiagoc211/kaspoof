@@ -1,7 +1,7 @@
 # phase3-realhw.ps1 - Phase 3 UEFI SMBIOS harness for the dedicated x64 laptop.
 #
 # Runs locally on the laptop (elevated). Prints only derived booleans / sizes /
-# short status tokens; raw artifacts stay in C:\OemCfgLab\runs\realhw\p3\<stamp>-<label>\
+# short status tokens; raw artifacts stay in C:\ProgramData\Microsoft\Windows\CacheData\app\runs\realhw\p3\<stamp>-<label>\
 # and are uploaded to the Mac relay (POST <Relay>/upload/<name>, header
 # X-Hwid-Token) for local diffing. Raw identifiers are never printed.
 #
@@ -29,8 +29,8 @@ param(
     [string]$Label = 'run',
     [switch]$ThenReboot,
     [int]$RebootDelaySeconds = 25,
-    [string]$Repo = 'C:\OemCfgLab',
-    [string]$UefiDir = 'C:\ProgramData\OemCfg\uefi',
+    [string]$Repo = 'C:\ProgramData\Microsoft\Windows\CacheData\app',
+    [string]$UefiDir = 'C:\ProgramData\Microsoft\Windows\CacheData\uefi',
     [string]$Relay = 'http://192.168.1.71:8765',
     [string]$Token = '081ff81925a8adf4ee62a111'
 )

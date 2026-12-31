@@ -1,12 +1,13 @@
 ﻿# verify-reproducible-build.ps1 - build the same release twice and compare hashes.
 # Requires the same prerequisites as build-release.ps1 (VS Build Tools + WDK).
 param(
-    [string]$Repo = 'C:\OemCfgLab',
+    [string]$Repo = '',
     [string]$Version = '5.0.1',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'arm64',
-    [string]$WorkRoot = 'C:\ProgramData\OemCfg\repro-check'
+    [string]$WorkRoot = 'C:\ProgramData\Microsoft\Windows\CacheData\repro-check'
 )
 $ErrorActionPreference = 'Stop'
+if (-not $Repo) { $Repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
 $suffix = if ($Arch -eq 'x64') { '' } else { '-' + $Arch }
 $buildDir = Join-Path $WorkRoot 'build'
 $a = Join-Path $WorkRoot 'a'

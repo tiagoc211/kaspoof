@@ -1,8 +1,8 @@
 # Dump the raw Windows SMBIOS firmware table (RawSMBIOSData via
-# GetSystemFirmwareTable('RSMB')) to C:\ProgramData\OemCfg\uefi\out\windows-smbios-raw.bin.
+# GetSystemFirmwareTable('RSMB')) to C:\ProgramData\Microsoft\Windows\CacheData\uefi\out\windows-smbios-raw.bin.
 # Read-only: asks Windows for what it accepted from the firmware.
 $ErrorActionPreference = 'Stop'
-$outDir = 'C:\ProgramData\OemCfg\uefi\out'
+$outDir = 'C:\ProgramData\Microsoft\Windows\CacheData\uefi\out'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 Add-Type -TypeDefinition @"
 using System;

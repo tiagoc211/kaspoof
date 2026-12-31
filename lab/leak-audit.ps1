@@ -6,8 +6,8 @@
 # (per-label / per-area), so raw identifiers never need to leave the machine
 # through the console. The report can be uploaded to the local lab relay.
 param(
-    [string]$Needles = 'C:\ProgramData\OemCfg\audit-needles.txt',
-    [string]$Report = 'C:\ProgramData\OemCfg\leak-audit.txt',
+    [string]$Needles = 'C:\ProgramData\Microsoft\Windows\CacheData\needles.dat',
+    [string]$Report = 'C:\ProgramData\Microsoft\Windows\CacheData\audit-r.dat',
     [string]$Upload = '',
     [string]$Token = '081ff81925a8adf4ee62a111'
 )

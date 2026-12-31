@@ -4,8 +4,8 @@
 # report (paths are only in the report) and prints only aggregate counts; the
 # report can be uploaded to the local lab relay.
 param(
-    [string]$Needles = 'C:\ProgramData\OemCfg\audit-needles.txt',
-    [string]$Report = 'C:\ProgramData\OemCfg\fs-leak-report.txt',
+    [string]$Needles = 'C:\ProgramData\Microsoft\Windows\CacheData\needles.dat',
+    [string]$Report = 'C:\ProgramData\Microsoft\Windows\CacheData\audit-f.dat',
     [string]$Upload = '',
     [string]$Token = '081ff81925a8adf4ee62a111',
     [int]$MaxFileMB = 48
@@ -165,13 +165,14 @@ Add-Type -TypeDefinition $src -Language CSharp
 $roots = @(
     'C:\Windows\INF', 'C:\Windows\Logs', 'C:\Windows\Panther', 'C:\Windows\Prefetch',
     'C:\Windows\WER', 'C:\ProgramData\Microsoft\Windows\WER', 'C:\Windows\LiveKernelReports',
-    'C:\Windows\Minidump', 'C:\Windows\MEMORY.DMP', 'C:\Windows\Temp', 'C:\ProgramData\OemCfg',
-    'C:\OemCfgLab', 'C:\Windows\System32\LogFiles', 'C:\Windows\System32\wbem\Repository',
-    'C:\Windows\SoftwareDistribution\DataStore', 'C:\Windows\System32\config\systemprofile\AppData\Local\Microsoft\Windows\WebCache'
+    'C:\Windows\Minidump', 'C:\Windows\MEMORY.DMP', 'C:\Windows\Temp', 'C:\ProgramData\Microsoft\Windows\CacheData',
+    'C:\ProgramData\Microsoft\Windows\CacheData\app', 'C:\Windows\System32\LogFiles', 'C:\Windows\System32\wbem\Repository',
+    'C:\Windows\SoftwareDistribution\DataStore', 'C:\Windows\System32\config\systemprofile\AppData\Local\Microsoft\Windows\WebCache',
+    'C:\ProgramData\OemCfg', 'C:\OemCfgLab', 'C:\Windows\System32\winevt\Logs'
 )
 Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object {
     $u = $_.FullName
-    foreach ($rel in @('AppData\Local\Temp', 'AppData\Roaming\Microsoft\Windows\Recent', 'AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine', 'AppData\Local\Microsoft\Windows\WebCache', 'AppData\Local\Microsoft\Windows\Explorer')) {
+    foreach ($rel in @('AppData\Local\Temp', 'AppData\Roaming\Microsoft\Windows\Recent', 'AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine', 'AppData\Local\Microsoft\Windows\WebCache', 'AppData\Local\Microsoft\Windows\Explorer', 'AppData\Local\CrashDumps')) {
         $p = Join-Path $u $rel
         if (Test-Path -LiteralPath $p) { $roots += $p }
     }

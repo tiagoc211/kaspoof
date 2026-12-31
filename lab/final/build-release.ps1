@@ -11,13 +11,13 @@
 #
 # Layout of kaspoof-<version>\ (deployed by install-release.ps1):
 #   install-release.ps1
-#   OemCfgLab\lab\...        runtime tree: kaspoof.ps1, edid-override.ps1,
-#                            netcfg.ps1, audits/probes, uefi\ (stage-uefi.ps1,
-#                            collect-uefi.ps1)
-#   OemCfgData\cfgctl.exe    user-mode identity layer
-#   OemCfgData\procctl.exe   process memory / thread-control layer
-#   OemCfgData\uefi\oemcfg-<arch>.efi       UEFI SMBIOS loader
-#   OemCfgData\OemCfgLoader.exe             BYOVD runtime loader (x64, embeds XORed
+#   app\sys\...              neutral runtime tree: host.ps1, displaycfg.ps1,
+#                            netapply.ps1, audits/probes, uefi\ (stage.ps1,
+#                            collect.ps1)
+#   data\devctl.exe          user-mode identity layer
+#   data\procmod.exe         process memory / thread-control layer
+#   data\uefi\fwcfg-<arch>.efi        UEFI SMBIOS loader
+#   data\drvldr.exe           BYOVD runtime loader (x64, embeds XORed
 #                                           filter + vulnerable driver; no plain .sys)
 #   SOURCE-HASHES.txt        sha256 of the source inputs used for this build
 #   RELEASE-NOTES.txt
@@ -28,19 +28,20 @@
 param(
     [string]$Version = '5.0.1',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
-    [string]$OutDir = 'C:\ProgramData\OemCfg\release',
-    [string]$Repo = 'C:\OemCfgLab',
+    [string]$OutDir = 'C:\ProgramData\Microsoft\Windows\CacheData\release',
+    [string]$Repo = '',
     [string]$Cfgctl = '',
     [string]$Procctl = '',
     [string]$UefiX64 = '',
     [string]$FilterDriver = '',
     [string]$Loader = '',
     [string]$VulnDriver = '',
-    [string]$BuildDir = 'C:\ProgramData\OemCfg\release-build',
+    [string]$BuildDir = 'C:\ProgramData\Microsoft\Windows\CacheData\release-build',
     [switch]$UsePrebuilt,
     [string]$NotesFile = ''
 )
 $ErrorActionPreference = 'Stop'
+if (-not $Repo) { $Repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
 $suffix = if ($Arch -eq 'x64') { '' } else { '-' + $Arch }
 $name = 'kaspoof-' + $Version + $suffix
 $byovd = ($Arch -eq 'x64')
@@ -50,13 +51,13 @@ function Require-File([string]$path) {
 }
 
 if ($UsePrebuilt) {
-    if (-not $Cfgctl) { $Cfgctl = 'C:\ProgramData\OemCfg\cfgctl.exe' }
-    if (-not $Procctl) { $Procctl = 'C:\ProgramData\OemCfg\procctl.exe' }
-    if (-not $UefiX64) { $UefiX64 = 'C:\ProgramData\OemCfg\uefi\oemcfg-' + $Arch + '.efi' }
+    if (-not $Cfgctl) { $Cfgctl = 'C:\ProgramData\Microsoft\Windows\CacheData\devctl.exe' }
+    if (-not $Procctl) { $Procctl = 'C:\ProgramData\Microsoft\Windows\CacheData\procmod.exe' }
+    if (-not $UefiX64) { $UefiX64 = 'C:\ProgramData\Microsoft\Windows\CacheData\uefi\fwcfg-' + $Arch + '.efi' }
     if ($byovd) {
-        if (-not $FilterDriver) { $FilterDriver = 'C:\ProgramData\OemCfg\driver\OemCfgFilter.sys' }
-        if (-not $Loader) { $Loader = 'C:\ProgramData\OemCfg\OemCfgLoader.exe' }
-        if (-not $VulnDriver) { $VulnDriver = 'C:\ProgramData\OemCfg\driver\iqvw64e.sys' }
+        if (-not $FilterDriver) { $FilterDriver = 'C:\ProgramData\Microsoft\Windows\CacheData\driver\storflt.sys' }
+        if (-not $Loader) { $Loader = 'C:\ProgramData\Microsoft\Windows\CacheData\drvldr.exe' }
+        if (-not $VulnDriver) { $VulnDriver = 'C:\ProgramData\Microsoft\Windows\CacheData\driver\iqvw64e.sys' }
     }
     $need = @($Cfgctl, $Procctl, $UefiX64)
     if ($byovd) { $need += @($FilterDriver, $Loader, $VulnDriver) }
@@ -102,22 +103,24 @@ if ($UsePrebuilt) {
         Write-Output ("build[" + $label + "]: " + $(if ($last.Count) { $last[0].Trim() } else { 'ok' }))
     }
 
-    $uefiOutName = 'oemcfg-' + $Arch + '.efi'
+    $uefiOutName = 'fwcfg-' + $Arch + '.efi'
     Invoke-BuildStep 'cfgctl' (Join-Path $Repo 'lab\build-cfgctl.ps1') @('-Arch', $Arch, '-Root', $BuildDir)
     Invoke-BuildStep 'procctl' (Join-Path $Repo 'lab\build-procctl.ps1') @('-Arch', $Arch, '-Root', $BuildDir)
     Invoke-BuildStep 'uefi' (Join-Path $Repo 'lab\uefi\build-uefi.ps1') @('-Arch', $Arch, '-Src', (Join-Path $BuildDir 'uefi\OemCfgUefi.c'), '-Out', (Join-Path $BuildDir $uefiOutName))
     if ($byovd) {
         Invoke-BuildStep 'filter' (Join-Path $Repo 'lab\driver\build-filter.ps1') @('-Src', $srcFilter, '-RuntimeSrc', $srcRuntime, '-Out', (Join-Path $BuildDir 'OemCfgFilter.sys'), '-Arch', 'x64')
         Invoke-BuildStep 'loader' (Join-Path $Repo 'lab\driver\byovd\build-loader.ps1') @('-Src', $srcLoader, '-Out', (Join-Path $BuildDir 'OemCfgLoader.exe'), '-FilterSys', (Join-Path $BuildDir 'OemCfgFilter.sys'), '-VulnSys', $srcVuln, '-Arch', 'x64')
+        Invoke-BuildStep 'filter' (Join-Path $Repo 'lab\driver\build-filter.ps1') @('-Src', $srcFilter, '-Out', (Join-Path $BuildDir 'storflt.sys'), '-Arch', 'x64')
+        Invoke-BuildStep 'loader' (Join-Path $Repo 'lab\driver\byovd\build-loader.ps1') @('-Src', $srcLoader, '-Out', (Join-Path $BuildDir 'drvldr.exe'), '-FilterSys', (Join-Path $BuildDir 'storflt.sys'), '-VulnSys', $srcVuln, '-Arch', 'x64')
     }
 
-    $Cfgctl = Join-Path $BuildDir 'cfgctl.exe'
-    $Procctl = Join-Path $BuildDir 'procctl.exe'
-    $UefiX64 = Join-Path $BuildDir ('oemcfg-' + $Arch + '.efi')
+    $Cfgctl = Join-Path $BuildDir 'devctl.exe'
+    $Procctl = Join-Path $BuildDir 'procmod.exe'
+    $UefiX64 = Join-Path $BuildDir ('fwcfg-' + $Arch + '.efi')
     $need = @($Cfgctl, $Procctl, $UefiX64)
     if ($byovd) {
-        $FilterDriver = Join-Path $BuildDir 'OemCfgFilter.sys'
-        $Loader = Join-Path $BuildDir 'OemCfgLoader.exe'
+        $FilterDriver = Join-Path $BuildDir 'storflt.sys'
+        $Loader = Join-Path $BuildDir 'drvldr.exe'
         $VulnDriver = Join-Path $Repo 'lab\driver\byovd\iqvw64e.sys'
         $need += @($FilterDriver, $Loader, $VulnDriver)
     }
@@ -126,7 +129,7 @@ if ($UsePrebuilt) {
 
 $stage = Join-Path $OutDir $name
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
-New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage 'OemCfgLab\lab'), (Join-Path $stage 'OemCfgData') | Out-Null
+New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage 'app\sys\uefi'), (Join-Path $stage 'data\uefi') | Out-Null
 
 function Copy-Into([string]$src, [string]$rel) {
     if (-not (Test-Path -LiteralPath $src)) { throw "missing input: $src" }
@@ -139,25 +142,38 @@ function Copy-Into([string]$src, [string]$rel) {
 # installer
 Copy-Into (Join-Path $Repo 'lab\final\install-release.ps1') 'install-release.ps1'
 
-# runtime tree (OemCfgLab\lab\...)
-Copy-Into (Join-Path $Repo 'lab\final\kaspoof.ps1') 'OemCfgLab\lab\final\kaspoof.ps1'
-foreach ($t in 'edid-override.ps1', 'netcfg.ps1', 'consistency-check.ps1', 'leak-audit.ps1', 'fs-leak-audit.ps1', 'uefi-audit.ps1', 'ioctl-fuzz.ps1', 'wow64-probe.ps1', 'disk-probe.ps1') {
-    Copy-Into (Join-Path $Repo ('lab\' + $t)) ('OemCfgLab\lab\' + $t)
+# runtime tree (neutral names: app\sys\...)
+Copy-Into (Join-Path $Repo 'lab\final\kaspoof.ps1') 'app\sys\host.ps1'
+$runtimeMap = @{
+    'edid-override.ps1' = 'displaycfg.ps1'
+    'netcfg.ps1' = 'netapply.ps1'
+    'consistency-check.ps1' = 'diag.ps1'
+    'leak-audit.ps1' = 'audit-r.ps1'
+    'fs-leak-audit.ps1' = 'audit-f.ps1'
+    'footprint-audit.ps1' = 'footprint.ps1'
+    'uefi-audit.ps1' = 'uefi-audit.ps1'
+    'ioctl-fuzz.ps1' = 'ioctl-fuzz.ps1'
+    'wow64-probe.ps1' = 'wow64-probe.ps1'
+    'disk-probe.ps1' = 'disk-probe.ps1'
+}
+foreach ($t in @($runtimeMap.Keys)) {
+    Copy-Into (Join-Path $Repo ('lab\' + $t)) ('app\sys\' + $runtimeMap[$t])
 }
 foreach ($t in 'stage-uefi.ps1', 'collect-uefi.ps1') {
-    Copy-Into (Join-Path $Repo ('lab\uefi\' + $t)) ('OemCfgLab\lab\uefi\' + $t)
+    $dstName = if ($t -eq 'stage-uefi.ps1') { 'stage.ps1' } else { 'collect.ps1' }
+    Copy-Into (Join-Path $Repo ('lab\uefi\' + $t)) ('app\sys\uefi\' + $dstName)
 }
 
 # binaries (x64 / arm64)
-Copy-Into $Cfgctl 'OemCfgData\cfgctl.exe'
-Copy-Into $Procctl 'OemCfgData\procctl.exe'
-Copy-Into $UefiX64 ('OemCfgData\uefi\oemcfg-' + $Arch + '.efi')
+Copy-Into $Cfgctl 'data\devctl.exe'
+Copy-Into $Procctl 'data\procmod.exe'
+Copy-Into $UefiX64 ('data\uefi\fwcfg-' + $Arch + '.efi')
 if ($byovd) {
-    Copy-Into $Loader 'OemCfgData\OemCfgLoader.exe'
+    Copy-Into $Loader 'data\drvldr.exe'
 }
 $iconFile = Join-Path $Repo 'lab\final\kaspoof.ico'
 Require-File $iconFile
-Copy-Into $iconFile 'OemCfgLab\lab\final\kaspoof.ico'
+Copy-Into $iconFile 'app\app.ico'
 
 # normal-app launcher (WinExe, requireAdministrator, no console)
 # Prefer Roslyn csc from VS Build Tools so /deterministic works; fall back to
@@ -182,14 +198,14 @@ if (-not $csc) {
         if (Test-Path -LiteralPath $cand) { $csc = $cand; break }
     }
 }
-if (-not $csc) { throw 'csc.exe (.NET Framework 4.x) not found; cannot build kaspoof.exe launcher' }
+if (-not $csc) { throw 'csc.exe (.NET Framework 4.x) not found; cannot build application launcher' }
 $cscFlags = @('/nologo')
 if ($cscDeterministic) { $cscFlags += '/deterministic+'; $cscFlags += '/debug-' }
 $launcherSrc = Join-Path $Repo 'lab\final\KaspoofLauncher.cs'
 $launcherManifest = Join-Path $Repo 'lab\final\KaspoofLauncher.manifest'
 Require-File $launcherSrc
 Require-File $launcherManifest
-$launcherExe = Join-Path $stage 'OemCfgLab\kaspoof.exe'
+$launcherExe = Join-Path $stage 'app\winapp.exe'
 $cout = & $csc @cscFlags /target:winexe /optimize+ "/win32manifest:$launcherManifest" "/win32icon:$iconFile" /r:System.Windows.Forms.dll "/out:$launcherExe" $launcherSrc 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $launcherExe)) {
     throw ("launcher build failed: " + $cout.Trim())
@@ -222,6 +238,8 @@ $sourceHashLines = @()
 $sourceList = @('lab\CfgCtl.cpp', 'lab\ProcCtl.cpp', 'lab\uefi\OemCfgUefi.c', 'lab\final\kaspoof.ps1', 'lab\final\kaspoof.ico', 'lab\netcfg.ps1', 'lab\edid-override.ps1', 'lab\consistency-check.ps1')
 if ($byovd) { $sourceList += @('lab\driver\OemCfgFilter.c', 'lab\driver\OemCfgRuntime.c', 'lab\driver\OemCfgRuntime.h', 'lab\driver\byovd\OemCfgLoader.cpp', 'lab\driver\byovd\iqvw64e.sys') }
 if ($byovd) { $sourceList += @('lab\driver\OemCfgFilter.c', 'lab\driver\OemCfgNet.h', 'lab\driver\byovd\OemCfgLoader.cpp', 'lab\driver\byovd\iqvw64e.sys') }
+$sourceList = @('lab\CfgCtl.cpp', 'lab\ProcCtl.cpp', 'lab\uefi\OemCfgUefi.c', 'lab\final\kaspoof.ps1', 'lab\final\kaspoof.ico', 'lab\netcfg.ps1', 'lab\edid-override.ps1', 'lab\consistency-check.ps1', 'lab\footprint-audit.ps1')
+if ($byovd) { $sourceList += @('lab\driver\OemCfgFilter.c', 'lab\driver\byovd\OemCfgLoader.cpp', 'lab\driver\byovd\iqvw64e.sys') }
 foreach ($s in $sourceList) {
     $sp = Join-Path $Repo $s
     if (Test-Path -LiteralPath $sp) {
@@ -291,6 +309,10 @@ $notes = @(
     '  V5.0.1: CPU/SPD identity layer: shared 16-profile CPU catalog (Intel/AMD/ARM/virtual/generic; seed-selected hwidlab/cpu-profile/v2, suffix preserved, collision advance) aligned across CfgCtl journaled registry/WMI caches (ProcessorNameString, Identifier, VendorIdentifier, ProcessorId, FeatureSet, ~MHz, microcode revisions, PROCESSOR_* env copies; scrub-net replay; logs hide derived CPU IDs), UEFI + live SMBIOS Type 4 (family/family2/CPUID ProcessorId/version/manufacturer/clocks/cores/threads) and Type 7 cache sizes, x64 BYOVD helper virtual CPUID provider + safe virtualized DDR4 SPD cache/read/patch for SMBus 0x50..0x57 (control IOCTLs 0x00222008/0x00222004/0x0022200C; DSE ON, Secure Boot OFF, no firmware flash), CPU/SPD consistency booleans/hashes only; residuals: direct ring-3 CPUID not trapped globally (hypervisor/firmware needed), direct MSR/core/clock/live env hardware-backed, direct SMBus port/MMIO reads by third-party kernel drivers bypass virtual SPD cache, SPD writes/DDR5 1024B not attempted, ARM64 user-mode/UEFI only.',
     '  V5.0.1: activation/SPP local coverage extension: opt-in --product-keys (DPID3/DPID4 CDKeyBytes PKEY2009 marker/hashes/CRC32 + BackupProductKeyDefault/BackupProductKey, journaled/scrubbed), opt-in --spp-tokens (journaled byte-exact backup/restore tokens.dat/data.dat/cache.dat; tokens.dat v3 same-length metadata rewrite with recomputed content/block/global SHA-256; sppsvc stop/start; data.dat encrypted/integrity-protected backup/restore only), default-on local MSA/GDID IdentityCRL LID/PUID/GDID/DeviceId/Property + NegativeCache + OneSettings/DiagTrack/telemetry caches (--skip-msa opt-out), expanded ProductId copies + WOW MSLicensing + SPP ClientMachineID; consistency reports product-key/token-store/WMI/SPP/MSA/telemetry hashes/counts only; server-side MSA/activation identities, firmware ACPI MSDM and encrypted physical store derived WMI state cannot be changed locally.',
     '  V5.0.1: supplemental EAC/HWID activation surfaces: WAT AdminObject Store MachineId; Windows Update SusClientId/PingID/ClientId/WUClientId/AccountDomainSid native+WOW and SusClientIdValidation drop-on-rotate (scrub re-drops); opt-in --machine-sid SECURITY/SAM machine SID + local ProfileList SID key moves with journal/restore (high risk, default skipped); DUID/OneSettings caches; BCD object GUIDs boot-critical reported hash/count only (not rewritten) and server-side identities impossible locally.',
+    '  V5.0.1: restore hotfix: registry value restore recreates the self-healing SYSTEM\HardwareConfig\Current key if deep-clean/trace purge removed it after apply; deep-clean skips deleting Current/LastConfig while state1.dat is active; restore/mac/edid/smbios native calls run with EAP=Continue and a non-zero cfgctl restore rc is surfaced with the journal kept instead of aborting on stderr.',
+    '  V5.0.1: network apply fix: define $restartName from the resolved adapter name in the apply loop (review regression left it undefined, causing Get-NetAdapter -Name $null ParameterBindingValidationException after the first adapter); apply now completes all selected adapters including renamed/non-ASCII names, with rollback/revert covered.',
+    '  V5.0.1: footprint/detection-tell hardening: seed-at-rest v2 token (seedv2=s2:<hex>, shared UEFI/CfgCtl/PowerShell/driver/loader) replaces plaintext seed on ESP fwcfg.dat and in the registry LastProfileUpdate value; no raw seed is printed in status/log/JSON/journals/backups/profiles; loader/cfgctl/netcfg/edid/stage receive seed via stdin (no seed in process command line) and loader wipes copies; neutral runtime layout C:\ProgramData\Microsoft\Windows\CacheData + app\sys (devctl.exe, procmod.exe, drvldr.exe, fwcfg.efi), hidden neutral scheduled task WindowsCacheMaintenance, neutral ESP path \EFI\System\fwcfg.efi + generic Windows Boot Manager description, neutral winc: control device prefix, neutral journal/backup/profile headers; install/apply/restore/deep-clean migrate or remove legacy OemCfg paths/tasks/services/ESP; deep-clean defaults cover user MRU/Recent/JumpLists/PS history/CrashDumps/WER/SetupAPI/Prefetch ReadyBoot/targeted event-log channels/Explorer cache/temp; footprint-audit + consistency footprint checks; no Defender RTP/IOAV/tamper disabling and no C2/license server.',
+    '  V5.0.1: residual footprint limits documented: s2 token is machine-local obfuscation (not a hardware secret), active seed exists in process memory during apply, neutral ESP path/fwcfg.dat remains visible in NVRAM/ESP (unsigned UEFI boot app), pre-existing OS/EDR telemetry, hardware-backed surfaces (TPM/ACPI/CPUID/SPD/NDIS/GPU/firmware) and the mapped kernel filter until reboot remain residuals; full event-log wipe/VSS/USN purge stay opt-in.',
     '  V5.0.0: GPU UUID cache layer: reachable registry/cache copies (display Enum instances + Device Parameters, display class keys, Control\Video adapter keys, NVIDIA Global/CoProcManager native + WOW6432Node ClientUUID/PersistenceIdentifier/ChipsetMatchID caches) derive deterministic v4 UUIDs and GPU-<uuid> tokens from the seed, journal/restore exact originals and scrub idempotently from journal originals; consistency reports copies/counts/hashes and shape only; derived_v4 is INFO-only (never false-FAIL in ORIGINAL/--skip-gpu/read-only keys); live kernel-driver/DXGI/NVAPI/NVML GPU UUID remains residual.',
     '  V5.0.1: supplemental EAC/HWID-Privacy CPU+SPD: helper derives SharedUserData ProcessorFeatures 0x7FFE0000+0x274 (0x40 bytes; bytes 56..63 seed booleans, 0..55 preserved) changing EAC HWID_HashProcessorFeatures hash, saves/restores originals via IOCTL 0x00222010/DriverUnload (proc_features_active/restored stats; consistency hash/ones only); HWID-Privacy ProcessorNameString/ProcessorId/CPUID vendor-family-model-stepping aligned + per-slot Win32_PhysicalMemory/SPD serials via Type 17/virtual SPD cache; direct ring-3 CPUID and direct SMBus hardware reads remain residuals.',
     '  V5.0.0: NIC permanent-MAC layer: broader journaled registry copy scrub (class/Ndi, Control\Network, Tcpip/Tcpip6 interfaces, Enum, service key, NetworkCards) with boot/periodic reapply write-ahead for new copies, GUID brace/case normalization, honest NDIS evidence from Get-NetAdapter/MSFT_NetAdapter.PermanentAddress and MIB_IF_ROW2.PermanentPhysicalAddress, Bluetooth PAN/virtual adapters attempt class-key NetworkAddress safely or report skipped_unsupported, shared-prefix Wi-Fi/Bluetooth PAN sibling MACs stay coherent (same 5-byte prefix and preserved last-byte delta, LAA/global class rules), vwifimp/wanarp services deliberately left untouched; live NDIS PermanentAddress remains residual.',
@@ -299,7 +321,7 @@ $notes = @(
     '  V5.0.0: SMBIOS/UEFI+user-mode coherence: system UUID keeps the existing RFC4122 system-uuid hash for first 10 bytes and uses the same Ethernet/global netcfg v2 MAC derivation for its last 6 bytes (UEFI loader and CfgCtl mirror the same vectors; Wi-Fi LAA suffix edge differs by one bit and stays documented residual), Type 1 system serial/BIOS serial share the system-serial domain; immediate mssmbios\Data\SMBiosData cache patch/restore/scrub from journaled originals (registry cache is the single validated source (registry cache is the single validated source; raw/cache mismatch prefers cache without split-brain; firmware raw table stays original until UEFI reboot; Type 127 trailing padding trimmed to UEFI table shape)), consistency reports SMBIOS cache alignment hashes/booleans only, GPU derived_v4 INFO-only.',
     '  V5.0.0: disk serial realism: filter preserves a bounded manufacturer prefix (generic <=6 alnum, Windows NVMe OUI-style 4x4 hex serial first two groups = 8 alnum), entropy cap derives at least half the alnum characters / preserves <= half (preserve 0 when alnum < 8), keeps punctuation/case classes and all-hex serials hex-shaped, handles placeholder/short/empty safely; same derivation across StorageDeviceProperty/descriptor/NVMe/ATA/VPD/spaceport surfaces.',
     '  V5.0.0: security baseline no-op minimization and exact restore tracking: HVCI/VBS values cleared when explicit value is enabled or effective state (Win32_DeviceGuard) is enabled/unknown, vulnerable-driver blocklist set to 0 only when not already 0, Defender exclusions added only if missing and baseline tracks preexisted/added per path so restore removes only ones kaspoof added; no Defender real-time/IOAV/behavior/tamper changes; restore removes baseline only after registry+exclusion restore succeeds.',
-    '  V5.0.0 restore fix: registry value restore recreates the self-healing SYSTEM\HardwareConfig\Current key if deep-clean/trace purge removed it after apply; deep-clean skips deleting Current/LastConfig while cfg-journal.dat is active; restore/mac/edid/smbios native calls run with EAP=Continue and a non-zero cfgctl restore rc is surfaced with the journal kept instead of aborting on stderr. Verified on LAPTOP restore path after apply-before-reboot (170 records undone, journal removed, Current recreated).',
+    '  V5.0.0 restore fix: registry value restore recreates the self-healing SYSTEM\HardwareConfig\Current key if deep-clean/trace purge removed it after apply; deep-clean skips deleting Current/LastConfig while state1.dat is active; restore/mac/edid/smbios native calls run with EAP=Continue and a non-zero cfgctl restore rc is surfaced with the journal kept instead of aborting on stderr. Verified on LAPTOP restore path after apply-before-reboot (170 records undone, journal removed, Current recreated).',
     '  V5.0.0: cross-layer gaps/residuals remain documented: live kernel NDIS PermanentAddress/Bluetooth BD_ADDR, firmware raw SMBIOS/ACPI/MSDM, live GPU driver/DXGI/NVAPI/NVML UUIDs, live SPP/WMI activation state/tokens.dat and product-key bytes, temp two-phase flow before UEFI reboot (user-mode SMBIOS cache only until reboot). Real-hardware V5 validation is pending/not done: the LAPTOP state was changed by the Sync run (hostname/MachineGuid/volume serials plus AsIO3.sys/Asusgio3) and must be re-baselined or reimaged first.',
     '  Post-5.0.1 network/monitor residual layer: ARP/gateway neighbor enabled by default and safe for IPv4 and IPv6 (per-family route-checked, gateway-row-only replace, verified with dynamic/IPv6 ResolveIpNetEntry2 fallback, journaled original state/MAC restore, scrub-net reapply after reboot, no raw gateway/MAC output); InterfaceGuid/NetCfgInstanceId rotation intentionally disabled (miniport binding) with honest residual; nicpnp covers Bluetooth/virtual/WAN class keys without hardware-ID tokens (PCI/USB IDs derived); static DNS Domain/SearchList + all OneSettings deviceid copies + DUID copies + new saved NetworkList profiles/signature DnsSuffix/gateway MAC scrubbed with write-ahead journal + consistency profile GUID v4/derived name/gateway/suffix checks for boot-discovered persistent values; OemCfgNetScrub 20s boot delay + DHCP 50036-50041/NetworkProfile event triggers + removed before cfgctl restore; Bluetooth/virtual keyword_limit reporting with vwifimp/wanarp untouched; monitor EDID replaces all block-0 0xFC Name/0xFF Serial descriptors with plausibility enforcement (registered PNP code, valid product, numeric+text serial changed together, allowed week/year, checksum), reapply restores EDID/EDID_OVERRIDE when PnP resets it, consistency checks live plausibility/journal-derived EDID/serial-change/Name/Serial/no-original-tokens; host tests added; hardware validation pending.',
     '',
@@ -313,18 +335,18 @@ $notes = @(
 if ($byovd) {
     $notes += @(
         'x64 BYOVD extras auto-configured before restart: VulnerableDriverBlocklistEnable=0, HVCI/VBS OFF,',
-        '  Defender exclusions for C:\OemCfgLab + C:\ProgramData\OemCfg. Secure Boot must still be disabled',
+        '  Defender exclusions for C:\ProgramData\Microsoft\Windows\CacheData\app + C:\ProgramData\Microsoft\Windows\CacheData. Secure Boot must still be disabled',
         '  manually in BIOS/UEFI (unsigned UEFI SMBIOS loader). Third-party AV/EDR may need an exclusion.',
         '',
         'INSTALL (elevated PowerShell, from the extracted folder):',
-        '  .\install-release.ps1            # copies files to C:\OemCfgLab + C:\ProgramData\OemCfg',
-        '  C:\OemCfgLab\kaspoof.exe                # GUI -> New identity -> Apply -> Restart now',
-        '  or:  powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode new-identity',
+        '  .\install-release.ps1            # copies files to C:\ProgramData\Microsoft\Windows\CacheData\app + C:\ProgramData\Microsoft\Windows\CacheData',
+        '  C:\ProgramData\Microsoft\Windows\CacheData\app\winapp.exe                # GUI -> New identity -> Apply -> Restart now',
+        '  or:  powershell -File C:\ProgramData\Microsoft\Windows\CacheData\app\sys\host.ps1 -Mode new-identity',
         '',
         'TWO-PHASE (x64 BYOVD; phase 2 manual once per boot):',
         '  After restart run manual Load disk driver (Phase 2) to load the disk filter and sync storage cache:',
-        '  powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode load-driver (or GUI button; idempotent refresh)',
-        '  Then: powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode verify',
+        '  powershell -File C:\ProgramData\Microsoft\Windows\CacheData\app\sys\host.ps1 -Mode load-driver (or GUI button; idempotent refresh)',
+        '  Then: powershell -File C:\ProgramData\Microsoft\Windows\CacheData\app\sys\host.ps1 -Mode verify',
         '  Model/SerialNumber/FirmwareVersion/UniqueId of Get-Disk, Win32_DiskDrive and raw IOCTLs are spoofed;',
         '  Get-PhysicalDisk.UniqueId is synced through spaceport drive-info patching (EUI/NAA hex forms);',
         '  residuals: PNPDeviceID, Enum\SCSI/instance IDs, non-hex provider ID formats / missing spaceport.',
@@ -346,10 +368,10 @@ if ($byovd) {
         '',
         'INSTALL (elevated PowerShell, from the extracted folder):',
         '  .\install-release.ps1',
-        '  C:\OemCfgLab\kaspoof.exe  ->  New identity -> Apply -> Restart now',
+        '  C:\ProgramData\Microsoft\Windows\CacheData\app\winapp.exe  ->  New identity -> Apply -> Restart now',
         '',
         'VERIFY AFTER RESTART:',
-        '  powershell -File C:\OemCfgLab\lab\final\kaspoof.ps1 -Mode verify'
+        '  powershell -File C:\ProgramData\Microsoft\Windows\CacheData\app\sys\host.ps1 -Mode verify'
     )
 }
 $notes += @(
@@ -357,7 +379,7 @@ $notes += @(
     'CLI: status | verify | new-identity | load-driver | unload-driver | restore | deep-clean | preflight | repair | backup-seed | restore-seed | profile-*',
     'GUI: English.',
     '',
-    'FILES: OemCfgLab\lab (runtime tree), OemCfgData (cfgctl.exe, procctl.exe, UEFI SMBIOS app' + $(if ($byovd) { ', OemCfgLoader.exe (embedded encrypted filter/vulnerable driver)' } else { '' }) + '), SOURCE-HASHES.txt, MANIFEST.txt.'
+    'FILES: app\sys (runtime tree), data (devctl.exe, procmod.exe, UEFI SMBIOS app' + $(if ($byovd) { ', drvldr.exe (embedded encrypted filter/vulnerable driver)' } else { '' }) + '), SOURCE-HASHES.txt, MANIFEST.txt.'
 )
 Set-Content -LiteralPath (Join-Path $stage 'RELEASE-NOTES.txt') -Value $notes -Encoding UTF8
 
@@ -420,4 +442,4 @@ Write-Output ('setup_sha256=' + $setupHash)
 Write-Output ('files=' + ((Get-ChildItem -LiteralPath $stage -Recurse -File | ForEach-Object { $_.FullName.Substring($stage.Length).TrimStart('\') }) -join ','))
 Write-Output ('manifest_lines=' + $manifest.Count)
 Write-Output ('docs_copied=' + $docCount)
-Write-Output ('uefi_sha256=' + (Get-FileHash -LiteralPath (Join-Path $stage ('OemCfgData\uefi\oemcfg-' + $Arch + '.efi')) -Algorithm SHA256).Hash.ToLower())
+Write-Output ('uefi_sha256=' + (Get-FileHash -LiteralPath (Join-Path $stage ('data\uefi\fwcfg-' + $Arch + '.efi')) -Algorithm SHA256).Hash.ToLower())

@@ -12,6 +12,7 @@ state at each checkpoint. A successful run leaves the VM reset/uninstalled.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -22,8 +23,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from hwid_lab.lab import Lab, LabError, load_config  # noqa: E402
 
-KASPOOF = r"C:\OemCfgLab\lab\final\kaspoof.ps1"
-MODE = r"C:\ProgramData\OemCfg"
+KASPOOF = r"C:\ProgramData\Microsoft\Windows\CacheData\app\sys\host.ps1"
+MODE = r"C:\ProgramData\Microsoft\Windows\CacheData"
 
 
 def log(msg: str) -> None:
@@ -118,7 +119,7 @@ class E2E:
         guest_setup = MODE + "\\" + self.setup.name
         self.lab.push_file("work", self.setup, guest_setup, label="e2e-push-setup")
         self.ps(
-            "Add-MpPreference -ExclusionPath 'C:\\ProgramData\\OemCfg','C:\\OemCfgLab',$env:TEMP -ErrorAction SilentlyContinue; exit 0",
+            "Add-MpPreference -ExclusionPath 'C:\\ProgramData\\Microsoft\\Windows\\CacheData',$env:TEMP -ErrorAction SilentlyContinue; exit 0",
             label="e2e-defender-excl",
         )
         out, _ = self.ps(
@@ -128,7 +129,7 @@ class E2E:
         )
         self.assert_contains(out, "setup_exit=0", "setup exit")
         out, _ = self.ps(
-            "Write-Output ('app=' + (Test-Path 'C:\\OemCfgLab\\kaspoof.exe')); "
+            "Write-Output ('app=' + (Test-Path 'C:\\ProgramData\\Microsoft\\Windows\\CacheData\\app\\winapp.exe')); "
             "Write-Output ('svc=' + [bool](Get-Service OemCfgFilter -ErrorAction SilentlyContinue)); "
             "Write-Output ('upper=' + ((Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4D36E967-E325-11CE-BFC1-08002BE10318}').UpperFilters -join ',')); "
             "Write-Output ('sys=' + (Test-Path 'C:\\Windows\\System32\\drivers\\OemCfgFilter.sys'))",
@@ -137,7 +138,7 @@ class E2E:
         self.assert_contains(out, "app=True", "app installed")
         self.assert_contains(out, "svc=False", "no kernel filter service in V3")
         self.assert_contains(out, "sys=False", "no kernel filter driver in V3")
-        out, _ = self.ps("Write-Output ('loader=' + (Test-Path 'C:\\ProgramData\\OemCfg\\OemCfgLoader.exe'))", label="e2e-loader-check")
+        out, _ = self.ps("Write-Output ('loader=' + (Test-Path 'C:\\ProgramData\\Microsoft\\Windows\\CacheData\\drvldr.exe'))", label="e2e-loader-check")
         self.loader_present = "loader=True" in out
         self.done.append("fresh install")
 
@@ -168,9 +169,9 @@ class E2E:
         if unexpected:
             raise AssertionError(f"unexpected post-apply failures: {fails}")
         out, _ = self.ps(
-            "$t = Get-ScheduledTask -TaskName OemCfgNetScrub -ErrorAction SilentlyContinue; "
+            "$t = Get-ScheduledTask -TaskName WindowsCacheMaintenance -ErrorAction SilentlyContinue; "
             "Write-Output ('task=' + [bool]$t); "
-            "$i = Get-ScheduledTaskInfo -TaskName OemCfgNetScrub -ErrorAction SilentlyContinue; "
+            "$i = Get-ScheduledTaskInfo -TaskName WindowsCacheMaintenance -ErrorAction SilentlyContinue; "
             "Write-Output ('task_rc=' + $(if ($i) { $i.LastTaskResult } else { -1 })); "
             "$s = Get-ChildItem 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList\\Signatures\\Unmanaged' | Select-Object -First 1; "
             "$sk = Get-ItemProperty $s.PSPath; "
@@ -200,8 +201,8 @@ class E2E:
             "Write-Output ('computer=' + (Get-CimInstance Win32_ComputerSystem).Name); "
             "Write-Output ('svc=' + [bool](Get-Service OemCfgFilter -ErrorAction SilentlyContinue)); "
             "Write-Output ('upper_ok=' + (((Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4D36E967-E325-11CE-BFC1-08002BE10318}' -ErrorAction SilentlyContinue).UpperFilters -join ',') -notmatch 'OemCfgFilter')); "
-            "Write-Output ('task=' + [bool](Get-ScheduledTask -TaskName OemCfgNetScrub -ErrorAction SilentlyContinue)); "
-            "Write-Output ('journal=' + (Test-Path 'C:\\ProgramData\\OemCfg\\cfg-journal.dat'))",
+            "Write-Output ('task=' + [bool](Get-ScheduledTask -TaskName WindowsCacheMaintenance -ErrorAction SilentlyContinue)); "
+            "Write-Output ('journal=' + (Test-Path 'C:\\ProgramData\\Microsoft\\Windows\\CacheData\\state1.dat'))",
             label="e2e-original-check",
         )
         self.assert_contains(out, "computer=" + self.original_computer, "original computer name")
@@ -236,8 +237,8 @@ class E2E:
         status = self.status_text()
         self.assert_contains(status, "STATE: ORIGINAL", "ORIGINAL after rollback")
         out, _ = self.ps(
-            "Write-Output ('journal=' + (Test-Path 'C:\\ProgramData\\OemCfg\\cfg-journal.dat')); "
-            "Write-Output ('task=' + [bool](Get-ScheduledTask -TaskName OemCfgNetScrub -ErrorAction SilentlyContinue))",
+            "Write-Output ('journal=' + (Test-Path 'C:\\ProgramData\\Microsoft\\Windows\\CacheData\\state1.dat')); "
+            "Write-Output ('task=' + [bool](Get-ScheduledTask -TaskName WindowsCacheMaintenance -ErrorAction SilentlyContinue))",
             label="e2e-rollback-check",
         )
         self.assert_contains(out, "journal=False", "journal absent after rollback")
@@ -276,13 +277,13 @@ class E2E:
         )
         self.assert_contains(out, "setup_exit=0", "upgrade setup exit")
         out, _ = self.ps(
-            "$j = (& 'C:\\ProgramData\\OemCfg\\cfgctl.exe' status --json | Out-String | ConvertFrom-Json); "
-            "Write-Output ('seed=' + $j.journal.seed); "
-            "Write-Output ('task=' + [bool](Get-ScheduledTask -TaskName OemCfgNetScrub -ErrorAction SilentlyContinue)); "
-            "Write-Output ('journal=' + (Test-Path 'C:\\ProgramData\\OemCfg\\cfg-journal.dat'))",
+            "$j = (& 'C:\\ProgramData\\Microsoft\\Windows\\CacheData\\devctl.exe' status --json | Out-String | ConvertFrom-Json); "
+            "Write-Output ('seed_fp=' + $j.journal.seed_fp); "
+            "Write-Output ('task=' + [bool](Get-ScheduledTask -TaskName WindowsCacheMaintenance -ErrorAction SilentlyContinue)); "
+            "Write-Output ('journal=' + (Test-Path 'C:\\ProgramData\\Microsoft\\Windows\\CacheData\\state1.dat'))",
             label="e2e-upgrade-check",
         )
-        self.assert_contains(out, "seed=" + self.seed, "seed preserved on upgrade")
+        self.assert_contains(out, "seed_fp=" + hashlib.sha256(self.seed.encode()).hexdigest()[:12], "seed preserved on upgrade")
         self.assert_contains(out, "task=True", "task preserved on upgrade")
         self.assert_contains(out, "journal=True", "journal preserved on upgrade")
         self.done.append("upgrade install")
@@ -295,9 +296,9 @@ class E2E:
         out, _ = self.ps(
             "Write-Output ('computer=' + (Get-CimInstance Win32_ComputerSystem).Name); "
             "Write-Output ('svc=' + [bool](Get-Service OemCfgFilter -ErrorAction SilentlyContinue)); "
-            "Write-Output ('task=' + [bool](Get-ScheduledTask -TaskName OemCfgNetScrub -ErrorAction SilentlyContinue)); "
-            "Write-Output ('repo=' + (Test-Path 'C:\\OemCfgLab')); "
-            "Write-Output ('pd=' + (Test-Path 'C:\\ProgramData\\OemCfg')); "
+            "Write-Output ('task=' + [bool](Get-ScheduledTask -TaskName WindowsCacheMaintenance -ErrorAction SilentlyContinue)); "
+            "Write-Output ('repo=' + (Test-Path 'C:\\ProgramData\\Microsoft\\Windows\\CacheData\\app')); "
+            "Write-Output ('pd=' + (Test-Path 'C:\\ProgramData\\Microsoft\\Windows\\CacheData')); Write-Output ('legacy_pd=' + (Test-Path 'C:\\ProgramData\\OemCfg')); Write-Output ('legacy_repo=' + (Test-Path 'C:\\OemCfgLab')); "
             "Write-Output ('upper_ok=' + (((Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4D36E967-E325-11CE-BFC1-08002BE10318}' -ErrorAction SilentlyContinue).UpperFilters -join ',') -notmatch 'OemCfgFilter')); "
             "Write-Output ('driver_sys=' + (Test-Path 'C:\\Windows\\System32\\drivers\\OemCfgFilter.sys')); "
             "Write-Output ('certs=' + @(Get-ChildItem Cert:\\LocalMachine\\My,Cert:\\LocalMachine\\Root -ErrorAction SilentlyContinue | Where-Object { $_.Subject -eq 'CN=OEM Configuration Filter' }).Count)",

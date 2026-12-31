@@ -74,10 +74,16 @@ param(
     [ValidateSet('status', 'apply', 'revert', 'preview', 'reapply')]
     [string]$Action = 'status',
     [string]$Seed = '',
-    [string]$Journal = 'C:\ProgramData\OemCfg\edid-journal.dat',
+    [string]$Journal = 'C:\ProgramData\Microsoft\Windows\CacheData\state3.dat',
     [string]$File = '',
-    [string]$Out = ''
+    [string]$Out = '',
+    [switch]$SeedStdin
 )
+if ($SeedStdin) {
+    $Seed = [Console]::In.ReadLine()
+    if ($null -eq $Seed) { $Seed = '' }
+    $Seed = ([string]$Seed).Trim()
+}
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
 
@@ -796,27 +802,68 @@ function Test-EdidAllBlockChecksums([byte[]]$data) {
     return $true
 }
 
+function Protect-SeedToken([string]$seed) {
+    $key = [Text.Encoding]::ASCII.GetBytes('hwidlab/seed-store/v1')
+    $sb = [Text.Encoding]::UTF8.GetBytes($seed)
+    $out = New-Object System.Text.StringBuilder
+    [void]$out.Append('s2:')
+    for ($i = 0; $i -lt $sb.Length; $i++) {
+        $k = ([int]$key[$i % $key.Length] -bxor (($i * 0x3D + 0x5A) -band 0xFF))
+        $c = ([int]$sb[$i] -bxor $k)
+        [void]$out.Append($c.ToString('x2'))
+    }
+    return $out.ToString()
+}
+function Unprotect-SeedToken([string]$token) {
+    if (-not $token) { return '' }
+    $t = ([string]$token).Trim()
+    if ($t -notmatch '\As2:([0-9a-fA-F]+)\z') { return '' }
+    $hex = $Matches[1]
+    if ($hex.Length -lt 2 -or ($hex.Length % 2) -ne 0 -or ($hex.Length / 2) -gt 63) { return '' }
+    $key = [Text.Encoding]::ASCII.GetBytes('hwidlab/seed-store/v1')
+    $out = New-Object System.Text.StringBuilder
+    for ($i = 0; $i -lt ($hex.Length / 2); $i++) {
+        $b = [Convert]::ToByte($hex.Substring($i * 2, 2), 16)
+        $k = ([int]$key[$i % $key.Length] -bxor (($i * 0x3D + 0x5A) -band 0xFF))
+        $c = ([int]$b -bxor $k)
+        if ($c -lt 0x20 -or $c -gt 0x7E) { return '' }
+        [void]$out.Append([char]$c)
+    }
+    return $out.ToString()
+}
+function Get-SeedFingerprint([string]$seed) {
+    if (-not $seed) { return '<none>' }
+    return ([BitConverter]::ToString((Get-Sha $seed)) -replace '-', '').ToLower().Substring(0, 12)
+}
+function Get-JournalSeed($j) {
+    if ($null -eq $j) { return '' }
+    if ($j.PSObject.Properties.Name -contains 'seed_ref' -and $j.seed_ref) { return (Unprotect-SeedToken ([string]$j.seed_ref)) }
+    if ($j.PSObject.Properties.Name -contains 'seed' -and $j.seed) { return [string]$j.seed }
+    return ''
+}
 function Protect-Journal([string]$json) {
-    $ent = [Text.Encoding]::UTF8.GetBytes('hwidlab-edid-v1')
+    $ent = [Text.Encoding]::UTF8.GetBytes('win-state-edid-v2')
     $enc = [System.Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($json), $ent, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
     return [Convert]::ToBase64String($enc)
 }
-function Unprotect-Journal([string]$b64) {
-    $ent = [Text.Encoding]::UTF8.GetBytes('hwidlab-edid-v1')
+function Unprotect-Journal([string]$b64, [string]$entropy = 'win-state-edid-v2') {
+    $ent = [Text.Encoding]::UTF8.GetBytes($entropy)
     $dec = [System.Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($b64), $ent, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
     return [Text.Encoding]::UTF8.GetString($dec)
 }
 function Read-Journal {
     if (-not (Test-Path -LiteralPath $Journal)) { return $null }
     $lines = @(Get-Content -LiteralPath $Journal | Where-Object { $_ -and $_.Trim() })
-    if ($lines.Count -lt 2 -or $lines[0].Trim() -ne 'OEMCFG-EDID-V1') { throw 'bad EDID journal' }
-    return ((Unprotect-Journal $lines[1].Trim()) | ConvertFrom-Json)
+    $hdr = if ($lines.Count -ge 1) { $lines[0].Trim() } else { '' }
+    if ($lines.Count -lt 2 -or @('WIN-STATE-EDID-V2', 'OEMCFG-EDID-V1') -notcontains $hdr) { throw 'bad EDID journal' }
+    $ent = if ($hdr -eq 'WIN-STATE-EDID-V2') { 'win-state-edid-v2' } else { 'hwidlab-edid-v1' }
+    return ((Unprotect-Journal $lines[1].Trim() $ent) | ConvertFrom-Json)
 }
 function Save-EdidJournal($obj) {
     $dir = Split-Path -Parent $Journal
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
     $tmp = $Journal + '.tmp'
-    $text = @('OEMCFG-EDID-V1', (Protect-Journal ($obj | ConvertTo-Json -Depth 20 -Compress))) -join "`r`n"
+    $text = @('WIN-STATE-EDID-V2', (Protect-Journal ($obj | ConvertTo-Json -Depth 20 -Compress))) -join "`r`n"
     [IO.File]::WriteAllText($tmp, $text + "`r`n", [Text.Encoding]::ASCII)
     Move-Item -LiteralPath $tmp -Destination $Journal -Force
 }
@@ -845,7 +892,8 @@ if ($Action -eq 'reapply') {
     # left untouched so a replaced display is never overwritten.
     $j = $null
     try { $j = Read-Journal } catch { Write-Output 'reapply=journal_error'; exit 0 }
-    if (-not $j -or -not $j.seed) { Write-Output 'reapply=no_journal'; exit 0 }
+    $jSeed = Get-JournalSeed $j
+    if (-not $j -or -not $jSeed) { Write-Output 'reapply=no_journal'; exit 0 }
     $mons = @(Get-Monitors)
     $edits = New-Object System.Collections.ArrayList
     $editedSet = @{}
@@ -861,7 +909,7 @@ if ($Action -eq 'reapply') {
         if ($origFull.Length -lt 128) { continue }
         $origBlock = New-Object byte[] 128
         [Array]::Copy($origFull, 0, $origBlock, 0, 128)
-        $der = New-DerivedBlock $origBlock ([string]$j.seed)
+        $der = New-DerivedBlock $origBlock $jSeed
         $block = [byte[]]$der.block
         $derFull = New-Object byte[] $origFull.Length
         [Array]::Copy($origFull, 0, $derFull, 0, $origFull.Length)
@@ -937,7 +985,12 @@ if ($Action -eq 'status') {
     Write-Output ("monitors=" + $mons.Count)
     $j = $null
     try { $j = Read-Journal } catch { Write-Output ("journal_error=" + $_.Exception.Message) }
-    Write-Output ("journal=" + $(if ($j) { 'present' } else { 'absent' }) + " seed=" + $(if ($j) { [string]$j.seed } else { '' }))
+    $jSeedStatus = Get-JournalSeed $j
+    if ($j -and $jSeedStatus) {
+        Write-Output ("journal=present seed_ref=" + (Protect-SeedToken $jSeedStatus) + " seed_fp=" + (Get-SeedFingerprint $jSeedStatus))
+    } else {
+        Write-Output ("journal=" + $(if ($j) { 'present' } else { 'absent' }))
+    }
     Write-Output ("pnp_policy: active-value-scrub=True orphan-key-delete=True binary-cache-scrub=True live-edid-block0=True monitor-pnp-id-filter=True active-keypath-rewritten=False kernel_pnp_residual=True (live kernel filter owns active key path/EDID queries)")
     foreach ($m in $mons) {
         $e = $m.Edid
@@ -1082,7 +1135,7 @@ if ($Action -eq 'apply') {
     }
     $orphans = Get-OrphanMonitorKeys $present
     $pnpObj = [ordered]@{ valueEdits = @($pnpValueEdits.ToArray()); deletedKeys = @($orphans.entries) }
-    $obj = [ordered]@{ format = 'oemcfg-edid-journal-v2'; seed = $Seed; appliedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); entries = $entries; pnp = $pnpObj }
+    $obj = [ordered]@{ format = 'win-state-edid-journal-v2'; seed_ref = (Protect-SeedToken $Seed); appliedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); entries = $entries; pnp = $pnpObj }
     Save-EdidJournal $obj
 
     # Phase 2: apply mutations; journal already covers every original needed

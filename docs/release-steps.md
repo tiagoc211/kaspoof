@@ -13,17 +13,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\build-release.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\build-release.ps1 -Arch arm64
 ```
 
-Default output is under `C:\ProgramData\OemCfg\release` (or `-OutDir`):
+Default output is under `C:\ProgramData\Microsoft\Windows\CacheData\release` (or `-OutDir`):
 
-- `kaspoof-<version>[-arm64]\` (staging tree)
+- `kaspoof-<version>[-arm64]\` (staging tree: neutral `app\sys\...` runtime + `data\...` binaries)
 - `kaspoof-<version>[-arm64].zip` (+ `.sha256`)
 - `kaspoof-Setup-<version>[-arm64].exe` (+ `.sha256`) — single-file installer
 
 The script builds the selected arch `cfgctl.exe`, `procctl.exe`, and
-`oemcfg-<arch>.efi` from source, compiles `kaspoof.exe` (UAC-elevated launcher)
+`fwcfg-<arch>.efi` from source, compiles neutral `winapp.exe` (UAC-elevated launcher)
 and `kaspoof-Setup-<version>[-arm64].exe` (embedded payload), and writes
-`SOURCE-HASHES.txt` + `MANIFEST.txt`. On x64 it also builds `OemCfgFilter.sys`
-and then `OemCfgLoader.exe`, embedding XOR-obfuscated copies of the filter and
+`SOURCE-HASHES.txt` + `MANIFEST.txt`. On x64 it also builds `storflt.sys`
+and then `drvldr.exe`, embedding XOR-obfuscated copies of the filter and
 `iqvw64e.sys` (no plain `.sys` files are packaged); no driver signing is required.
 
 Builds are deterministic: MSVC `/Brepro`, Roslyn `csc /deterministic+ /debug-`
@@ -60,6 +60,12 @@ V3 BYOVD prerequisites (x64):
   installs a relocated ACPI XSDT/RSDT copy without TPM2/TCPA entries and drops
   SMBIOS Type 43 on the patched copy; restore/probe boot restores TPM
   visibility. If TPM stays enabled and unhidden, registry/log caches are
+- x64 only: installer auto-sets VulnerableDriverBlocklistEnable=0, HVCI/VBS off (pending restart) and Defender exclusions for the neutral runtime root; Secure Boot still must be disabled in BIOS
+- **TPM (recommended OFF)**: disable TPM in BIOS/UEFI firmware for the
+  complete TPM identity mitigation (`Get-Tpm`/WMI reports absent/not ready;
+  apply/scrub-net/restore still exit 0, no TPM service/device required, and
+  stale `Endorsement\EKCertStore`/`EKCertStoreECC`/`EKPub` registry caches are
+  still scrubbed). If TPM stays enabled in firmware, registry EK caches are
   scrubbed and re-scrubbed after boot, but direct TPM/TBS/TPM2 quote/credential
   or EK challenges still answer from hardware (documented residual). Modern
   EAC/FACEIT/Ricochet/ACE require TPM 2.0 + Secure Boot (FACEIT sends EK
@@ -68,12 +74,12 @@ V3 BYOVD prerequisites (x64):
   requirements are flagged honestly and not spoofed.
 
 1. Run `kaspoof-Setup-<version>.exe` as administrator.
-   - Copies files to `C:\OemCfgLab` + `C:\ProgramData\OemCfg` including the
+   - Copies files to `C:\ProgramData\Microsoft\Windows\CacheData\app` + `C:\ProgramData\Microsoft\Windows\CacheData` (legacy `C:\OemCfgLab`/`C:\ProgramData\OemCfg` state migrated/removed) including the
      V4 BYOVD loader with embedded filter/vulnerable payload on x64 (no plain
      `.sys` files, no boot driver install)
    - Cleans a legacy V2 `OemCfgFilter` filter/certificate if upgrading
    - Disables leftover `testsigning` if enabled (takes effect on next restart)
-   - Creates `kaspoof` Desktop + Start Menu shortcuts and launches the app
+   - Creates neutral `winapp` Desktop + Start Menu shortcuts (removes legacy `kaspoof` shortcut) and launches the app
 2. In **kaspoof**:
    - Status → **Preflight checks**: require `boot_ready=True` (`secure_boot=False`,
      `testsigning` not enabled, UEFI loader entry when SMBIOS patch is staged)
@@ -114,7 +120,7 @@ V3 BYOVD prerequisites (x64):
    - Confirm `Get-NetConnectionProfile` shows the derived profile name and
      internet connectivity still works after the network profile layer is applied
    - `kaspoof -Mode audit` → runs registry + filesystem leak audits if
-     `C:\ProgramData\OemCfg\audit-needles.txt` is present
+     `C:\ProgramData\Microsoft\Windows\CacheData\needles.dat` is present; `footprint-audit.ps1` also runs
 4. Test recovery:
    - `kaspoof -Mode restore -NoReboot` then restart; verify clean.
    - `kaspoof -Mode new-identity -Seed <seed> -NoReboot` then restart; verify again.
@@ -288,7 +294,8 @@ Implemented on the `t3/gpu-live-uuid-dxgi-nvapi-display` worktree:
 ## V5.0.1 hotfix release notes
 
 `lab/final/build-release.ps1` and `lab/final/verify-reproducible-build.ps1`
-now default to `5.0.1`. Two V5.0.0 regressions are fixed:
+now default to `5.0.1`. Two V5.0.0 regressions are fixed and the footprint/detection-tell
+layer is added:
 
 - **Restore after deep-clean**: `SYSTEM\HardwareConfig\Current` is recreated
   by `cfgctl restore` when deep-clean/trace purge removed it while the spoof
@@ -303,10 +310,46 @@ now default to `5.0.1`. Two V5.0.0 regressions are fixed:
   the renamed/non-ASCII Bluetooth adapter on LAPTOP). The apply loop now sets
   `$restartName = [string]$a.Name`; revert/apply identity handling is unchanged.
 
+- **Footprint / detection-tell layer**:
+  - Seed-at-rest v2 token `s2:<hex>` (shared by UEFI `seedv2=s2:...`, CfgCtl,
+    PowerShell, netcfg/edid, loader/driver) replaces plaintext ESP
+    `config.txt`/registry seed values; CfgCtl status/journal and kaspoof
+    status/log/JSON print only `seed_fp`/`seed_ref`, never raw seeds. Backup
+    and profile files use neutral `WIN-STATE-*` DPAPI headers, omit the
+    computer name and include `seed_fp` only; legacy headers still restore.
+  - Loader/CfgCtl/netcfg/edid/stage-uefi accept seed via stdin and kaspoof no
+    longer places the seed in child process arguments; loader wipes plaintext
+    copies after use.
+  - Neutral runtime layout `C:\ProgramData\Microsoft\Windows\CacheData` +
+    `app\sys` (`devctl.exe`, `procmod.exe`, `drvldr.exe`, `fwcfg.efi`,
+    `host.ps1`, `netapply.ps1`, `displaycfg.ps1`, `diag.ps1`,
+    `footprint.ps1`), hidden neutral task `WindowsCacheMaintenance`, neutral
+    ESP path `\EFI\System\fwcfg.efi` + `fwcfg.dat` with generic
+    `Windows Boot Manager` description, `winc:` control device prefix,
+    neutral journal/backup/profile headers. Install/apply/restore/deep-clean
+    migrate legacy `C:\ProgramData\OemCfg`/`C:\OemCfgLab` state and remove
+    legacy paths/tasks/services/filter/ESP/shortcuts.
+  - Deep-clean defaults now cover user Recent/JumpLists/CrashDumps, loaded-hive
+    MRU (`RunMRU`/`RecentDocs`/`TypedPaths`/`ComDlg32`/`UserAssist`/
+    `MountPoints2`/AppCompat `Store`), all-user PSReadLine history, targeted
+    event-log channels (full Setup/System/Application wipe stays opt-in),
+    WER, SetupAPI/Panther logs, Prefetch + ReadyBoot, Explorer caches and temp
+    leftovers; VSS/USN purge stays opt-in.
+  - `lab/footprint-audit.ps1` and `consistency-check.ps1` footprint checks
+    cover ESP/registry plaintext seeds, legacy names/tasks/services/boot/ESP,
+    runtime filenames, plaintext-seed/marker scans, process arguments and
+    listener checks; no Defender RTP/IOAV/tamper disabling and no C2/license
+    server. Residuals listed in `docs/v2-roadmap.md` (token is machine-local
+    obfuscation not hardware secret, active process-memory seed during apply,
+    neutral ESP path visible in NVRAM/ESP, pre-existing OS/EDR telemetry,
+    hardware-backed and mapped-filter surfaces).
+
 Host validation: `PYTHONPATH=src python3 -m pytest` (V5.0.1 contract tests
-included), CfgCtl x64 MSVC selftest 315 checks PASS, driver normal/ASAN+UBSAN
-and UEFI/SMBIOS vectors pass, x64/arm64 builds and reproducibility checks are
-recorded in `runs/release-5.0.1/SHA256SUMS.txt`.
+included, including `tests/test_footprint_contract.py`, UEFI/driver
+seed-token vectors), CfgCtl x64 MSVC selftest (updated to 315+ checks) PASS,
+driver normal/ASAN+UBSAN and UEFI/SMBIOS vectors pass; host-only validation
+recorded here. x64/arm64 builds and reproducibility checks are recorded in
+`runs/release-5.0.1/SHA256SUMS.txt` after the Windows build run.
 Full V5 real-hardware E2E (including post-reboot SMBIOS/verify on LAPTOP)
 remains pending due to the Sync-contaminated laptop baseline.
 

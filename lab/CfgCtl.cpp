@@ -226,10 +226,11 @@ using Mac6 = std::array<uint8_t, 6>;
 using Hash32 = std::array<uint8_t, 32>;
 
 const wchar_t* const kVersion = L"1.0.0";
-const wchar_t* const kProgramDir = L"C:\\ProgramData\\OemCfg";
-const wchar_t* const kJournalPath = L"C:\\ProgramData\\OemCfg\\cfg-journal.dat";
-const char* const kJournalMagic = "# cfgctl journal v1";
+const wchar_t* const kProgramDir = L"C:\\ProgramData\\Microsoft\\Windows\\CacheData";
+const wchar_t* const kJournalPath = L"C:\\ProgramData\\Microsoft\\Windows\\CacheData\\state1.dat";
+const char* const kJournalMagic = "# win-state journal v1";
 const char* const kJournalMagicLegacy = "# hwidctl journal v1";  // pre-rename journals
+const char* const kJournalMagicLegacy2 = "# cfgctl journal v1";  // v5.0.1 legacy journal
 
 // mssmbios keeps a copy of the raw SMBIOS table (RawSMBIOSData: 8-byte header
 // followed by the SMBIOS structure table). CfgCtl rewrites the same fields the
@@ -958,6 +959,73 @@ bool IsValidSeedText(const std::wstring& seed) {
         if (c < 0x20 || c > 0x7E) return false;
     }
     return true;
+}
+
+// Seed-at-rest token v2 (shared with UEFI/PowerShell/loader/driver):
+//   s2:<hex of seed_byte ^ key[i % klen] ^ ((i*0x3D + 0x5A) & 0xFF)>
+// The plaintext seed is never emitted by status/journal headers.
+static const char kSeedStoreKey[] = "hwidlab/seed-store/v1";
+void WipeText(std::string& s) {
+    if (!s.empty()) SecureZeroMemory(&s[0], s.size());
+    s.clear();
+}
+std::string SeedTokenEncode(const std::wstring& seed) {
+    const std::string raw = WideToUtf8(seed);
+    static const char hex[] = "0123456789abcdef";
+    const size_t kl = sizeof(kSeedStoreKey) - 1;
+    std::string out = "s2:";
+    for (size_t i = 0; i < raw.size(); ++i) {
+        unsigned char k = static_cast<unsigned char>(kSeedStoreKey[i % kl]) ^
+                          static_cast<unsigned char>((i * 0x3D + 0x5A) & 0xFF);
+        unsigned char c = static_cast<unsigned char>(raw[i]) ^ k;
+        out.push_back(hex[c >> 4]);
+        out.push_back(hex[c & 0x0F]);
+    }
+    std::string rawCopy = raw;
+    WipeText(rawCopy);
+    return out;
+}
+bool SeedTokenDecode(const std::string& tok, std::wstring* seed) {
+    if (!seed) return false;
+    seed->clear();
+    if (tok.size() < 5 || tok.compare(0, 3, "s2:") != 0) return false;
+    const size_t hexlen = tok.size() - 3;
+    if ((hexlen & 1u) || hexlen / 2 > 63) return false;
+    const size_t sl = hexlen / 2;
+    const size_t kl = sizeof(kSeedStoreKey) - 1;
+    std::string raw(sl, '\0');
+    for (size_t i = 0; i < sl; ++i) {
+        auto hv = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        int hi = hv(tok[3 + i * 2]);
+        int lo = hv(tok[3 + i * 2 + 1]);
+        if (hi < 0 || lo < 0) { WipeText(raw); return false; }
+        unsigned char k = static_cast<unsigned char>(kSeedStoreKey[i % kl]) ^
+                          static_cast<unsigned char>((i * 0x3D + 0x5A) & 0xFF);
+        raw[i] = static_cast<char>(((hi << 4) | lo) ^ k);
+    }
+    bool ok = true;
+    for (char c : raw) {
+        unsigned char u = static_cast<unsigned char>(c);
+        if (u < 0x20 || u > 0x7E) { ok = false; break; }
+    }
+    if (ok) {
+        std::wstring w = Utf8ToWide(raw);
+        if (IsValidSeedText(w)) *seed = w; else ok = false;
+    }
+    WipeText(raw);
+    return ok;
+}
+std::wstring SeedFingerprint(const std::wstring& seed) {
+    Hash32 h = Sha256(WideToUtf8(seed));
+    static const wchar_t hex[] = L"0123456789abcdef";
+    std::wstring out;
+    for (size_t i = 0; i < 12; ++i) out.push_back(hex[(h[i] >> 4) & 0xF]), out.push_back(hex[h[i] & 0xF]);
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -2139,7 +2207,7 @@ std::string CheckedField(const std::wstring& text) {
 
 // Journal v2: originals are stored XOR-obfuscated (keystream chained from
 // SHA-256("hwidlab/journal/v2/" + seed)) and base64-encoded so a plain string
-// scan of C:\ProgramData\OemCfg does not reveal the original identifiers.
+// scan of C:\ProgramData\Microsoft\Windows\CacheData does not reveal the original identifiers.
 std::string JournalXor(const std::string& seed, std::string data) {
     Hash32 key = Sha256("hwidlab/journal/v2/" + seed);
     size_t pos = 0;
@@ -2189,8 +2257,9 @@ std::string JournalUnbase64(const std::string& text) {
 // Journal v3: the complete v2 text (XOR body + seed header) is wrapped with
 // Windows DPAPI at machine scope. Without this machine's DPAPI key the file
 // cannot be decoded even though the seed is present on the machine.
-static const char kJournalV3Magic[] = "# cfgctl journal v3";
+static const char kJournalV3Magic[] = "# win-state journal v3";
 static const char kJournalV3MagicLegacy[] = "# hwidctl journal v3";  // pre-rename journals
+static const char kJournalV3MagicLegacy2[] = "# cfgctl journal v3";  // v5.0.1 legacy journal
 std::string JournalProtect(const std::string& plain, bool* ok) {
     static const char kEntropy[] = "hwidlab/journal/v3";
     DATA_BLOB in, out, ent;
@@ -2198,7 +2267,7 @@ std::string JournalProtect(const std::string& plain, bool* ok) {
     in.cbData = static_cast<DWORD>(plain.size());
     ent.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kEntropy));
     ent.cbData = static_cast<DWORD>(sizeof(kEntropy) - 1);
-    if (!CryptProtectData(&in, L"oemcfg journal", &ent, nullptr, nullptr,
+    if (!CryptProtectData(&in, L"state store", &ent, nullptr, nullptr,
                           CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &out)) {
         if (ok) *ok = false;
         return std::string();
@@ -2247,8 +2316,8 @@ std::string JournalEncode(const std::wstring& seed, const std::vector<JournalRec
         }
         body += "\n";
     }
-    std::string v2 = "# cfgctl journal v2\n";
-    v2 += "# seed " + HexEncode(StringToBytes(seedUtf8)) + "\n";
+    std::string v2 = "# win-state journal v2\n";
+    v2 += "# seedv2 " + SeedTokenEncode(seed) + "\n";
     if (tpmLayer == 1) v2 += "# tpm-layer active\n";
     else if (tpmLayer == 0) v2 += "# tpm-layer skipped\n";
     if (productKeysActive) v2 += "# activation-product-keys active\n";
@@ -2290,13 +2359,18 @@ JournalFile JournalDecodeV1(const std::string& text) {
         if (pos == std::string::npos) break;
         start = pos + 1;
     }
-    if (lines.empty() || (lines[0] != kJournalMagic && lines[0] != kJournalMagicLegacy)) throw AppError("journal magic header missing", 1);
+    if (lines.empty() || (lines[0] != kJournalMagic && lines[0] != kJournalMagicLegacy && lines[0] != kJournalMagicLegacy2)) throw AppError("journal magic header missing", 1);
     for (size_t i = 1; i < lines.size(); ++i) {
         const std::string& line = lines[i];
         if (line.empty()) continue;
         if (line[0] == '#') {
             const std::string prefix = "# seed ";
-            if (line.compare(0, prefix.size(), prefix) == 0) {
+            const std::string prefixV2 = "# seedv2 ";
+            if (line.compare(0, prefixV2.size(), prefixV2) == 0) {
+                if (!SeedTokenDecode(line.substr(prefixV2.size()), &out.seed)) {
+                    throw AppError("journal has an invalid seed header", 1);
+                }
+            } else if (line.compare(0, prefix.size(), prefix) == 0) {
                 try {
                     out.seed = Utf8ToWide(BytesToString(HexDecode(line.substr(prefix.size()))));
                 } catch (const std::exception&) {
@@ -2363,7 +2437,8 @@ JournalFile JournalDecodeV1(const std::string& text) {
 JournalFile JournalDecode(const std::string& text) {
     // v3 container: "# cfgctl journal v3" / <base64 DPAPI blob of the v2 text>
     const bool isV3 = text.compare(0, sizeof(kJournalV3Magic) - 1, kJournalV3Magic) == 0 ||
-                      text.compare(0, sizeof(kJournalV3MagicLegacy) - 1, kJournalV3MagicLegacy) == 0;
+                      text.compare(0, sizeof(kJournalV3MagicLegacy) - 1, kJournalV3MagicLegacy) == 0 ||
+                      text.compare(0, sizeof(kJournalV3MagicLegacy2) - 1, kJournalV3MagicLegacy2) == 0;
     if (isV3) {
         size_t p1 = text.find('\n');
         std::string blob;
@@ -2380,13 +2455,18 @@ JournalFile JournalDecode(const std::string& text) {
     }
     // v2 container: "# cfgctl journal v2" / "# seed <hex>" / optional
     // "# tpm-layer ..." comment / <base64 blob (possibly line-wrapped)>
-    const std::string v2magic = "# cfgctl journal v2";
+    const std::string v2magic = "# win-state journal v2";
     const std::string v2magicLegacy = "# hwidctl journal v2";
-    if (text.compare(0, v2magic.size(), v2magic) == 0 || text.compare(0, v2magicLegacy.size(), v2magicLegacy) == 0) {
+    const std::string v2magicLegacy2 = "# cfgctl journal v2";
+    if (text.compare(0, v2magic.size(), v2magic) == 0 ||
+        text.compare(0, v2magicLegacy.size(), v2magicLegacy) == 0 ||
+        text.compare(0, v2magicLegacy2.size(), v2magicLegacy2) == 0) {
         size_t p1 = text.find('\n');
         if (p1 == std::string::npos) throw AppError("journal v2 truncated", 1);
         const std::string prefix = "# seed ";
+        const std::string prefixV2 = "# seedv2 ";
         std::string seedHeader;
+        bool seedIsV2 = false;
         std::string extraHeaders;
         std::string blob;
         bool inBlob = false;
@@ -2396,8 +2476,12 @@ JournalFile JournalDecode(const std::string& text) {
             std::string line = (eol == std::string::npos) ? text.substr(pos) : text.substr(pos, eol - pos);
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (!inBlob && !line.empty() && line[0] == '#') {
-                if (line.compare(0, prefix.size(), prefix) == 0) {
+                if (line.compare(0, prefixV2.size(), prefixV2) == 0) {
+                    seedHeader = line.substr(prefixV2.size());
+                    seedIsV2 = true;
+                } else if (line.compare(0, prefix.size(), prefix) == 0) {
                     seedHeader = line.substr(prefix.size());
+                    seedIsV2 = false;
                 } else if (line == "# tpm-layer active" || line == "# tpm-layer skipped" ||
                            line == "# activation-product-keys active" ||
                            line == "# spp-tokens active" || line == "# machine-sid active") {
@@ -2413,10 +2497,20 @@ JournalFile JournalDecode(const std::string& text) {
             pos = eol + 1;
         }
         if (seedHeader.empty()) throw AppError("journal v2 seed header missing", 1);
-        const std::string seedUtf8 = BytesToString(HexDecode(seedHeader));
+        std::string seedUtf8;
+        if (seedIsV2) {
+            std::wstring seedW;
+            if (!SeedTokenDecode(seedHeader, &seedW)) throw AppError("journal has an invalid seed header", 1);
+            seedUtf8 = WideToUtf8(seedW);
+        } else {
+            seedUtf8 = BytesToString(HexDecode(seedHeader));
+        }
         const std::string body = JournalXor(seedUtf8, JournalUnbase64(blob));
-        return JournalDecodeV1(std::string(kJournalMagic) + "\n# seed " + seedHeader + "\n" +
-                               extraHeaders + body);
+        std::string v1Header = std::string(kJournalMagic) + "\n# seed " +
+                               HexEncode(StringToBytes(seedUtf8)) + "\n";
+        std::string decodeV1 = v1Header + extraHeaders + body;
+        WipeText(seedUtf8);
+        return JournalDecodeV1(decodeV1);
     }
     return JournalDecodeV1(text);
 }
@@ -2479,6 +2573,24 @@ bool WriteFileBytesFlushed(const std::wstring& path, const Bytes& data) {
     return ok != FALSE;
 }
 
+std::wstring ReadStdinLineWide() {
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    if (h == INVALID_HANDLE_VALUE || h == nullptr) return std::wstring();
+    std::string bytes;
+    char buf[256];
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(h, buf, sizeof(buf), &got, nullptr) || got == 0) break;
+        bytes.append(buf, got);
+        if (bytes.size() >= 258 || bytes.find('\n') != std::string::npos) break;
+    }
+    while (!bytes.empty() && (bytes.back() == '\n' || bytes.back() == '\r' || bytes.back() == ' ' || bytes.back() == '\t')) bytes.pop_back();
+    while (!bytes.empty() && (bytes.front() == ' ' || bytes.front() == '\t' || bytes.front() == '\r' || bytes.front() == '\n')) bytes.erase(bytes.begin());
+    std::wstring out = Utf8ToWide(bytes);
+    if (!bytes.empty()) SecureZeroMemory(&bytes[0], bytes.size());
+    return out;
+}
+
 std::string ReadTextFile(const std::wstring& path) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -2520,53 +2632,6 @@ void WriteTextFileFlushed(const std::wstring& path, const std::string& text) {
         throw AppError(WideToUtf8(Win32ErrorText(L"flush " + path, err)));
     }
     CloseHandle(h);
-}
-
-bool ReadFileBytes(const std::wstring& path, Bytes& out) {
-    out.clear();
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER size{};
-    if (!GetFileSizeEx(h, &size) || size.QuadPart < 0 || size.QuadPart > 64ll * 1024 * 1024) {
-        CloseHandle(h);
-        return false;
-    }
-    out.resize(static_cast<size_t>(size.QuadPart));
-    size_t done = 0;
-    while (done < out.size()) {
-        DWORD got = 0;
-        const DWORD want = static_cast<DWORD>(std::min<size_t>(out.size() - done, 1024 * 1024));
-        if (!ReadFile(h, out.data() + done, want, &got, nullptr) || got == 0) {
-            CloseHandle(h);
-            out.clear();
-            return false;
-        }
-        done += got;
-    }
-    CloseHandle(h);
-    return true;
-}
-
-bool WriteFileBytesFlushed(const std::wstring& path, const Bytes& data) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    size_t done = 0;
-    bool ok = true;
-    while (done < data.size()) {
-        DWORD wrote = 0;
-        const DWORD want = static_cast<DWORD>(std::min<size_t>(data.size() - done, 1024 * 1024));
-        if (!WriteFile(h, data.data() + done, want, &wrote, nullptr) || wrote == 0) {
-            ok = false;
-            break;
-        }
-        done += wrote;
-    }
-    if (ok && !FlushFileBuffers(h)) ok = false;
-    CloseHandle(h);
-    return ok;
 }
 
 std::string Sha256HexBytes(const Bytes& data) {
@@ -2767,8 +2832,11 @@ struct VolumeChange {
 struct FileChange {
     std::wstring path;
     bool oldExists = false;
-    Bytes oldData;
     bool remove = false;
+    bool existed = false;
+    bool mutate = false;
+    Bytes oldData;
+    Bytes newData;
 };
 
 // Fixed NTFS volumes by drive letter (C:, D:, E:, ...), sorted.
@@ -7099,13 +7167,7 @@ struct KeyOp {
     RegTree newTree;
 };
 
-struct FileChange {
-    std::wstring path;
-    bool existed = false;
-    bool mutate = false;
-    Bytes oldData;
-    Bytes newData;
-};
+
 
 // Live GPU/monitor kernel map (gpu-live-map.dat): obfuscated originals ->
 // derived string/UUID/PCI pairs handed by the BYOVD loader to OemCfgFilter so
@@ -15000,6 +15062,15 @@ struct StatusSnapshot {
     std::wstring permanentMacError;
 };
 
+std::wstring RedactStatusId(const std::wstring& v) {
+    if (v.empty() || v == L"<absent>") return v;
+    Hash32 h = Sha256(WideToUtf8(v));
+    static const wchar_t hex[] = L"0123456789abcdef";
+    std::wstring out = L"sha256:";
+    for (size_t i = 0; i < 16; ++i) out.push_back(hex[(h[i] >> 4) & 0xF]), out.push_back(hex[h[i] & 0xF]);
+    return out;
+}
+
 std::wstring RegValueTextOrAbsent(const RegValue& v) {
     if (!v.exists) return L"<absent>";
     if (v.type == REG_SZ || v.type == REG_EXPAND_SZ) return RegStringFromBytes(v.data);
@@ -15078,6 +15149,16 @@ StatusSnapshot CollectStatus() {
         s.permanentMacOk = false;
         s.permanentMacError = Utf8ToWide(exc.what());
     }
+    // Status is diagnostic: never print raw identifiers/serials/UUIDs/MACs.
+    s.machineGuid = RedactStatusId(s.machineGuid);
+    for (auto& hp : s.hwProfiles) hp.second = RedactStatusId(hp.second);
+    s.telemetryId = RedactStatusId(s.telemetryId);
+    s.vbrSerial = RedactStatusId(s.vbrSerial);
+    s.vbrLow = RedactStatusId(s.vbrLow);
+    s.vbrBackupSerial = RedactStatusId(s.vbrBackupSerial);
+    s.win32Serial = RedactStatusId(s.win32Serial);
+    if (!s.gateway.empty()) s.gateway = RedactStatusId(s.gateway);
+    if (!s.neighborMac.empty()) s.neighborMac = RedactStatusId(s.neighborMac);
     return s;
 }
 
@@ -15090,7 +15171,10 @@ int CmdStatus(bool asJson) {
             out += ", \"parsed\": " + std::string(s.journalParsed ? "true" : "false");
             if (s.journalParsed) {
                 out += ", \"records\": " + std::to_string(s.journalRecords);
-                out += ", \"seed\": " + JsonQuote(s.journalSeed);
+                if (IsValidSeedText(s.journalSeed)) {
+                    out += ", \"seed_fp\": " + JsonQuote(SeedFingerprint(s.journalSeed));
+                    out += ", \"seed_ref\": " + JsonQuote(SeedTokenEncode(s.journalSeed));
+                }
             } else {
                 out += ", \"error\": " + JsonQuote(s.journalErrorDetail);
             }
@@ -15159,7 +15243,7 @@ int CmdStatus(bool asJson) {
 
     Print(L"journal: " + (s.journalExists
                              ? (s.journalParsed ? L"present (" + std::to_wstring(s.journalRecords) +
-                                                      L" record(s), seed=" + s.journalSeed + L")"
+                                                      L" record(s), seed_fp=" + SeedFingerprint(s.journalSeed) + L")"
                                                 : L"present but unreadable: " + s.journalErrorDetail)
                              : L"absent"));
     Print(L"tpm: layerActive=" + std::wstring(s.tpmLayerActive ? L"true" : L"false") +
@@ -17447,7 +17531,7 @@ int CmdSelftest() {
     recs.push_back(keyrec);
     const std::wstring journalSeed = L"OEMCFG-A4C1E7A9";  // Master seed that looks like real OEM catalog code
     const std::string encoded = JournalEncode(journalSeed, recs);
-    check(encoded.rfind("# cfgctl journal v3\n", 0) == 0, "journal v3 magic (DPAPI)");
+    check(encoded.rfind("# win-state journal v3\n", 0) == 0, "journal v3 magic (DPAPI)");
     check(encoded.find("192.168") == std::string::npos && encoded.find("02-00-00") == std::string::npos,
           "journal v3 opaque");
     const JournalFile decoded = JournalDecode(encoded);
@@ -17593,10 +17677,10 @@ int CmdSelftest() {
 }
 
 void PrintHelp() {
-    Print(L"CfgCtl " + std::wstring(kVersion) + L" - OemCfg Phase 2 user-mode identifier layer");
+    Print(L"StateCtl " + std::wstring(kVersion) + L" - user-mode configuration state layer");
     Print(L"");
     Print(L"usage:");
-    Print(L"  CfgCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-storagectrl] [--skip-nicpnp] [--skip-arp] [--skip-netprof] [--skip-spp] [--spp-identifiers] [--product-keys] [--spp-tokens] [--skip-msa] [--machine-sid] [--skip-tpm]");
+    Print(L"  CfgCtl.exe apply [--seed TEXT | --seed-stdin] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-storagectrl] [--skip-nicpnp] [--skip-arp] [--skip-netprof] [--skip-spp] [--spp-identifiers] [--product-keys] [--spp-tokens] [--skip-msa] [--machine-sid] [--skip-tpm]");
     Print(L"      Journal original values, then set MachineGuid, hardware profile GUID(s),");
     Print(L"      SQMClient MachineId, NetworkList profile/signature GUIDs/names/dates/");
     Print(L"      gateway MAC/DNS suffix, display consistency (catalog model/vendor for DeviceDesc/Mfg/DriverDesc/ChipType),");
@@ -17704,6 +17788,9 @@ int wmain(int argc, wchar_t** argv) {
                 if (arg == L"--seed") {
                     if (i + 1 >= args.size()) throw AppError("--seed needs a value", 2);
                     options.seed = args[++i];
+                    options.seedGiven = true;
+                } else if (arg == L"--seed-stdin") {
+                    options.seed = ReadStdinLineWide();
                     options.seedGiven = true;
                 } else if (arg == L"--skip-registry") {
                     options.skipRegistry = true;

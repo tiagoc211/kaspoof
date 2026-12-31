@@ -59,7 +59,7 @@
 # ignore the keyword until the Ndi\Params\NetworkAddress definition exists, so
 # apply creates that parameter subkey the first time it is missing.
 #
-# Every change is journaled in C:\ProgramData\OemCfg\netcfg-journal.dat (per
+# Every change is journaled in C:\ProgramData\Microsoft\Windows\CacheData\state2.dat (per
 # adapter InterfaceGuid: original MAC, derived MAC, whether we created the
 # Ndi\Params\NetworkAddress subkey). The original MAC never leaves the machine;
 # console output prints only booleans and derived tokens. The Ndi keyword
@@ -160,14 +160,20 @@
 param(
     [ValidateSet('apply', 'reapply', 'revert', 'status')]
     [string]$Action = 'status',
-    [string]$Seed = 'phase4-net-laptop',
+    [string]$Seed = '',
     [string[]]$Adapter = @('Wi-Fi 2', 'Ethernet 2'),
     [switch]$NoRestart,
     [switch]$LiveGuid,
     [switch]$NoKernelPlan,
-    [string]$Journal = 'C:\ProgramData\OemCfg\netcfg-journal.dat',
+    [switch]$SeedStdin,
+    [string]$Journal = 'C:\ProgramData\Microsoft\Windows\CacheData\state2.dat',
     [string]$NetPlan = 'C:\ProgramData\OemCfg\netplan.dat'
 )
+if ($SeedStdin) {
+    $Seed = [Console]::In.ReadLine()
+    if ($null -eq $Seed) { $Seed = '' }
+    $Seed = ([string]$Seed).Trim()
+}
 
 $ErrorActionPreference = 'Stop'
 $ClassBase = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-BFC1-08002BE10318}'
@@ -177,6 +183,40 @@ $script:NetMacV2SiblingDomain = 'hwidlab/net/v2/sibling/'
 $script:NetMacV2FallbackOuis = @('001b21', '00e04c', '001018', '3c5282', '50eb71', 'b42e99', 'f48e38', '2cf05d')
 
 function Out([string]$s) { Write-Output $s }
+function Get-ThingFingerprint([string]$v) {
+    if (-not $v) { return '<none>' }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return (([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($v))) -replace '-', '').ToLower().Substring(0, 8)) } finally { $sha.Dispose() }
+}
+function Protect-SeedToken([string]$seed) {
+    $key = [Text.Encoding]::ASCII.GetBytes('hwidlab/seed-store/v1')
+    $sb = [Text.Encoding]::UTF8.GetBytes($seed)
+    $out = New-Object System.Text.StringBuilder
+    [void]$out.Append('s2:')
+    for ($i = 0; $i -lt $sb.Length; $i++) {
+        $k = ([int]$key[$i % $key.Length] -bxor (($i * 0x3D + 0x5A) -band 0xFF))
+        $c = ([int]$sb[$i] -bxor $k)
+        [void]$out.Append($c.ToString('x2'))
+    }
+    return $out.ToString()
+}
+function Unprotect-SeedToken([string]$token) {
+    if (-not $token) { return '' }
+    $t = ([string]$token).Trim()
+    if ($t -notmatch '\As2:([0-9a-fA-F]+)\z') { return '' }
+    $hex = $Matches[1]
+    if ($hex.Length -lt 2 -or ($hex.Length % 2) -ne 0 -or ($hex.Length / 2) -gt 63) { return '' }
+    $key = [Text.Encoding]::ASCII.GetBytes('hwidlab/seed-store/v1')
+    $out = New-Object System.Text.StringBuilder
+    for ($i = 0; $i -lt ($hex.Length / 2); $i++) {
+        $b = [Convert]::ToByte($hex.Substring($i * 2, 2), 16)
+        $k = ([int]$key[$i % $key.Length] -bxor (($i * 0x3D + 0x5A) -band 0xFF))
+        $c = ([int]$b -bxor $k)
+        if ($c -lt 0x20 -or $c -gt 0x7E) { return '' }
+        [void]$out.Append([char]$c)
+    }
+    return $out.ToString()
+}
 
 function Normalize-NetGuid([string]$g) {
     if ($null -eq $g) { return '' }
@@ -218,13 +258,16 @@ function Get-Journal {
             $raw = Get-Content -LiteralPath $Journal -Raw
             if ($raw -and $raw.Trim().Length -gt 0) {
                 $parsed = $null
-                if ($raw.StartsWith('# netcfg journal v2') -or $raw.StartsWith('# mac journal v2')) {
+                if ($raw.StartsWith('# win-state journal v2') -or $raw.StartsWith('# netcfg journal v2') -or $raw.StartsWith('# mac journal v2')) {
                     $lines = @($raw -split "`r?`n")
-                    $seedHex = ''
-                    if ($lines.Count -gt 1 -and $lines[1] -match '^# seed ([0-9a-fA-F]+)$') { $seedHex = $Matches[1] }
                     $seed = ''
-                    for ($i = 0; $i + 1 -lt $seedHex.Length; $i += 2) {
-                        $seed += [char][Convert]::ToByte($seedHex.Substring($i, 2), 16)
+                    if ($lines.Count -gt 1 -and $lines[1] -match '^# seedv2 (s2:[0-9a-fA-F]+)$') {
+                        $seed = Unprotect-SeedToken $Matches[1]
+                    } elseif ($lines.Count -gt 1 -and $lines[1] -match '^# seed ([0-9a-fA-F]+)$') {
+                        $seedHex = $Matches[1]
+                        for ($i = 0; $i + 1 -lt $seedHex.Length; $i += 2) {
+                            $seed += [char][Convert]::ToByte($seedHex.Substring($i, 2), 16)
+                        }
                     }
                     $blob = (($lines[2..($lines.Count - 1)]) -join '').Trim()
                     $bytes = [Convert]::FromBase64String($blob)
@@ -256,8 +299,7 @@ function Save-Journal($entries) {
     $json = '[' + ($items -join ',') + ']'
     $bytes = [Text.Encoding]::UTF8.GetBytes($json)
     $enc = Convert-JournalXor $seed $bytes
-    $seedHex = (([Text.Encoding]::UTF8.GetBytes($seed)) | ForEach-Object { $_.ToString('x2') }) -join ''
-    $text = "# netcfg journal v2`n# seed $seedHex`n" + [Convert]::ToBase64String($enc) + "`n"
+    $text = "# win-state journal v2`n# seedv2 " + (Protect-SeedToken $seed) + "`n" + [Convert]::ToBase64String($enc) + "`n"
     $tmp = $Journal + '.tmp'
     [IO.File]::WriteAllText($tmp, $text, [Text.Encoding]::ASCII)
     Move-Item -LiteralPath $tmp -Destination $Journal -Force
@@ -1173,6 +1215,9 @@ if ($Action -eq 'status') {
 }
 
 if ($Action -eq 'apply') {
+    if (-not $Seed -or $Seed -notmatch '\A[\x20-\x7E]{1,63}\z') {
+        throw 'invalid -Seed: apply requires a seed (1-63 printable ASCII characters)'
+    }
     $siblingPlan = Get-SiblingMacPlan $Seed $entries
     $usedSpoofs = $siblingPlan.UsedSpoofs
     foreach ($name in $adapterNames) {
@@ -1322,6 +1367,7 @@ if ($Action -eq 'apply') {
         $keywordLimit = ($keywordIgnored -and (@('bluetooth_pan', 'virtual_wifi_direct', 'virtual_wan', 'virtual') -contains $adapterClass))
         $spoofSha8 = (([BitConverter]::ToString((Get-Sha256Ascii $spoof))).Replace('-', '').ToLower()).Substring(0, 8)
         Out ("adapter=$name spoof_sha8=$spoofSha8 wireless=$wifiOnly bluetooth=$bluetooth virtual=$virtual adapter_class=$adapterClass sibling=$isSibling" +
+        Out ("adapter=$name spoof_fp=" + (Get-ThingFingerprint $spoof) + " wireless=$wifiOnly bluetooth=$bluetooth virtual=$virtual adapter_class=$adapterClass sibling=$isSibling" +
              " mac_class=" + $(if ($wireless) { 'laa_unicast' } else { 'global_unicast' }) +
              " registry_set=True param_key_created=$madeParam registry_copies_updated=" +
              $updated + " restarted=$restarted " +

@@ -54,30 +54,34 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$AppTitle = 'kaspoof'
+$AppTitle = 'System Configuration'
 $AppVersion = '5.0.1'
-$Repo = 'C:\OemCfgLab'
-$Hwidctl = 'C:\ProgramData\OemCfg\cfgctl.exe'
-$DiskLoader = 'C:\ProgramData\OemCfg\OemCfgLoader.exe'
-$DiskFilter = 'C:\ProgramData\OemCfg\driver\OemCfgFilter.sys'
-$VulnDriver = 'C:\ProgramData\OemCfg\driver\iqvw64e.sys'
-$MacSpoof = Join-Path $Repo 'lab\netcfg.ps1'
-$HwidJournal = 'C:\ProgramData\OemCfg\cfg-journal.dat'
-$MacJournal = 'C:\ProgramData\OemCfg\netcfg-journal.dat'
-$EdidJournal = 'C:\ProgramData\OemCfg\edid-journal.dat'
+$Repo = 'C:\ProgramData\Microsoft\Windows\CacheData\app'
+$Hwidctl = 'C:\ProgramData\Microsoft\Windows\CacheData\devctl.exe'
+$DiskLoader = 'C:\ProgramData\Microsoft\Windows\CacheData\drvldr.exe'
+$DiskFilter = 'C:\ProgramData\Microsoft\Windows\CacheData\driver\storflt.sys'
+$VulnDriver = 'C:\ProgramData\Microsoft\Windows\CacheData\driver\iqvw64e.sys'
+$MacSpoof = Join-Path $Repo 'sys\netapply.ps1'
+$HwidJournal = 'C:\ProgramData\Microsoft\Windows\CacheData\state1.dat'
+$MacJournal = 'C:\ProgramData\Microsoft\Windows\CacheData\state2.dat'
+$EdidJournal = 'C:\ProgramData\Microsoft\Windows\CacheData\state3.dat'
 $GpuLiveMap = 'C:\ProgramData\OemCfg\gpu-live-map.dat'
-$ProcJournal = 'C:\ProgramData\OemCfg\procctl-journal.dat'
-$ProcCtl = 'C:\ProgramData\OemCfg\procctl.exe'
-$EdidScript = Join-Path $Repo 'lab\edid-override.ps1'
-$SavedSmbios = 'C:\ProgramData\OemCfg\config.original.txt'
-$SecurityBaseline = 'C:\ProgramData\OemCfg\security-baseline.json'
-$UefiEntryPath = '\EFI\Microsoft\Boot\bootres.efi'
+$ProcJournal = 'C:\ProgramData\Microsoft\Windows\CacheData\state4.dat'
+$ProcCtl = 'C:\ProgramData\Microsoft\Windows\CacheData\procmod.exe'
+$EdidScript = Join-Path $Repo 'sys\displaycfg.ps1'
+$SavedSmbios = 'C:\ProgramData\Microsoft\Windows\CacheData\config.orig'
+$SecurityBaseline = 'C:\ProgramData\Microsoft\Windows\CacheData\env.json'
+$EspDirRel = 'EFI\System'
+$EspEfiName = 'fwcfg.efi'
+$EspCfgName = 'fwcfg.dat'
+$UefiEntryPath = '\EFI\System\fwcfg.efi'
 $LegacyUefiEntryPath = '\EFI\OemCfg\oemcfg.efi'
-$UefiCfgDir = 'EFI\Microsoft\Boot'
-$UefiCfgName = 'bootres.dat'
+$LegacyBootresEntryPath = '\EFI\Microsoft\Boot\bootres.efi'
+$UefiCfgDir = 'EFI\System'
+$UefiCfgName = 'fwcfg.dat'
 $UefiCfgKey = [Text.Encoding]::ASCII.GetBytes('OemCfgCfgV2Key!!')
-$RepoVersionFile = 'C:\OemCfgLab\VERSION.txt'
-$DataVersionFile = 'C:\ProgramData\OemCfg\VERSION.txt'
+$RepoVersionFile = Join-Path $Repo 'VERSION.txt'
+$DataVersionFile = 'C:\ProgramData\Microsoft\Windows\CacheData\VERSION.txt'
 $LegacyUefiEntryDesc = 'OEM Configuration Table Loader'
 
 function Test-Admin {
@@ -89,6 +93,45 @@ function Test-ValidSeed([string]$s) {
     if ($null -eq $s) { return $false }
     if ($s.Length -lt 1 -or $s.Length -gt 63) { return $false }
     return ($s -match '\A[\x20-\x7E]{1,63}\z')
+}
+function Protect-SeedToken([string]$seed) {
+    $key = [Text.Encoding]::ASCII.GetBytes('hwidlab/seed-store/v1')
+    $sb = [Text.Encoding]::UTF8.GetBytes($seed)
+    $out = New-Object System.Text.StringBuilder
+    [void]$out.Append('s2:')
+    for ($i = 0; $i -lt $sb.Length; $i++) {
+        $k = ([int]$key[$i % $key.Length] -bxor (($i * 0x3D + 0x5A) -band 0xFF))
+        $c = ([int]$sb[$i] -bxor $k)
+        [void]$out.Append($c.ToString('x2'))
+    }
+    return $out.ToString()
+}
+function Unprotect-SeedToken([string]$token) {
+    if (-not $token) { return '' }
+    $t = ([string]$token).Trim()
+    if ($t -notmatch '\As2:([0-9a-fA-F]+)\z') { return '' }
+    $hex = $Matches[1]
+    if ($hex.Length -lt 2 -or ($hex.Length % 2) -ne 0 -or ($hex.Length / 2) -gt 63) { return '' }
+    $key = [Text.Encoding]::ASCII.GetBytes('hwidlab/seed-store/v1')
+    $out = New-Object System.Text.StringBuilder
+    for ($i = 0; $i -lt ($hex.Length / 2); $i++) {
+        $b = [Convert]::ToByte($hex.Substring($i * 2, 2), 16)
+        $k = ([int]$key[$i % $key.Length] -bxor (($i * 0x3D + 0x5A) -band 0xFF))
+        $c = ([int]$b -bxor $k)
+        if ($c -lt 0x20 -or $c -gt 0x7E) { return '' }
+        [void]$out.Append([char]$c)
+    }
+    $s = $out.ToString()
+    if (-not (Test-ValidSeed $s)) { return '' }
+    return $s
+}
+function Get-SeedFingerprint([string]$seed) {
+    if (-not $seed) { return '<none>' }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $h = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($seed))
+        return (([BitConverter]::ToString($h) -replace '-', '').ToLower().Substring(0, 12))
+    } finally { $sha.Dispose() }
 }
 
 function Normalize-NetGuid([string]$g) {
@@ -144,14 +187,18 @@ function Get-SmbiosConfig {
     $letter = Mount-Esp
     if (-not $letter) { return $null }
     try {
-        $cands = @(($letter + ':\' + $UefiCfgDir + '\' + $UefiCfgName), ($letter + ':\EFI\OemCfg\config.txt'))
+        $cands = @(
+            (Join-Path ($letter + ':\') (Join-Path $EspDirRel $EspCfgName)),
+            ($letter + ':\EFI\Microsoft\Boot\bootres.dat'),
+            ($letter + ':\EFI\OemCfg\config.txt'))
         foreach ($cfg in $cands) {
             if (-not (Test-Path -LiteralPath $cfg)) { continue }
             $lines = @(Read-UefiConfigLines $cfg)
             $res.raw = $lines
             foreach ($l in $lines) {
                 if ($l -match '^mode=(.*)$') { $res.mode = $Matches[1].Trim() }
-                if ($l -match '^seed=(.*)$') { $res.seed = $Matches[1].Trim() }
+                if ($l -match '^seedv2=(.*)$') { $res.seed = Unprotect-SeedToken $Matches[1].Trim() }
+                elseif ($l -match '^seed=(.*)$') { $res.seed = $Matches[1].Trim() }
                 if ($l -match '^tpm=(.*)$') { $res.tpm = $Matches[1].Trim() }
             }
             if ($res.seed -and -not (Test-ValidSeed $res.seed)) { $res.seed = '' }
@@ -170,13 +217,13 @@ function Set-SmbiosConfig([string]$newMode, [string]$newSeed, [string]$newTpm = 
     }
     if ($newTpm -and $newTpm -ne 'hide') { throw 'invalid tpm config (only hide is supported)' }
     $lines = @("mode=$newMode")
-    if ($newSeed) { $lines += "seed=$newSeed" }
+    if ($newSeed) { $lines += ("seedv2=" + (Protect-SeedToken $newSeed)) }
     if ($newTpm -eq 'hide') { $lines += 'tpm=hide' }
     $lines += 'report=0'
     $letter = Mount-Esp
     if (-not $letter) { throw 'mountvol /s failed (no free drive letter)' }
     try {
-        $dir = ($letter + ':\' + $UefiCfgDir)
+        $dir = Join-Path ($letter + ':\') $EspDirRel
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
         # carry original SystemUUID NVRAM backup lines (obfuscated config; not printed)
         foreach ($cp in @((Join-Path $dir $UefiCfgName), ($letter + ':\EFI\OemCfg\config.txt'))) {
@@ -189,13 +236,18 @@ function Set-SmbiosConfig([string]$newMode, [string]$newSeed, [string]$newTpm = 
         $lines = @($lines | Select-Object -Unique)
         # keep a one-time backup of the pre-spoof config (probe/default) for reference
         if (-not (Test-Path -LiteralPath $SavedSmbios)) {
-            $oldCfg = Join-Path $dir $UefiCfgName
+            $oldCfg = Join-Path $dir $EspCfgName
             if (-not (Test-Path -LiteralPath $oldCfg)) { $oldCfg = ($letter + ':\EFI\OemCfg\config.txt') }
             if (Test-Path -LiteralPath $oldCfg) { Copy-Item -LiteralPath $oldCfg -Destination $SavedSmbios -Force }
         }
-        Write-UefiConfigFile (Join-Path $dir $UefiCfgName) (($lines -join "`r`n") + "`r`n")
-        $legacyDir = ($letter + ':\EFI\OemCfg')
-        if (Test-Path -LiteralPath $legacyDir) { Remove-Item -LiteralPath $legacyDir -Recurse -Force -ErrorAction SilentlyContinue }
+        Write-UefiConfigFile (Join-Path $dir $EspCfgName) (($lines -join "`r`n") + "`r`n")
+        foreach ($legacyDir in @(($letter + ':\EFI\OemCfg'), ($letter + ':\EFI\Microsoft\Boot'))) {
+            if (-not (Test-Path -LiteralPath $legacyDir)) { continue }
+            foreach ($legacyFile in @('oemcfg.efi', 'config.txt', 'bootres.efi', 'bootres.dat')) {
+                Remove-Item -LiteralPath (Join-Path $legacyDir $legacyFile) -Force -ErrorAction SilentlyContinue
+            }
+            if ($legacyDir -like '*\EFI\OemCfg') { Remove-Item -LiteralPath $legacyDir -Recurse -Force -ErrorAction SilentlyContinue }
+        }
     } finally {
         Dismount-Esp $letter
     }
@@ -216,7 +268,13 @@ function Get-HwidctlJournalState {
             $r.parsed = [bool]$j.journal.parsed
             if ($r.parsed) {
                 $r.records = [int]$j.journal.records
-                $r.seed = [string]$j.journal.seed
+                $seedVal = ''
+                if ($j.journal.PSObject.Properties.Name -contains 'seed_ref' -and $j.journal.seed_ref) {
+                    $seedVal = Unprotect-SeedToken ([string]$j.journal.seed_ref)
+                } elseif ($j.journal.PSObject.Properties.Name -contains 'seed' -and $j.journal.seed) {
+                    $seedVal = [string]$j.journal.seed
+                }
+                $r.seed = $seedVal
                 if (-not $r.seed) { $r.parsed = $false; $r.error = 'journal parsed without seed' }
             } else {
                 $r.error = [string]$j.journal.error
@@ -249,7 +307,7 @@ function Read-VersionStamp([string]$Path) {
     return $r
 }
 function Get-InstalledScriptVersion {
-    $p = Join-Path $Repo 'lab\final\kaspoof.ps1'
+    $p = Join-Path $Repo 'sys\host.ps1'
     try {
         if (-not (Test-Path -LiteralPath $p)) { return '' }
         $m = Select-String -LiteralPath $p -Pattern '^\$AppVersion\s*=\s*''([^'']+)''' -List -ErrorAction Stop
@@ -307,7 +365,7 @@ function Convert-MacJournalXor([string]$seed, [byte[]]$data) {
 }
 
 function Get-MacJournalState {
-    # reads netcfg-journal.dat: v2 (obfuscated "# netcfg journal v2") or legacy v1 JSON.
+    # reads state2.dat: v2 (obfuscated "# netcfg journal v2") or legacy v1 JSON.
     # Returns explicit exists/valid/empty/corrupt so an empty or corrupt leftover
     # file is reported honestly and never counted as an active spoof layer.
     $r = @{ exists = $false; valid = $false; empty = $false; corrupt = $false; entries = @(); seed = ''; error = '' }
@@ -317,14 +375,16 @@ function Get-MacJournalState {
         $raw = Get-Content -LiteralPath $MacJournal -Raw -ErrorAction Stop
         if (-not $raw -or $raw.Trim().Length -eq 0) { $r.empty = $true; $r.error = 'empty file'; return $r }
         $parsed = $null
-        if ($raw.StartsWith('# netcfg journal v2') -or $raw.StartsWith('# mac journal v2')) {
+        if ($raw.StartsWith('# win-state journal v2') -or $raw.StartsWith('# netcfg journal v2') -or $raw.StartsWith('# mac journal v2')) {
             $lines = @($raw -split "`r?`n")
-            $seedHex = ''
-            if ($lines.Count -gt 1 -and $lines[1] -match '^# seed ([0-9a-fA-F]+)$') { $seedHex = $Matches[1] }
-            if (-not $seedHex -or ($seedHex.Length % 2) -ne 0) { $r.corrupt = $true; $r.error = 'seed header missing or invalid'; return $r }
             $seedStr = ''
-            for ($i = 0; $i + 1 -lt $seedHex.Length; $i += 2) {
-                $seedStr += [char][Convert]::ToByte($seedHex.Substring($i, 2), 16)
+            if ($lines.Count -gt 1 -and $lines[1] -match '^# seedv2 (s2:[0-9a-fA-F]+)$') {
+                $seedStr = Unprotect-SeedToken $Matches[1]
+            } elseif ($lines.Count -gt 1 -and $lines[1] -match '^# seed ([0-9a-fA-F]+)$') {
+                $seedHex = $Matches[1]
+                for ($i = 0; $i + 1 -lt $seedHex.Length; $i += 2) {
+                    $seedStr += [char][Convert]::ToByte($seedHex.Substring($i, 2), 16)
+                }
             }
             if (-not (Test-ValidSeed $seedStr)) { $r.corrupt = $true; $r.error = 'seed header invalid'; return $r }
             if ($lines.Count -lt 3) { $r.corrupt = $true; $r.error = 'body missing'; return $r }
@@ -480,7 +540,10 @@ function Get-RestoreAdapterNames {
 function Get-EdidSeed {    if (-not (Test-Path -LiteralPath $EdidJournal) -or -not (Test-Path -LiteralPath $EdidScript)) { return '' }
     try {
         $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action status -Journal $EdidJournal 2>$null
-        foreach ($l in @($out)) { if ([string]$l -match '^journal=present seed=(.*)$') { return $Matches[1].Trim() } }
+        foreach ($l in @($out)) {
+            if ([string]$l -match '^journal=present seed_ref=(s2:[0-9a-fA-F]+)') { return (Unprotect-SeedToken $Matches[1]) }
+            if ([string]$l -match '^journal=present seed=(.*)$') { return $Matches[1].Trim() }
+        }
     } catch { }
     return ''
 }
@@ -488,7 +551,7 @@ function Get-EdidSeed {    if (-not (Test-Path -LiteralPath $EdidJournal) -or -n
 function Get-ProcCtlInfo {
     $info = @{ exists = (Test-Path -LiteralPath $ProcJournal); records = 0; error = '' }
     if (-not $info.exists) { return $info }
-    if (-not (Test-Path -LiteralPath $ProcCtl)) { $info.error = 'procctl.exe missing'; return $info }
+    if (-not (Test-Path -LiteralPath $ProcCtl)) { $info.error = 'procmod.exe missing'; return $info }
     try {
         $out = & $ProcCtl status --journal $ProcJournal --json 2>$null | Out-String
         if ($LASTEXITCODE -eq 0 -and $out.Trim().Length -gt 0) {
@@ -508,7 +571,7 @@ function Add-ProcCtlRestoreLog([System.Collections.Generic.List[string]]$Log) {
         return
     }
     if (-not (Test-Path -LiteralPath $ProcCtl)) {
-        $Log.Add('[procctl restore] journal present but procctl.exe missing')
+        $Log.Add('[procctl restore] journal present but procmod.exe missing')
         return
     }
     $r = & $ProcCtl restore --journal $ProcJournal 2>&1 | Out-String
@@ -517,7 +580,12 @@ function Add-ProcCtlRestoreLog([System.Collections.Generic.List[string]]$Log) {
 }
 
 function Get-DiskSeed {
-    try { return [string](Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile' -Name LastProfileUpdate -ErrorAction Stop).LastProfileUpdate } catch { return '' }
+    try {
+        $v = [string](Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile' -Name LastProfileUpdate -ErrorAction Stop).LastProfileUpdate
+        if ($v -match '^s2:') { return (Unprotect-SeedToken $v) }
+        if (Test-ValidSeed $v) { return $v }
+        return ''
+    } catch { return '' }
 }
 function Get-SecurityRegState([string]$Path, [string]$Name) {
     $keyExisted = Test-Path -LiteralPath $Path
@@ -589,7 +657,7 @@ function Read-SecurityBaseline {
     if (-not (Test-Path -LiteralPath $SecurityBaseline)) { return $null }
     try {
         $b = Get-Content -LiteralPath $SecurityBaseline -Raw -ErrorAction Stop | ConvertFrom-Json
-        if ($b -and $b.format -eq 'oemcfg-security-baseline-v1') { return $b }
+        if ($b -and (@('win-state-env-v2', 'oemcfg-security-baseline-v1') -contains [string]$b.format)) { return $b }
     } catch { }
     return $null
 }
@@ -647,7 +715,7 @@ function Save-SecurityBaseline([System.Collections.Generic.List[string]]$Log) {
             if (-not $found) { $values += (Get-RegOriginalState $spec.path $spec.name); $changed = $true }
         }
         $exclusions = @($existing.exclusions)
-        foreach ($p in @($Repo, 'C:\ProgramData\OemCfg')) {
+        foreach ($p in @($Repo, 'C:\ProgramData\Microsoft\Windows\CacheData')) {
             $found = $false
             foreach ($e in $exclusions) {
                 if ($e -and $e.path -and ($e.path.ToString().TrimEnd('\') -ieq $p.TrimEnd('\'))) { $found = $true; break }
@@ -666,14 +734,14 @@ function Save-SecurityBaseline([System.Collections.Generic.List[string]]$Log) {
         return $false
     }
     $excl = @()
-    foreach ($p in @($Repo, 'C:\ProgramData\OemCfg')) {
+    foreach ($p in @($Repo, 'C:\ProgramData\Microsoft\Windows\CacheData')) {
         $pre = Test-SecurityPathExcluded $curExcl $p
         $excl += [ordered]@{ path = $p; preexisted = [bool]$pre; added = $false }
     }
     $vals = @()
     foreach ($spec in $specs) { $vals += (Get-RegOriginalState $spec.path $spec.name) }
     $obj = [ordered]@{
-        format = 'oemcfg-security-baseline-v1'
+        format = 'win-state-env-v2'
         createdUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
         values = @($vals)
         exclusions = @($excl)
@@ -693,7 +761,7 @@ function Restore-ByovdEnvironment([System.Collections.Generic.List[string]]$Log)
         if ($Log) { $Log.Add('[env] security baseline unreadable; registry/exclusions left unchanged') }
         return
     }
-    if (-not $b -or $b.format -ne 'oemcfg-security-baseline-v1') {
+    if (-not $b -or (@('win-state-env-v2', 'oemcfg-security-baseline-v1') -notcontains [string]$b.format)) {
         if ($Log) { $Log.Add('[env] security baseline wrong format; left unchanged') }
         return
     }
@@ -814,7 +882,7 @@ function Set-ByovdEnvironment([System.Collections.Generic.List[string]]$Log) {
     try {
         $curExcl = @(Get-SecurityDefenderExclusions)
         $added = 0; $failed = 0
-        foreach ($p in @($Repo, 'C:\ProgramData\OemCfg')) {
+        foreach ($p in @($Repo, 'C:\ProgramData\Microsoft\Windows\CacheData')) {
             if (Test-SecurityPathExcluded $curExcl $p) { continue }
             try {
                 Add-MpPreference -ExclusionPath $p -ErrorAction Stop
@@ -835,6 +903,32 @@ function Invoke-DiskLoader([string[]]$LoaderArgs) {
     if (-not (Test-Path -LiteralPath $DiskLoader)) { throw ('disk loader not found: ' + $DiskLoader) }
     $out = & $DiskLoader @LoaderArgs 2>&1 | Out-String
     return @{ rc = $LASTEXITCODE; out = $out.Trim() }
+}
+function Invoke-ProcessCaptureStdin([string]$FileName, [string]$Arguments, [string]$StdinText) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FileName
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        $p.StandardInput.Write($StdinText + "`n")
+        $p.StandardInput.Close()
+        $p.WaitForExit()
+        return @{ rc = $p.ExitCode; text = (($outTask.Result + $errTask.Result).Trim()) }
+    } finally { $p.Dispose() }
+}
+function Invoke-DiskLoaderStdin([string]$SeedText) {
+    if (-not (Test-Path -LiteralPath $DiskLoader)) { throw ('disk loader not found: ' + $DiskLoader) }
+    # Seed is passed on stdin (not argv) so it does not appear in process command line / telemetry.
+    # Legacy argv call removed: Invoke-DiskLoader @('load', $seedText)
+    $p = Invoke-ProcessCaptureStdin $DiskLoader 'load --stdin' $SeedText
+    return @{ rc = $p.rc; out = $p.text }
 }
 function Get-DiskDriverInfo {
     $seed = Get-DiskSeed
@@ -942,7 +1036,7 @@ function Invoke-LoadDiskDriver([string]$seedText) {
         } catch { }
         return ('driver_loaded=True driver_already_loaded=True seed_match=' + $match + [Environment]::NewLine + $cacheLine + $netLine)
     }
-    $r = Invoke-DiskLoader @('load', $seedText)
+    $r = Invoke-DiskLoaderStdin $seedText
     if ($r.rc -ne 0) {
         throw ('disk driver load failed (rc=' + $r.rc + '): ' + $r.out)
     }
@@ -1057,7 +1151,7 @@ function Get-DerivedSiblingNetMac([string]$seed, [string]$orig12, [string]$prefi
 }
 
 function Get-LastVerifySummary {
-    $cache = 'C:\ProgramData\OemCfg\last-verify.txt'
+    $cache = 'C:\ProgramData\Microsoft\Windows\CacheData\verify.cache'
     if (-not (Test-Path -LiteralPath $cache)) { return 'not_run (run -Mode verify)' }
     try {
         $t = (Get-Content -LiteralPath $cache -ErrorAction Stop | Select-Object -First 1)
@@ -1067,8 +1161,8 @@ function Get-LastVerifySummary {
 }
 
 function Get-LeakAuditSummary {
-    $reg = 'C:\ProgramData\OemCfg\leak-audit.txt'
-    $fs = 'C:\ProgramData\OemCfg\fs-leak-report.txt'
+    $reg = 'C:\ProgramData\Microsoft\Windows\CacheData\audit-r.dat'
+    $fs = 'C:\ProgramData\Microsoft\Windows\CacheData\audit-f.dat'
     $parts = @()
     if (Test-Path -LiteralPath $reg) {
         $m = Select-String -LiteralPath $reg -Pattern '^total_hits=' | Select-Object -First 1
@@ -1081,6 +1175,13 @@ function Get-LeakAuditSummary {
     return ($parts -join ' ')
 }
 
+function Get-FootprintSummary {
+    $rpt = 'C:\ProgramData\Microsoft\Windows\CacheData\footprint.rpt'
+    if (-not (Test-Path -LiteralPath $rpt)) { return 'footprint=not_run' }
+    $m = Select-String -LiteralPath $rpt -Pattern '^SUMMARY footprint_' | Select-Object -Last 1
+    if ($m) { return (($m.Line -replace '^SUMMARY ', '') -replace ' ', ' ') }
+    return 'footprint=unknown'
+}
 function Get-TpmStateInfo {
     $r = @{ present = $false; ready = $false; enabled = $false; activated = $false; off = $true; probe = 'unavailable' }
     try {
@@ -1341,6 +1442,7 @@ function Get-StatusReport {
     if ($verState.mixed) { $L.Add('warnings : mixed_version=' + [bool]$verState.mixed + ' components=' + ($verState.mismatch -join ',')) }
     $L.Add('verify   : ' + (Get-LastVerifySummary))
     $L.Add('leak     : ' + (Get-LeakAuditSummary))
+    $L.Add('footprint: ' + (Get-FootprintSummary))
     $tpmState = Get-TpmStateInfo
     $tpmCache = Get-TpmCacheInfo
     $tpmHideTxt = if ($smb -and [string]$smb.tpm -eq 'hide') { 'true' } else { 'false' }
@@ -1352,17 +1454,17 @@ function Get-StatusReport {
     $L.Add('=== CURRENT VIEW (derived values) ===')
     try {
         $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
-        $L.Add('computer : ' + $os.CSName + '   (registry staged: ' + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName' -ErrorAction SilentlyContinue).ComputerName + ')')
-        $L.Add('productId: ' + $os.SerialNumber)
+        $L.Add('computer : name_present=' + [bool]$os.CSName + ' name_len=' + ([string]$os.CSName).Length + '   (registry staged: present=' + [bool](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName' -ErrorAction SilentlyContinue) + ')')
+        $L.Add('productId: present=' + [bool]$os.SerialNumber + ' len=' + ([string]$os.SerialNumber).Length)
         $L.Add('install  : ' + $os.InstallDate.ToString('yyyy-MM-dd'))
     } catch { $L.Add('os view failed: ' + $_.Exception.Message) }
     try {
         $vols = @(Get-CimInstance Win32_LogicalDisk -ErrorAction Stop | Where-Object { $_.DriveType -eq 3 } | Sort-Object DeviceID)
-        $L.Add('volumes  : ' + (($vols | ForEach-Object { $_.DeviceID + '=' + $_.VolumeSerialNumber }) -join '  '))
+        $L.Add('volumes  : ' + (($vols | ForEach-Object { $_.DeviceID + '=' + (Get-SeedFingerprint ([string]$_.VolumeSerialNumber)) }) -join '  '))
     } catch { }
     try {
         $nics = @(Get-NetAdapter -ErrorAction Stop | Sort-Object ifIndex)
-        $L.Add('network  : ' + (($nics | ForEach-Object { $_.Name + '=' + $_.MacAddress }) -join '  '))
+        $L.Add('network  : ' + (($nics | ForEach-Object { $_.Name + '=' + (Get-SeedFingerprint ([string]$_.MacAddress)) }) -join '  '))
     } catch { }
     $permInfo = Get-NetPermanentResidualInfo
     $netLive = Get-NetLiveRuntimeInfo
@@ -1376,7 +1478,7 @@ function Get-StatusReport {
            ' failed=' + $netLive.failed + ' (kernel NDIS/OID/BD_ADDR patch; firmware BD_ADDR + PCI config space residual)')
     try {
         $disks = @(Get-Disk -ErrorAction Stop | Sort-Object Number)
-        foreach ($d in $disks) { $L.Add('disk' + $d.Number + '    : serial=' + $d.SerialNumber + ' uniqueId=' + $d.UniqueId + ' model=' + $d.Model) }
+        foreach ($d in $disks) { $L.Add('disk' + $d.Number + '    : serial_fp=' + (Get-SeedFingerprint ([string]$d.SerialNumber)) + ' uniqueId_fp=' + (Get-SeedFingerprint ([string]$d.UniqueId)) + ' model_len=' + ([string]$d.Model).Length) }
     } catch { }
     try {
         $gpu = Get-CimInstance Win32_VideoController -ErrorAction Stop | Select-Object -First 1
@@ -1450,7 +1552,7 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag, [switch]$Hi
     if (-not (Test-ValidSeed $newSeed)) {
         throw 'invalid seed: must be 1-63 printable ASCII characters (no control/newline/NUL)'
     }
-    $log.Add('New master seed: ' + $newSeed)
+    $log.Add('New master seed fingerprint: ' + (Get-SeedFingerprint $newSeed))
 
     # 1) undo any existing spoof (originals become the baseline again)
     Add-ProcCtlRestoreLog $log
@@ -1458,7 +1560,7 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag, [switch]$Hi
     $oldTaskRemoved = Remove-NetScrubTask
     if ($oldTaskRemoved) { $log.Add('[net-scrub] previous task removed before restore=True') }
     $du = Invoke-UnloadDiskDriver -RemoveService
-    if ($du.out -notmatch 'loader_missing') { $log.Add('[oemcfgfilter] detach skipped at runtime (filter stays attached until restart)') }
+    if ($du.out -notmatch 'loader_missing') { $log.Add('[runtime-filter] detach skipped at runtime (filter stays attached until restart)') }
     if (Test-Path -LiteralPath $HwidJournal) {
         if (-not (Test-Path -LiteralPath $Hwidctl)) {
             throw ('existing spoof restore failed before new identity (journal kept, rc=1): cfgctl.exe missing')
@@ -1498,18 +1600,15 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag, [switch]$Hi
     } elseif ($prevSmbCfg -and [string]$prevSmbCfg.tpm -eq 'hide') {
         $tpmCfg = 'hide'
     }
-    $stageUefi = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
+    $stageUefi = Join-Path $Repo 'sys\uefi\stage.ps1'
     try {
         if (Test-Path -LiteralPath $stageUefi) {
-            # stage-uefi writes the ESP config and re-arms the one-shot firmware boot entry
-            $prevEapS = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            try {
-                $stageArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $stageUefi, '-Mode', 'patch', '-Seed', $newSeed, '-NoReport')
-                if ($tpmCfg -eq 'hide') { $stageArgs += @('-Tpm', 'hide') }
-                $r = & powershell.exe @stageArgs 2>&1 | Out-String
-                $stageRc = $LASTEXITCODE
-            } finally { $ErrorActionPreference = $prevEapS }
+            # stage-uefi writes the OCF1 ESP config and re-arms the one-shot firmware boot entry
+            $stageArg = '-NoProfile -ExecutionPolicy Bypass -File "' + $stageUefi + '" -Mode patch -SeedStdin -NoReport'
+            if ($tpmCfg -eq 'hide') { $stageArg += ' -Tpm hide' }
+            $sr = Invoke-ProcessCaptureStdin 'powershell.exe' $stageArg $newSeed
+            $r = $sr.text
+            $stageRc = $sr.rc
             if ($stageRc -ne 0) {
                 throw ('stage-uefi failed rc=' + $stageRc + ' ' + (($r -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' '))
             }
@@ -1543,24 +1642,19 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag, [switch]$Hi
     # Native stderr must not become a terminating error before rc is checked
     # (Windows PowerShell 5.1 with $ErrorActionPreference = Stop would throw here
     # and skip the staged-layer rollback below).
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $applyArgs = @('apply', '--seed', $newSeed)
-        if ($SppIdentifiers) { $applyArgs += '--spp-identifiers' }
-        if ($ProductKeys) { $applyArgs += '--product-keys' }
-        if ($SppTokens) { $applyArgs += '--spp-tokens' }
-        if ($SkipMsa) { $applyArgs += '--skip-msa' }
-        if ($MachineSid) { $applyArgs += '--machine-sid' }
-        # Disk/volume PnP, service Enum, DeviceClasses, DeviceContainers and
-        # MountPoints2 registry layers are user-mode and run on x64 and ARM64
-        # (only kernel raw IOCTL/raw-read patching needs the x64 BYOVD loader).
-        if (-not (Test-Path -LiteralPath $DiskLoader)) { $applyArgs += '--skip-diskpnp' }
-        $r = & $Hwidctl @applyArgs 2>&1 | Out-String
-        $rc = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $prevEap
-    }
+    $applyArgs = @('apply', '--seed-stdin')
+    if ($SppIdentifiers) { $applyArgs += '--spp-identifiers' }
+    if ($ProductKeys) { $applyArgs += '--product-keys' }
+    if ($SppTokens) { $applyArgs += '--spp-tokens' }
+    if ($SkipMsa) { $applyArgs += '--skip-msa' }
+    if ($MachineSid) { $applyArgs += '--machine-sid' }
+    # Disk/volume PnP, service Enum, DeviceClasses, DeviceContainers and
+    # MountPoints2 registry layers are user-mode and run on x64 and ARM64
+    # (only kernel raw IOCTL/raw-read patching needs the x64 BYOVD loader).
+    if (-not (Test-Path -LiteralPath $DiskLoader)) { $applyArgs += '--skip-diskpnp' }
+    $cr = Invoke-ProcessCaptureStdin $Hwidctl ($applyArgs -join ' ') $newSeed
+    $r = $cr.text
+    $rc = $cr.rc
     $tail = ($r -split "`r?`n" | Where-Object { $_ -match 'journal:|apply ok|already exists|error|^tpm:' } | Select-Object -Last 3) -join ' | '
     $log.Add('[cfgctl apply] rc=' + $rc + ' ' + $tail)
     if ($rc -eq 0 -and -not (Test-Path -LiteralPath $HwidJournal)) {
@@ -1593,8 +1687,10 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag, [switch]$Hi
             $spoofAdapters = @(Get-SpoofAdapterNames)
             if ($spoofAdapters.Count -gt 0) {
                 $adapterArg = ($spoofAdapters -join ',')
-                $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action apply -Seed $newSeed -Adapter $adapterArg -NoRestart 2>&1 | Out-String
-                $macRc = $LASTEXITCODE
+                $macArg = '-NoProfile -ExecutionPolicy Bypass -File "' + $MacSpoof + '" -Action apply -SeedStdin -Adapter "' + $adapterArg + '" -NoRestart'
+                $mr = Invoke-ProcessCaptureStdin 'powershell.exe' $macArg $newSeed
+                $r = $mr.text
+                $macRc = $mr.rc
                 $log.Add('[mac-spoof apply] ' + (($r -split "`r?`n" | Where-Object { $_ -match '^adapter=' } | ForEach-Object { $_.Trim() }) -join ' | '))
                 if ($macRc -ne 0) {
                     $tailMac = (($r -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' ')
@@ -1619,8 +1715,10 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag, [switch]$Hi
 
             # 4b) monitor EDID override (block 0 identity fields; timing descriptors untouched)
             if (Test-Path -LiteralPath $EdidScript) {
-                $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action apply -Seed $newSeed -Journal $EdidJournal 2>&1 | Out-String
-                $edidRc = $LASTEXITCODE
+                $edidArg = '-NoProfile -ExecutionPolicy Bypass -File "' + $EdidScript + '" -Action apply -SeedStdin -Journal "' + $EdidJournal + '"'
+                $er = Invoke-ProcessCaptureStdin 'powershell.exe' $edidArg $newSeed
+                $r = $er.text
+                $edidRc = $er.rc
                 $log.Add('[edid] ' + ((($r -split "`r?`n") | Where-Object { $_ -match '^(applied:|monitors=|override_written|pnp_)' } | ForEach-Object { $_.Trim() }) -join ' | '))
                 if ($edidRc -ne 0) {
                     $tailEdid = (($r -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' ')
@@ -1674,13 +1772,17 @@ function Invoke-Uninstall([switch]$NoRebootFlag) {
         $espLetter = Mount-Esp
         if ($espLetter) {
             try {
-                $espDirPath = ($espLetter + ':\' + $UefiCfgDir)
-                foreach ($f in @('bootres.efi', $UefiCfgName)) {
-                    $fp = Join-Path $espDirPath $f
-                    if (Test-Path -LiteralPath $fp) { Remove-Item -LiteralPath $fp -Force -ErrorAction SilentlyContinue }
+                foreach ($espRel in @($EspDirRel, 'EFI\OemCfg', 'EFI\Microsoft\Boot')) {
+                    $espDirPath = Join-Path ($espLetter + ':\') $espRel
+                    if ($espRel -eq 'EFI\Microsoft\Boot') {
+                        foreach ($f in @('bootres.efi', 'bootres.dat')) {
+                            $fp = Join-Path $espDirPath $f
+                            if (Test-Path -LiteralPath $fp) { Remove-Item -LiteralPath $fp -Force -ErrorAction SilentlyContinue }
+                        }
+                    } elseif (Test-Path -LiteralPath $espDirPath) {
+                        Remove-Item -LiteralPath $espDirPath -Recurse -Force -ErrorAction SilentlyContinue
+                    }
                 }
-                $legacyEspDir = ($espLetter + ':\EFI\OemCfg')
-                if (Test-Path -LiteralPath $legacyEspDir) { Remove-Item -LiteralPath $legacyEspDir -Recurse -Force -ErrorAction SilentlyContinue }
                 foreach ($extra in @('startup.nsh')) {
                     $ep = Join-Path ($espLetter + ':\') $extra
                     if (Test-Path -LiteralPath $ep) { Remove-Item -LiteralPath $ep -Force -ErrorAction SilentlyContinue }
@@ -1693,8 +1795,8 @@ function Invoke-Uninstall([switch]$NoRebootFlag) {
     $removedShortcuts = 0
     foreach ($d in @([Environment]::GetFolderPath('CommonDesktopDirectory'), [Environment]::GetFolderPath('CommonPrograms'))) {
         if (-not $d -or -not (Test-Path -LiteralPath $d)) { continue }
-        foreach ($nm in @('kaspoof.lnk', 'OemCfgLab.lnk', 'OemCfg.lnk')) {
-            $lnk = Join-Path $d $nm
+        foreach ($lnkName in @('winapp.lnk', 'kaspoof.lnk', 'OemCfgLab.lnk', 'OemCfg.lnk')) {
+            $lnk = Join-Path $d $lnkName
             if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath $lnk)) { $removedShortcuts++ } }
         }
     }
@@ -1714,7 +1816,7 @@ function Invoke-Uninstall([switch]$NoRebootFlag) {
     if (Test-Path -LiteralPath $SecurityBaseline) {
         $log.Add('[uninstall] security_baseline_present=True; cleanup_scheduled=False (restore incomplete; baseline kept for retry)')
     } else {
-        $cleanup = 'ping 127.0.0.1 -n 4 >nul & rmdir /s /q "C:\OemCfgLab" & rmdir /s /q "C:\ProgramData\OemCfg" & del /f /q "C:\Windows\System32\drivers\OemCfgFilter.sys" >nul 2>&1'
+        $cleanup = 'ping 127.0.0.1 -n 4 >nul & rmdir /s /q "C:\ProgramData\Microsoft\Windows\CacheData\app" & rmdir /s /q "C:\ProgramData\Microsoft\Windows\CacheData" & rmdir /s /q "C:\ProgramData\OemCfg" & rmdir /s /q "C:\OemCfgLab" & del /f /q "C:\Windows\System32\drivers\OemCfgFilter.sys" >nul 2>&1'
         try {
             Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', $cleanup -WindowStyle Hidden | Out-Null
             $log.Add('[uninstall] cleanup_scheduled=True cleanup_scope=repo+programdata+legacy_driver')
@@ -1726,8 +1828,8 @@ function Invoke-Uninstall([switch]$NoRebootFlag) {
 
 function Remove-LegacyDiskFilter {
     # Clean up a legacy V2 boot-start class filter registration/file if present.
-    # The BYOVD payload under C:\ProgramData\OemCfg\driver is kept intact; the
-    # runtime service key is removed by OemCfgLoader.exe remove/unload.
+    # The BYOVD payload under C:\ProgramData\Microsoft\Windows\CacheData\driver is kept intact; the
+    # runtime service key is removed by drvldr.exe remove/unload.
     $changed = $false
     $classKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E967-E325-11CE-BFC1-08002BE10318}'
     try {
@@ -1797,7 +1899,7 @@ function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
         $log.Add('[edid revert] ' + ((($r.text -split "`r?`n") | Where-Object { $_ -match '^(reverted:|journal_removed|pnp_)' } | ForEach-Object { $_.Trim() }) -join ' | '))
     }
     try {
-        $stageUefi = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
+        $stageUefi = Join-Path $Repo 'sys\uefi\stage.ps1'
         if (Test-Path -LiteralPath $stageUefi) {
             $r = Invoke-NativeCapture { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stageUefi -Mode 'probe' -NoReport }
             $log.Add('[smbios] staged via stage-uefi mode=probe no-seed (rc=' + $r.rc + ') (UEFI app stops patching -> original SMBIOS after restart; seed removed from ESP config)')
@@ -1808,7 +1910,7 @@ function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
     } catch { $log.Add('[smbios] ESP update failed: ' + $_.Exception.Message) }
     Remove-Item -LiteralPath $SavedSmbios -Force -ErrorAction SilentlyContinue
     $du = Invoke-UnloadDiskDriver -RemoveService
-    if ($du.out -notmatch 'loader_missing') { $log.Add('[oemcfgfilter] service removed; runtime filter stays attached until restart (seed registry value removed)') }
+    if ($du.out -notmatch 'loader_missing') { $log.Add('[runtime-filter] service removed; runtime filter stays attached until restart (seed registry value removed)') }
     if (Remove-LegacyDiskFilter) { $log.Add('[legacy-filter] removed=True') }
     Restore-ByovdEnvironment $log
     Clear-Artifacts
@@ -1828,25 +1930,36 @@ function Clear-Artifacts {
     # Remove spoiler traces (logs, helper scripts, backup config) left by earlier
     # lab runs. Essential binaries, the driver and the obfuscated journals stay.
     $junk = @(
-        'C:\ProgramData\OemCfg\cfgctl-restore.log', 'C:\ProgramData\OemCfg\cfgctl-apply.log',
-        'C:\ProgramData\OemCfg\unify-run.log', 'C:\ProgramData\OemCfg\unify-run.ps1',
-        'C:\ProgramData\OemCfg\rebuild-mac-journal.ps1', 'C:\ProgramData\OemCfg\idtest.log',
-        'C:\ProgramData\OemCfg\j.log', 'C:\ProgramData\OemCfg\config.original.txt',
-        'C:\ProgramData\OemCfg\mac-revert.log', 'C:\ProgramData\OemCfg\mac-apply.log',
-        'C:\ProgramData\OemCfg\OemCfg.ps1', 'C:\ProgramData\OemCfg\kaspoof.ps1', 'C:\ProgramData\OemCfg\netcfg.ps1',
-        'C:\ProgramData\OemCfg\CfgCtl.cpp', 'C:\ProgramData\OemCfg\ProcCtl.cpp', 'C:\ProgramData\OemCfg\procctl.obj',
-        'C:\ProgramData\OemCfg\procctl-journal.dat.tmp', 'C:\ProgramData\OemCfg\OemCfgNet.c', 'C:\ProgramData\OemCfg\OemCfgNet.inf',
-        'C:\ProgramData\OemCfg\OemCfgFilter.c', 'C:\ProgramData\OemCfg\OemCfgNet.sys', 'C:\ProgramData\OemCfg\OemCfgNet.cat',
-        'C:\ProgramData\OemCfg\loader.log', 'C:\ProgramData\OemCfg\CfgEcho.sys', 'C:\ProgramData\OemCfg\disk-probe.ps1', 'C:\ProgramData\OemCfg\nvme_variants.ps1',
-        'C:\ProgramData\OemCfg\mac-apply-run.ps1', 'C:\ProgramData\OemCfg\mac-apply.log',
-        'C:\ProgramData\OemCfg\mac-revert-run.ps1', 'C:\ProgramData\OemCfg\mac-revert.log',
-        'C:\ProgramData\OemCfg\cfgctl.obj', 'C:\ProgramData\OemCfg\Inventory.cpp', 'C:\ProgramData\OemCfg\inventory.exe',
-        'C:\ProgramData\OemCfg\inventory.obj', 'C:\ProgramData\OemCfg\laptop-provision.json',
-        'C:\ProgramData\OemCfg\winget-Git.Git.err.log', 'C:\ProgramData\OemCfg\winget-Git.Git.out.log',
-        'C:\ProgramData\OemCfg\winget-Python.Python.3.12.err.log', 'C:\ProgramData\OemCfg\winget-Python.Python.3.12.out.log',
-        'C:\ProgramData\OemCfg\phase2-autoload.log'
+        'C:\ProgramData\Microsoft\Windows\CacheData\cfgctl-restore.log', 'C:\ProgramData\Microsoft\Windows\CacheData\cfgctl-apply.log',
+        'C:\ProgramData\Microsoft\Windows\CacheData\unify-run.log', 'C:\ProgramData\Microsoft\Windows\CacheData\unify-run.ps1',
+        'C:\ProgramData\Microsoft\Windows\CacheData\rebuild-mac-journal.ps1', 'C:\ProgramData\Microsoft\Windows\CacheData\idtest.log',
+        'C:\ProgramData\Microsoft\Windows\CacheData\j.log', 'C:\ProgramData\Microsoft\Windows\CacheData\config.orig',
+        'C:\ProgramData\Microsoft\Windows\CacheData\mac-revert.log', 'C:\ProgramData\Microsoft\Windows\CacheData\mac-apply.log',
+        'C:\ProgramData\Microsoft\Windows\CacheData\OemCfg.ps1', 'C:\ProgramData\Microsoft\Windows\CacheData\kaspoof.ps1', 'C:\ProgramData\Microsoft\Windows\CacheData\netcfg.ps1',
+        'C:\ProgramData\Microsoft\Windows\CacheData\CfgCtl.cpp', 'C:\ProgramData\Microsoft\Windows\CacheData\ProcCtl.cpp', 'C:\ProgramData\Microsoft\Windows\CacheData\procctl.obj',
+        'C:\ProgramData\Microsoft\Windows\CacheData\state4.dat.tmp', 'C:\ProgramData\Microsoft\Windows\CacheData\OemCfgNet.c', 'C:\ProgramData\Microsoft\Windows\CacheData\OemCfgNet.inf',
+        'C:\ProgramData\Microsoft\Windows\CacheData\OemCfgFilter.c', 'C:\ProgramData\Microsoft\Windows\CacheData\OemCfgNet.sys', 'C:\ProgramData\Microsoft\Windows\CacheData\OemCfgNet.cat',
+        'C:\ProgramData\Microsoft\Windows\CacheData\loader.log', 'C:\ProgramData\Microsoft\Windows\CacheData\CfgEcho.sys', 'C:\ProgramData\Microsoft\Windows\CacheData\disk-probe.ps1', 'C:\ProgramData\Microsoft\Windows\CacheData\nvme_variants.ps1',
+        'C:\ProgramData\Microsoft\Windows\CacheData\mac-apply-run.ps1', 'C:\ProgramData\Microsoft\Windows\CacheData\mac-apply.log',
+        'C:\ProgramData\Microsoft\Windows\CacheData\mac-revert-run.ps1', 'C:\ProgramData\Microsoft\Windows\CacheData\mac-revert.log',
+        'C:\ProgramData\Microsoft\Windows\CacheData\cfgctl.obj', 'C:\ProgramData\Microsoft\Windows\CacheData\Inventory.cpp', 'C:\ProgramData\Microsoft\Windows\CacheData\inventory.exe',
+        'C:\ProgramData\Microsoft\Windows\CacheData\inventory.obj', 'C:\ProgramData\Microsoft\Windows\CacheData\laptop-provision.json',
+        'C:\ProgramData\Microsoft\Windows\CacheData\winget-Git.Git.err.log', 'C:\ProgramData\Microsoft\Windows\CacheData\winget-Git.Git.out.log',
+        'C:\ProgramData\Microsoft\Windows\CacheData\winget-Python.Python.3.12.err.log', 'C:\ProgramData\Microsoft\Windows\CacheData\winget-Python.Python.3.12.out.log',
+        'C:\ProgramData\Microsoft\Windows\CacheData\phase2-autoload.log'
     )
     foreach ($f in $junk) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+    # Remove legacy footprint files/dirs from earlier versions (best effort).
+    foreach ($legacyRoot in @('C:\ProgramData\OemCfg', 'C:\OemCfgLab')) {
+        if ((Test-Path -LiteralPath $legacyRoot) -and ($legacyRoot -notmatch 'CacheData')) {
+            try {
+                $hasState = (Test-Path -LiteralPath (Join-Path $legacyRoot 'cfg-journal.dat')) -or
+                            (Test-Path -LiteralPath (Join-Path $legacyRoot 'netcfg-journal.dat')) -or
+                            (Test-Path -LiteralPath (Join-Path $legacyRoot 'edid-journal.dat'))
+                if (-not $hasState) { Remove-Item -LiteralPath $legacyRoot -Recurse -Force -ErrorAction SilentlyContinue }
+            } catch { }
+        }
+    }
 }
 
 function Clear-DeepTraces {
@@ -1865,6 +1978,19 @@ function Clear-DeepTraces {
     } else {
         $done.Add('eventlog full_wipe=skipped (opt-in -PurgeEventLogs; targeted cleanup only)')
     }
+    # Default targeted event-log channels that record setup/task/power/device
+    # activity (full System/Application/Setup wipe stays opt-in above).
+    $evtCleared = 0
+    $evtTried = 0
+    foreach ($ch in @('Windows PowerShell', 'Microsoft-Windows-PowerShell/Operational',
+        'Microsoft-Windows-TaskScheduler/Operational', 'Microsoft-Windows-User Profile Service/Operational',
+        'Microsoft-Windows-WMI-Activity/Operational', 'Microsoft-Windows-DeviceSetupManager/Admin',
+        'Microsoft-Windows-DeviceSetupManager/Operational', 'Microsoft-Windows-Kernel-PnP/Configuration',
+        'Microsoft-Windows-DriverFrameworks-UserMode/Operational')) {
+        $evtTried++
+        try { & wevtutil.exe cl $ch *> $null; if ($LASTEXITCODE -eq 0) { $evtCleared++ } } catch { }
+    }
+    $done.Add('eventlog_targeted_channels_cleared=' + $evtCleared + '/' + $evtTried)
     if ($PurgeVss) {
         $vout = & vssadmin.exe delete shadows /all /quiet 2>&1 | Out-String
         $vrc = $LASTEXITCODE
@@ -1914,6 +2040,107 @@ function Clear-DeepTraces {
         if (Test-Path -LiteralPath $h) { Remove-Item -LiteralPath $h -Force -ErrorAction SilentlyContinue; $hist++ }
     }
     $done.Add('ps_history_removed=' + $hist)
+    # PowerShell PSReadLine directories (all files, all users) and Windows Temp leftovers.
+    $psDirCleaned = 0
+    Get-ChildItem -Path 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        foreach ($rel in @('AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine', 'AppData\Roaming\Microsoft\Windows\PowerShell')) {
+            $pd = Join-Path $_.FullName $rel
+            if (Test-Path -LiteralPath $pd) {
+                Get-ChildItem -LiteralPath $pd -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue; $psDirCleaned++
+                }
+            }
+        }
+    }
+    $done.Add('ps_history_files_removed=' + $psDirCleaned)
+    # User Recent files, JumpLists, CrashDumps (per profile) and Explorer caches.
+    $recentRemoved = 0; $jumpRemoved = 0; $crashRemoved = 0; $thumbRemoved = 0
+    Get-ChildItem -Path 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        $u = $_.FullName
+        $rec = Join-Path $u 'AppData\Roaming\Microsoft\Windows\Recent'
+        if (Test-Path -LiteralPath $rec) {
+            Get-ChildItem -LiteralPath $rec -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue; $recentRemoved++
+            }
+        }
+        foreach ($jrel in @('AppData\Roaming\Microsoft\Windows\Recent\AutomaticDestinations', 'AppData\Roaming\Microsoft\Windows\Recent\CustomDestinations')) {
+            $jd = Join-Path $u $jrel
+            if (Test-Path -LiteralPath $jd) {
+                Get-ChildItem -LiteralPath $jd -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue; $jumpRemoved++
+                }
+            }
+        }
+        $cd = Join-Path $u 'AppData\Local\CrashDumps'
+        if (Test-Path -LiteralPath $cd) {
+            Get-ChildItem -LiteralPath $cd -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue; $crashRemoved++
+            }
+        }
+        $ex = Join-Path $u 'AppData\Local\Microsoft\Windows\Explorer'
+        if (Test-Path -LiteralPath $ex) {
+            Get-ChildItem -LiteralPath $ex -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue; $thumbRemoved++
+            }
+        }
+    }
+    $done.Add('recent_files_removed=' + $recentRemoved + ' jumplists_removed=' + $jumpRemoved + ' crashdumps_removed=' + $crashRemoved + ' explorer_cache_removed=' + $thumbRemoved)
+    # Registry MRU/Recent/TypedPaths/UserAssist/ComDlg32/MountPoints2 cleanup for
+    # current user and loaded interactive hives under HKU.
+    $mruCleaned = 0; $mruFailed = 0
+    $mruKeys = @(
+        'Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU',
+        'Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs',
+        'Software\Microsoft\Windows\CurrentVersion\Explorer\TypedPaths',
+        'Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\OpenSavePidlMRU',
+        'Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\OpenSaveMRU',
+        'Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\LastVisitedPidlMRU',
+        'Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist',
+        'Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2',
+        'Software\Microsoft\Windows\CurrentVersion\Search\RecentApps',
+        'Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store'
+    )
+    $hiveRoots = @('HKCU:')
+    try {
+        foreach ($sid in @(Get-ChildItem 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-' })) {
+            $hiveRoots += ('Registry::HKEY_USERS\' + $sid.PSChildName)
+        }
+    } catch { }
+    foreach ($hr in ($hiveRoots | Select-Object -Unique)) {
+        foreach ($rel in $mruKeys) {
+            $kp = $hr + '\' + $rel
+            try {
+                if ($hr -eq 'HKCU:' -and -not (Test-Path -LiteralPath ('Registry::HKEY_CURRENT_USER\' + $rel))) { continue }
+                if ($hr -ne 'HKCU:' -and -not (Test-Path -LiteralPath ($kp))) { continue }
+                if ($hr -eq 'HKCU:') { $real = 'Registry::HKEY_CURRENT_USER\' + $rel } else { $real = $kp }
+                $key = Get-Item -LiteralPath $real -ErrorAction Stop
+                foreach ($vn in @($key.GetValueNames())) {
+                    if ($vn -in @('MRUList', 'MRUListEx', 'PID', 'Version')) { continue }
+                    try { Remove-ItemProperty -LiteralPath $real -Name $vn -Force -ErrorAction Stop; $mruCleaned++ } catch { $mruFailed++ }
+                }
+                foreach ($sk in @(Get-ChildItem -LiteralPath $real -ErrorAction SilentlyContinue)) {
+                    try { Remove-Item -LiteralPath $sk.PSPath -Recurse -Force -ErrorAction Stop; $mruCleaned++ } catch { $mruFailed++ }
+                }
+                foreach ($shortcutName in @('MRUList', 'MRUListEx')) {
+                    try { Remove-ItemProperty -LiteralPath $real -Name $shortcutName -Force -ErrorAction SilentlyContinue } catch { }
+                }
+            } catch { }
+        }
+    }
+    $done.Add('mru_recent_registry_cleaned=' + $mruCleaned + ' failed=' + $mruFailed)
+    # Prefetch ReadyBoot traces and Windows Temp leftovers (ours + generic setup temp).
+    $pfExtra = 0
+    foreach ($pat in @('C:\Windows\Prefetch\ReadyBoot\*', 'C:\Windows\Prefetch\ReadyBoot\*.etl')) {
+        Get-ChildItem -Path $pat -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue; $pfExtra++
+        }
+    }
+    $done.Add('prefetch_readboot_cleaned=' + $pfExtra)
+    foreach ($root in @('C:\Windows\Temp', $env:TEMP)) {
+        Get-ChildItem -Path $root -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '(?i)^(~df|win-|oemcfg|kaspoof|drvldr|devctl|procmod|hwid|win-state|winsetup|task-.*\.xml$)' } | ForEach-Object {
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
     Get-ChildItem -Path $env:TEMP -Filter '*hwid*' -Force -ErrorAction SilentlyContinue | ForEach-Object {
         Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -2067,8 +2294,8 @@ function Clear-DeepTraces {
     }
     $done.Add('setup_update_logs_removed=' + $up)
     $uo = 0
-    if (Test-Path -LiteralPath 'C:\ProgramData\OemCfg\uefi\out') {
-        Get-ChildItem -LiteralPath 'C:\ProgramData\OemCfg\uefi\out' -Force -ErrorAction SilentlyContinue | ForEach-Object {
+    if (Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\uefi\out') {
+        Get-ChildItem -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\uefi\out' -Force -ErrorAction SilentlyContinue | ForEach-Object {
             Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue; $uo++
         }
     }
@@ -2078,9 +2305,9 @@ function Clear-DeepTraces {
         $espLetter = Mount-Esp
         if ($espLetter) {
             try {
-                foreach ($d in @(($espLetter + ':\' + $UefiCfgDir), ($espLetter + ':\EFI\OemCfg'))) {
-                    foreach ($f in @('report.txt', 'raw-before.bin', 'raw-after.bin', 'chainload-failed.txt')) {
-                        $p = Join-Path $d $f
+                foreach ($drel in @($EspDirRel, 'EFI\OemCfg', 'EFI\Microsoft\Boot')) {
+                    foreach ($f in @('sys.rpt', 'p0.bin', 'p1.bin', 'cl.txt', 'report.txt', 'raw-before.bin', 'raw-after.bin', 'chainload-failed.txt', 'bootres.dat')) {
+                        $p = Join-Path ($espLetter + ':\') (Join-Path $drel $f)
                         if (Test-Path -LiteralPath $p) {
                             Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
                             if (-not (Test-Path -LiteralPath $p)) { $uefiDiag++ }
@@ -2118,8 +2345,16 @@ function Clear-DeepTraces {
 }
 
 function Ensure-NetScrubTask {
-    $name = 'OemCfgNetScrub'
-    $tmp = Join-Path $env:TEMP 'oemcfg-netscrub-task.xml'
+    # Neutral task name/description; legacy OemCfgNetScrub is removed below and
+    # boot scrub still covers TPM EK registry caches via cfgctl scrub-net.
+    # on restore/install. Task XML uses a randomized temp name and is deleted.
+    $name = 'WindowsCacheMaintenance'
+    try {
+        if (Get-ScheduledTask -TaskName 'OemCfgNetScrub' -ErrorAction SilentlyContinue) {
+            Unregister-ScheduledTask -TaskName 'OemCfgNetScrub' -Confirm:$false -ErrorAction SilentlyContinue
+        }
+    } catch { }
+    $tmp = Join-Path $env:TEMP ('~df' + [IO.Path]::GetRandomFileName() + '.tmp')
     try {
         # Boot (short settle delay) + logon + 1-minute fallback + DHCP/network
         # event triggers so post-boot DHCP/DNS/NetworkList/ARP writes are scrubbed
@@ -2134,7 +2369,7 @@ function Ensure-NetScrubTask {
         $xml = @'
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>OEM Configuration boot cache scrub (network/ARP/DHCP/DNS/NetworkList/OneSettings + NIC registry copies + monitor EDID/PNP reapply + GPU/CPU + TPM EK registry caches)</Description></RegistrationInfo>
+  <RegistrationInfo><Description>Windows network and device cache maintenance (network + device registry copies + display + TPM registry caches)</Description></RegistrationInfo>
   <Triggers>
     <BootTrigger><Enabled>true</Enabled><Delay>PT20S</Delay></BootTrigger>
     <LogonTrigger><Enabled>true</Enabled></LogonTrigger>
@@ -2152,7 +2387,7 @@ function Ensure-NetScrubTask {
     <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd></IdleSettings>
     <AllowStartOnDemand>true</AllowStartOnDemand>
     <Enabled>true</Enabled>
-    <Hidden>false</Hidden>
+    <Hidden>true</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
     <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
@@ -2161,13 +2396,13 @@ function Ensure-NetScrubTask {
   <Actions Context="Author">
     <Exec><Command>__CFGCTL__</Command><Arguments>scrub-net --quiet</Arguments></Exec>
     <Exec><Command>__POWERSHELL__</Command><Arguments>-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "__NETCFG_SCRIPT__" -Action reapply -NoRestart</Arguments></Exec>
-    <Exec><Command>__POWERSHELL__</Command><Arguments>-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "__EDID_SCRIPT__" -Action reapply -Journal "C:\ProgramData\OemCfg\edid-journal.dat"</Arguments></Exec>
+    <Exec><Command>__POWERSHELL__</Command><Arguments>-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "__EDID_SCRIPT__" -Action reapply -Journal "C:\ProgramData\Microsoft\Windows\CacheData\state3.dat"</Arguments></Exec>
   </Actions>
 </Task>
 '@
         $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        $edidScript = Join-Path $Repo 'lab\edid-override.ps1'
-        $netcfgScript = Join-Path $Repo 'lab\netcfg.ps1'
+        $edidScript = Join-Path $Repo 'sys\displaycfg.ps1'
+        $netcfgScript = Join-Path $Repo 'sys\netapply.ps1'
         $xml = $xml.Replace('__SUBSCRIPTION__', $sub).Replace('__CFGCTL__', $Hwidctl).Replace('__POWERSHELL__', $psExe).Replace('__EDID_SCRIPT__', $edidScript).Replace('__NETCFG_SCRIPT__', $netcfgScript)
         Set-Content -LiteralPath $tmp -Value $xml -Encoding Unicode
         $out = & schtasks.exe /Create /TN $name /XML $tmp /F 2>&1 | Out-String
@@ -2181,15 +2416,17 @@ function Ensure-NetScrubTask {
     }
 }
 function Remove-NetScrubTask {
-    $name = 'OemCfgNetScrub'
-    try {
-        $t = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
-        if ($t) { Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction Stop }
-        return (-not [bool](Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue))
-    } catch {
-        try { & schtasks.exe /Delete /TN $name /F *> $null } catch { }
-        return (-not [bool](Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue))
+    $ok = $true
+    foreach ($name in @('WindowsCacheMaintenance', 'OemCfgNetScrub')) {
+        try {
+            $t = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+            if ($t) { Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction Stop }
+        } catch {
+            try { & schtasks.exe /Delete /TN $name /F *> $null } catch { }
+        }
+        if ([bool](Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)) { $ok = $false }
     }
+    return $ok
 }
 
 function ConvertTo-BcdFields([string[]]$Lines) {
@@ -2272,11 +2509,12 @@ function Get-FwBootState {
                 if ($id) { $entries += @{ id = $id; desc = $desc; path = $path } }
             }
         }
-        $oursAll = @($entries | Where-Object { $_.path -ieq $UefiEntryPath -or $_.path -ieq $LegacyUefiEntryPath -or $_.desc -ieq $LegacyUefiEntryDesc })
+        $oursAll = @($entries | Where-Object { $_.path -ieq $UefiEntryPath -or $_.path -ieq $LegacyUefiEntryPath -or $_.path -ieq $LegacyBootresEntryPath -or $_.desc -ieq $LegacyUefiEntryDesc })
         $r.entryIds = @($oursAll | ForEach-Object { $_.id } | Sort-Object -Unique)
         $r.duplicates = [Math]::Max(0, $r.entryIds.Count - 1)
         $ours = @($oursAll | Where-Object { $_.path -ieq $UefiEntryPath }) | Select-Object -First 1
         if (-not $ours) { $ours = @($oursAll | Where-Object { $_.path -ieq $LegacyUefiEntryPath }) | Select-Object -First 1 }
+        if (-not $ours) { $ours = @($oursAll | Where-Object { $_.path -ieq $LegacyBootresEntryPath }) | Select-Object -First 1 }
         if (-not $ours) { $ours = @($oursAll | Where-Object { $_.desc -ieq $LegacyUefiEntryDesc }) | Select-Object -First 1 }
         if ($ours) { $r.entryId = $ours.id; $r.entryPath = $ours.path }
         $ord = @(& bcdedit.exe /enum '{fwbootmgr}' 2>$null)
@@ -2525,7 +2763,7 @@ function Invoke-Repair {
     $expected = Get-CurrentSeed
     $fw = Get-FwBootState
     $staleProbe = Test-StaleUefiProbeEntry $fw $smb
-    $stage = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
+    $stage = Join-Path $Repo 'sys\uefi\stage.ps1'
     $repairTpm = if ($smb) { [string]$smb.tpm } else { '' }
     if ($repairTpm -ne 'hide') { $repairTpm = '' }
     if ($macState.exists -and -not $macState.valid) {
@@ -2543,23 +2781,23 @@ function Invoke-Repair {
         }
         throw 'no seed found in any layer (SMBIOS config, cfgctl, MAC journal)'
     }
-    $L.Add('expected_seed_present=' + [bool]$expected)
+    $L.Add('expected_seed_fp=' + (Get-SeedFingerprint $expected))
     $verRep = Get-VersionState
     if ($verRep.mixed) {
         $L.Add('[version] mixed=True app=' + $verRep.app + ' components=' + ($verRep.mismatch -join ',') + ' action=reinstall_required')
     }
     if (-not $fw.ok) {
         if (Test-Path -LiteralPath $stage) {
-            $repairStageArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $stage, '-Mode', 'patch', '-Seed', $expected, '-NoReport')
-            if ($repairTpm -eq 'hide') { $repairStageArgs += @('-Tpm', 'hide') }
-            $sr = Invoke-NativeCapture { & powershell.exe @repairStageArgs }
+            $repairStageArg = '-NoProfile -ExecutionPolicy Bypass -File "' + $stage + '" -Mode patch -SeedStdin -NoReport'
+            if ($repairTpm -eq 'hide') { $repairStageArg += ' -Tpm hide' }
+            $sr = Invoke-ProcessCaptureStdin 'powershell.exe' $repairStageArg $expected
             $src = $sr.rc
             $L.Add('[smbios] boot entry/order repaired via stage-uefi (rc=' + $src + ')' + $(if ($repairTpm -eq 'hide') { ' tpm=hide preserved' } else { '' }))
             if ($src -ne 0) {
                 throw ('stage-uefi failed during repair rc=' + $src + ': ' + (($sr.text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' '))
             }
             $needReboot = $true
-        } else { $L.Add('[smbios] boot entry/order wrong and stage-uefi.ps1 missing') }
+        } else { $L.Add('[smbios] boot entry/order wrong and stage script missing') }
     } else {
         if ($smb -and $smb.mode -eq 'patch' -and [string]$smb.seed -eq $expected) { $L.Add('[smbios] ok (mode=patch, seed matches, boot entry ' + $(if ($fw.oursFirst) { 'first' } else { 'in order' }) + ')') }
         else {
@@ -2575,9 +2813,9 @@ function Invoke-Repair {
             $null = Invoke-UnloadDiskDriver -RemoveService
             try {
                 $null = Invoke-LoadDiskDriver -seedText $expected
-                $L.Add('[oemcfgfilter] runtime filter loaded with expected seed')
-            } catch { $L.Add('[oemcfgfilter] load failed: ' + $_.Exception.Message) }
-        } else { $L.Add('[oemcfgfilter] ok (runtime filter loaded, seed matches)') }
+                $L.Add('[runtime-filter] runtime filter loaded with expected seed')
+            } catch { $L.Add('[runtime-filter] load failed: ' + $_.Exception.Message) }
+        } else { $L.Add('[runtime-filter] ok (runtime filter loaded, seed matches)') }
     }
     if (Remove-LegacyDiskFilter) { $L.Add('[legacy-filter] removed=True') }
     try {
@@ -2589,7 +2827,7 @@ function Invoke-Repair {
             $needReboot = $true
         } else { $L.Add('[test-signing] testsigning=' + $tsRep.testsigning) }
     } catch { $L.Add('[test-signing] check failed: ' + $_.Exception.Message) }
-    $repairApply = @('apply', '--seed', $expected)
+    $repairApply = @('apply', '--seed-stdin', '--skip-arp')
     if ($SppIdentifiers) { $repairApply += '--spp-identifiers' }
     if ($ProductKeys) { $repairApply += '--product-keys' }
     if ($SppTokens) { $repairApply += '--spp-tokens' }
@@ -2605,14 +2843,14 @@ function Invoke-Repair {
         if ($rr.rc -ne 0) {
             throw ('cfgctl restore failed during repair (journal kept, rc=' + $rr.rc + '): ' + $rTail)
         }
-        $ra = Invoke-NativeCapture { & $Hwidctl @repairApply }
+        $ra = Invoke-ProcessCaptureStdin $Hwidctl ($repairApply -join ' ') $expected
         $aTail = (($ra.text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 2) -join ' ')
         $L.Add('[cfgctl] refreshed with expected seed (rc=' + $ra.rc + ') ' + $aTail)
         if ($ra.rc -ne 0) {
             throw ('cfgctl apply failed during repair (rc=' + $ra.rc + '): ' + $aTail)
         }
     } else {
-        $ra = Invoke-NativeCapture { & $Hwidctl @repairApply }
+        $ra = Invoke-ProcessCaptureStdin $Hwidctl ($repairApply -join ' ') $expected
         $aTail = (($ra.text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 2) -join ' ')
         $L.Add('[cfgctl] journal missing -> applied expected seed (rc=' + $ra.rc + ') ' + $aTail)
         if ($ra.rc -ne 0) {
@@ -2623,7 +2861,8 @@ function Invoke-Repair {
     if ((Test-Path -LiteralPath $MacSpoof) -and $present.Count -gt 0) {
         if ($ms -eq $expected) { $L.Add('[mac] ok (journal seed matches)') }
         else {
-            $mr = Invoke-NativeCapture { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action apply -Seed $expected -Adapter ($present -join ',') -NoRestart }
+            $rcArg = '-NoProfile -ExecutionPolicy Bypass -File "' + $MacSpoof + '" -Action apply -SeedStdin -Adapter "' + ($present -join ',') + '" -NoRestart'
+            $mr = Invoke-ProcessCaptureStdin 'powershell.exe' $rcArg $expected
             $L.Add('[mac] applied expected seed rc=' + $mr.rc + ': ' + ((($mr.text -split "`r?`n" | Where-Object { $_ -match '^adapter=' }) -join ' | ')))
             if ($mr.rc -ne 0) { throw ('mac-spoof apply failed during repair rc=' + $mr.rc) }
         }
@@ -2632,13 +2871,15 @@ function Invoke-Repair {
         if ($eds -eq $expected) {
             # v4.5.12: re-run idempotent apply to refresh the monitor Enum\DISPLAY
             # value/orphan scrub if PnP re-enumerated or recreated original strings.
-            $er = Invoke-NativeCapture { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action apply -Seed $expected -Journal $EdidJournal }
+            $reArg = '-NoProfile -ExecutionPolicy Bypass -File "' + $EdidScript + '" -Action apply -SeedStdin -Journal "' + $EdidJournal + '"'
+            $er = Invoke-ProcessCaptureStdin 'powershell.exe' $reArg $expected
             $pnp = ((($er.text -split "`r?`n") | Where-Object { $_ -match '^(pnp_scrub:|pnp_prior_restored:)' } | ForEach-Object { $_.Trim() }) -join ' | ')
             $L.Add('[edid] ok (journal seed matches) rc=' + $er.rc + $(if ($pnp) { '; ' + $pnp } else { '' }))
             if ($er.rc -ne 0) { throw ('edid apply failed during repair rc=' + $er.rc) }
         }
         else {
-            $er = Invoke-NativeCapture { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action apply -Seed $expected -Journal $EdidJournal }
+            $reArg = '-NoProfile -ExecutionPolicy Bypass -File "' + $EdidScript + '" -Action apply -SeedStdin -Journal "' + $EdidJournal + '"'
+            $er = Invoke-ProcessCaptureStdin 'powershell.exe' $reArg $expected
             $L.Add('[edid] applied expected seed rc=' + $er.rc + ': ' + ((($er.text -split "`r?`n") | Where-Object { $_ -match '^(applied:|monitors=|override_written|pnp_)' } | ForEach-Object { $_.Trim() }) -join ' | '))
             if ($er.rc -ne 0) { throw ('edid apply failed during repair rc=' + $er.rc) }
             if ($er.text -match 'override_written=True') { $needReboot = $true }
@@ -2657,17 +2898,17 @@ function Invoke-Repair {
     return ($L -join [Environment]::NewLine)
 }
 
-function Protect-SeedText([string]$text) {
+function Protect-SeedText([string]$text, [string]$entropyText = 'win-state-backup-v2') {
     Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
     $bytes = [Text.Encoding]::UTF8.GetBytes($text)
-    $entropy = [Text.Encoding]::UTF8.GetBytes('hwidlab-seed-v1')
+    $entropy = [Text.Encoding]::UTF8.GetBytes($entropyText)
     $enc = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $entropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
     return [Convert]::ToBase64String($enc)
 }
-function Unprotect-SeedText([string]$b64) {
+function Unprotect-SeedText([string]$b64, [string]$entropyText = 'win-state-backup-v2') {
     Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
     $enc = [Convert]::FromBase64String($b64)
-    $entropy = [Text.Encoding]::UTF8.GetBytes('hwidlab-seed-v1')
+    $entropy = [Text.Encoding]::UTF8.GetBytes($entropyText)
     $bytes = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $entropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
     return [Text.Encoding]::UTF8.GetString($bytes)
 }
@@ -2675,22 +2916,29 @@ function Invoke-BackupSeed([string]$OutPath) {
     if (-not $OutPath) { throw 'backup-seed requires -Path <file>' }
     $seed = Get-CurrentSeed
     if (-not $seed) { throw 'no active seed found to back up' }
-    $obj = [ordered]@{ format = 'hwidlab-seed-v1'; seed = $seed; exportedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); computer = $env:COMPUTERNAME }
+    $obj = [ordered]@{ format = 'win-state-backup-v2'; seed = $seed; seed_fp = (Get-SeedFingerprint $seed); exportedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
     $blob = Protect-SeedText ($obj | ConvertTo-Json -Compress)
     $dir = Split-Path -Parent $OutPath
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-    Set-Content -LiteralPath $OutPath -Value @('OEMCFG-SEED-V1', $blob) -Encoding ASCII
-    return ('seed_backup_written=True protection=dpapi-current-user bytes=' + (Get-Item -LiteralPath $OutPath).Length)
+    $tmp = $OutPath + '.tmp'
+    [IO.File]::WriteAllText($tmp, (@('WIN-STATE-BACKUP-V2', $blob) -join "`r`n") + "`r`n", [Text.Encoding]::ASCII)
+    Move-Item -LiteralPath $tmp -Destination $OutPath -Force
+    return ('seed_backup_written=True protection=dpapi-current-user bytes=' + (Get-Item -LiteralPath $OutPath).Length + ' seed_fp=' + (Get-SeedFingerprint $seed))
 }
 function Invoke-RestoreSeed([string]$InPath, [switch]$NoRebootFlag) {
     if (-not $InPath -or -not (Test-Path -LiteralPath $InPath)) { throw 'restore-seed requires an existing -Path file' }
     $lines = @(Get-Content -LiteralPath $InPath | Where-Object { $_ -and $_.Trim() })
-    if ($lines.Count -lt 2 -or @('OEMCFG-SEED-V1', 'HWIDLAB-SEED-V1') -notcontains $lines[0].Trim()) { throw 'not a oemcfg seed backup file' }
-    $obj = (Unprotect-SeedText $lines[1].Trim()) | ConvertFrom-Json
+    if ($lines.Count -lt 2 -or @('WIN-STATE-BACKUP-V2', 'OEMCFG-SEED-V1', 'HWIDLAB-SEED-V1') -notcontains $lines[0].Trim()) { throw 'not a valid seed backup file' }
+    $hdr = $lines[0].Trim()
+    $ent = if ($hdr -eq 'WIN-STATE-BACKUP-V2') { 'win-state-backup-v2' } else { 'hwidlab-seed-v1' }
+    $obj = (Unprotect-SeedText $lines[1].Trim() $ent) | ConvertFrom-Json
     $seed = [string]$obj.seed
     if (-not $seed) { throw 'seed backup has no seed value' }
     if (-not (Test-ValidSeed $seed)) {
         throw 'seed backup has an invalid seed (expected 1-63 printable ASCII characters)'
+    }
+    if ($obj.PSObject.Properties.Name -contains 'seed_fp' -and $obj.seed_fp) {
+        if ([string]$obj.seed_fp -ne (Get-SeedFingerprint $seed)) { throw 'seed backup fingerprint mismatch' }
     }
     return (Invoke-NewIdentity -newSeed $seed -NoRebootFlag:$NoRebootFlag)
 }
@@ -2712,20 +2960,20 @@ function Get-StatusJson {
     $ctlStateName = if (-not $ctlSt.exists) { 'absent' } elseif ($ctlSt.parsed) { 'valid' } else { 'unreadable' }
     $netLive = Get-NetLiveRuntimeInfo
     $obj = [ordered]@{
-        format = 'oemcfg-status-v1'
+        format = 'win-state-status-v2'
         timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-        seed = (Get-CurrentSeed)
+        seed_fp = (Get-SeedFingerprint (Get-CurrentSeed))
         unified = [bool]($text -match 'unified  : YES')
         state = $state.Trim()
         missing = $missing
-        smbios = @{ mode = $(if ($smb) { $smb.mode } else { '' }); seed = $(if ($smb) { [string]$smb.seed } else { '' }); tpm = $(if ($smb) { [string]$smb.tpm } else { '' }) }
+        smbios = @{ mode = $(if ($smb) { $smb.mode } else { '' }); seed_present = [bool]($smb -and $smb.seed); seed_fp = (Get-SeedFingerprint $(if ($smb) { [string]$smb.seed } else { '' })); tpm = $(if ($smb) { [string]$smb.tpm } else { '' }) }
         attest = (Get-AttestationSummary (Get-TpmStateInfo))
-        disk = @{ loaded = (Get-DiskDriverInfo).loaded; seed = (Get-DiskSeed); loader_present = (Test-Path -LiteralPath $DiskLoader) }
-        cfgctl = @{ journal = [bool]($ctlSt.exists -and $ctlSt.parsed); journal_exists = $ctlSt.exists; journal_state = $ctlStateName; journal_error = $ctlSt.error; records = $ctlSt.records; seed = $(if ($ctlSt.parsed) { [string]$ctlSt.seed } else { '' }) }
+        disk = @{ loaded = (Get-DiskDriverInfo).loaded; seed_fp = (Get-SeedFingerprint (Get-DiskSeed)); loader_present = (Test-Path -LiteralPath $DiskLoader) }
+        cfgctl = @{ journal = [bool]($ctlSt.exists -and $ctlSt.parsed); journal_exists = $ctlSt.exists; journal_state = $ctlStateName; journal_error = $ctlSt.error; records = $ctlSt.records; seed_fp = (Get-SeedFingerprint $(if ($ctlSt.parsed) { [string]$ctlSt.seed } else { '' })) }
         procctl = @{ present = (Test-Path -LiteralPath $ProcCtl); journal = $procInfo.exists; records = $procInfo.records; error = $procInfo.error }
-        mac = @{ journal = [bool]$macSt.valid; journal_exists = $macSt.exists; journal_state = $macStateName; journal_error = $macSt.error; entries = @($macSt.entries).Count; seed = $(if ($macSt.valid) { [string]$macSt.seed } else { '' }); permanent_differs = $permInfo.differing; permanent_present = $permInfo.present; permanent_matches_spoof = $permInfo.matches_spoof; permanent_writable = $false; adapters = $permInfo.total; permanent_residual = 'hardware_ndis_miniport_cache'; net_live_plan_present = $netLive.plan_present }
+        mac = @{ journal = [bool]$macSt.valid; journal_exists = $macSt.exists; journal_state = $macStateName; journal_error = $macSt.error; entries = @($macSt.entries).Count; seed_fp = (Get-SeedFingerprint $(if ($macSt.valid) { [string]$macSt.seed } else { '' })); permanent_differs = $permInfo.differing; permanent_present = $permInfo.present; permanent_matches_spoof = $permInfo.matches_spoof; permanent_writable = $false; adapters = $permInfo.total; permanent_residual = 'hardware_ndis_miniport_cache'; net_live_plan_present = $netLive.plan_present }
         net_live = @{ active = $netLive.active; plan_present = $netLive.plan_present; plan_entries = $netLive.plan_entries; sites = $netLive.sites; mac_sites = $netLive.mac_sites; bt_sites = $netLive.bt_sites; guid_sites = $netLive.guid_sites; pnp_sites = $netLive.pnp_sites; failed = $netLive.failed }
-        edid = @{ journal = (Test-Path -LiteralPath $EdidJournal); seed = (Get-EdidSeed) }
+        edid = @{ journal = (Test-Path -LiteralPath $EdidJournal); seed_fp = (Get-SeedFingerprint (Get-EdidSeed)) }
         uefi = @{ entry_present = [bool]$fwSt.entryId; entry_path_ok = [bool]($fwSt.entryId -and ($fwSt.entryPath -ieq $UefiEntryPath)); in_order = $fwSt.oursInOrder; first = $fwSt.oursFirst; entries = $fwSt.entryIds.Count; duplicates = $fwSt.duplicates; bootsequence_armed = $fwSt.bootSeqIsOurs; stale_bootsequence = $fwSt.staleBootSeq; stale_probe_entry = $staleProbe }
         version = @{ app = $verSt.app; repo = $verSt.repo_version; repo_present = $verSt.repo_present; data = $verSt.data_version; data_present = $verSt.data_present; mixed = $verSt.mixed; mismatch = @($verSt.mismatch) }
         posture = @{ secure_boot = $postSt.secure_boot; secure_boot_known = $postSt.secure_boot_known; tpm2_ready = $postSt.tpm_ready; tpm_off = $postSt.tpm_off; testsigning = $postSt.testsigning; nointegritychecks = $postSt.nointegritychecks; dse_enabled = $postSt.dse_enabled; hvci_running = $postSt.hvci_running; vbs_running = $postSt.vbs_running; vbs_status = $postSt.vbs_status; blocklist = $postSt.blocklist; blocklist_disabled = $postSt.blocklist_disabled; dma_protection_capability = $postSt.dma_protection_capability; kernel_dma_protection = $postSt.kernel_dma_protection; ci_policy_enforcement = $postSt.ci_policy_enforcement; virtualization_level = $postSt.vbs_status; memory_encryption_msr = $postSt.memory_encryption_msr; ac_compatible = $postSt.ac_compatible; warnings = @($postSt.warnings) }
@@ -2738,8 +2986,8 @@ function Get-StatusJson {
 }
 
 function Invoke-Verify {
-    $check = Join-Path $Repo 'lab\consistency-check.ps1'
-    if (-not (Test-Path -LiteralPath $check)) { throw ('consistency-check.ps1 not found: ' + $check) }
+    $check = Join-Path $Repo 'sys\diag.ps1'
+    if (-not (Test-Path -LiteralPath $check)) { throw ('diagnostics script not found: ' + $check) }
     $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check 2>&1 | Out-String
     $rc = $LASTEXITCODE
     $script:VerifyExitCode = $rc
@@ -2750,10 +2998,10 @@ function Invoke-Verify {
     $origResidual = @($lines | Where-Object { $_ -match '^INFO original_residual=' }).Count
     $verLine = @($lines | Where-Object { $_ -match '^INFO version\.' } | Select-Object -Last 1)
     $cacheLine = 'pass_fail=' + $(if ($summary.Count) { (([string]$summary[0]) -replace '^SUMMARY ', '') } else { 'unknown' }) + ' exit=' + $rc + ' residual=' + $origResidual + ' permanent_mac_residual=' + $permResidual + ' at=' + (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    try { Set-Content -LiteralPath 'C:\ProgramData\OemCfg\last-verify.txt' -Value $cacheLine -Encoding ASCII } catch { }
+    try { Set-Content -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\verify.cache' -Value $cacheLine -Encoding ASCII } catch { }
     if ($Json) {
         $obj = [ordered]@{
-            format = 'oemcfg-verify-v1'
+            format = 'win-state-verify-v2'
             timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
             exit_code = $rc
             ok = ($rc -eq 0)
@@ -2769,28 +3017,41 @@ function Invoke-Verify {
 }
 
 function Invoke-Audit {
-    $needles = 'C:\ProgramData\OemCfg\audit-needles.txt'
-    if (-not (Test-Path -LiteralPath $needles)) {
-        return 'needles_missing=True (expected C:\ProgramData\OemCfg\audit-needles.txt)'
-    }
     $lines = New-Object System.Collections.Generic.List[string]
-    $regScript = Join-Path $Repo 'lab\leak-audit.ps1'
-    $fsScript = Join-Path $Repo 'lab\fs-leak-audit.ps1'
+    # Footprint audit runs first and needs no identifier needles; no raw values printed.
+    $fpScript = Join-Path $Repo 'sys\footprint.ps1'
+    if (-not (Test-Path -LiteralPath $fpScript)) { $fpScript = Join-Path $Repo 'sys\footprint-audit.ps1' }
+    if (Test-Path -LiteralPath $fpScript) {
+        $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fpScript -Report 'C:\ProgramData\Microsoft\Windows\CacheData\footprint.rpt' 2>&1 | Out-String
+        foreach ($ln in ($out -split "`r?`n")) {
+            if ($ln -match '^(PASS|FAIL|INFO|SUMMARY) ') { $lines.Add('footprint.' + $ln.Trim()) }
+        }
+    } else { $lines.Add('footprint.script_missing=True') }
+    $needles = 'C:\ProgramData\Microsoft\Windows\CacheData\needles.dat'
+    if (-not (Test-Path -LiteralPath $needles)) {
+        $lines.Add('needles_missing=True (expected C:\ProgramData\Microsoft\Windows\CacheData\needles.dat)')
+        return ($lines -join [Environment]::NewLine)
+    }
+    $regScript = Join-Path $Repo 'sys\audit-r.ps1'
+    $fsScript = Join-Path $Repo 'sys\audit-f.ps1'
     if (Test-Path -LiteralPath $regScript) {
-        $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $regScript -Needles $needles -Report 'C:\ProgramData\OemCfg\leak-audit.txt' 2>&1 | Out-String
+        $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $regScript -Needles $needles -Report 'C:\ProgramData\Microsoft\Windows\CacheData\audit-r.dat' 2>&1 | Out-String
         foreach ($ln in ($out -split "`r?`n")) { if ($ln -match '^(audit_seconds|total_hits|needles|keys_scanned|values_scanned|labels_hit)=') { $lines.Add('registry.' + $ln.Trim()) } }
     } else { $lines.Add('registry.script_missing=True') }
     if (Test-Path -LiteralPath $fsScript) {
-        $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fsScript -Needles $needles -Report 'C:\ProgramData\OemCfg\fs-leak-report.txt' 2>&1 | Out-String
+        $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fsScript -Needles $needles -Report 'C:\ProgramData\Microsoft\Windows\CacheData\audit-f.dat' 2>&1 | Out-String
         foreach ($ln in ($out -split "`r?`n")) { if ($ln -match '^(fs_audit_seconds|total_hits|files_scanned|bytes_scanned|needles)=') { $lines.Add('filesystem.' + $ln.Trim()) } }
     } else { $lines.Add('filesystem.script_missing=True') }
     return ($lines -join [Environment]::NewLine)
 }
 
-$ProfileDir = 'C:\ProgramData\OemCfg\profiles'
+$ProfileDir = 'C:\ProgramData\Microsoft\Windows\CacheData\profiles'
 function Get-ProfilePath([string]$ProfileName) {
     if (-not $ProfileName -or $ProfileName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$') { throw 'profile name must match [A-Za-z0-9][A-Za-z0-9._-]{0,39}' }
-    return (Join-Path $ProfileDir ($ProfileName + '.seed'))
+    $newPath = Join-Path $ProfileDir ($ProfileName + '.dat')
+    $legacyPath = Join-Path $ProfileDir ($ProfileName + '.seed')
+    if ((Test-Path -LiteralPath $newPath) -or -not (Test-Path -LiteralPath $legacyPath)) { return $newPath }
+    return $legacyPath
 }
 function Protect-WithEntropy([string]$text, [string]$entropyText) {
     Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
@@ -2811,24 +3072,29 @@ function Invoke-ProfileSave([string]$ProfileName) {
     $seed = Get-CurrentSeed
     if (-not $seed) { throw 'no active seed found to save' }
     if (-not (Test-Path -LiteralPath $ProfileDir)) { New-Item -ItemType Directory -Force -Path $ProfileDir | Out-Null }
-    $obj = [ordered]@{ format = 'hwidlab-profile-v1'; name = $ProfileName; seed = $seed; savedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
-    $blob = Protect-WithEntropy ($obj | ConvertTo-Json -Compress) 'hwidlab-profile-v1'
-    Set-Content -LiteralPath $path -Value @('OEMCFG-PROFILE-V1', $blob) -Encoding ASCII
-    return ('profile_saved=True name=' + $ProfileName + ' bytes=' + (Get-Item -LiteralPath $path).Length + ' protection=dpapi-current-user')
+    $obj = [ordered]@{ format = 'win-state-profile-v2'; name = $ProfileName; seed = $seed; seed_fp = (Get-SeedFingerprint $seed); savedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+    $blob = Protect-WithEntropy ($obj | ConvertTo-Json -Compress) 'win-state-profile-v2'
+    $newPath = if ($path.EndsWith('.seed')) { Join-Path $ProfileDir ($ProfileName + '.dat') } else { $path }
+    [IO.File]::WriteAllText($newPath, (@('WIN-STATE-PROFILE-V2', $blob) -join "`r`n") + "`r`n", [Text.Encoding]::ASCII)
+    if ($path -ne $newPath -and (Test-Path -LiteralPath $path)) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+    return ('profile_saved=True name=' + $ProfileName + ' bytes=' + (Get-Item -LiteralPath $newPath).Length + ' protection=dpapi-current-user')
 }
 function Read-ProfileSeed([string]$ProfileName) {
     $path = Get-ProfilePath $ProfileName
     if (-not (Test-Path -LiteralPath $path)) { throw ('profile not found: ' + $ProfileName) }
     $lines = @(Get-Content -LiteralPath $path | Where-Object { $_ -and $_.Trim() })
-    if ($lines.Count -lt 2 -or @('OEMCFG-PROFILE-V1', 'HWIDLAB-PROFILE-V1') -notcontains $lines[0].Trim()) { throw 'not a oemcfg profile file' }
-    return ((Unprotect-WithEntropy $lines[1].Trim() 'hwidlab-profile-v1') | ConvertFrom-Json)
+    if ($lines.Count -lt 2 -or @('WIN-STATE-PROFILE-V2', 'OEMCFG-PROFILE-V1', 'HWIDLAB-PROFILE-V1') -notcontains $lines[0].Trim()) { throw 'not a valid profile file' }
+    $ent = if ($lines[0].Trim() -eq 'WIN-STATE-PROFILE-V2') { 'win-state-profile-v2' } else { 'hwidlab-profile-v1' }
+    $obj = ((Unprotect-WithEntropy $lines[1].Trim() $ent) | ConvertFrom-Json)
+    if ($obj.PSObject.Properties.Name -contains 'seed_fp' -and $obj.seed_fp -and ([string]$obj.seed_fp -ne (Get-SeedFingerprint ([string]$obj.seed)))) { throw 'profile seed fingerprint mismatch' }
+    return $obj
 }
 function Invoke-ProfileList {
     if (-not (Test-Path -LiteralPath $ProfileDir)) { return 'profiles=none' }
     $cur = Get-CurrentSeed
     $lines = New-Object System.Collections.Generic.List[string]
     $n = 0
-    Get-ChildItem -LiteralPath $ProfileDir -Filter '*.seed' -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object {
+    Get-ChildItem -LiteralPath $ProfileDir -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.(dat|seed)$' } | Sort-Object Name | ForEach-Object {
         $nm = $_.BaseName
         try {
             $obj = Read-ProfileSeed $nm
@@ -2857,16 +3123,18 @@ function Get-NewIdentityPlan([string]$SeedIn) {
     $useSeed = if ($SeedIn) { $SeedIn } else { 'master-<random 16 bytes>' }
     $L = New-Object System.Collections.Generic.List[string]
     $L.Add('dry_run=True (no changes made)')
-    $L.Add('requested_seed_present=' + [bool]$useSeed)
+    $L.Add('requested_seed_present=' + [bool]$SeedIn)
+    $L.Add('requested_seed_fp=' + (Get-SeedFingerprint $(if ($SeedIn) { $SeedIn } else { '' })))
     $L.Add('current_seed_present=' + [bool](Get-CurrentSeed))
+    $L.Add('current_seed_fp=' + (Get-SeedFingerprint (Get-CurrentSeed)))
     $L.Add('plan_1=procctl restore (if a journal exists)')
     $L.Add('plan_2=cfgctl restore (if a journal exists)')
-    $L.Add('plan_3=cfgctl apply --seed <redacted> --skip-arp' + $(if (Test-Path -LiteralPath $DiskLoader) { '' } else { ' --skip-diskpnp' }))
-    $L.Add('plan_4=SMBIOS ESP config -> mode=patch seed_present=True (active after restart)')
+    $L.Add('plan_3=cfgctl apply --seed-stdin (secret supplied on stdin) --skip-arp' + $(if (Test-Path -LiteralPath $DiskLoader) { '' } else { ' --skip-diskpnp' }))
+    $L.Add('plan_4=SMBIOS ESP config -> mode=patch seedv2=token (active after restart)')
     $ap = @(Get-SpoofAdapterNames | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
     $L.Add('plan_5=mac-spoof apply on adapters=' + $(if ($ap.Count) { $ap -join ',' } else { '(none present)' }))
-    $L.Add('plan_6=EDID override (monitor identity, block 0) + Enum\DISPLAY value/binary-cache/orphan scrub + gpu-live-map for kernel EDID/PNP-ID/PCI-config/vendor-IOCTL hooks seed_present=True (active boot key path remains kernel-enumerated)')
-    if (Test-Path -LiteralPath $DiskLoader) { $L.Add('plan_7=after restart: run manual OemCfgLoader load (BYOVD runtime disk filter, Phase 2)') }
+    $L.Add('plan_6=EDID override (monitor identity, block 0) + Enum\DISPLAY value/binary-cache/orphan-key scrub + gpu-live-map for kernel EDID/PNP-ID/PCI-config/vendor-IOCTL hooks seed_present=True (active PnP key path/kernel ID residual)')
+    if (Test-Path -LiteralPath $DiskLoader) { $L.Add('plan_7=after restart: run manual driver load (runtime disk filter, Phase 2)') }
     $L.Add('reboot_required=True')
     return ($L -join [Environment]::NewLine)
 }
@@ -2905,14 +3173,14 @@ function Start-Restart([switch]$Gui) {
         if (-not $g.ok) {
             $msg = 'Refusing to restart: boot readiness check failed (' + ($g.failures -join ', ') + ').'
             if ($Gui) {
-                [System.Windows.Forms.MessageBox]::Show($msg, 'kaspoof', 'OK', 'Error') | Out-Null
+                [System.Windows.Forms.MessageBox]::Show($msg, 'System Configuration', 'OK', 'Error') | Out-Null
             } else {
                 Write-Output ('BOOT_GUARD_FAILED=' + ($g.failures -join ','))
             }
             return $false
         }
     }
-    & shutdown.exe /r /t 5 /c "kaspoof: restarting to apply changes" | Out-Null
+    & shutdown.exe /r /t 5 /c "System Configuration: restarting to apply changes" | Out-Null
     return $true
 }
 
@@ -3030,7 +3298,7 @@ $script:Str = @{
     btn_proc_read      = 'Read memory'
     btn_proc_patch     = 'Patch memory'
     proc_no_sel        = 'Select a process first.'
-    proc_missing       = 'procctl.exe not found at '
+    proc_missing       = 'procmod.exe not found at '
     proc_confirm_patch = 'Apply a journaled memory patch to the selected process?'
     btn_refresh        = 'Refresh status'
     btn_new            = 'New identity...'
@@ -3044,7 +3312,7 @@ $script:Str = @{
     st_preflight_failed= 'Preflight failed: '
     btn_repair         = 'Repair drift'
     msg_repair         = 'Check every layer against the master seed and repair drift (may rewrite SMBIOS config / boot entry / journals; can require a restart). Continue?'
-    cap_repair         = 'kaspoof - Repair'
+    cap_repair         = 'System Configuration - Repair'
     st_repairing       = 'Repairing drift...'
     st_repair_done     = 'Repair finished '
     st_repair_failed   = 'Repair failed: '
@@ -3052,7 +3320,7 @@ $script:Str = @{
     btn_verify         = 'Verify consistency'
     st_verify_done     = 'Consistency check done '
     st_verify_failed   = 'Verification failed: '
-    dlg_backup_title   = 'Save DPAPI-protected seed backup (current user)'
+    dlg_backup_title   = 'Save DPAPI-protected state backup (current user)'
     st_backup_failed   = 'Backup failed: '
     lbl_seed           = 'Master seed (leave empty to generate a random one):'
     btn_gen            = 'Generate random seed'
@@ -3064,15 +3332,15 @@ $script:Str = @{
     btn_restart        = 'Restart now'
     lbl_restore        = 'Undo every layer: cfgctl restore, MAC revert, SMBIOS app -> probe mode, EDID override revert.'
     btn_restore_go     = 'Restore originals'
-    btn_uninstall      = 'Uninstall kaspoof'
+    btn_uninstall      = 'Uninstall'
     btn_purge_traces   = 'Purge VSS + USN traces'
     msg_purge_traces   = 'Delete all VSS shadow copies and NTFS USN change journals? This is destructive and cannot be undone. Continue?'
-    cap_purge_traces   = 'kaspoof - Purge traces'
+    cap_purge_traces   = 'System Configuration - Purge traces'
     st_purging_traces  = 'Purging VSS/USN traces...'
     st_purge_done      = 'Trace purge finished '
     st_purge_failed    = 'Trace purge failed: '
     msg_uninstall      = 'Restore all originals, remove the filter/UEFI loader, shortcuts, certificates and runtime files, then restart? Continue?'
-    st_uninstalling    = 'Uninstalling kaspoof...'
+    st_uninstalling    = 'Uninstalling...'
     st_uninstall_staged= 'Uninstall staged - restart the computer to finish.'
     st_uninstall_failed= 'Uninstall failed'
     st_refreshed       = 'Status refreshed '
@@ -3080,7 +3348,7 @@ $script:Str = @{
     st_new_staged      = 'New identity staged - restart the computer, then click Load disk driver (Phase 2).'
     st_apply_failed    = 'Apply failed'
     msg_restore        = 'Undo every layer and restore the original hardware identifiers? The computer name and SMBIOS change back after the restart (a T3/remote link may need to be re-established). Continue?'
-    cap_restore        = 'kaspoof - Restore originals'
+    cap_restore        = 'System Configuration - Restore originals'
     st_restoring       = 'Restoring originals...'
     st_restore_staged  = 'Restore staged - restart the computer to finish.'
     st_restore_failed  = 'Restore failed'
@@ -3099,7 +3367,7 @@ Add-Type -AssemblyName System.Drawing
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = $AppTitle
-$iconPath = Join-Path $Repo 'lab\final\kaspoof.ico'
+$iconPath = Join-Path $Repo 'app.ico'
 if (Test-Path -LiteralPath $iconPath) {
     try { $form.Icon = New-Object System.Drawing.Icon($iconPath) } catch { }
 }
@@ -3112,7 +3380,7 @@ $form.ForeColor = [System.Drawing.Color]::FromArgb(230, 232, 236)
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
 
 $title = New-Object System.Windows.Forms.Label
-$title.Text = 'kaspoof'
+$title.Text = 'System Configuration'
 $title.Font = New-Object System.Drawing.Font('Segoe UI', 18, [System.Drawing.FontStyle]::Bold)
 $title.ForeColor = [System.Drawing.Color]::FromArgb(120, 200, 255)
 $title.Location = New-Object System.Drawing.Point(18, 10)
@@ -3206,8 +3474,8 @@ $tabStatus.Controls.Add($btnRepair)
 $btnBackupSeed = New-Button (T 'btn_backup') 424 486 194
 $btnBackupSeed.Add_Click({
     $dlg = New-Object System.Windows.Forms.SaveFileDialog
-    $dlg.FileName = 'oemcfg-seed-backup.txt'
-    $dlg.Filter = 'Seed backup (*.txt)|*.txt|All files (*.*)|*.*'
+    $dlg.FileName = 'win-state-backup.dat'
+    $dlg.Filter = 'State backup (*.dat)|*.dat|All files (*.*)|*.*'
     $dlg.Title = (T 'dlg_backup_title')
     if ($dlg.ShowDialog() -eq 'OK') {
         try { $statusLine.Text = (Invoke-BackupSeed -OutPath $dlg.FileName) } catch { $statusLine.Text = (T 'st_backup_failed') + $_.Exception.Message }
@@ -3480,6 +3748,7 @@ $btnApply.Add_Click({
     [System.Windows.Forms.Application]::DoEvents()
     try {
         $txtNewLog.Text = Invoke-NewIdentity -newSeed $txtSeed.Text.Trim() -NoRebootFlag
+        $txtSeed.Text = ''
         $btnRestart.Enabled = $true
         $statusLine.Text = (T 'st_new_staged')
     } catch {

@@ -45,7 +45,7 @@
 #include <string>
 #include <vector>
 
-#include "oemcfg_blobs.h"
+#include "blobs.h"
 
 
 // Loader-side string obfuscation (XOR 0x5A) so sensitive literals are not
@@ -84,7 +84,7 @@ static const unsigned char kEncAExFreePool[] = { 0x1F, 0x22, 0x1C, 0x28, 0x3F, 0
 static const unsigned char kEncAExAllocatePoolWithTag[] = { 0x1F, 0x22, 0x1B, 0x36, 0x36, 0x35, 0x39, 0x3B, 0x2E, 0x3F, 0x0A, 0x35, 0x35, 0x36, 0x0D, 0x33, 0x2E, 0x32, 0x0E, 0x3B, 0x3D };
 static const unsigned char kEncAExFreePoolWithTag[] = { 0x1F, 0x22, 0x1C, 0x28, 0x3F, 0x3F, 0x0A, 0x35, 0x35, 0x36, 0x0D, 0x33, 0x2E, 0x32, 0x0E, 0x3B, 0x3D };
 static const unsigned char kEncAIoCreateDriver[] = { 0x13, 0x35, 0x19, 0x28, 0x3F, 0x3B, 0x2E, 0x3F, 0x1E, 0x28, 0x33, 0x2C, 0x3F, 0x28 };
-static const unsigned char kEncAKwctl[] = { 0x31, 0x2D, 0x39, 0x2E, 0x36, 0x60 };
+static const unsigned char kEncAKwctl[] = { 0x2D, 0x33, 0x34, 0x39, 0x60 };
 static const unsigned char kEncNetPlanPath[] = { 0x19, 0x5A, 0x60, 0x5A, 0x06, 0x5A, 0x0A, 0x5A, 0x28, 0x5A, 0x35, 0x5A, 0x3D, 0x5A, 0x28, 0x5A, 0x3B, 0x5A, 0x37, 0x5A, 0x1E, 0x5A, 0x3B, 0x5A, 0x2E, 0x5A, 0x3B, 0x5A, 0x06, 0x5A, 0x15, 0x5A, 0x3F, 0x5A, 0x37, 0x5A, 0x19, 0x5A, 0x3C, 0x5A, 0x3D, 0x5A, 0x06, 0x5A, 0x34, 0x5A, 0x3F, 0x5A, 0x2E, 0x5A, 0x2A, 0x5A, 0x36, 0x5A, 0x3B, 0x5A, 0x34, 0x5A, 0x74, 0x5A, 0x3E, 0x5A, 0x3B, 0x5A, 0x2E, 0x5A, 0x5A, 0x5A };
 
 /* Minimal SHA-256 + base64 helpers for the encrypted netplan file. */
@@ -1617,13 +1617,110 @@ static std::wstring DeriveCtlName(const std::wstring& seed) {
     return out;
 }
 
+// Seed-at-rest token v2 (shared with UEFI/PowerShell/CfgCtl/driver):
+//   s2:<hex of seed_byte ^ key[i % klen] ^ ((i*0x3D + 0x5A) & 0xFF)>
+// The plaintext seed is never written to the registry value.
+static const char kSeedStoreKey[] = "hwidlab/seed-store/v1";
+
+static void WipeString(std::wstring& s) {
+    volatile wchar_t* p = const_cast<volatile wchar_t*>(s.data());
+    for (size_t i = 0; i < s.size(); ++i) p[i] = 0;
+    s.clear();
+}
+static void WipeString(std::string& s) {
+    volatile char* p = const_cast<volatile char*>(s.data());
+    for (size_t i = 0; i < s.size(); ++i) p[i] = 0;
+    s.clear();
+}
+
+static std::wstring SeedTokenEncode(const std::wstring& seed) {
+    static const char hex[] = "0123456789abcdef";
+    size_t kl = sizeof(kSeedStoreKey) - 1;
+    std::string out = "s2:";
+    for (size_t i = 0; i < seed.size(); ++i) {
+        unsigned char k = (unsigned char)kSeedStoreKey[i % kl] ^
+                          (unsigned char)((i * 0x3D + 0x5A) & 0xFF);
+        unsigned char c = (unsigned char)(seed[i] & 0x7F) ^ k;
+        out.push_back(hex[c >> 4]);
+        out.push_back(hex[c & 0x0F]);
+    }
+    std::wstring w(out.begin(), out.end());
+    WipeString(out);
+    return w;
+}
+static int HexValW(wchar_t c) {
+    if (c >= L'0' && c <= L'9') return c - L'0';
+    if (c >= L'a' && c <= L'f') return c - L'a' + 10;
+    if (c >= L'A' && c <= L'F') return c - L'A' + 10;
+    return -1;
+}
+static bool SeedTokenDecode(const std::wstring& tok, std::wstring* out) {
+    if (!out) return false;
+    out->clear();
+    size_t kl = sizeof(kSeedStoreKey) - 1;
+    if (tok.size() < 5 || tok[0] != L's' || tok[1] != L'2' || tok[2] != L':') return false;
+    size_t hexlen = tok.size() - 3;
+    if ((hexlen & 1u) || hexlen / 2 > 63) return false;
+    size_t sl = hexlen / 2;
+    std::wstring tmp;
+    tmp.reserve(sl);
+    for (size_t i = 0; i < sl; ++i) {
+        int hi = HexValW(tok[3 + i * 2]);
+        int lo = HexValW(tok[3 + i * 2 + 1]);
+        if (hi < 0 || lo < 0) { WipeString(tmp); return false; }
+        unsigned char k = (unsigned char)kSeedStoreKey[i % kl] ^
+                          (unsigned char)((i * 0x3D + 0x5A) & 0xFF);
+        wchar_t c = (wchar_t)(((hi << 4) | lo) ^ k);
+        if (c < 0x20 || c > 0x7E) { WipeString(tmp); return false; }
+        tmp.push_back(c);
+    }
+    if (tmp.empty()) { WipeString(tmp); return false; }
+    *out = tmp;
+    WipeString(tmp);
+    return true;
+}
+static bool ReadSeedRegValue(std::wstring* seed) {
+    if (!seed) return false;
+    seed->clear();
+    std::wstring raw;
+    if (!RegGetString(HKEY_LOCAL_MACHINE, g_seedRegPath.c_str(), WDec(kEncSeedValue, sizeof(kEncSeedValue)).c_str(), &raw)) return false;
+    bool ok = false;
+    if (raw.size() > 3 && raw[0] == L's' && raw[1] == L'2' && raw[2] == L':') {
+        ok = SeedTokenDecode(raw, seed);
+    } else if (IsValidSeedW(raw)) {
+        /* Legacy plaintext value (migration only; rewritten encoded on load). */
+        *seed = raw;
+        ok = true;
+    }
+    WipeString(raw);
+    return ok && IsValidSeedW(*seed);
+}
+static std::wstring ReadStdinSeed() {
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    if (h == INVALID_HANDLE_VALUE || h == nullptr) return std::wstring();
+    std::string bytes;
+    char buf[256];
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(h, buf, sizeof(buf), &got, nullptr) || got == 0) break;
+        bytes.append(buf, got);
+        if (bytes.size() >= 259) break;
+    }
+    while (!bytes.empty() && (bytes.back() == '\n' || bytes.back() == '\r' || bytes.back() == ' ' || bytes.back() == '\t')) bytes.pop_back();
+    std::wstring out(bytes.begin(), bytes.end());
+    WipeString(bytes);
+    return out;
+}
+
 static bool RefreshFilterCtlPath() {
     std::wstring seed;
-    if (!RegGetString(HKEY_LOCAL_MACHINE, g_seedRegPath.c_str(), WDec(kEncSeedValue, sizeof(kEncSeedValue)).c_str(), &seed) || !IsValidSeedW(seed)) {
+    if (!ReadSeedRegValue(&seed) || !IsValidSeedW(seed)) {
+        WipeString(seed);
         g_filterCtlPath.clear();
         return false;
     }
     g_filterCtlPath = WDec(kEncCtlPathPrefix, sizeof(kEncCtlPathPrefix)) + DeriveCtlName(seed);
+    WipeString(seed);
     return true;
 }
 
@@ -1991,7 +2088,10 @@ static bool LoadFilter(const std::wstring& /*driverPath*/, const std::wstring& s
     {
         std::wstring valName = WDec(kEncSeedValue, sizeof(kEncSeedValue));
         DeleteRegValue(HKEY_LOCAL_MACHINE, g_seedRegPath.c_str(), valName.c_str());
-        if (!RegSetString(HKEY_LOCAL_MACHINE, g_seedRegPath.c_str(), valName.c_str(), seed)) {
+        std::wstring token = SeedTokenEncode(seed);
+        bool wrote = RegSetString(HKEY_LOCAL_MACHINE, g_seedRegPath.c_str(), valName.c_str(), token);
+        WipeString(token);
+        if (!wrote) {
             *err = L"failed to write seed";
             return false;
         }
@@ -2234,12 +2334,24 @@ int wmain(int argc, wchar_t** argv) {
             wprintf(L"error: load requires a seed (1-63 printable ASCII characters)\n");
             return 2;
         }
-        std::wstring seed = argv[2];
-        if (!IsValidSeedW(seed)) {
-            wprintf(L"error: invalid seed: must be 1-63 printable ASCII characters (no control/newline/NUL)\n");
-            return 2;
+        std::wstring seed;
+        if (argv[2] == std::wstring(L"--stdin")) {
+            seed = ReadStdinSeed();
+            if (!IsValidSeedW(seed)) {
+                WipeString(seed);
+                wprintf(L"error: invalid seed: must be 1-63 printable ASCII characters (no control/newline/NUL)\n");
+                return 2;
+            }
+        } else {
+            seed = argv[2];
+            if (!IsValidSeedW(seed)) {
+                WipeString(seed);
+                wprintf(L"error: invalid seed: must be 1-63 printable ASCII characters (no control/newline/NUL)\n");
+                return 2;
+            }
         }
         bool ok = LoadFilter(L"", seed, &err);
+        WipeString(seed);
         UnloadVulnDriver();
         if (!ok) {
             wprintf(L"error: %ls\n", err.c_str());

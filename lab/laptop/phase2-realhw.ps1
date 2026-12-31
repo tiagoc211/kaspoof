@@ -1,7 +1,7 @@
 # phase2-realhw.ps1 - Phase 2 user-mode layer harness for the real x64 Windows laptop.
 #
 # Runs elevated (T3 Code started as administrator). Every invocation creates a
-# run directory under C:\OemCfgLab\runs\realhw\<stamp>-<label>\ holding a plain
+# run directory under C:\ProgramData\Microsoft\Windows\CacheData\app\runs\realhw\<stamp>-<label>\ holding a plain
 # text transcript, CfgCtl stdout/stderr files, baseline JSON captures and a
 # final step-result.json. Real identifiers stay local under runs\ (gitignored)
 # unless deliberately uploaded to the Mac for diffing.
@@ -35,9 +35,9 @@ param(
     [int]$RebootDelaySeconds = 10,
     [switch]$CaptureAfter,
     [switch]$ThenReboot,
-    [string]$Exe = 'C:\ProgramData\OemCfg\cfgctl.exe',
-    [string]$CaptureScript = 'C:\OemCfgLab\lab\capture-baseline.ps1',
-    [string]$RunsRoot = 'C:\OemCfgLab\runs\realhw'
+    [string]$Exe = 'C:\ProgramData\Microsoft\Windows\CacheData\cfgctl.exe',
+    [string]$CaptureScript = 'C:\ProgramData\Microsoft\Windows\CacheData\app\lab\capture-baseline.ps1',
+    [string]$RunsRoot = 'C:\ProgramData\Microsoft\Windows\CacheData\app\runs\realhw'
 )
 
 $ErrorActionPreference = 'Stop'

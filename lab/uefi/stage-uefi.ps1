@@ -1,13 +1,13 @@
-# Stage oemcfg.efi on the ESP as a firmware boot application using a neutral
-# Microsoft boot directory path and an obfuscated config file:
-#   \EFI\Microsoft\Boot\bootres.efi  (application)
-#   \EFI\Microsoft\Boot\bootres.dat  (OCF1 obfuscated mode/seed/config)
+# Stage the firmware boot application on the ESP using neutral paths and an
+# obfuscated OCF1 config:
+#   \EFI\System\fwcfg.efi  (application)
+#   \EFI\System\fwcfg.dat  (OCF1 obfuscated mode/seedv2/tpm/fields/config)
 # The firmware entry keeps the generic description "Windows Boot Manager" and
 # is made FIRST in the firmware boot order so the app runs at every boot
-# (patch SMBIOS+ACPI, chainload bootmgfw.efi). Legacy \EFI\OemCfg files,
-# duplicate/legacy entries and stale diagnostic files are removed. If Secure
-# Boot is enabled the unsigned loader cannot run: patch mode refuses, probe/
-# restore removes any staged loader entry/files instead of risking a boot loop.
+# (patch SMBIOS+ACPI, chainload bootmgfw.efi). Legacy OemCfg/Microsoft-boot
+# copies, duplicate/legacy entries and stale diagnostic files are removed. If
+# Secure Boot is enabled the unsigned loader cannot run: patch mode refuses,
+# probe/restore removes any staged loader entry/files instead of risking a loop.
 #
 # -Mode probe|patch, -Seed <text>, -Fields <decimal bitmask> (optional),
 # -Acpi 0|1 (optional), -Chain skip (diagnostic), -NoReport (production uses
@@ -19,8 +19,14 @@ param(
     [string]$Acpi = '',
     [string]$Chain = '',
     [ValidateSet('', 'hide')][string]$Tpm = '',
-    [switch]$NoReport
+    [switch]$NoReport,
+    [switch]$SeedStdin
 )
+if ($SeedStdin) {
+    $Seed = [Console]::In.ReadLine()
+    if ($null -eq $Seed) { $Seed = '' }
+    $Seed = ([string]$Seed).Trim()
+}
 $ErrorActionPreference = 'Stop'
 # Shared seed contract (v4.5.20): 1..63 printable ASCII characters, no
 # control/newline/NUL. Patch mode requires a seed; probe/restore may omit it.
@@ -32,6 +38,19 @@ if ($Seed -ne '') {
 if ($Mode -eq 'patch' -and -not $Seed) {
     throw 'invalid -Seed: mode=patch requires a seed (1-63 printable ASCII characters)'
 }
+function Protect-SeedToken([string]$seed) {
+    $key = [Text.Encoding]::ASCII.GetBytes('hwidlab/seed-store/v1')
+    $sb = [Text.Encoding]::UTF8.GetBytes($seed)
+    $out = New-Object System.Text.StringBuilder
+    [void]$out.Append('s2:')
+    for ($i = 0; $i -lt $sb.Length; $i++) {
+        $k = ([int]$key[$i % $key.Length] -bxor (($i * 0x3D + 0x5A) -band 0xFF))
+        $c = ([int]$sb[$i] -bxor $k)
+        [void]$out.Append($c.ToString('x2'))
+    }
+    return $out.ToString()
+}
+
 # Opt-in TPM2 ACPI/SMBIOS hiding. Refuse while BitLocker protection is On so
 # an encrypted volume cannot drop into recovery when the TPM device disappears.
 # Windows Hello PIN users must be warned by the caller (opt-in only).
@@ -50,16 +69,22 @@ if ($Tpm -eq 'hide') {
         Write-Output 'tpm_hide_bitlocker_probe=unavailable (continuing; explicit opt-in)'
     }
 }
-$uefiDir = 'C:\ProgramData\OemCfg\uefi'
+$uefiDir = 'C:\ProgramData\Microsoft\Windows\CacheData\uefi'
 $desc = 'Windows Boot Manager'
 $legacyDesc = 'OEM Configuration Table Loader'
-$entryPath = '\EFI\Microsoft\Boot\bootres.efi'
+# Neutral ESP path/filename (no product/OemCfg naming). Legacy paths are
+# migrated in place and old footprint directories are removed.
+$entryPath = '\EFI\System\fwcfg.efi'
 $legacyEntryPath = '\EFI\OemCfg\oemcfg.efi'
-$espDirRel = 'EFI\Microsoft\Boot'
+$legacyBootresPath = '\EFI\Microsoft\Boot\bootres.efi'
+$EspDirRel = 'EFI\System'
+$EspCfgName = 'fwcfg.dat'
+$espDirRel = $EspDirRel
 $legacyEspDirRel = 'EFI\OemCfg'
-$cfgName = 'bootres.dat'
-$keepFiles = @('bootres.efi', 'bootres.dat')
-$diagFiles = @('report.txt', 'raw-before.bin', 'raw-after.bin', 'chainload-failed.txt')
+$cfgName = 'fwcfg.dat'
+$efiName = 'fwcfg.efi'
+$keepFiles = @('fwcfg.efi', 'fwcfg.dat')
+$diagFiles = @('sys.rpt', 'p0.bin', 'p1.bin', 'cl.txt', 'report.txt', 'raw-before.bin', 'raw-after.bin', 'chainload-failed.txt')
 $cfgKey = [Text.Encoding]::ASCII.GetBytes('OemCfgCfgV2Key!!')
 
 function ConvertTo-BcdFields([string[]]$Lines) {
@@ -160,7 +185,7 @@ function Remove-LegacyEntries([string]$keepId) {
     $removed = 0
     foreach ($e in @(Get-FwEntries)) {
         if ($keepId -and $e.id -ieq $keepId) { continue }
-        $isOurs = ($e.path -ieq $entryPath) -or ($e.path -ieq $legacyEntryPath) -or ($e.desc -ieq $legacyDesc)
+        $isOurs = ($e.path -ieq $entryPath) -or ($e.path -ieq $legacyEntryPath) -or ($e.path -ieq $legacyBootresPath) -or ($e.desc -ieq $legacyDesc)
         if (-not $isOurs) { continue }
         & bcdedit.exe /delete $e.id *> $null
         if ($LASTEXITCODE -eq 0) { $removed++ }
@@ -221,6 +246,10 @@ try {
         if (Test-Path -LiteralPath $legacyEspDir) {
             Remove-Item -LiteralPath $legacyEspDir -Recurse -Force -ErrorAction SilentlyContinue
         }
+        $legacyBootresDir = Join-Path $espRoot 'EFI\Microsoft\Boot'
+        foreach ($lf in @('bootres.efi', 'bootres.dat')) {
+            Remove-Item -LiteralPath (Join-Path $legacyBootresDir $lf) -Force -ErrorAction SilentlyContinue
+        }
         $removed = Remove-LegacyEntries ''
         Set-NormalBootOrder
         Write-Output ('secure_boot=True action=loader_removed entries_removed=' + $removed)
@@ -243,14 +272,18 @@ try {
     if (Test-Path -LiteralPath $legacyEspDir) {
         Remove-Item -LiteralPath $legacyEspDir -Recurse -Force -ErrorAction SilentlyContinue
     }
+    $legacyBootresDir = Join-Path $espRoot 'EFI\Microsoft\Boot'
+    foreach ($lf in @('bootres.efi', 'bootres.dat')) {
+        Remove-Item -LiteralPath (Join-Path $legacyBootresDir $lf) -Force -ErrorAction SilentlyContinue
+    }
     # Clean stale diagnostic files in the neutral dir; never touch other files.
     foreach ($f in $diagFiles) {
         Remove-Item -LiteralPath (Join-Path $espDir $f) -Force -ErrorAction SilentlyContinue
     }
-    Copy-Item (Join-Path $uefiDir 'oemcfg.efi') (Join-Path $espDir 'bootres.efi') -Force
+    Copy-Item (Join-Path $uefiDir $efiName) (Join-Path $espDir $efiName) -Force
     Remove-Item (Join-Path $espRoot 'startup.nsh') -ErrorAction SilentlyContinue
     $cfg = "mode=$Mode`r`n"
-    if ($Seed -ne '') { $cfg += "seed=$Seed`r`n" }
+    if ($Seed -ne '') { $cfg += "seedv2=" + (Protect-SeedToken $Seed) + "`r`n" }
     if ($Fields -ne '') { $cfg += "fields=$Fields`r`n" }
     if ($Acpi -ne '') { $cfg += "acpi=$Acpi`r`n" }
     if ($Tpm -eq 'hide') { $cfg += "tpm=hide`r`n" }
@@ -269,7 +302,7 @@ try {
 
 $entries = @(Get-FwEntries)
 $existing = @($entries | Where-Object { $_.path -ieq $entryPath }) | Select-Object -First 1
-if (-not $existing) { $existing = @($entries | Where-Object { $_.path -ieq $legacyEntryPath }) | Select-Object -First 1 }
+if (-not $existing) { $existing = @($entries | Where-Object { $_.path -ieq $legacyEntryPath -or $_.path -ieq $legacyBootresPath }) | Select-Object -First 1 }
 if (-not $existing) { $existing = @($entries | Where-Object { $_.desc -ieq $legacyDesc }) | Select-Object -First 1 }
 $id = $null
 if ($existing) {
@@ -293,7 +326,7 @@ if (-not $id) {
     & bcdedit.exe /set $id path $entryPath | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'bcdedit /set path failed' }
 }
-$staleEntries = @($entries | Where-Object { $_.id -and ($_.id -ne $id) -and (($_.path -ieq $entryPath) -or ($_.path -ieq $legacyEntryPath) -or ($_.desc -ieq $legacyDesc)) })
+$staleEntries = @($entries | Where-Object { $_.id -and ($_.id -ne $id) -and (($_.path -ieq $entryPath) -or ($_.path -ieq $legacyEntryPath) -or ($_.path -ieq $legacyBootresPath) -or ($_.desc -ieq $legacyDesc)) })
 $staleRemoved = 0
 $staleSeen = @{}
 foreach ($se in $staleEntries) {
@@ -319,7 +352,7 @@ $state2 = Get-FwMgrState $fwMgr2
 if ($state2.bootSeq -ine $id) { throw 'bcdedit bootsequence failed' }
 $finalEntries = @(Get-FwEntries)
 $newMatches = @($finalEntries | Where-Object { $_.path -ieq $entryPath }).Count
-$oldMatches = @($finalEntries | Where-Object { $_.path -ieq $legacyEntryPath }).Count
+$oldMatches = @($finalEntries | Where-Object { $_.path -ieq $legacyEntryPath -or $_.path -ieq $legacyBootresPath }).Count
 if ($newMatches -ne 1) { throw ('firmware entry verification failed: matching neutral path count=' + $newMatches) }
 if ($oldMatches -ne 0) { throw ('firmware entry verification failed: legacy path still present count=' + $oldMatches) }
 $bmNow = (@(& bcdedit.exe /enum '{bootmgr}' 2>$null) -join "`n")

@@ -992,6 +992,37 @@ static void test_placeholder_parity_and_seed_contract(void) {
         char hi[3] = { 'a', (char)0xC3, 0 };
         CHECK(!seed_text_valid(hi, 2), "uefi non-ascii seed rejected");
     }
+    {
+        /* Seed-at-rest v2 token: obfuscated (never contains plaintext), roundtrips,
+           rejects malformed/legacy-plaintext/wrong-prefix/oversized tokens. */
+        char tok[160], dec[64];
+        u32 n = seed_token_encode("test-seed", tok, sizeof(tok));
+        CHECK(n > 3 && strncmp(tok, "s2:", 3) == 0, "seed token prefix");
+        CHECK(strcmp(tok, "s2:4685ce010f99cf4f55") == 0, "seed token golden vector");
+        CHECK(strstr(tok, "test-seed") == NULL, "seed token has no plaintext");
+        CHECK(seed_token_decode(tok, n, dec, sizeof(dec)) && strcmp(dec, "test-seed") == 0,
+              "seed token roundtrip");
+        CHECK(seed_token_encode("master-0123456789abcdef0123456789abcdef", tok, sizeof(tok)) > 0 &&
+                  seed_token_decode(tok, s_len(tok), dec, sizeof(dec)) &&
+                  strcmp(dec, "master-0123456789abcdef0123456789abcdef") == 0,
+              "seed token max realistic roundtrip");
+        char s63[64];
+        for (u32 i = 0; i < 63; ++i) s63[i] = (char)('A' + (i % 26));
+        s63[63] = 0;
+        CHECK(seed_token_encode(s63, tok, sizeof(tok)) == 3 + 63 * 2 &&
+                  seed_token_decode(tok, s_len(tok), dec, sizeof(dec)) && strcmp(dec, s63) == 0,
+              "seed token 63 char roundtrip");
+        CHECK(!seed_token_decode("test-seed", 9, dec, sizeof(dec)), "seed token rejects plaintext");
+        CHECK(!seed_token_decode("s2:zz", 5, dec, sizeof(dec)), "seed token rejects bad hex");
+        CHECK(!seed_token_decode("s2:0", 4, dec, sizeof(dec)), "seed token rejects odd hex");
+        CHECK(!seed_token_decode("s2:", 3, dec, sizeof(dec)), "seed token rejects empty");
+        CHECK(!seed_token_encode("", tok, sizeof(tok)), "seed token encode rejects empty");
+        CHECK(seed_token_encode("test-seed", tok, 8) == 0, "seed token encode capacity guard");
+        /* A token that decodes to a control/non-ASCII seed is rejected. */
+        char badc[8];
+        badc[0] = 's'; badc[1] = '2'; badc[2] = ':'; badc[3] = 'b'; badc[4] = '2'; badc[5] = 0;
+        CHECK(!seed_token_decode(badc, 5, dec, sizeof(dec)), "seed token validates decoded text");
+    }
 }
 
 static void acpi_make_root(u8 *tbl, u32 total, int xsdt, const u64 *addrs, u32 n) {

@@ -9,10 +9,10 @@
 param(
     [ValidateSet('install', 'uninstall', 'status')]
     [string]$Action = 'status',
-    [string]$Built = 'C:\ProgramData\OemCfg\driver\OemCfgFilter.sys',
+    [string]$Built = 'C:\ProgramData\Microsoft\Windows\CacheData\driver\OemCfgFilter.sys',
     [string]$Sys = 'C:\Windows\System32\drivers\OemCfgFilter.sys',
     [string]$Service = 'OemCfgFilter',
-    [string]$Seed = 'oemcfg-disk-20261226',
+    [string]$Seed = '',
     [string]$ClassKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E967-E325-11CE-BFC1-08002BE10318}'
 )
 $ErrorActionPreference = 'Continue'

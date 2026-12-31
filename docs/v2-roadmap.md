@@ -308,6 +308,54 @@ It also carries the status/verify/preflight/repair/install robustness layer
   DeviceMap\Scsi identifier/serial match counts vs disk views, and hashes
   KUSER_SHARED_DATA +0x274 ProcessorFeatures (`SharedUserData` read-only shared
   page; EAC hashes it; cannot be rewritten in user mode, documented residual).
+`5.0.1` fixes two V5.0.0 regressions, adds the footprint/detection-tell
+hardening layer, and is the current build/verify default.
+
+**Footprint / detection-tell layer (V5.0.1):**
+- **Seed at rest**: a shared v2 token `s2:<hex>` (XOR/position stream over
+  `hwidlab/seed-store/v1`, printable-ASCII contract unchanged) is implemented
+  in UEFI, CfgCtl, PowerShell, netcfg/edid and the loader/driver. The ESP
+  config writes `seedv2=s2:...` (never `seed=<plaintext>`) and the registry
+  `LastProfileUpdate` value stores only `s2:...`; legacy plaintext ESP/registry
+  values are accepted read-only for migration and overwritten on the next
+  apply/load. CfgCtl journal v2 headers use `# seedv2 s2:...`, netcfg uses
+  `# seedv2 s2:...`, EDID journal stores `seed_ref`, and status/JSON/logs print
+  only `seed_fp` fingerprints or `seed_ref` tokens (never the raw seed). The
+  loader/CfgCtl/netcfg/edid/stage-uefi accept seed via stdin (`--stdin` /
+  `--seed-stdin` / `-SeedStdin`) so kaspoof no longer puts the seed in process
+  command lines; loader wipes plaintext copies. Backup/profile files use
+  neutral `WIN-STATE-*` DPAPI headers, omit the computer name, and include
+  only a `seed_fp` fingerprint; legacy headers remain readable.
+- **Neutral naming + migration**: deployed runtime is
+  `C:\ProgramData\Microsoft\Windows\CacheData` + `app\sys\...`
+  (`devctl.exe`, `procmod.exe`, `drvldr.exe`, `fwcfg.efi`, `host.ps1`,
+  `netapply.ps1`, `displaycfg.ps1`, `diag.ps1`, `footprint.ps1`). Scheduled
+  task is hidden neutral `WindowsCacheMaintenance` (neutral description,
+  randomized temp XML); ESP path is `\EFI\System\fwcfg.efi` + `fwcfg.dat`
+  with generic `Windows Boot Manager` description; filter control device
+  prefix is `winc:<derived>`; journal magic headers are `win-state ...`;
+  launcher/setup manifests/messages/temp dirs are neutral. Install/apply/
+  restore/deep-clean migrate legacy `C:\ProgramData\OemCfg` /
+  `C:\OemCfgLab` state to neutral disks/files and remove legacy roots,
+  `OemCfgFilter` service/cert/sys, legacy tasks, legacy ESP directory/path,
+  and old shortcuts best-effort.
+- **Deep-clean defaults**: targeted event-log channels (PowerShell, Task
+  Scheduler, User Profile Service, WMI, DeviceSetupManager, Kernel-PnP,
+  DriverFrameworks; full Setup/System/Application wipe stays opt-in), all-user
+  PowerShell PSReadLine history, Refresh/Recent/JumpLists, CrashDumps,
+  Windows/Panther/SetupAPI logs, WER, Prefetch + ReadyBoot, Explorer caches,
+  temp leftovers, `RecentDocs`/`RunMRU`/`TypedPaths`/`ComDlg32` MRU/`UserAssist`/
+  `MountPoints2`/AppCompat `Store` registry entries for loaded user hives.
+  VSS/USN purge and full event-log wipe remain opt-in.
+- **Verification**: `lab/footprint-audit.ps1` (read-only, aggregate
+  counts/booleans only) and `consistency-check.ps1` footprint checks cover ESP
+  plaintext-seed absence/neutral path/diag absence, encoded registry seed,
+  legacy path/task/service/filter absence, runtime filename neutrality,
+  boot-entry neutrality, plaintext seed scans, marker scans in logs/processes,
+  no C2/license listener, and Defender protection policy checks. No Defender
+  RTP/IOAV/behavior/tamper disabling and no C2/license server are added.
+
+**Regression hotfixes (V5.0.1):**
 - Restore recreates Windows' self-healing `HKLM\SYSTEM\HardwareConfig\Current`
   key after deep-clean removed it while a spoof journal was active; deep-clean
   skips deleting `Current`/`LastConfig` while `cfg-journal.dat` exists;
@@ -721,6 +769,27 @@ real-hardware E2E pending):
   encryption/Opal, Storage Spaces/RAID provider internal servers/daemon caches
   beyond the filter/spaceport reply, and server/license-side identities are
   outside user-mode registry reach.
+- Host tests/contracts updated for `5.0.1` (including
+  `tests/test_footprint_contract.py` and UEFI/driver seed-token vectors);
+  artifacts and hashes are in `runs/release-5.0.1/SHA256SUMS.txt` (not pushed).
+  Full V5 hardware E2E remains pending until the laptop is re-baselined/
+  reimaged.
+
+**Footprint residuals (documented):** the `s2:` token is machine-local
+obfuscation, not a cryptographic secret — a privileged admin/EDR can still
+recover the active seed from process memory during apply/load (stdin avoids
+argv exposure but not same-user memory inspection) or reverse the static key
+in the binaries; DPAPI seed backup is bound to the current Windows user;
+acquiring a seed remains admin-level and the active spoof requires the journal
+to restore. The neutral ESP path `\EFI\System\fwcfg.efi` / `fwcfg.dat`
+remains visible in NVRAM/bcdedit and the ESP (an unsigned UEFI boot
+application must live on the ESP; cryptographic attestation of the loader is
+out of scope with Secure Boot OFF). Existing Windows/EDR telemetry from before
+install, hardware-backed identities (TPM, ACPI/MSDM, CPUID, SPD SMBus, NDIS
+PermanentAddress, live GPU/DXGI/NVAPI/NVML, firmware raw SMBIOS until reboot),
+the mapped kernel filter until reboot, and task/action paths visible to admins
+in Task Scheduler remain residuals. No fresh kernel driver image or service is
+left on disk; the loader's embedded payload is still a BYOVD requirement.
 
 ## V5.0 identity realism, activation and cross-layer coherence (5.0.0)
 
@@ -1941,6 +2010,10 @@ validated in the same combined cycle (see below).
   until reboot; manual disk/network filter load after reboot) remain
   documented residuals. Public plaintext ESP `config.txt`/registry seed storage
   remains a documented residual.
+  reboot). Public plaintext ESP `config.txt`/registry seed storage is closed
+  by the V5.0.1 footprint layer (`seedv2=s2:` token + neutral ESP path); the
+  neutral ESP path, token obfuscation-not-cryptography, process-memory seed
+  during apply and pre-existing OS/EDR telemetry remain documented residuals.
 - [x] Windows validation status: combined `4.5.17` x64/arm64 builds and
   reproducibility pass; real x64 LAPTOP E2E validated (ORIGINAL 100/0 →
   apply/reboot/load-driver → SPOOF ACTIVE verify+consistency 94/0 → restore +

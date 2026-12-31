@@ -1809,15 +1809,16 @@ static EFI_STATUS delete_file(const u16 *name) {
     return f->Delete(f);
 }
 
-// Neutral Microsoft boot directory path + obfuscated config (OCF1 header with
-// XOR-masked key=value text). Legacy \EFI\OemCfg paths remain readable for
-// migration but are removed by stage-uefi.ps1 on the next staging/restore.
-static const u16 kCfgPath[] = L"\\EFI\\Microsoft\\Boot\\bootres.dat";
+// Neutral firmware paths (no product/OemCfg naming) with OCF1 obfuscated
+// config (XOR-masked key=value text). Legacy paths remain readable for
+// migration and are cleaned on the next staging/restore/diagnostic run.
+static const u16 kCfgPath[] = L"\\EFI\\System\\fwcfg.dat";
 static const u16 kLegacyCfgPath[] = L"\\EFI\\OemCfg\\config.txt";
-static const u16 kReportPath[] = L"\\EFI\\Microsoft\\Boot\\report.txt";
-static const u16 kRawBeforePath[] = L"\\EFI\\Microsoft\\Boot\\raw-before.bin";
-static const u16 kRawAfterPath[] = L"\\EFI\\Microsoft\\Boot\\raw-after.bin";
-static const u16 kChainFailPath[] = L"\\EFI\\Microsoft\\Boot\\chainload-failed.txt";
+static const u16 kLegacyBootresCfgPath[] = L"\\EFI\\Microsoft\\Boot\\bootres.dat";
+static const u16 kReportPath[] = L"\\EFI\\System\\sys.rpt";
+static const u16 kRawBeforePath[] = L"\\EFI\\System\\p0.bin";
+static const u16 kRawAfterPath[] = L"\\EFI\\System\\p1.bin";
+static const u16 kChainFailPath[] = L"\\EFI\\System\\cl.txt";
 static const u16 kLegacyReportPath[] = L"\\EFI\\OemCfg\\report.txt";
 static const u16 kLegacyRawBeforePath[] = L"\\EFI\\OemCfg\\raw-before.bin";
 static const u16 kLegacyRawAfterPath[] = L"\\EFI\\OemCfg\\raw-after.bin";
@@ -1846,6 +1847,7 @@ static u8 g_cfg[2048];
 static u32 read_config_text(void) {
     g_cfg_len = 0;
     u32 n = read_file(kCfgPath, g_cfg_raw, sizeof(g_cfg_raw));
+    if (n == 0xFFFFFFFFu || n == 0) n = read_file(kLegacyBootresCfgPath, g_cfg_raw, sizeof(g_cfg_raw));
     if (n == 0xFFFFFFFFu || n == 0) n = read_file(kLegacyCfgPath, g_cfg_raw, sizeof(g_cfg_raw));
     if (n == 0xFFFFFFFFu || n == 0) return 0xFFFFFFFFu;
     if (n >= 4 && mem_cmp(g_cfg_raw, "OCF1", 4) == 0) {
@@ -2295,7 +2297,7 @@ static EFI_STATUS chainload_windows(EFI_HANDLE ImageHandle) {
 }
 
 // ---------------------------------------------------------------------------
-// Config file: "mode=probe|patch", "seed=<text>", "fields=<bitmask>",
+// Config file: "mode=probe|patch", "seedv2=s2:<hex>", "fields=<bitmask>",
 // "chain=skip", "report=1", "raw=1" (report/raw are opt-in diagnostics; stale
 // diagnostic files are deleted on every run) (one per line)
 // ---------------------------------------------------------------------------
@@ -2315,6 +2317,45 @@ static u32 parse_uint(const char *s, u32 len) {
         else break;
     }
     return any ? v : 0;
+}
+
+/* Seed-at-rest token v2 (shared with PowerShell/CfgCtl/loader/driver):
+ *   s2:<hex of seed_byte ^ key[i % klen] ^ ((i*0x3D + 0x5A) & 0xFF)>
+ * The plaintext seed is never written to the ESP config or registry. */
+static const char kSeedStoreKey[] = "hwidlab/seed-store/v1";
+static u32 seed_token_encode(const char *seed, char *out, u32 cap) {
+    u32 sl = s_len(seed), kl = sizeof(kSeedStoreKey) - 1;
+    if (sl == 0 || sl > 63 || cap < 4 + sl * 2) return 0;
+    static const char hex[] = "0123456789abcdef";
+    u32 p = 0;
+    out[p++] = 's'; out[p++] = '2'; out[p++] = ':';
+    for (u32 i = 0; i < sl; ++i) {
+        u8 k = (u8)((u8)kSeedStoreKey[i % kl] ^ (u8)((i * 0x3D + 0x5A) & 0xFF));
+        u8 c = (u8)((u8)seed[i] ^ k);
+        out[p++] = hex[c >> 4];
+        out[p++] = hex[c & 0x0F];
+    }
+    out[p] = 0;
+    return p;
+}
+static int seed_token_decode(const char *tok, u32 n, char *out, u32 cap) {
+    u32 kl = sizeof(kSeedStoreKey) - 1;
+    if (n < 5 || cap < 2 || tok[0] != 's' || tok[1] != '2' || tok[2] != ':') return 0;
+    u32 hexlen = n - 3;
+    if ((hexlen & 1) || hexlen / 2 > 63 || cap < hexlen / 2 + 1) return 0;
+    char tmp[64];
+    u32 sl = hexlen / 2;
+    for (u32 i = 0; i < sl; ++i) {
+        int hi = hex_nibble(tok[3 + i * 2]);
+        int lo = hex_nibble(tok[3 + i * 2 + 1]);
+        if (hi < 0 || lo < 0) return 0;
+        u8 k = (u8)((u8)kSeedStoreKey[i % kl] ^ (u8)((i * 0x3D + 0x5A) & 0xFF));
+        tmp[i] = (char)(((hi << 4) | lo) ^ k);
+    }
+    tmp[sl] = 0;
+    if (!seed_text_valid(tmp, sl)) return 0;
+    copy_span(out, cap, tmp, sl);
+    return 1;
 }
 
 static void load_config(char *mode, u32 modecap, char *seed, u32 seedcap) {
@@ -2349,7 +2390,14 @@ static void load_config(char *mode, u32 modecap, char *seed, u32 seedcap) {
         if (s >= e || g_cfg[s] == '#') continue;
         u32 len = e - s;
         if (len > 5 && mem_cmp(g_cfg + s, "mode=", 5) == 0) copy_span(mode, modecap, (const char *)(g_cfg + s + 5), len - 5);
+        else if (len > 7 && mem_cmp(g_cfg + s, "seedv2=", 7) == 0) {
+            char dec[64];
+            if (seed_token_decode((const char *)(g_cfg + s + 7), len - 7, dec, sizeof(dec))) {
+                copy_span(seed, seedcap, dec, s_len(dec));
+            } else if (seedcap) seed[0] = 0;
+        }
         else if (len > 5 && mem_cmp(g_cfg + s, "seed=", 5) == 0) {
+            /* Legacy plaintext config (read-only migration; never written). */
             const char *sv = (const char *)(g_cfg + s + 5);
             u32 sl = len - 5;
             if (seed_text_valid(sv, sl)) copy_span(seed, seedcap, sv, sl);
@@ -3362,7 +3410,7 @@ static void hide_tpm2_acpi(SYSTEM_TABLE *ST) {
 // ---------------------------------------------------------------------------
 EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
     r_reset();
-    r_s("oemcfg smbios uefi app v1\r\n");
+    r_s("system firmware configuration app v1\r\n");
 
     EFI_STATUS st = open_root(ST, ImageHandle);
     r_s("open_root rc="); r_dec((u64)st); r_s("\r\n");
@@ -3378,7 +3426,7 @@ EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
     // doing anything else; only opt-in diagnostics are recreated below.
     remove_diag_files();
     r_s("mode="); r_s(mode); r_s(is_patch ? " (patch)" : (is_copy ? " (copy)" : " (probe)")); r_s("\r\n");
-    r_s("seed_present="); r_s(seed[0] ? "1" : "0"); r_s("\r\n");
+    r_s("seed_present="); r_s(seed_ok ? "1" : "0"); r_s("\r\n");
     r_s("fields=0x"); r_hex((u64)g_fields, 2); r_s("\r\n");
     r_s("acpi="); r_dec((u64)g_acpi); r_s(" acpi_msdm="); r_dec((u64)g_acpi_msdm);
     r_s(" acpi_pnp="); r_dec((u64)g_acpi_pnp); r_s(" nvram="); r_dec((u64)g_nvram); r_s("\r\n");

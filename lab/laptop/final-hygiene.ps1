@@ -1,13 +1,13 @@
 # final-hygiene.ps1 - post-migration cleanup + re-audit on the laptop (LAB-73).
-# 1. replaces C:\OemCfgLab with the runtime-only tree (no docs / TestMatrix /
+# 1. replaces C:\ProgramData\Microsoft\Windows\CacheData\app with the runtime-only tree (no docs / TestMatrix /
 #    needle builder / .c sources - they carry example original identifiers)
 # 2. removes temp migration artifacts and audit by-products
 # 3. deep-clean (WER LiveKernelEvent reports, temp, event logs, ...)
 # 4. leak-audit + fs-leak-audit + uefi-audit, upload reports, remove needles/reports
 param(
     [string]$Relay = 'http://192.168.1.71:8765',
-    [string]$NewPd = 'C:\ProgramData\OemCfg',
-    [string]$NewRepo = 'C:\OemCfgLab',
+    [string]$NewPd = 'C:\ProgramData\Microsoft\Windows\CacheData',
+    [string]$NewRepo = 'C:\ProgramData\Microsoft\Windows\CacheData\app',
     [string]$Token = '081ff81925a8adf4ee62a111'
 )
 $ErrorActionPreference = 'Continue'

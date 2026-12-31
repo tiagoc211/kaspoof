@@ -72,8 +72,8 @@ namespace {
 using Bytes = std::vector<uint8_t>;
 
 const wchar_t* const kVersion = L"2.0.0";
-const wchar_t* const kDefaultJournal = L"C:\\ProgramData\\OemCfg\\procctl-journal.dat";
-const char* const kJournalMagic = "# procctl journal v1";
+const wchar_t* const kDefaultJournal = L"C:\\ProgramData\\Microsoft\\Windows\\CacheData\\state4.dat";
+const char* const kJournalMagic = "# win-state mem journal v1";
 const uint64_t kMaxReadLength = 1024ULL * 1024ULL;
 const size_t kMaxPatchLength = 4096;
 const size_t kMaxFindHits = 1024;
@@ -846,7 +846,7 @@ std::string JournalProtect(const std::string& plain) {
     in.cbData = static_cast<DWORD>(plain.size());
     ent.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kEntropy));
     ent.cbData = static_cast<DWORD>(sizeof(kEntropy) - 1);
-    if (!CryptProtectData(&in, L"OemCfg ProcCtl journal", &ent, nullptr, nullptr,
+    if (!CryptProtectData(&in, L"state memory journal", &ent, nullptr, nullptr,
                           CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &out)) {
         throw AppError(WideToUtf8(Win32ErrorText(L"CryptProtectData", GetLastError())), 1);
     }
@@ -900,7 +900,7 @@ std::vector<PatchRecord> ReadJournal(const std::wstring& path) {
         if (pos == std::string::npos) break;
         start = pos + 1;
     }
-    if (lines.size() < 2 || lines[0] != kJournalMagic) {
+    if (lines.size() < 2 || (lines[0] != kJournalMagic && lines[0] != "# procctl journal v1")) {
         throw AppError("journal is corrupt or has an unknown magic header", 1);
     }
     const std::string plain = JournalUnprotect(Base64Decode(lines[1]));
@@ -1231,7 +1231,7 @@ PatchRecord ApplyPatchToProcess(DWORD pid, uint64_t address, const Bytes& newByt
     }
     if (!ProcessExistsByPid(pid)) throw AppError("process not found or not accessible", 1);
 
-    NamedMutex journalLock(L"Local\\OemCfgProcCtlJournal");
+    NamedMutex journalLock(L"Local\\WinStateMemJournal");
     (void)journalLock;
     UniqueHandle process = OpenProcessChecked(pid, kPatchAccess);
     const ProcessIdentity identity = QueryIdentityFromHandle(process.get(), pid);
@@ -1302,7 +1302,7 @@ PatchRecord ApplyPatchToProcess(DWORD pid, uint64_t address, const Bytes& newByt
 void RestoreJournalAt(const std::wstring& path, int& restoredCount, int& skippedCount) {
     restoredCount = 0;
     skippedCount = 0;
-    NamedMutex journalLock(L"Local\\OemCfgProcCtlJournal");
+    NamedMutex journalLock(L"Local\\WinStateMemJournal");
     (void)journalLock;
     if (!FileExists(path)) {
         Print(L"restore: no journal at " + path + L"; nothing to undo");
@@ -1502,7 +1502,7 @@ int RunSelftest() {
     if (exeLen == 0 || exeLen >= std::size(exePath)) throw AppError("GetModuleFileNameW failed", 1);
     const std::wstring exeFullPath(exePath, exeLen);
     wchar_t mappingName[128];
-    std::swprintf(mappingName, std::size(mappingName), L"Local\\OemCfgProcCtlSelftest-%lu-%llu",
+    std::swprintf(mappingName, std::size(mappingName), L"Local\\WinStateMemSelftest-%lu-%llu",
                   GetCurrentProcessId(), static_cast<unsigned long long>(GetTickCount64()));
     UniqueHandle mapping(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
                                             sizeof(SharedTarget), mappingName));
@@ -1825,7 +1825,7 @@ int RunSelftest() {
 // ---------------------------------------------------------------------------
 
 void PrintHelp() {
-    Print(L"ProcCtl " + std::wstring(kVersion) + L" - OemCfg process memory / thread control");
+    Print(L"ProcCtl " + std::wstring(kVersion) + L" - process memory / thread control");
     Print(L"");
     Print(L"usage (TARGET = --pid N or --name IMAGE.EXE):");
     Print(L"  ProcCtl.exe list");

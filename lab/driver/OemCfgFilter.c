@@ -735,7 +735,7 @@ static const u8 kEncPrefixPattern[] = { 0x32, 0x2D, 0x33, 0x3E, 0x36, 0x3B, 0x38
 static const u8 kEncPrefixField[] = { 0x32, 0x2D, 0x33, 0x3E, 0x36, 0x3B, 0x38, 0x75, 0x3E, 0x33, 0x29, 0x31, 0x77, 0x3C, 0x33, 0x3F, 0x36, 0x3E, 0x75, 0x2C, 0x6B, 0x75 };
 static const u8 kEncPrefixModel[] = { 0x32, 0x2D, 0x33, 0x3E, 0x36, 0x3B, 0x38, 0x75, 0x3E, 0x33, 0x29, 0x31, 0x77, 0x37, 0x35, 0x3E, 0x3F, 0x36, 0x75, 0x2C, 0x68, 0x75 };
 static const u8 kEncPrefixBytes[] = { 0x32, 0x2D, 0x33, 0x3E, 0x36, 0x3B, 0x38, 0x75, 0x3E, 0x33, 0x29, 0x31, 0x77, 0x38, 0x23, 0x2E, 0x3F, 0x29, 0x75, 0x2C, 0x6B, 0x75 };
-static const u8 kEncCtlPrefix[] = { 0x31, 0x2D, 0x39, 0x2E, 0x36, 0x60 };
+static const u8 kEncCtlPrefix[] = { 0x2D, 0x33, 0x34, 0x39, 0x60 };
 static const u8 kEncRegKey[] = { 0x06, 0x5A, 0x08, 0x5A, 0x3F, 0x5A, 0x3D, 0x5A, 0x33, 0x5A, 0x29, 0x5A, 0x2E, 0x5A, 0x28, 0x5A, 0x23, 0x5A, 0x06, 0x5A, 0x17, 0x5A, 0x3B, 0x5A, 0x39, 0x5A, 0x32, 0x5A, 0x33, 0x5A, 0x34, 0x5A, 0x3F, 0x5A, 0x06, 0x5A, 0x09, 0x5A, 0x35, 0x5A, 0x3C, 0x5A, 0x2E, 0x5A, 0x2D, 0x5A, 0x3B, 0x5A, 0x28, 0x5A, 0x3F, 0x5A, 0x06, 0x5A, 0x17, 0x5A, 0x33, 0x5A, 0x39, 0x5A, 0x28, 0x5A, 0x35, 0x5A, 0x29, 0x5A, 0x35, 0x5A, 0x3C, 0x5A, 0x2E, 0x5A, 0x06, 0x5A, 0x0D, 0x5A, 0x33, 0x5A, 0x34, 0x5A, 0x3E, 0x5A, 0x35, 0x5A, 0x2D, 0x5A, 0x29, 0x5A, 0x7A, 0x5A, 0x14, 0x5A, 0x0E, 0x5A, 0x06, 0x5A, 0x19, 0x5A, 0x2F, 0x5A, 0x28, 0x5A, 0x28, 0x5A, 0x3F, 0x5A, 0x34, 0x5A, 0x2E, 0x5A, 0x0C, 0x5A, 0x3F, 0x5A, 0x28, 0x5A, 0x29, 0x5A, 0x33, 0x5A, 0x35, 0x5A, 0x34, 0x5A, 0x06, 0x5A, 0x17, 0x5A, 0x2F, 0x5A, 0x36, 0x5A, 0x2E, 0x5A, 0x33, 0x5A, 0x37, 0x5A, 0x3F, 0x5A, 0x3E, 0x5A, 0x33, 0x5A, 0x3B, 0x5A, 0x06, 0x5A, 0x09, 0x5A, 0x23, 0x5A, 0x29, 0x5A, 0x2E, 0x5A, 0x3F, 0x5A, 0x37, 0x5A, 0x0A, 0x5A, 0x28, 0x5A, 0x35, 0x5A, 0x3C, 0x5A, 0x33, 0x5A, 0x36, 0x5A, 0x3F, 0x5A };
 static const u8 kEncSeedValue[] = { 0x16, 0x5A, 0x3B, 0x5A, 0x29, 0x5A, 0x2E, 0x5A, 0x0A, 0x5A, 0x28, 0x5A, 0x35, 0x5A, 0x3C, 0x5A, 0x33, 0x5A, 0x36, 0x5A, 0x3F, 0x5A, 0x0F, 0x5A, 0x2A, 0x5A, 0x3E, 0x5A, 0x3B, 0x5A, 0x2E, 0x5A, 0x3F, 0x5A };
 static const u8 kEncDevPrefix[] = { 0x06, 0x5A, 0x1E, 0x5A, 0x3F, 0x5A, 0x2C, 0x5A, 0x33, 0x5A, 0x39, 0x5A, 0x3F, 0x5A, 0x06, 0x5A };
@@ -767,6 +767,68 @@ static void OemCfgDecodeWide(WCHAR *dst, ULONG cap, const u8 *enc, size_t nBytes
 // ---------------------------------------------------------------------------
 // Seed + derivation helpers
 // ---------------------------------------------------------------------------
+/* Seed-at-rest token v2 (shared with UEFI/PowerShell/CfgCtl/loader):
+ *   s2:<hex of seed_byte ^ key[i % klen] ^ ((i*0x3D + 0x5A) & 0xFF)>
+ * Registry holds only this token; legacy plaintext values are accepted on read
+ * for migration only and are overwritten by the loader on the next load. */
+static const char kOemCfgSeedStoreKey[] = "hwidlab/seed-store/v1";
+static int OemCfgFilterHexNibble(char c);
+static ULONG OemCfgFilterStrLen(const char *s, ULONG maxLen);
+static void OemCfgFilterWipe(void *p, size_t n)
+{
+    volatile u8 *v = (volatile u8 *)p;
+    while (n--) *v++ = 0;
+}
+static int OemCfgFilterHexNibble(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static int OemCfgFilterDecodeSeedToken(const char *tok, ULONG n, char *out, ULONG cap)
+{
+    ULONG kl = (ULONG)(sizeof(kOemCfgSeedStoreKey) - 1);
+    if (tok == NULL || out == NULL || n < 5 || cap < 2) return 0;
+    if (tok[0] != 's' || tok[1] != '2' || tok[2] != ':') return 0;
+    ULONG hexlen = n - 3;
+    ULONG sl = hexlen / 2;
+    if ((hexlen & 1u) || sl == 0 || sl > 63 || cap < sl + 1) return 0;
+    char tmp[64];
+    for (ULONG i = 0; i < sl; ++i) {
+        int hi = OemCfgFilterHexNibble(tok[3 + i * 2]);
+        int lo = OemCfgFilterHexNibble(tok[3 + i * 2 + 1]);
+        if (hi < 0 || lo < 0) { OemCfgFilterWipe(tmp, sizeof(tmp)); return 0; }
+        u8 k = (u8)((u8)kOemCfgSeedStoreKey[i % kl] ^ (u8)((i * 0x3Du + 0x5Au) & 0xFFu));
+        tmp[i] = (char)((u8)((hi << 4) | lo) ^ k);
+    }
+    tmp[sl] = 0;
+    int ok = 1;
+    for (ULONG i = 0; i < sl; ++i) {
+        if (tmp[i] < 0x20 || tmp[i] > 0x7E) { ok = 0; break; }
+    }
+    if (ok) { for (ULONG i = 0; i <= sl; ++i) out[i] = tmp[i]; }
+    OemCfgFilterWipe(tmp, sizeof(tmp));
+    return ok;
+}
+#ifdef OEMCFG_HOST_TEST
+static ULONG OemCfgFilterEncodeSeedToken(const char *seed, char *out, ULONG cap)
+{
+    ULONG kl = (ULONG)(sizeof(kOemCfgSeedStoreKey) - 1);
+    ULONG sl = OemCfgFilterStrLen(seed, 64);
+    static const char hex[] = "0123456789abcdef";
+    if (sl == 0 || sl > 63 || cap < 4 + sl * 2) return 0;
+    ULONG p = 0;
+    out[p++] = 's'; out[p++] = '2'; out[p++] = ':';
+    for (ULONG i = 0; i < sl; ++i) {
+        u8 k = (u8)((u8)kOemCfgSeedStoreKey[i % kl] ^ (u8)((i * 0x3Du + 0x5Au) & 0xFFu));
+        u8 c = (u8)((u8)seed[i] ^ k);
+        out[p++] = hex[c >> 4]; out[p++] = hex[c & 0x0F];
+    }
+    out[p] = 0;
+    return p;
+}
+#endif
 #ifndef OEMCFG_HOST_TEST
 static void OemCfgFilterReadSeed(VOID)
 {
@@ -785,7 +847,7 @@ static void OemCfgFilterReadSeed(VOID)
     InitializeObjectAttributes(&oa, &keyName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     status = ZwOpenKey(&hKey, KEY_READ, &oa);
     if (NT_SUCCESS(status)) {
-        UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 128];
+        UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 384];
         ULONG len = 0;
         UNICODE_STRING valName;
         OemCfgDecodeWide(valBuf, (ULONG)(sizeof(valBuf) / sizeof(valBuf[0])), kEncSeedValue, sizeof(kEncSeedValue));
@@ -797,19 +859,29 @@ static void OemCfgFilterReadSeed(VOID)
                 info->DataLength <= sizeof(buf) - sizeof(KEY_VALUE_PARTIAL_INFORMATION)) {
                 WCHAR *ws = (WCHAR *)info->Data;
                 ULONG n = info->DataLength / sizeof(WCHAR);
+                char raw[160];
                 ULONG i = 0;
                 int valid = 1;
                 while (i < n && ws[i] != 0) {
-                    if (i >= OEMCFG_SEED_MAX_LEN || ws[i] < 0x20 || ws[i] > 0x7E) {
+                    if (i >= sizeof(raw) - 1 || ws[i] < 0x20 || ws[i] > 0x7E) {
                         valid = 0;
                         break;
                     }
-                    candidate[i] = (char)ws[i];
+                    raw[i] = (char)ws[i];
                     ++i;
                 }
-                if (valid && i > 0 && i <= OEMCFG_SEED_MAX_LEN) {
-                    candidate[i] = 0;
-                    RtlCopyMemory(g_Seed, candidate, i + 1);
+                if (valid && i > 0) {
+                    raw[i] = 0;
+                    if (i > 3 && raw[0] == 's' && raw[1] == '2' && raw[2] == ':') {
+                        if (OemCfgFilterDecodeSeedToken(raw, i, candidate, sizeof(candidate)))
+                            RtlCopyMemory(g_Seed, candidate, OemCfgFilterStrLen(candidate, OEMCFG_SEED_MAX - 1) + 1);
+                    } else if (i <= OEMCFG_SEED_MAX_LEN) {
+                        /* Legacy plaintext registry value (migration only; the
+                         * loader overwrites it with an s2: token on next load). */
+                        RtlCopyMemory(g_Seed, raw, i + 1);
+                    }
+                    OemCfgFilterWipe(raw, sizeof(raw));
+                    OemCfgFilterWipe(candidate, sizeof(candidate));
                 }
             }
         }

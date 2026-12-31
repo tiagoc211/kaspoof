@@ -1303,7 +1303,7 @@ try {
         $crcOk = ([BitConverter]::ToUInt32($dpid3, 160) -eq [HwCheck]::Crc32($dpid3, 160))
         Check 'dpid3.crc32_valid' ([string]$crcOk) 'True'
         $pid3 = [Text.Encoding]::ASCII.GetString($dpid3, 8, 24).Split([char]0)[0].Trim()
-        $pid3Active = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
+        $pid3Active = Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\state1.dat'
         if ($pid3Active -and $pid3.Length -gt 0) {
             Check 'dpid3.productId==reg' $pid3 ([string]$cv.ProductId)
         } else {
@@ -1917,7 +1917,7 @@ if ($gpu) {
             Check 'gpu.userModeDriverGuid.shapeValid' ([bool]$umdgOk) $true
             Write-Output ("INFO gpu.user_mode_driver_guid_sha8=" + (Sha8 $umdg) +
                 " shape_valid=" + [bool]$umdgOk + " derived_v4=" + [HwCheck]::IsDerivedV4UuidText($umdg) +
-                " state=" + $(if (Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat') { 'active' } else { 'original' }))
+                " state=" + $(if (Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\state1.dat') { 'active' } else { 'original' }))
         }
         # v5.1 GPU/WMI driver metadata + board serial registry copies (hashes only).
         $regDrvVer = [string]$cp.DriverVersion
@@ -2166,7 +2166,8 @@ if ($gpu) {
             }
         }
     }
-    $gpuSpoofActive = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
+    $gpuSpoofActive = Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\state1.dat'
+# legacy v5.0.1 path: $gpuSpoofActive = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
     $script:gpuAllCopies = New-Object System.Collections.ArrayList
     $script:gpuUuidCanonical = $true
     $script:gpuUuidV4 = $true
@@ -2295,7 +2296,7 @@ if ($gpu) {
 
 # ---------- monitors / EDID identity ----------
 try {
-    $hasEdidJournal = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\edid-journal.dat'
+    $hasEdidJournal = Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\state3.dat'
     $edidJ = Read-EdidJournalForCheck
     $monIndex = 0
     $monHwidMatch = 0
@@ -3241,8 +3242,8 @@ try {
     $bitlockerC = 'unknown'
     try { $bitlockerC = [string](Get-BitLockerVolume -MountPoint 'C:' -ErrorAction Stop).ProtectionStatus } catch { }
     $tpmLayerKnown = $false; $tpmLayerActive = $false
-    $tpmCfgCtl = 'C:\ProgramData\OemCfg\cfgctl.exe'
-    $tpmJournal = 'C:\ProgramData\OemCfg\cfg-journal.dat'
+    $tpmCfgCtl = 'C:\ProgramData\Microsoft\Windows\CacheData\devctl.exe'
+    $tpmJournal = 'C:\ProgramData\Microsoft\Windows\CacheData\state1.dat'
     if ((Test-Path -LiteralPath $tpmJournal) -and (Test-Path -LiteralPath $tpmCfgCtl)) {
         try {
             $prevEapTpm = $ErrorActionPreference
@@ -3768,4 +3769,172 @@ try {
 } catch { }
 
 Write-Output ("SUMMARY pass=" + $script:pass + " fail=" + $script:fail + " residual=" + $script:baselineResiduals + " active_journal=" + [bool]$script:spoofActive)
+# ---------- Footprint / detection-tell audit (V5.0.1 domain) ----------
+function CheckFootprint([string]$name, [bool]$ok, [string]$detail) {
+    if ($ok) { $script:pass++ } else { $script:fail++ }
+    Write-Output (($(if ($ok) { 'PASS ' } else { 'FAIL ' })) + $name + ' ' + $detail)
+}
+function ConvertFrom-FootprintSeedToken([string]$token) {
+    if (-not $token) { return '' }
+    $t = ([string]$token).Trim()
+    if ($t -notmatch '\As2:([0-9a-fA-F]+)\z') { return '' }
+    $hex = $Matches[1]
+    if ($hex.Length -lt 2 -or ($hex.Length % 2) -ne 0 -or ($hex.Length / 2) -gt 63) { return '' }
+    $key = [Text.Encoding]::ASCII.GetBytes('hwidlab/seed-store/v1')
+    $out = New-Object System.Text.StringBuilder
+    for ($i = 0; $i -lt ($hex.Length / 2); $i++) {
+        $b = [Convert]::ToByte($hex.Substring($i * 2, 2), 16)
+        $k = ([int]$key[$i % $key.Length] -bxor (($i * 0x3D + 0x5A) -band 0xFF))
+        $c = ([int]$b -bxor $k)
+        if ($c -lt 0x20 -or $c -gt 0x7E) { return '' }
+        [void]$out.Append([char]$c)
+    }
+    return $out.ToString()
+}
+try {
+    $fpMarker = 'OemCfg|oemcfg|kaspoof|hwidlab|kwctl'
+    $fpRoot = 'C:\ProgramData\Microsoft\Windows\CacheData'
+    $fpApp = 'C:\ProgramData\Microsoft\Windows\CacheData\app'
+    $fpLegacyHits = 0
+    foreach ($p in @('C:\ProgramData\OemCfg', 'C:\OemCfgLab', 'C:\Windows\System32\drivers\OemCfgFilter.sys', 'HKLM:\SOFTWARE\OemCfg')) {
+        if (Test-Path -LiteralPath $p) { $fpLegacyHits++ }
+    }
+    CheckFootprint 'footprint.legacy_paths_absent' ($fpLegacyHits -eq 0) ('hits=' + $fpLegacyHits)
+
+    $fpSeedRegKind = 'absent'; $fpSeedRegOk = $true
+    try {
+        $fv = [string](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile' -Name LastProfileUpdate -ErrorAction Stop).LastProfileUpdate
+        if ($fv -match '^s2:[0-9a-fA-F]+$' -and (ConvertFrom-FootprintSeedToken $fv)) { $fpSeedRegKind = 'encoded_v2' }
+        elseif ($fv -match '\A[\x20-\x7E]{1,63}\z') { $fpSeedRegKind = 'plaintext_legacy'; $fpSeedRegOk = $false }
+        else { $fpSeedRegKind = 'other_invalid'; $fpSeedRegOk = $false }
+    } catch { }
+    CheckFootprint 'footprint.registry_seed_encoded' $fpSeedRegOk ('kind=' + $fpSeedRegKind)
+
+    $fpOldNames = 0; $fpFiles = 0; $fpSeedPlainHits = 0
+    $fpSeed = ''
+    if ((Test-Path -LiteralPath (Join-Path $fpRoot 'devctl.exe')) -and (Test-Path -LiteralPath (Join-Path $fpRoot 'state1.dat'))) {
+        try {
+            $fpJ = (& (Join-Path $fpRoot 'devctl.exe') status --json 2>$null | Out-String) | ConvertFrom-Json
+            if ($fpJ.journal -and $fpJ.journal.seed_ref) { $fpSeed = ConvertFrom-FootprintSeedToken ([string]$fpJ.journal.seed_ref) }
+        } catch { }
+    }
+    if (Test-Path -LiteralPath $fpRoot) {
+        Get-ChildItem -LiteralPath $fpRoot -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            $fpFiles++
+            if ($_.Name -match $fpMarker) { $fpOldNames++ }
+            if ($fpSeed -and $_.Length -gt 0 -and $_.Length -le 4MB) {
+                try {
+                    $b = [IO.File]::ReadAllBytes($_.FullName)
+                    if ([Text.Encoding]::ASCII.GetString($b).Contains($fpSeed) -or [Text.Encoding]::Unicode.GetString($b).Contains($fpSeed)) { $fpSeedPlainHits++ }
+                } catch { }
+            }
+        }
+    }
+    CheckFootprint 'footprint.runtime_file_names_neutral' ($fpOldNames -eq 0) ('files=' + $fpFiles + ' obvious_names=' + $fpOldNames)
+    if ($fpSeed) { CheckFootprint 'footprint.no_plaintext_seed_in_files' ($fpSeedPlainHits -eq 0) ('plaintext_hits=' + $fpSeedPlainHits) }
+    else { Write-Output ('INFO footprint.no_plaintext_seed_in_files=skipped_no_active_seed files=' + $fpFiles) }
+
+    $fpLegacyTasks = 0; $fpTaskMarkers = 0; $fpActiveTask = $false
+    try {
+        foreach ($tn in @('OemCfgNetScrub', ('OemCfg' + 'Phase2Load'))) { if (Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue) { $fpLegacyTasks++ } }
+        $fpActiveTask = [bool](Get-ScheduledTask -TaskName 'WindowsCacheMaintenance' -ErrorAction SilentlyContinue)
+        foreach ($t in @(Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+            $xml = ''
+            try { $xml = Export-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -ErrorAction Stop } catch { }
+            if ($xml -match $fpMarker) { $fpTaskMarkers++ }
+        }
+    } catch { }
+    CheckFootprint 'footprint.legacy_tasks_absent' ($fpLegacyTasks -eq 0) ('legacy=' + $fpLegacyTasks + ' active_neutral=' + $fpActiveTask)
+    CheckFootprint 'footprint.task_metadata_neutral' ($fpTaskMarkers -eq 0) ('marker_tasks=' + $fpTaskMarkers)
+
+    $fpSvcMarker = 0; $fpLegacySvc = $false
+    try {
+        if (Get-Service -Name 'OemCfgFilter' -ErrorAction SilentlyContinue) { $fpLegacySvc = $true }
+        $fpClassKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E967-E325-11CE-BFC1-08002BE10318}'
+        $fpUpper = @((Get-ItemProperty -Path $fpClassKey -ErrorAction SilentlyContinue).UpperFilters | Where-Object { $_ })
+        foreach ($u in $fpUpper) { if ([string]$u -match $fpMarker) { $fpLegacySvc = $true } }
+        foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinue)) {
+            if (([string]$d.Name + ' ' + [string]$d.PathName) -match $fpMarker) { $fpSvcMarker++ }
+        }
+        foreach ($sv in @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue)) {
+            if (([string]$sv.Name + ' ' + [string]$sv.PathName) -match $fpMarker) { $fpSvcMarker++ }
+        }
+    } catch { }
+    CheckFootprint 'footprint.legacy_filter_service_absent' (-not $fpLegacySvc) ('legacy_service_or_filter=' + $fpLegacySvc)
+    CheckFootprint 'footprint.service_driver_names_neutral' ($fpSvcMarker -eq 0) ('marker_entries=' + $fpSvcMarker)
+
+    $fpBootMarker = 0; $fpBootLegacyPath = $false; $fpBootNew = $false
+    try {
+        $fpFw = @(& bcdedit.exe /enum firmware 2>$null) -join "`n"
+        $fpBootMarker = ([regex]::Matches($fpFw, $fpMarker)).Count
+        $fpBootLegacyPath = ($fpFw -match '(?i)\\EFI\\OemCfg\\')
+        $fpBootNew = ($fpFw -match '(?i)\\EFI\\System\\fwcfg\.efi')
+    } catch { }
+    CheckFootprint 'footprint.boot_entries_neutral' (($fpBootMarker -eq 0) -and (-not $fpBootLegacyPath)) ('marker_hits=' + $fpBootMarker + ' legacy_path=' + $fpBootLegacyPath + ' neutral_path=' + $fpBootNew)
+
+    $fpProcMarker = 0; $fpProcSeed = 0
+    try {
+        foreach ($pr in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
+            $fpCmd = [string]$pr.CommandLine
+            if (($fpCmd + ' ' + [string]$pr.Name) -match $fpMarker) { $fpProcMarker++ }
+            if ($fpSeed -and $fpCmd.Contains($fpSeed)) { $fpProcSeed++ }
+        }
+    } catch { }
+    CheckFootprint 'footprint.process_cmdline_no_marker' ($fpProcMarker -eq 0) ('hits=' + $fpProcMarker)
+    CheckFootprint 'footprint.process_cmdline_no_plaintext_seed' ($fpProcSeed -eq 0) ('hits=' + $fpProcSeed)
+
+    $fpListener = 0
+    try {
+        $fpPids = @{}
+        foreach ($pr in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
+            $nm = [string]$pr.Name; $cmd = [string]$pr.CommandLine
+            if ($nm -match '(?i)^(devctl|procmod|drvldr)\.exe$' -or $cmd -match '(?i)CacheData\\app\\sys\\host\.ps1') { $fpPids[[int]$pr.ProcessId] = $true }
+        }
+        foreach ($c in @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue)) {
+            if ($fpPids.ContainsKey([int]$c.OwningProcess)) { $fpListener++ }
+        }
+    } catch { }
+    CheckFootprint 'footprint.no_c2_or_license_listener' ($fpListener -eq 0) ('listeners=' + $fpListener)
+
+    # ESP config plaintext seed / neutral path when ESP can be mounted (best-effort).
+    $fpEspLetter = $null
+    foreach ($l in @('S','T','R','Q','P','O','N','M','L','K','J','I','H','G','F','E')) {
+        if (Test-Path -LiteralPath ($l + ':\')) { continue }
+        & mountvol.exe ($l + ':') /s *> $null
+        if ($LASTEXITCODE -eq 0) { $fpEspLetter = $l; break }
+    }
+    if ($fpEspLetter) {
+        try {
+            $root = ($fpEspLetter + ':\')
+            $cfgNew = Join-Path $root 'EFI\System\fwcfg.dat'
+            $cfgOld = Join-Path $root 'EFI\OemCfg\config.txt'
+            $plain = 0; $enc = 0; $present = $false
+            foreach ($cfg in @($cfgNew, $cfgOld)) {
+                if (-not (Test-Path -LiteralPath $cfg)) { continue }
+                $present = $true
+                foreach ($ln in @(Get-Content -LiteralPath $cfg -ErrorAction SilentlyContinue)) {
+                    $t = [string]$ln
+                    if ($t -match '^seedv2=s2:[0-9a-fA-F]+$') { $enc++ } elseif ($t -match '^seed=\S') { $plain++ }
+                }
+            }
+            $legacyDir = Test-Path -LiteralPath (Join-Path $root 'EFI\OemCfg')
+            $newEfi = Test-Path -LiteralPath (Join-Path $root 'EFI\System\fwcfg.efi')
+            if ($present) { CheckFootprint 'footprint.esp_plaintext_seed_absent' ($plain -eq 0) ('plaintext_lines=' + $plain + ' encoded_lines=' + $enc) }
+            else { Write-Output 'INFO footprint.esp_config=absent_or_not_staged' }
+            if ($legacyDir -or $newEfi) { CheckFootprint 'footprint.esp_path_neutral' (($newEfi) -and (-not $legacyDir)) ('neutral_path=' + $newEfi + ' legacy_dir=' + $legacyDir) }
+            $fpDiagFiles = 0
+            foreach ($d in @((Join-Path $root 'EFI\System'), (Join-Path $root 'EFI\OemCfg'))) {
+                foreach ($f in @('sys.rpt','p0.bin','p1.bin','cl.txt','report.txt','raw-before.bin','raw-after.bin','chainload-failed.txt')) {
+                    if (Test-Path -LiteralPath (Join-Path $d $f)) { $fpDiagFiles++ }
+                }
+            }
+            CheckFootprint 'footprint.esp_diag_absent' ($fpDiagFiles -eq 0) ('diag_files=' + $fpDiagFiles)
+        } finally { & mountvol.exe ($fpEspLetter + ':') /d *> $null }
+    } else {
+        Write-Output 'INFO footprint.esp_check=skipped_mount_unavailable'
+    }
+} catch {
+    Write-Output ('INFO footprint.audit_error=' + $_.Exception.Message)
+}
+
 exit $(if ($script:fail -gt 0) { 1 } else { 0 })

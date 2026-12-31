@@ -1,11 +1,11 @@
 # Compile OemCfgUefi.c as a freestanding UEFI application (MSVC, no CRT/EDK2).
-# Default: C:\ProgramData\OemCfg\uefi\oemcfg.c -> C:\ProgramData\OemCfg\uefi\oemcfg.efi (ARM64).
-# Push the source to C:\ProgramData\OemCfg\uefi\oemcfg.c first.
+# Default: C:\ProgramData\Microsoft\Windows\CacheData\uefi\fwcfg.c -> C:\ProgramData\Microsoft\Windows\CacheData\uefi\fwcfg.efi (ARM64).
+# Push the source to C:\ProgramData\Microsoft\Windows\CacheData\uefi\fwcfg.c first.
 # -Arch x64 builds the same source for the real x64 laptop firmware later
 # (pass -Out to keep it apart from the ARM64 image).
 param(
-    [string]$Src = 'C:\ProgramData\OemCfg\uefi\oemcfg.c',
-    [string]$Out = 'C:\ProgramData\OemCfg\uefi\oemcfg.efi',
+    [string]$Src = 'C:\ProgramData\Microsoft\Windows\CacheData\uefi\fwcfg.c',
+    [string]$Out = 'C:\ProgramData\Microsoft\Windows\CacheData\uefi\fwcfg.efi',
     [ValidateSet('arm64', 'x64')][string]$Arch = 'arm64'
 )
 $ErrorActionPreference = 'Stop'

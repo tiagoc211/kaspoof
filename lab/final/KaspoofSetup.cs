@@ -17,12 +17,12 @@ static class Program
             if (a == "--no-launch" || a == "-NoLaunch") noLaunch = true;
             if (a == "--quiet" || a == "-Quiet") quiet = true;
         }
-        string tempDir = Path.Combine(Path.GetTempPath(), "KaspoofSetup-" + Guid.NewGuid().ToString("N"));
+        string tempDir = Path.Combine(Path.GetTempPath(), "WinSetup-" + Guid.NewGuid().ToString("N"));
         try
         {
             Directory.CreateDirectory(tempDir);
             string zipPath = Path.Combine(tempDir, "payload.zip");
-            using (Stream res = Assembly.GetExecutingAssembly().GetManifestResourceStream("KaspoofPayload.zip"))
+            using (Stream res = Assembly.GetExecutingAssembly().GetManifestResourceStream("Payload.zip"))
             {
                 if (res == null) throw new InvalidOperationException("embedded payload missing");
                 using (FileStream fs = File.Create(zipPath)) res.CopyTo(fs);
@@ -51,7 +51,7 @@ static class Program
                 p.WaitForExit();
                 if (p.ExitCode != 0)
                 {
-                    if (!quiet) MessageBox.Show("Installation failed (exit code " + p.ExitCode + ").", "kaspoof Setup",
+                    if (!quiet) MessageBox.Show("Installation failed (exit code " + p.ExitCode + ").", "Setup",
                         MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return p.ExitCode;
                 }
@@ -59,7 +59,7 @@ static class Program
 
             try { Directory.Delete(tempDir, true); } catch { }
 
-            string exe = Path.Combine(@"C:\OemCfgLab", "kaspoof.exe");
+            string exe = Path.Combine(@"C:\ProgramData\Microsoft\Windows\CacheData\app", "winapp.exe");
             if (noLaunch)
             {
                 return 0;
@@ -70,7 +70,7 @@ static class Program
             }
             else if (!quiet)
             {
-                MessageBox.Show("Installed. Launch C:\\OemCfgLab\\kaspoof.exe", "kaspoof Setup",
+                MessageBox.Show("Installed. Launch C:\\ProgramData\\Microsoft\\Windows\\CacheData\\app\\winapp.exe", "Setup",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             return 0;
@@ -78,7 +78,7 @@ static class Program
         catch (Exception ex)
         {
             try { Directory.Delete(tempDir, true); } catch { }
-            if (!quiet) MessageBox.Show("Setup failed:\n" + ex.Message, "kaspoof Setup",
+            if (!quiet) MessageBox.Show("Setup failed:\n" + ex.Message, "Setup",
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }

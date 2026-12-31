@@ -7,7 +7,7 @@
 # Output is tokens/hashes + booleans only (no original identifiers).
 param(
     [string]$ChidExe = '',
-    [string]$ChidOut = 'C:\ProgramData\OemCfg\chids.txt',
+    [string]$ChidOut = 'C:\ProgramData\Microsoft\Windows\CacheData\chids.txt',
     [string]$CompareChid = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -685,7 +685,7 @@ if ($espLetter) {
 
 # CHID check
 if (-not $ChidExe) {
-    $cand = @('C:\ProgramData\OemCfg\computerhardwareids.exe')
+    $cand = @('C:\ProgramData\Microsoft\Windows\CacheData\computerhardwareids.exe')
     $cand += @(Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter ComputerHardwareIds.exe -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\' } | ForEach-Object { $_.FullName })
     $ChidExe = $cand | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 }

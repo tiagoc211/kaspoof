@@ -2572,6 +2572,41 @@ static void test_plausibility_blank_nvme_ata_and_gpt_crc(void)
     }
 }
 
+static void test_seed_store_token(void)
+{
+    char tok[160], dec[96];
+    ULONG n;
+    CHECK(OemCfgFilterEncodeSeedToken("test-seed", tok, sizeof(tok)) > 0, "seed token encode");
+    n = OemCfgFilterStrLen(tok, sizeof(tok));
+    CHECK(strncmp(tok, "s2:", 3) == 0 && n > 3, "seed token prefix");
+    CHECK(strstr(tok, "test-seed") == NULL, "seed token no plaintext");
+    CHECK(OemCfgFilterDecodeSeedToken(tok, n, dec, sizeof(dec)) && strcmp(dec, "test-seed") == 0,
+          "seed token decode roundtrip");
+    CHECK(OemCfgFilterEncodeSeedToken("master-0123456789abcdef0123456789abcdef", tok, sizeof(tok)) > 0 &&
+              OemCfgFilterDecodeSeedToken(tok, OemCfgFilterStrLen(tok, sizeof(tok)), dec, sizeof(dec)) &&
+              strcmp(dec, "master-0123456789abcdef0123456789abcdef") == 0,
+          "seed token 39 char roundtrip");
+    char s63[64];
+    for (int i = 0; i < 63; ++i) s63[i] = (char)('0' + (i % 10));
+    s63[63] = 0;
+    CHECK(OemCfgFilterEncodeSeedToken(s63, tok, sizeof(tok)) == 3 + 63 * 2 &&
+              OemCfgFilterDecodeSeedToken(tok, OemCfgFilterStrLen(tok, sizeof(tok)), dec, sizeof(dec)) &&
+              strcmp(dec, s63) == 0,
+          "seed token 63 char roundtrip");
+    /* Golden token shared with PowerShell/UEFI/CfgCtl/loader algorithms. */
+    CHECK(strcmp(tok, "") != 0 && OemCfgFilterEncodeSeedToken("test-seed", tok, sizeof(tok)) == 18 &&
+              strcmp(tok, "s2:4685ce010f99cf4f55") == 0, "seed token golden vector");
+    CHECK(OemCfgFilterDecodeSeedToken("s2:4685ce010f99cf4f55", 23, dec, sizeof(dec)) &&
+              strcmp(dec, "test-seed") == 0, "seed token golden decode");
+    CHECK(!OemCfgFilterDecodeSeedToken("test-seed", 9, dec, sizeof(dec)), "seed token rejects plaintext");
+    CHECK(!OemCfgFilterDecodeSeedToken("s2:zz", 5, dec, sizeof(dec)), "seed token bad hex");
+    CHECK(!OemCfgFilterDecodeSeedToken("s2:0", 4, dec, sizeof(dec)), "seed token odd hex");
+    CHECK(!OemCfgFilterDecodeSeedToken("s2:", 3, dec, sizeof(dec)), "seed token empty");
+    CHECK(!OemCfgFilterDecodeSeedToken(NULL, 0, dec, sizeof(dec)), "seed token null safe");
+    CHECK(OemCfgFilterEncodeSeedToken("test-seed", tok, 8) == 0, "seed token encode cap guard");
+    CHECK(!OemCfgFilterDecodeSeedToken("s2:b2", 5, dec, sizeof(dec)), "seed token validates decoded text");
+}
+
 int main(void)
 {
     test_serial_cross_surface();
@@ -2597,10 +2632,12 @@ int main(void)
     test_ata_wwn_nvme_ieee_and_protocol_ata();
     test_raw_read_cache_partial_chained_and_buffered();
     test_plausibility_blank_nvme_ata_and_gpt_crc();
+    test_seed_store_token();
     if (failures != 0) {
         fprintf(stderr, "%d vector check(s) failed\n", failures);
         return 1;
     }
     printf("driver vectors: all checks passed\n");
     return 0;
+    test_seed_store_token();
 }

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="2.0.0.0" processorArchitecture="*" name="KaspoofLauncher" type="win32"/>
-  <description>kaspoof</description>
+  <assemblyIdentity version="2.0.0.0" processorArchitecture="*" name="WindowsAppLauncher" type="win32"/>
+  <description>Windows application launcher</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

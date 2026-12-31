@@ -7,17 +7,17 @@
 #   - Windows Driver Kit 10.0.26100 (skip with -SkipWdk; needed for Phase 4 drivers)
 #   - Git for Windows + Python 3.12 via winget (best effort, skip with -SkipWingetPackages)
 #
-# Writes a JSON report to C:\ProgramData\OemCfg\laptop-provision.json and exits
+# Writes a JSON report to C:\ProgramData\Microsoft\Windows\CacheData\laptop-provision.json and exits
 # nonzero only when the core C++ toolchain (VS + MSVC x64 + Windows SDK) failed.
-# Installers are cached in C:\ProgramData\OemCfg\setup. Idempotent-ish.
+# Installers are cached in C:\ProgramData\Microsoft\Windows\CacheData\setup. Idempotent-ish.
 #
 # Usage (elevated):
-#   powershell -NoProfile -ExecutionPolicy Bypass -File C:\OemCfgLab\lab\laptop\provision-laptop.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\Microsoft\Windows\CacheData\app\lab\laptop\provision-laptop.ps1
 #
 # Run it detached and poll for the report, e.g.:
-#   $log = 'C:\ProgramData\OemCfg\logs\provision.out.log'
-#   New-Item -ItemType Directory -Force 'C:\ProgramData\OemCfg\logs' | Out-Null
-#   Start-Process powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','C:\OemCfgLab\lab\laptop\provision-laptop.ps1' `
+#   $log = 'C:\ProgramData\Microsoft\Windows\CacheData\logs\provision.out.log'
+#   New-Item -ItemType Directory -Force 'C:\ProgramData\Microsoft\Windows\CacheData\logs' | Out-Null
+#   Start-Process powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','C:\ProgramData\Microsoft\Windows\CacheData\app\lab\laptop\provision-laptop.ps1' `
 #       -RedirectStandardOutput $log -RedirectStandardError ($log + '.err') -WindowStyle Hidden
 # The Windows PowerShell 5.1 file is saved as ASCII to avoid BOM/encoding problems.
 [CmdletBinding()]
@@ -28,7 +28,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$root = 'C:\ProgramData\OemCfg'
+$root = 'C:\ProgramData\Microsoft\Windows\CacheData'
 $setup = Join-Path $root 'setup'
 New-Item -ItemType Directory -Force -Path $setup | Out-Null
 $report = [ordered]@{ schema = 1; startedUtc = [DateTime]::UtcNow.ToString('o'); steps = @(); ok = $false }

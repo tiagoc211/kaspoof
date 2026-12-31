@@ -1,12 +1,13 @@
 # BYOVD disk filter loader
 
-`OemCfgLoader.exe` (V4) embeds XOR-obfuscated copies of the signed Intel
-Ethernet diagnostics driver `iqvw64e.sys` and the runtime filter
-`OemCfgFilter.sys` (no plain `.sys` files are installed). At load time it writes
+`OemCfgLoader.exe` (V4; deployed under the neutral name `drvldr.exe`) embeds
+XOR-obfuscated copies of the signed Intel Ethernet diagnostics driver
+`iqvw64e.sys` and the runtime filter `OemCfgFilter.sys` (deployed as
+`storflt.sys`; no plain `.sys` files are installed). At load time it writes
 `iqvw64e.sys` to a temporary file with a random name, registers it under a
 random service name, uses its kernel read/write primitives to manually map the
 filter into executable kernel pool (PE relocations/imports, `IoCreateDriver`,
-seeded from `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\LastProfileUpdate`; `load <seed>` requires a valid 1–63 printable-ASCII seed and the filter fails closed when the registry seed is missing/invalid), then overwrites/deletes the
+seeded from `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\LastProfileUpdate`; the value stores only the seed-at-rest token `s2:<hex>` — never plaintext — and `load --stdin` (or legacy `load <seed>`) requires a valid 1–63 printable-ASCII seed; the filter fails closed when the registry token is missing/invalid), then overwrites/deletes the
 temporary driver file, removes the random service key and unloads the
 vulnerable driver. While its kernel primitives are available the loader also
 cleans the vulnerable driver's traces: `PiDDBCacheTable` entry, CI
@@ -205,6 +206,31 @@ Stopped, consistency `tpm.off=True layer_active=True` caches 0/EKPub absent,
 active 98/0; restore with TPM off restored apply-time EK certs/EKPub and
 ORIGINAL 100/0. V5.0.1 TPM additions are host-tested (pytest + UEFI ACPI
 vectors); hardware validation pending. `--skip-tpm` remains host-tested only.
+
+V5.0.1 footprint / detection-tell layer: seed-at-rest v2 token
+`seedv2=s2:<hex>` (shared UEFI/CfgCtl/PowerShell/driver/loader; legacy plaintext
+is read-only migration and overwritten) replaces plaintext seed in ESP
+`fwcfg.dat` and the registry `LastProfileUpdate` value; CfgCtl/journal/netcfg/
+edid/status/logs emit only `seed_fp`/`seed_ref`, never raw seeds. Seed is
+passed to loader/scripts/cfgctl via stdin (`load --stdin`, `-SeedStdin`,
+`--seed-stdin`) and wiped from loader memory; no seed is placed in process
+command lines by kaspoof. Runtime deployment uses neutral
+`C:\ProgramData\Microsoft\Windows\CacheData` (`app\sys\...`, `devctl.exe`,
+`procmod.exe`, `drvldr.exe`, `fwcfg.efi`), neutral hidden task
+`WindowsCacheMaintenance`, neutral ESP path `\EFI\System\fwcfg.efi` +
+`fwcfg.dat` with generic `Windows Boot Manager` description and `winc:`
+control device prefix; legacy `OemCfg`/`kaspoof` paths, tasks, service/cert/
+sys, ESP config and shortcuts are migrated/removed. Deep-clean defaults cover
+Recent/JumpLists/CrashDumps/MRU/PS history/SetupAPI/Prefetch/WER/targeted event
+logs/temp/Explorer caches (full event-log wipe and VSS/USN purge remain
+opt-in). `lab/footprint-audit.ps1` and consistency footprint checks report
+counts/booleans only; no Defender RTP/IOAV/tamper disabling and no C2/license
+server. Residuals: `s2:` is machine-local obfuscation (recoverable by a
+privileged admin/EDR with memory access during active apply/load), the active
+seed still exists in process memory during apply/load, the neutral ESP path
+and `fwcfg.dat` remain visible in NVRAM/ESP (unsigned UEFI boot app), pre-existing
+OS/EDR telemetry, hardware-backed identifiers and the mapped filter until
+reboot remain residual; the loader embeds BYOVD payload by design.
 
 V4.5.20 hardening: `StorageAdapterSerialNumberProperty` is 57 (53 is
 topology and left untouched) and NVMe protocol-specific parsing accepts only
@@ -452,6 +478,11 @@ ACPI device instance/PNP paths/driver bindings are not rewritten, OCF1
 obfuscation uses a static key in source, read-only SystemUUID/missing NVRAM
 write access and real-hardware validation of the V5.0.1 firmware layer are
 pending (host-side vectors only).
+placeholder; cached copies were absent on this unit). ACPI/AML tables (including `MSDM`/`SLIC`)
+are not rewritten. Residual: the ESP path `\EFI\OemCfg\oemcfg.efi` stays
+visible in firmware NVRAM/`bcdedit /enum firmware`; V5.0.1 moves to neutral
+`\EFI\System\fwcfg.efi` + `fwcfg.dat` (`seedv2=s2:` token) — still visible
+to a firmware/ESP reader (unavoidable for an unsigned UEFI boot application).
 
 ## V5.0.1 hotfix (5.0.1)
 

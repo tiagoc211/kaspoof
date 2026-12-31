@@ -2,12 +2,13 @@
 # guest with MSVC + WDK 10.0.26100 (plain WDM, no KMDF/WDF libs).
 # OemCfgFilter.c includes lab/driver/OemCfgNet.h from the same directory (the
 # live network runtime identity layer); keep both files together.
-# Push OemCfgFilter.c + OemCfgNet.h to C:\ProgramData\OemCfg\driver\ first.
+# Push OemCfgFilter.c + OemCfgRuntime.c/.h + OemCfgNet.h to
+# C:\ProgramData\Microsoft\Windows\CacheData\driver\ first.
 # -Arch arm64 builds for the work VM; -Arch x64 builds for the HP OMEN laptop.
 param(
-    [string]$Src = 'C:\ProgramData\OemCfg\driver\OemCfgFilter.c',
+    [string]$Src = 'C:\ProgramData\Microsoft\Windows\CacheData\driver\filter.c',
     [string]$RuntimeSrc = '',
-    [string]$Out = 'C:\ProgramData\OemCfg\driver\OemCfgFilter.sys',
+    [string]$Out = 'C:\ProgramData\Microsoft\Windows\CacheData\driver\storflt.sys',
     [ValidateSet('arm64', 'x64')][string]$Arch = 'arm64',
     [string]$WdkRoot = 'C:\Program Files (x86)\Windows Kits\10',
     [string]$SdkVer = '10.0.26100.0'
