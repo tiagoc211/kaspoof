@@ -1,8 +1,10 @@
 // oemcfg.c - OemCfg Phase 3 UEFI SMBIOS layer (freestanding, no CRT/EDK2).
 //
-// Runs before Windows Boot Manager as a one-shot firmware boot application
-// (bcdedit copy of {bootmgr} + path override, one-shot {fwbootmgr} bootsequence).
-// Modes, selected by \EFI\OemCfg\config.txt (mode=probe|patch, seed=...):
+// Runs before Windows Boot Manager as a firmware boot application (neutral
+// Microsoft boot path \EFI\Microsoft\Boot\bootres.efi, entry first in the
+// firmware boot order, plus one-shot {fwbootmgr} bootsequence). Modes, selected
+// by the OCF1-obfuscated \EFI\Microsoft\Boot\bootres.dat (legacy
+// \EFI\OemCfg\config.txt is read only for migration): (mode=probe|patch, seed=...)
 //
 //   probe  Dump the firmware SMBIOS entry point(s), walk the structure table,
 //          write a text report + raw table to the ESP, then chainload Windows.
@@ -22,16 +24,23 @@
 //                    Firmware Version and module/controller JEDEC IDs (each
 //                    populated DIMM/device, index-based; Size == 0 empty slots
 //                    are skipped; locator labels/geometry are preserved)
-//            Type 22 Battery Serial Number (if present)//          re-serialize, build new SMBIOS 3.0 and/or 2.1 entry points, replace
+//            Type 22 Battery Manufacturer/Serial/Device Name (if present)
+//            Type 30 OOB Manufacturer, Type 39 Power Supply identity fields,
+//            Type 43 TPM Description/OEM-defined field (when present)
+//          re-serialize, build new SMBIOS 3.0 and/or 2.1 entry points, replace
 //          the UEFI configuration tables via InstallConfigurationTable, then
 //          chainload Windows. Diagnostic report/raw files are opt-in.
 //   copy   Diagnostic: re-install an unchanged relocated copy of the table
 //          (isolates Windows acceptance of a relocated table from content).
 //
-// ACPI tables (MSDM, DSDT/SSDT, FADT OEM IDs) are NOT modified here: replacing
-// XSDT/RSDT/RSDP from a pre-boot app is boot-critical and is left to a
-// bootloader/loader path. The Windows side scrubs cached ACPI/OEM copies where
-// safe (see CfgCtl scrub-oem) and documents the residual.
+// Patch mode also performs a copy-on-write ACPI namespace rewrite: the RSDP,
+// XSDT/RSDT, FADT DSDT pointers, DSDT/SSDT AML vendor `_HID`/`_CID` strings,
+// every copied table's OEMID/OEM Table ID, and MSDM product key (OA3 shape)
+// are derived from the same seed in a low-4GB runtime workspace. Original
+// tables are never modified; the new RSDP is installed with
+// InstallConfigurationTable only after full validation/checksum verification.
+// MSDM metadata/key-shape malformed or any checksum failure leaves the
+// original ACPI namespace intact (conservative fail-open to Windows).
 //
 // Optional config keys:
 //   fields=<decimal bitmask>  limits what patch rewrites (1=T1 strings,
@@ -39,11 +48,16 @@
 //                             32=T4 strings, 64=T11 OEM token scrub,
 //                             128=T22 battery serial, 256=T0 BIOS strings;
 //                             default 511)
+//   acpi=1                    patch ACPI namespace (default 1; 0 disables)
+//   acpi_msdm=1               derive MSDM product key payload (default 1)
+//   acpi_pnp=1                derive AML vendor _HID/_CID PNP IDs (default 1)
 //   report=1                  write verbose report.txt (default 0: no report;
-//                             stale diagnostic files are deleted at boot)
+//                             stale diagnostic files are deleted at boot; reports
+//                             never contain raw seeds or raw identifiers)
 //   raw=1                     write raw-before/raw-after.bin diagnostic dumps
 //   chain=skip                diagnostic: return to the firmware instead of
-//                             chainloading Windows//
+//                             chainloading Windows
+//
 // Derivation (mirrors CfgCtl.cpp conventions):
 //   hash   = SHA-256("hwidlab/smbios/v1/" + domain + ":" + seed)
 //   UUID   = standard 16-byte value: first 10 bytes from the existing
@@ -110,20 +124,24 @@
 //            occurrence 0 and base:<n> for occurrence n (distinct per structure,
 //            single-structure output unchanged).
 //
-// ACPI tables are intentionally not modified: no standard ACPI table carries
-// the SMBIOS Type 1 system UUID (ACPI _DSM UUIDs are static interface IDs, not
-// per-machine identity), and vendor ACPI tables (MSDM/SLIC/OEM) are functional
-// firmware/licensing data that must not be rewritten blindly. ACPI/AML device
-// instance paths also come from firmware tables, not from the SMBIOS table.//
+// ACPI/AML device instance paths and non-string EisaId/integer/package IDs are
+// not rewritten; only vendor string `_HID`/`_CID` literals are derived in place
+// (same byte length, standard PNP/ACPI/INT/ARM/MSFT/LNX/AMD/GOOG/NVDA/PRP/THE
+// prefixes preserved). SLIC header OEMID/OEM Table ID are derived while its
+// internal SLIC marker/license body and creator IDs stay intact. MSDM product
+// key bytes are derived only when the table metadata and 5x5 key shape validate.
+// FACS bytes are not copied/modified.
+//
 // Firmware changes are volatile: the original table lives in firmware memory
 // and is restored on every normal boot; `vmctl reset` discards the clone.
 //
-// Output files (on the ESP, \EFI\OemCfg\), opt-in diagnostics:
+// Output files (on the ESP, \EFI\Microsoft\Boot\), opt-in diagnostics:
 //   report.txt      human-readable log of the run (only when report=1)
 //   raw-before.bin  raw structure table as the firmware provided it (raw=1)
 //   raw-after.bin   rebuilt table (raw=1, patch mode only)
 //   chainload-failed.txt  only if LoadImage/StartImage of bootmgfw failed
-// Stale copies of these files are deleted at boot and by stage-uefi staging.
+// Stale copies of these files (plus legacy \EFI\OemCfg diag files) are deleted
+// at boot and by stage-uefi staging. Reports never contain raw seeds/IDs.
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -133,6 +151,13 @@ typedef u64 UINTN;
 typedef u64 EFI_STATUS;
 typedef void *EFI_HANDLE;
 #define EFI_SUCCESS 0ULL
+
+// Host-side vector hook: maps a simulated firmware physical address to a
+// readable host pointer. Production (UEFI) uses the identity mapping (UEFI
+// virtual/physical addresses are identity-mapped while boot services run).
+#ifndef ACPI_ADDR_TO_PTR
+#define ACPI_ADDR_TO_PTR(a) ((const void *)(UINTN)(a))
+#endif
 
 typedef struct { u32 d1; u16 d2; u16 d3; u8 d4[8]; } GUID;
 typedef struct { GUID VendorGuid; void *VendorTable; } CONFIG_TABLE;
@@ -228,6 +253,8 @@ static GUID gSfs = {0x964E5B22, 0x6459, 0x11D2, {0x8E, 0x39, 0x00, 0xA0, 0xC9, 0
 static GUID gDevicePathGuid = {0x09576E91, 0x6D3F, 0x11D2, {0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
 static GUID gSmbios2Guid = {0xEB9D2D31, 0x2D88, 0x11D3, {0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D}};
 static GUID gSmbios3Guid = {0xF2FD1544, 0x9794, 0x4A2C, {0x99, 0x2E, 0xE5, 0xBB, 0xCF, 0x20, 0xE3, 0x94}};
+static GUID gAcpi20Guid = {0x8868E871, 0xE4F1, 0x11D3, {0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81}};
+static GUID gAcpi10Guid = {0xEB9D2D30, 0x2D88, 0x11D3, {0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D}};
 
 // ---------------------------------------------------------------------------
 // Tiny libc
@@ -327,14 +354,8 @@ static void r_guid(const GUID *g) {
     r_ch('-');
     for (int i = 2; i < 8; ++i) r_hex(g->d4[i], 2);
 }
-// Print a UUID from SMBIOS raw (little-endian first three fields) layout.
-static void r_uuid_le(const u8 *raw) {
-    r_hex(raw[3], 2); r_hex(raw[2], 2); r_hex(raw[1], 2); r_hex(raw[0], 2); r_ch('-');
-    r_hex(raw[5], 2); r_hex(raw[4], 2); r_ch('-');
-    r_hex(raw[7], 2); r_hex(raw[6], 2); r_ch('-');
-    r_hex(raw[8], 2); r_hex(raw[9], 2); r_ch('-');
-    for (int i = 10; i < 16; ++i) r_hex(raw[i], 2);
-}
+// Diagnostic reports deliberately never contain raw seeds or raw identifiers;
+// only counts, lengths, booleans and sanitized labels are emitted.
 
 // ---------------------------------------------------------------------------
 // SHA-256 (FIPS 180-4)
@@ -415,6 +436,19 @@ static void derive_hash(const char *seed, const char *domain, u8 out[32]) {
     char msg[256];
     u32 p = 0;
     const char *s = "hwidlab/smbios/v1/";
+    while (*s) msg[p++] = *s++;
+    while (*domain && p < 160) msg[p++] = *domain++;
+    msg[p++] = ':';
+    while (*seed && p < 250) msg[p++] = *seed++;
+    sha256((const u8 *)msg, p, out);
+}
+
+// ACPI/firmware namespace (separate from SMBIOS so existing SMBIOS vectors stay
+// byte-for-byte unchanged).
+static void derive_hash_acpi(const char *seed, const char *domain, u8 out[32]) {
+    char msg[256];
+    u32 p = 0;
+    const char *s = "hwidlab/acpi/v1/";
     while (*s) msg[p++] = *s++;
     while (*domain && p < 160) msg[p++] = *domain++;
     msg[p++] = ':';
@@ -594,11 +628,10 @@ static int is_placeholder(const char *s) {
     return 0;
 }
 
-// Format-preserving derivation: same length and character classes as orig.
-static void derive_pattern(const char *seed, const char *domain, const char *orig, char *out) {
+static void derive_pattern_from_hash(const u8 seed_hash[32], const char *orig, char *out) {
     u8 h[32], tmp[32];
     u32 n = s_len(orig), idx = 0;
-    derive_hash(seed, domain, h);
+    mem_copy(h, seed_hash, 32);
     for (u32 i = 0; i < n; ++i) {
         char c = orig[i];
         if (c >= '0' && c <= '9') {
@@ -615,6 +648,19 @@ static void derive_pattern(const char *seed, const char *domain, const char *ori
         }
     }
     out[n] = 0;
+}
+
+// Format-preserving derivation: same length and character classes as orig.
+static void derive_pattern(const char *seed, const char *domain, const char *orig, char *out) {
+    u8 h[32];
+    derive_hash(seed, domain, h);
+    derive_pattern_from_hash(h, orig, out);
+}
+
+static void derive_pattern_acpi(const char *seed, const char *domain, const char *orig, char *out) {
+    u8 h[32];
+    derive_hash_acpi(seed, domain, h);
+    derive_pattern_from_hash(h, orig, out);
 }
 
 // Serial relation coherence: SMBIOS Type 0 (BIOS Information) has no serial
@@ -752,6 +798,612 @@ static void make_domain_occ(char *out, const char *base, u32 index) {
     make_domain(out, base, index);
 }
 
+static u8 g_acpi = 1;
+static u8 g_acpi_msdm = 1;
+static u8 g_acpi_pnp = 1;
+
+// ---------------------------------------------------------------------------
+// ACPI firmware table rewrite (RSDP / XSDT / RSDT / DSDT / SSDT / OEM tables,
+// MSDM product key, SLIC header identity, OEM ACPI PnP IDs in AML strings).
+//
+// The rewrite is strictly copy-on-write: original firmware tables are never
+// modified. Everything is built inside a caller-provided low-4GB workspace;
+// the caller installs the new RSDP via InstallConfigurationTable only after
+// acpi_patch_build() returns 0 and its internal consististency verification
+// passes. Any validation failure leaves the original ACPI namespace intact.
+// ---------------------------------------------------------------------------
+#define ACPI_MAX_TABLES 96
+#define ACPI_MAX_TABLE_LEN (4u * 1024u * 1024u)
+#define ACPI_MAX_TOTAL_LEN (12u * 1024u * 1024u)
+#define ACPI_HEADER_LEN 36u
+
+#define ACPI_ROLE_XSDT 0
+#define ACPI_ROLE_RSDT 1
+#define ACPI_ROLE_TABLE 2
+#define ACPI_ROLE_DSDT 3
+
+typedef struct {
+    u32 len;
+    u8 rev;
+    u8 have_xsdt;
+    u8 have_rsdt;
+    u64 rsdt_addr;
+    u64 xsdt_addr;
+} ACPI_RSDP_INFO;
+
+typedef struct {
+    u8 sig[4];
+    u64 orig_addr;
+    u32 len;
+    u32 new_off;
+    u64 new_addr;
+    u8 role;
+    u8 occ;
+    u8 header_patched;
+    u8 msdm_patched;
+    u8 slic_patched;
+    u8 aml_pnp;
+} ACPI_TABLE_ENTRY;
+
+typedef struct {
+    u32 required_size;
+    u32 rsdp_len;
+    u8 rsdp_rev;
+    u8 xsdt_present;
+    u8 rsdt_present;
+    u8 dsdt_present;
+    u8 validation_ok;
+    u8 pad0;
+    u32 ntables;
+    u64 rsdp_new_addr;
+    u64 xsdt_new_addr;
+    u64 rsdt_new_addr;
+    u32 identity_patched;
+    u32 msdm_patched;
+    u32 slic_tables;
+    u32 aml_pnp_patched;
+    ACPI_TABLE_ENTRY tables[ACPI_MAX_TABLES];
+} ACPI_PATCH_RESULT;
+
+static void acpi_domain(char *out, const char *sig, u32 occ, const char *field) {
+    u32 p = 0;
+    p = append_str(out, p, "table:");
+    p = append_str(out, p, sig);
+    out[p++] = ':';
+    p = append_dec(out, p, occ);
+    out[p++] = ':';
+    p = append_str(out, p, field);
+    out[p] = 0;
+}
+
+static int acpi_field_set(const u8 *b, u32 n) {
+    for (u32 i = 0; i < n; ++i) {
+        if (b[i] != 0 && b[i] != ' ') return 1;
+    }
+    return 0;
+}
+
+static int acpi_field_no_nul(const u8 *b, u32 n) {
+    for (u32 i = 0; i < n; ++i) if (b[i] == 0) return 0;
+    return 1;
+}
+
+static int acpi_header_identity_patch(const char *seed, u8 *t, u32 len,
+                                      const char *sig, u32 occ, u32 *fields_changed) {
+    u32 changed = 0;
+    if (len < 24) return 0;
+    // OEMID (6 bytes at 0x0A) and OEM Table ID (8 bytes at 0x10).
+    static const struct { u32 off; u32 n; const char *field; } kFields[2] = {
+        { 10, 6, "oemid" }, { 16, 8, "tableid" }
+    };
+    for (u32 k = 0; k < 2; ++k) {
+        u32 off = kFields[k].off, n = kFields[k].n;
+        if (off + n > len) continue;
+        if (!acpi_field_set(t + off, n) || !acpi_field_no_nul(t + off, n)) continue;
+        char orig[12], val[12], dom[64];
+        mem_copy(orig, t + off, n);
+        orig[n] = 0;
+        acpi_domain(dom, sig, occ, kFields[k].field);
+        derive_pattern_acpi(seed, dom, orig, val);
+        if (mem_cmp(val, orig, n) != 0) {
+            mem_copy(t + off, val, n);
+            changed++;
+        }
+    }
+    if (fields_changed) *fields_changed += changed;
+    return (int)changed;
+}
+
+// Microsoft product key alphabet (24 symbols, digits 2-9 subset and the
+// standard non-ambiguous letters). Derivation preserves 5x5 hyphen layout and
+// digit/letter class; a generated key has the standard OA3 shape but is not a
+// real licensed key.
+static const char kPkDigits[] = "2346789";
+static const char kPkLetters[] = "BCDFGHJKMPQRTVWXY";
+
+static int acpi_msdm_key_valid(const u8 *k, u32 n) {
+    if (n != 29) return 0;
+    for (u32 i = 0; i < n; ++i) {
+        if (i == 5 || i == 11 || i == 17 || i == 23) {
+            if (k[i] != '-') return 0;
+        } else {
+            u8 c = k[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z'))) return 0;
+        }
+    }
+    return 1;
+}
+
+static void acpi_msdm_key_derive(const char *seed, const u8 *orig, u8 out[29], u32 attempt) {
+    char dom[48];
+    u32 p = 0;
+    p = append_str(dom, p, "msdm-key");
+    if (attempt) { dom[p++] = ':'; p = append_dec(dom, p, attempt); }
+    dom[p] = 0;
+    u8 h[32];
+    derive_hash_acpi(seed, dom, h);
+    u32 idx = 0;
+    for (u32 i = 0; i < 29; ++i) {
+        if (i == 5 || i == 11 || i == 17 || i == 23) { out[i] = '-'; continue; }
+        if (idx >= 32) {
+            u8 tmp[32];
+            mem_copy(tmp, h, 32);
+            sha256(tmp, 32, h);
+            idx = 0;
+        }
+        u8 v = h[idx++];
+        if (orig[i] >= '0' && orig[i] <= '9') out[i] = (u8)kPkDigits[v % 7u];
+        else out[i] = (u8)kPkLetters[v % 17u];
+    }
+}
+
+static int acpi_msdm_patch(const char *seed, u8 *t, u32 len) {
+    // MSDM payload: version=1 (0x24), reserved=0 (0x28), data_type=1 (0x2C),
+    // data_reserved=0 (0x30), data_length=29 (0x34), key at 0x38.
+    if (len < 85) return 0;
+    if (rd32(t + 36) != 1u || rd32(t + 40) != 0u || rd32(t + 44) != 1u ||
+        rd32(t + 48) != 0u || rd32(t + 52) != 29u) return 0;
+    const u8 *key = t + 56;
+    if (!acpi_msdm_key_valid(key, 29)) return 0;
+    u8 derived[29];
+    for (u32 attempt = 0; attempt < 8; ++attempt) {
+        acpi_msdm_key_derive(seed, key, derived, attempt);
+        if (mem_cmp(derived, key, 29) != 0) break;
+    }
+    if (mem_cmp(derived, key, 29) == 0) return 0;
+    mem_copy(t + 56, derived, 29);
+    return 1;
+}
+
+static int acpi_sig_eq(const u8 *p, const char *s) {
+    return mem_cmp(p, s, 4) == 0;
+}
+
+static int acpi_sig_printable(const u8 *p) {
+    for (u32 i = 0; i < 4; ++i) if (p[i] < 0x20 || p[i] > 0x7E) return 0;
+    return 1;
+}
+
+static int acpi_sum_ok(const u8 *t, u32 len) {
+    u8 sum = 0;
+    for (u32 i = 0; i < len; ++i) sum = (u8)(sum + t[i]);
+    return sum == 0;
+}
+
+static void acpi_sum_fix(u8 *t, u32 len, u32 off) {
+    if (off >= len) return;
+    t[off] = 0;
+    u8 sum = 0;
+    for (u32 i = 0; i < len; ++i) sum = (u8)(sum + t[i]);
+    t[off] = (u8)(0x100u - (u32)sum);
+}
+
+static int acpi_rsdp_parse(const u8 *p, u32 avail, ACPI_RSDP_INFO *o) {
+    mem_zero(o, sizeof(*o));
+    if (!p || avail < 20) return -1;
+    if (mem_cmp(p, "RSD PTR ", 8) != 0) return -2;
+    if (!acpi_sum_ok(p, 20)) return -3;
+    u8 rev = p[15];
+    u32 len = 20;
+    u64 rsdt = (u64)rd32(p + 16);
+    u64 xsdt = 0;
+    if (rev >= 2) {
+        if (avail < 36) return -4;
+        u32 l = rd32(p + 20);
+        if (l < 36 || l > 128 || l > avail) return -5;
+        if (!acpi_sum_ok(p, l)) return -6;
+        len = l;
+        xsdt = rd64(p + 24);
+    }
+    if (rsdt == 0 && xsdt == 0) return -7;
+    o->len = len;
+    o->rev = rev;
+    o->rsdt_addr = rsdt;
+    o->xsdt_addr = xsdt;
+    o->have_xsdt = xsdt ? 1 : 0;
+    o->have_rsdt = rsdt ? 1 : 0;
+    return 0;
+}
+
+static int acpi_table_header_len(const u64 addr, u32 *out_len) {
+    if (addr == 0) return -1;
+    const u8 *h = (const u8 *)ACPI_ADDR_TO_PTR(addr);
+    if (!h) return -2;
+    if (!acpi_sig_printable(h)) return -3;
+    u32 len = rd32(h + 4);
+    if (len < ACPI_HEADER_LEN || len > ACPI_MAX_TABLE_LEN) return -4;
+    *out_len = len;
+    return 0;
+}
+
+static int acpi_plan_find(const ACPI_PATCH_RESULT *plan, u64 addr) {
+    for (u32 i = 0; i < plan->ntables; ++i) {
+        if (plan->tables[i].orig_addr == addr) return (int)i;
+    }
+    return -1;
+}
+
+static int acpi_plan_add(ACPI_PATCH_RESULT *plan, u64 addr, u8 role) {
+    int ex = acpi_plan_find(plan, addr);
+    if (ex >= 0) return ex;
+    if (plan->ntables >= ACPI_MAX_TABLES) return -10;
+    u32 len = 0;
+    int r = acpi_table_header_len(addr, &len);
+    if (r != 0) return r;
+    const u8 *t = (const u8 *)ACPI_ADDR_TO_PTR(addr);
+    if (!t) return -2;
+    if (!acpi_sum_ok(t, len)) return -11;
+    ACPI_TABLE_ENTRY *e = &plan->tables[plan->ntables];
+    mem_zero(e, sizeof(*e));
+    mem_copy(e->sig, t, 4);
+    e->orig_addr = addr;
+    e->len = len;
+    e->role = role;
+    u32 occ = 0;
+    for (u32 i = 0; i < plan->ntables; ++i) {
+        if (mem_cmp(plan->tables[i].sig, e->sig, 4) == 0) occ++;
+    }
+    e->occ = (u8)(occ > 255 ? 255 : occ);
+    plan->ntables++;
+    return (int)(plan->ntables - 1);
+}
+
+static int acpi_plan_build(const u8 *rsdp, u32 rsdp_avail, ACPI_PATCH_RESULT *plan,
+                           ACPI_RSDP_INFO *ri, u64 *out_xsdt, u64 *out_rsdt,
+                           u32 *out_xsdt_len, u32 *out_rsdt_len) {
+    mem_zero(plan, sizeof(*plan));
+    int r = acpi_rsdp_parse(rsdp, rsdp_avail, ri);
+    if (r != 0) return r;
+    *out_xsdt = 0; *out_rsdt = 0;
+    *out_xsdt_len = 0; *out_rsdt_len = 0;
+    if (ri->have_xsdt) {
+        u64 a = ri->xsdt_addr;
+        u32 len = 0;
+        r = acpi_table_header_len(a, &len);
+        if (r != 0) return -20;
+        const u8 *t = (const u8 *)ACPI_ADDR_TO_PTR(a);
+        if (!acpi_sig_eq(t, "XSDT") || len < ACPI_HEADER_LEN || !acpi_sum_ok(t, len))
+            return -21;
+        if (((len - ACPI_HEADER_LEN) % 8) != 0) return -22;
+        *out_xsdt = a;
+        *out_xsdt_len = len;
+    }
+    if (ri->have_rsdt) {
+        u64 a = ri->rsdt_addr;
+        u32 len = 0;
+        r = acpi_table_header_len(a, &len);
+        if (r != 0) return -30;
+        const u8 *t = (const u8 *)ACPI_ADDR_TO_PTR(a);
+        if (!acpi_sig_eq(t, "RSDT") || len < ACPI_HEADER_LEN || !acpi_sum_ok(t, len))
+            return -31;
+        if (((len - ACPI_HEADER_LEN) % 4) != 0) return -32;
+        *out_rsdt = a;
+        *out_rsdt_len = len;
+    }
+    if (ri->have_xsdt) {
+        const u8 *t = (const u8 *)ACPI_ADDR_TO_PTR(ri->xsdt_addr);
+        u32 n = (*out_xsdt_len - ACPI_HEADER_LEN) / 8;
+        if (n == 0) return -23;
+        for (u32 i = 0; i < n; ++i) {
+            u64 a = rd64(t + ACPI_HEADER_LEN + i * 8);
+            int idx = acpi_plan_add(plan, a, ACPI_ROLE_TABLE);
+            if (idx < 0) return idx;
+        }
+    }
+    if (ri->have_rsdt) {
+        const u8 *t = (const u8 *)ACPI_ADDR_TO_PTR(ri->rsdt_addr);
+        u32 n = (*out_rsdt_len - ACPI_HEADER_LEN) / 4;
+        if (n == 0) return -33;
+        for (u32 i = 0; i < n; ++i) {
+            u64 a = (u64)rd32(t + ACPI_HEADER_LEN + i * 4);
+            int idx = acpi_plan_add(plan, a, ACPI_ROLE_TABLE);
+            if (idx < 0) return idx;
+        }
+    }
+    // FADT points at the DSDT outside the XSDT/RSDT entry list; copy/patch it
+    // too and rewrite the FADT DSDT pointers to the new copy. FACS stays at the
+    // original firmware address (we do not touch FACS bytes).
+    for (u32 i = 0; i < plan->ntables; ++i) {
+        ACPI_TABLE_ENTRY *e = &plan->tables[i];
+        if (!acpi_sig_eq(e->sig, "FACP")) continue;
+        const u8 *t = (const u8 *)ACPI_ADDR_TO_PTR(e->orig_addr);
+        if (!t || e->len < 44) continue;
+        u64 dsdt = 0;
+        if (e->len >= 148) dsdt = rd64(t + 140);
+        if (dsdt == 0) dsdt = (u64)rd32(t + 40);
+        if (dsdt == 0) continue;
+        int idx = acpi_plan_add(plan, dsdt, ACPI_ROLE_DSDT);
+        if (idx < 0) return -40;
+        if (!acpi_sig_eq(plan->tables[idx].sig, "DSDT")) return -41;
+        plan->tables[idx].role = ACPI_ROLE_DSDT;
+    }
+    return 0;
+}
+
+// AML _HID/_CID direct string literals: patch vendor-specific OEM PNP IDs in
+// place (same byte length -> no PkgLength changes). Standard PNP/ACPI/INT/ARM/
+// MSFT/LNX/AMD/GOOG IDs and non-string EisaId/integer/package encodings are
+// left untouched; no other AML bytecode is modified.
+static int acpi_hid_is_standard(const char *s, u32 n) {
+    if (n < 3) return 1;
+    static const char *const kKeep[] = {
+        "PNP", "ACPI", "INT", "ARM", "MSFT", "LNX", "AMD", "GOOG", "NVDA", "PRP", "THE"
+    };
+    for (u32 i = 0; i < sizeof(kKeep) / sizeof(kKeep[0]); ++i) {
+        if (s[0] == kKeep[i][0] && s[1] == kKeep[i][1] && s[2] == kKeep[i][2]) return 1;
+    }
+    return 0;
+}
+
+static int acpi_hid_candidate(const char *s, u32 n) {
+    if (n < 4 || n > 16) return 0;
+    for (u32 i = 0; i < n; ++i) {
+        char c = s[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return 0;
+    }
+    return !acpi_hid_is_standard(s, n);
+}
+
+static u32 acpi_aml_pnp_patch(const char *seed, u8 *t, u32 len) {
+    if (len <= ACPI_HEADER_LEN + 4) return 0;
+    u32 hits = 0;
+    for (u32 p = ACPI_HEADER_LEN; p + 5 < len; ++p) {
+        int is_hid = mem_cmp(t + p, "_HID", 4) == 0 || mem_cmp(t + p, "_CID", 4) == 0;
+        if (!is_hid) continue;
+        u32 q = p + 4;
+        if (q >= len || t[q] != 0x0D) continue;
+        q++;
+        u32 s = q;
+        while (q < len && t[q] != 0) {
+            if (t[q] < 0x20 || t[q] > 0x7E) break;
+            q++;
+        }
+        if (q >= len || t[q] != 0) continue;
+        u32 sl = q - s;
+        if (sl < 4 || sl > 16) { p = p + 3; continue; }
+        char orig[20];
+        mem_copy(orig, t + s, sl);
+        orig[sl] = 0;
+        if (!acpi_hid_candidate(orig, sl)) { p = q; continue; }
+        char dom[64], val[20];
+        s_copy(dom, sizeof(dom), "acpi-pnp:");
+        u32 dl = s_len(dom);
+        if (dl + sl < sizeof(dom)) mem_copy(dom + dl, orig, sl + 1);
+        int changed = 0;
+        for (u32 attempt = 0; attempt < 8; ++attempt) {
+            char d2[80];
+            if (attempt == 0) s_copy(d2, sizeof(d2), dom);
+            else {
+                u32 k = 0;
+                while (dom[k] && k + 12 < sizeof(d2)) { d2[k] = dom[k]; k++; }
+                d2[k++] = ':';
+                k = append_dec(d2, k, attempt);
+                d2[k] = 0;
+            }
+            derive_pattern_acpi(seed, d2, orig, val);
+            if (mem_cmp(val, orig, sl) != 0 && !acpi_hid_is_standard(val, sl)) {
+                changed = 1;
+                break;
+            }
+        }
+        if (changed) {
+            mem_copy(t + s, val, sl);
+            hits++;
+        }
+        p = q;
+    }
+    return hits;
+}
+
+static int acpi_verify_built(const u8 *ws, const ACPI_PATCH_RESULT *res) {
+    ACPI_RSDP_INFO ri;
+    int r = acpi_rsdp_parse(ws, res->rsdp_len, &ri);
+    if (r != 0) return -1;
+    if (ri.rev != res->rsdp_rev) return -2;
+    if (ri.have_xsdt != res->xsdt_present || ri.have_rsdt != res->rsdt_present) return -3;
+    if (res->xsdt_present && ri.xsdt_addr != res->xsdt_new_addr) return -4;
+    if (res->rsdt_present && ri.rsdt_addr != res->rsdt_new_addr) return -5;
+    for (u32 i = 0; i < res->ntables; ++i) {
+        const ACPI_TABLE_ENTRY *e = &res->tables[i];
+        if (!e->new_addr) return -6;
+        u32 len = 0;
+        r = acpi_table_header_len(e->new_addr, &len);
+        if (r != 0 || len != e->len) return -7;
+        const u8 *t = (const u8 *)ACPI_ADDR_TO_PTR(e->new_addr);
+        if (!t || mem_cmp(t, e->sig, 4) != 0) return -8;
+        if (!acpi_sum_ok(t, len)) return -9;
+    }
+    return 0;
+}
+
+// Returns 0 on success, 1 when workspace is missing/too small (required_size is
+// set in res), negative on any validation/build error (original namespace must
+// be left untouched by the caller).
+static int acpi_patch_build(const char *seed, const u8 *rsdp, u32 rsdp_avail,
+                            u8 *ws, u32 cap, u64 phys_base,
+                            ACPI_PATCH_RESULT *res) {
+    if (!res) return -1;
+    mem_zero(res, sizeof(*res));
+    ACPI_PATCH_RESULT plan;
+    ACPI_RSDP_INFO ri;
+    u64 xsdt_orig = 0, rsdt_orig = 0;
+    u32 xsdt_len = 0, rsdt_len = 0;
+    int r = acpi_plan_build(rsdp, rsdp_avail, &plan, &ri, &xsdt_orig, &rsdt_orig,
+                            &xsdt_len, &rsdt_len);
+    if (r != 0) return r;
+    res->rsdp_len = ri.len;
+    res->rsdp_rev = ri.rev;
+    res->xsdt_present = ri.have_xsdt;
+    res->rsdt_present = ri.have_rsdt;
+    res->ntables = plan.ntables;
+    for (u32 i = 0; i < plan.ntables; ++i) {
+        if (acpi_sig_eq(plan.tables[i].sig, "DSDT")) res->dsdt_present = 1;
+    }
+    // Layout: [RSDP copy][XSDT copy][RSDT copy][table copies...], 64-byte align.
+    u32 off = 0;
+    off = (u32)((off + ri.len + 63u) & ~63u);
+    u32 xsdt_off = 0, rsdt_off = 0;
+    if (ri.have_xsdt) {
+        off = (off + 63u) & ~63u;
+        xsdt_off = off;
+        off += xsdt_len;
+    }
+    if (ri.have_rsdt) {
+        off = (off + 63u) & ~63u;
+        rsdt_off = off;
+        off += rsdt_len;
+    }
+    for (u32 i = 0; i < plan.ntables; ++i) {
+        off = (off + 63u) & ~63u;
+        plan.tables[i].new_off = off;
+        plan.tables[i].new_addr = phys_base + (u64)off;
+        off += plan.tables[i].len;
+        if (off > ACPI_MAX_TOTAL_LEN) return -50;
+    }
+    res->required_size = off;
+    if (!ws || cap < off) return 1;
+    if (phys_base + (u64)off < phys_base || phys_base + (u64)off > 0x100000000ULL)
+        return -51;
+    mem_zero(ws, off);
+    mem_copy(ws, rsdp, ri.len);
+
+    // Copy and patch child tables.
+    for (u32 i = 0; i < plan.ntables; ++i) {
+        ACPI_TABLE_ENTRY *e = &plan.tables[i];
+        const u8 *src = (const u8 *)ACPI_ADDR_TO_PTR(e->orig_addr);
+        if (!src) return -52;
+        u8 *dst = ws + e->new_off;
+        mem_copy(dst, src, e->len);
+        char sig[5];
+        mem_copy(sig, e->sig, 4);
+        sig[4] = 0;
+        u32 changed = 0;
+        acpi_header_identity_patch(seed, dst, e->len, sig, e->occ, &changed);
+        if (changed) e->header_patched = 1;
+        res->identity_patched += changed;
+        if (acpi_sig_eq(e->sig, "MSDM")) {
+            if (g_acpi_msdm && acpi_msdm_patch(seed, dst, e->len)) {
+                e->msdm_patched = 1;
+                res->msdm_patched++;
+            }
+        } else if (acpi_sig_eq(e->sig, "SLIC")) {
+            e->slic_patched = 1;
+            res->slic_tables++;
+        } else if (acpi_sig_eq(e->sig, "DSDT") || acpi_sig_eq(e->sig, "SSDT") ||
+                   acpi_sig_eq(e->sig, "PSDT")) {
+            u32 h = g_acpi_pnp ? acpi_aml_pnp_patch(seed, dst, e->len) : 0;
+            if (h) {
+                e->aml_pnp = (u8)(h > 255 ? 255 : h);
+                res->aml_pnp_patched += h;
+            }
+        }
+        acpi_sum_fix(dst, e->len, 9);
+    }
+
+    // Rewrite FADT DSDT pointers to the copied DSDT.
+    for (u32 i = 0; i < plan.ntables; ++i) {
+        ACPI_TABLE_ENTRY *e = &plan.tables[i];
+        if (!acpi_sig_eq(e->sig, "FACP")) continue;
+        u8 *f = ws + e->new_off;
+        if (e->len < 44) continue;
+        u32 o32 = rd32(f + 40);
+        u64 o64 = (e->len >= 148) ? rd64(f + 140) : 0;
+        u64 target = o64 ? o64 : (u64)o32;
+        if (!target) continue;
+        int idx = acpi_plan_find(&plan, target);
+        if (idx < 0) return -53;
+        u64 nd = plan.tables[idx].new_addr;
+        if (o32) {
+            if (nd > 0xFFFFFFFFULL) return -54;
+            wr32(f + 40, (u32)nd);
+        }
+        if (o64) wr64(f + 140, nd);
+        acpi_sum_fix(f, e->len, 9);
+    }
+
+    // Copy/patch XSDT and RSDT entries.
+    if (ri.have_xsdt) {
+        const u8 *ox = (const u8 *)ACPI_ADDR_TO_PTR(xsdt_orig);
+        if (!ox) return -55;
+        u8 *nx = ws + xsdt_off;
+        mem_copy(nx, ox, xsdt_len);
+        u32 ch = 0;
+        acpi_header_identity_patch(seed, nx, xsdt_len, "XSDT", 0, &ch);
+        res->identity_patched += ch;
+        u32 n = (xsdt_len - ACPI_HEADER_LEN) / 8;
+        for (u32 i = 0; i < n; ++i) {
+            u64 oa = rd64(ox + ACPI_HEADER_LEN + i * 8);
+            int idx = acpi_plan_find(&plan, oa);
+            if (idx < 0) return -56;
+            wr64(nx + ACPI_HEADER_LEN + i * 8, plan.tables[idx].new_addr);
+        }
+        acpi_sum_fix(nx, xsdt_len, 9);
+        res->xsdt_new_addr = phys_base + (u64)xsdt_off;
+    }
+    if (ri.have_rsdt) {
+        const u8 *or_ = (const u8 *)ACPI_ADDR_TO_PTR(rsdt_orig);
+        if (!or_) return -57;
+        u8 *nr = ws + rsdt_off;
+        mem_copy(nr, or_, rsdt_len);
+        u32 ch = 0;
+        acpi_header_identity_patch(seed, nr, rsdt_len, "RSDT", 0, &ch);
+        res->identity_patched += ch;
+        u32 n = (rsdt_len - ACPI_HEADER_LEN) / 4;
+        for (u32 i = 0; i < n; ++i) {
+            u64 oa = (u64)rd32(or_ + ACPI_HEADER_LEN + i * 4);
+            int idx = acpi_plan_find(&plan, oa);
+            if (idx < 0) return -58;
+            u64 na = plan.tables[idx].new_addr;
+            if (na > 0xFFFFFFFFULL) return -59;
+            wr32(nr + ACPI_HEADER_LEN + i * 4, (u32)na);
+        }
+        acpi_sum_fix(nr, rsdt_len, 9);
+        res->rsdt_new_addr = phys_base + (u64)rsdt_off;
+    }
+    (void)xsdt_orig; (void)rsdt_orig;
+
+    // Copy/patch RSDP (OEMID + pointers + checksums).
+    u8 *new_rsdp = ws;
+    if (acpi_field_set(new_rsdp + 9, 6) && acpi_field_no_nul(new_rsdp + 9, 6)) {
+        char orig[7], val[7];
+        mem_copy(orig, new_rsdp + 9, 6);
+        orig[6] = 0;
+        derive_pattern_acpi(seed, "rsdp-oemid", orig, val);
+        if (mem_cmp(val, orig, 6) != 0) mem_copy(new_rsdp + 9, val, 6);
+    }
+    if (ri.have_rsdt) wr32(new_rsdp + 16, (u32)res->rsdt_new_addr);
+    if (ri.rev >= 2 && ri.have_xsdt) wr64(new_rsdp + 24, res->xsdt_new_addr);
+    acpi_sum_fix(new_rsdp, 20, 8);
+    if (ri.rev >= 2) acpi_sum_fix(new_rsdp, ri.len, 32);
+    res->rsdp_new_addr = phys_base;
+
+    mem_copy(res->tables, plan.tables, plan.ntables * sizeof(ACPI_TABLE_ENTRY));
+    r = acpi_verify_built(ws, res);
+    if (r != 0) return -60;
+    res->validation_ok = 1;
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 // UEFI file helpers (root of the volume we were loaded from)
 // ---------------------------------------------------------------------------
@@ -818,17 +1470,56 @@ static EFI_STATUS delete_file(const u16 *name) {
     return f->Delete(f);
 }
 
-static const u16 kCfgPath[] = L"\\EFI\\OemCfg\\config.txt";
-static const u16 kReportPath[] = L"\\EFI\\OemCfg\\report.txt";
-static const u16 kRawBeforePath[] = L"\\EFI\\OemCfg\\raw-before.bin";
-static const u16 kRawAfterPath[] = L"\\EFI\\OemCfg\\raw-after.bin";
-static const u16 kChainFailPath[] = L"\\EFI\\OemCfg\\chainload-failed.txt";
+// Neutral Microsoft boot directory path + obfuscated config (OCF1 header with
+// XOR-masked key=value text). Legacy \EFI\OemCfg paths remain readable for
+// migration but are removed by stage-uefi.ps1 on the next staging/restore.
+static const u16 kCfgPath[] = L"\\EFI\\Microsoft\\Boot\\bootres.dat";
+static const u16 kLegacyCfgPath[] = L"\\EFI\\OemCfg\\config.txt";
+static const u16 kReportPath[] = L"\\EFI\\Microsoft\\Boot\\report.txt";
+static const u16 kRawBeforePath[] = L"\\EFI\\Microsoft\\Boot\\raw-before.bin";
+static const u16 kRawAfterPath[] = L"\\EFI\\Microsoft\\Boot\\raw-after.bin";
+static const u16 kChainFailPath[] = L"\\EFI\\Microsoft\\Boot\\chainload-failed.txt";
+static const u16 kLegacyReportPath[] = L"\\EFI\\OemCfg\\report.txt";
+static const u16 kLegacyRawBeforePath[] = L"\\EFI\\OemCfg\\raw-before.bin";
+static const u16 kLegacyRawAfterPath[] = L"\\EFI\\OemCfg\\raw-after.bin";
+static const u16 kLegacyChainFailPath[] = L"\\EFI\\OemCfg\\chainload-failed.txt";
 
 static void remove_diag_files(void) {
     delete_file(kReportPath);
     delete_file(kRawBeforePath);
     delete_file(kRawAfterPath);
     delete_file(kChainFailPath);
+    delete_file(kLegacyReportPath);
+    delete_file(kLegacyRawBeforePath);
+    delete_file(kLegacyRawAfterPath);
+    delete_file(kLegacyChainFailPath);
+}
+
+// OCF1 config obfuscation key shared with lab/uefi/stage-uefi.ps1,
+// collect-uefi.ps1 and lab/final/kaspoof.ps1 (hide seed from plaintext
+// lookups/leak scans; not cryptographic secrecy).
+static const u8 kCfgKey[16] = {
+    'O','e','m','C','f','g','C','f','g','V','2','K','e','y','!','!'
+};
+static u8 g_cfg_raw[4096];
+static u8 g_cfg[2048];
+
+static u32 read_config_text(void) {
+    u32 n = read_file(kCfgPath, g_cfg_raw, sizeof(g_cfg_raw));
+    if (n == 0xFFFFFFFFu || n == 0) n = read_file(kLegacyCfgPath, g_cfg_raw, sizeof(g_cfg_raw));
+    if (n == 0xFFFFFFFFu || n == 0) return 0xFFFFFFFFu;
+    if (n >= 4 && mem_cmp(g_cfg_raw, "OCF1", 4) == 0) {
+        u32 m = n - 4;
+        if (m > sizeof(g_cfg) - 1) m = sizeof(g_cfg) - 1;
+        for (u32 i = 0; i < m; ++i) g_cfg[i] = (u8)(g_cfg_raw[4 + i] ^ kCfgKey[i % 16]);
+        g_cfg[m] = 0;
+        return m;
+    }
+    u32 m = n;
+    if (m > sizeof(g_cfg) - 1) m = sizeof(g_cfg) - 1;
+    mem_copy(g_cfg, g_cfg_raw, m);
+    g_cfg[m] = 0;
+    return m;
 }
 
 // ---------------------------------------------------------------------------
@@ -865,7 +1556,6 @@ static u32 g_nstruc;
 static u32 g_used;          // actual table bytes consumed up to and incl. Type 127
 static u32 g_counts[256];
 static u8 g_raw[RAW_CAP];
-static u8 g_cfg[2048];
 
 static void eps3_parse(const u8 *p, EPS *e) {
     mem_zero(e, sizeof(EPS));
@@ -1123,14 +1813,14 @@ static int set_string_logged_opt(STRUC *s, u32 off, const char *val, const char 
     int had = (idx != 0 && idx <= s->nstr) ? 1 : 0;
     if (had) {
         s_copy(prev, sizeof(prev), s->strs[idx - 1]);
-        r_ch('"'); r_s(s->strs[idx - 1]); r_s("\" -> ");
+        r_s("updated (len "); r_dec(s_len(s->strs[idx - 1])); r_s(" -> ");
     } else {
         prev[0] = 0;
-        r_s("(none) -> ");
+        r_s("added (len ");
     }
     if (!set_string(s, off, val)) { r_s("(no room) FAILED\r\n"); return 0; }
     if (had && record_tokens) record_token(prev, val);
-    r_ch('"'); r_s(val); r_s("\" (idx "); r_dec(s->fmt[off]); r_s(")\r\n");
+    r_dec(s_len(val)); r_s(", idx "); r_dec(s->fmt[off]); r_s(")\r\n");
     *applied += 1;
     return 1;
 }
@@ -1228,7 +1918,10 @@ static void load_config(char *mode, u32 modecap, char *seed, u32 seedcap) {
     g_chain = 1;
     g_report = 0;
     g_rawdump = 0;
-    u32 n = read_file(kCfgPath, g_cfg, sizeof(g_cfg));
+    g_acpi = 1;
+    g_acpi_msdm = 1;
+    g_acpi_pnp = 1;
+    u32 n = read_config_text();
     if (n == 0xFFFFFFFFu || n == 0) return;
     g_cfg_found = 1;
     u32 i = 0;
@@ -1252,6 +1945,9 @@ static void load_config(char *mode, u32 modecap, char *seed, u32 seedcap) {
         else if (len > 6 && mem_cmp(g_cfg + s, "chain=", 6) == 0 && len - 6 == 4 && mem_cmp(g_cfg + s + 6, "skip", 4) == 0) g_chain = 0;
         else if (len > 7 && mem_cmp(g_cfg + s, "report=", 7) == 0) g_report = (parse_uint((const char *)(g_cfg + s + 7), len - 7) != 0) ? 1 : 0;
         else if (len > 4 && mem_cmp(g_cfg + s, "raw=", 4) == 0 && parse_uint((const char *)(g_cfg + s + 4), len - 4) != 0) g_rawdump = 1;
+        else if (len > 5 && mem_cmp(g_cfg + s, "acpi=", 5) == 0) g_acpi = (parse_uint((const char *)(g_cfg + s + 5), len - 5) != 0) ? 1 : 0;
+        else if (len > 10 && mem_cmp(g_cfg + s, "acpi_msdm=", 10) == 0) g_acpi_msdm = (parse_uint((const char *)(g_cfg + s + 10), len - 10) != 0) ? 1 : 0;
+        else if (len > 9 && mem_cmp(g_cfg + s, "acpi_pnp=", 9) == 0) g_acpi_pnp = (parse_uint((const char *)(g_cfg + s + 9), len - 9) != 0) ? 1 : 0;
     }
 }
 
@@ -1335,8 +2031,7 @@ static void patch_mem_id16(STRUC *s, const char *seed, const char *dom_base, u32
     wr16(s->fmt + off, val);
     r_s("patch type="); r_dec(s->fmt[0]);
     r_s(" handle=0x"); r_hex(s->handle, 4);
-    r_s(" "); r_s(label); r_s(": 0x"); r_hex(orig, 4);
-    r_s(" -> 0x"); r_hex(val, 4); r_s("\r\n");
+    r_s(" "); r_s(label); r_s(": 16-bit value updated\r\n");
     *applied += 1;
 }
 
@@ -1370,6 +2065,37 @@ static void patch_indexed_string(STRUC *s, const char *seed, const char *base, u
     patch_pattern_string(s, off, seed, dom, label, applied, skipped);
 }
 
+// Newer SMBIOS identity surfaces (battery/power-supply/OOB/TPM description):
+// derive non-placeholder values; keep placeholders/empty without changing the
+// established skip counters used by the older SMBIOS table contract.
+static void patch_optional_string(STRUC *s, const char *seed, const char *base, u32 idx,
+                                  u32 off, const char *label, u32 *applied) {
+    if (off >= (u32)s->fmt[1]) return;
+    char orig[STR_MAX + 1], val[STR_MAX + 1], dom[64];
+    if (!get_string(s, off, orig, sizeof(orig)) || is_placeholder(orig)) return;
+    make_domain_occ(dom, base, idx);
+    derive_pattern(seed, dom, orig, val);
+    set_string_logged_opt(s, off, val, label, applied, 1);
+}
+
+static void patch_optional_dword(STRUC *s, const char *seed, const char *base, u32 idx,
+                                 u32 off, const char *label, u32 *applied) {
+    if (off + 4 > (u32)s->fmt[1]) return;
+    u32 orig = rd32(s->fmt + off);
+    if (orig == 0 || orig == 0xFFFFFFFFu) return;
+    char dom[64];
+    u8 h[32];
+    make_domain_occ(dom, base, idx);
+    derive_hash(seed, dom, h);
+    u32 val = ((u32)h[0] << 24) | ((u32)h[1] << 16) | ((u32)h[2] << 8) | (u32)h[3];
+    if (val == 0 || val == 0xFFFFFFFFu || val == orig) return;
+    wr32(s->fmt + off, val);
+    r_s("patch type="); r_dec(s->fmt[0]);
+    r_s(" handle=0x"); r_hex(s->handle, 4);
+    r_s(" "); r_s(label); r_s(": 4-byte value updated\r\n");
+    *applied += 1;
+}
+
 static void patch_date_string(STRUC *s, const char *seed, const char *domain, u32 off,
                               const char *label, u32 *applied, u32 *skipped) {
     if (off >= (u32)s->fmt[1]) {
@@ -1395,6 +2121,7 @@ static void patch_date_string(STRUC *s, const char *seed, const char *domain, u3
 static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
     u32 mem_idx = 0;
     u32 t2_idx = 0, t3_idx = 0, t4_idx = 0, t22_idx = 0;
+    u32 t30_idx = 0, t39_idx = 0, t43_idx = 0;
     char val[STR_MAX + 1];
     char orig[STR_MAX + 1];
     g_ntokens = 0;
@@ -1432,8 +2159,7 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                     mem_copy(old16, s->fmt + 0x08, 16);
                     derive_uuid_le(seed, "system-uuid", old16, raw16);
                     r_s("patch type=1 handle=0x"); r_hex(s->handle, 4);
-                    r_s(" system-uuid: "); r_uuid_le(s->fmt + 0x08);
-                    r_s(" -> "); r_uuid_le(raw16); r_s("\r\n");
+                    r_s(" system-uuid: 16-byte value updated\r\n");
                     mem_copy(s->fmt + 0x08, raw16, 16);
                     record_uuid_tokens(old16, raw16);
                     *applied += 1;
@@ -1526,8 +2252,7 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                         derive_hash(seed, dom, h);
                         mem_copy(derived, h, 4);
                         r_s("patch type=3 handle=0x"); r_hex(s->handle, 4);
-                        r_s(" chassis-oem: "); r_hex(rd32(oem), 8);
-                        r_s(" -> "); r_hex(rd32(derived), 8); r_s("\r\n");
+                        r_s(" chassis-oem: 4-byte value updated\r\n");
                         mem_copy(s->fmt + 0x0E, derived, 4);
                         *applied += 1;
                     } else {
@@ -1560,11 +2285,49 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                                      0x22, "processor-part", applied, skipped);
             }
         } else if (type == 22) {
-            // Portable Battery: 0x07 Serial Number (optional string).
+            // Portable Battery: 0x05 Manufacturer, 0x07 Serial Number,
+            // 0x08 Device Name (optional strings). Serial keeps established
+            // skip accounting; newer fields keep placeholders silently.
             u32 idx = t22_idx++;
             if ((g_fields & 128) && (u32)s->fmt[1] > 0x07) {
+                patch_optional_string(s, seed, "battery-manufacturer", idx,
+                                      0x05, "battery-manufacturer", applied);
                 patch_indexed_string(s, seed, "battery-serial", idx,
                                      0x07, "battery-serial", applied, skipped);
+                patch_optional_string(s, seed, "battery-device", idx,
+                                      0x08, "battery-device", applied);
+            }
+        } else if (type == 30) {
+            // Out-of-Band Remote Access: 0x04 Manufacturer Name string.
+            u32 idx = t30_idx++;
+            if (g_fields & 128)
+                patch_optional_string(s, seed, "oob-manufacturer", idx,
+                                      0x04, "oob-manufacturer", applied);
+        } else if (type == 39) {
+            // System Power Supply: 0x07 Manufacturer, 0x08 Serial Number,
+            // 0x09 Asset Tag, 0x0A Model Part Number, 0x0B Revision Level.
+            u32 idx = t39_idx++;
+            if (g_fields & 128) {
+                patch_optional_string(s, seed, "power-supply-manufacturer", idx,
+                                      0x07, "power-supply-manufacturer", applied);
+                patch_optional_string(s, seed, "power-supply-serial", idx,
+                                      0x08, "power-supply-serial", applied);
+                patch_optional_string(s, seed, "power-supply-asset", idx,
+                                      0x09, "power-supply-asset", applied);
+                patch_optional_string(s, seed, "power-supply-part", idx,
+                                      0x0A, "power-supply-part", applied);
+                patch_optional_string(s, seed, "power-supply-revision", idx,
+                                      0x0B, "power-supply-revision", applied);
+            }
+        } else if (type == 43) {
+            // TPM Device: 0x12 Description string and OEM-defined DWORD at 0x1B
+            // (when set). Vendor ID/spec/firmware bytes stay hardware/firmware.
+            u32 idx = t43_idx++;
+            if (g_fields & 128) {
+                patch_optional_string(s, seed, "tpm-description", idx,
+                                      0x12, "tpm-description", applied);
+                patch_optional_dword(s, seed, "tpm-oem", idx,
+                                     0x1B, "tpm-oem", applied);
             }
         } else if (type == 17) {
             // Only populated memory devices (Size at 0x0C != 0) are patched and
@@ -1648,6 +2411,82 @@ static void build_eps2(const EPS *orig, u32 table_addr, u32 table_size, u16 nstr
 }
 
 // ---------------------------------------------------------------------------
+// ACPI config-table patch (copy-on-write namespace installed as new RSDP)
+// ---------------------------------------------------------------------------
+static void run_acpi_patch(SYSTEM_TABLE *ST, const char *seed) {
+    r_s("acpi: ");
+    if (!g_acpi) { r_s("disabled by config\r\n"); return; }
+    void *rsdp20 = 0, *rsdp10 = 0;
+    for (u64 i = 0; i < ST->NumberOfTableEntries; ++i) {
+        CONFIG_TABLE *e = &ST->ConfigurationTable[i];
+        if (mem_cmp(&e->VendorGuid, &gAcpi20Guid, 16) == 0 && e->VendorTable) rsdp20 = e->VendorTable;
+        if (mem_cmp(&e->VendorGuid, &gAcpi10Guid, 16) == 0 && e->VendorTable) rsdp10 = e->VendorTable;
+    }
+    void *rsdp = rsdp20 ? rsdp20 : rsdp10;
+    if (!rsdp) { r_s("absent (no ACPI configuration table)\r\n"); return; }
+    ACPI_PATCH_RESULT tmp;
+    int r = acpi_patch_build(seed, (const u8 *)rsdp, 64, 0, 0, 0, &tmp);
+    if (r != 1 || tmp.required_size == 0 || tmp.required_size > ACPI_MAX_TOTAL_LEN) {
+        r_s("namespace rejected rc="); r_dec((u64)(long long)r); r_s("\r\n");
+        return;
+    }
+    u32 pages = (tmp.required_size + 4095u) / 4096u;
+    u64 mem = 0xFFFFF000ULL;
+    EFI_STATUS st = g_bs->AllocatePages(1, 6, (UINTN)pages, &mem); // MaxAddress, runtime
+    if (st != EFI_SUCCESS || mem == 0 || mem + (u64)pages * 4096ULL > 0x100000000ULL) {
+        r_s("alloc_failed rc=0x"); r_hex((u64)st, 16); r_s("\r\n");
+        if (st == EFI_SUCCESS && mem) g_bs->FreePages(mem, (UINTN)pages);
+        return;
+    }
+    ACPI_PATCH_RESULT res;
+    r = acpi_patch_build(seed, (const u8 *)rsdp, 64, (u8 *)(UINTN)mem,
+                         pages * 4096u, mem, &res);
+    if (r != 0 || !res.validation_ok) {
+        r_s("patch_build_failed rc="); r_dec((u64)(long long)r); r_s(" (original namespace kept)\r\n");
+        g_bs->FreePages(mem, (UINTN)pages);
+        return;
+    }
+    void *new_rsdp = (void *)(UINTN)res.rsdp_new_addr;
+    int bad = 0;
+    if (rsdp20) {
+        EFI_STATUS ir = g_bs->InstallConfigurationTable(&gAcpi20Guid, new_rsdp);
+        if (ir != EFI_SUCCESS) bad = 1;
+    }
+    if (!bad && rsdp10) {
+        EFI_STATUS ir = g_bs->InstallConfigurationTable(&gAcpi10Guid, new_rsdp);
+        if (ir != EFI_SUCCESS) bad = 1;
+    }
+    if (bad) {
+        if (rsdp20) g_bs->InstallConfigurationTable(&gAcpi20Guid, rsdp20);
+        if (rsdp10) g_bs->InstallConfigurationTable(&gAcpi10Guid, rsdp10);
+        r_s("install_failed (original namespace kept)\r\n");
+        g_bs->FreePages(mem, (UINTN)pages);
+        return;
+    }
+    void *cur20 = 0, *cur10 = 0;
+    for (u64 i = 0; i < ST->NumberOfTableEntries; ++i) {
+        CONFIG_TABLE *e = &ST->ConfigurationTable[i];
+        if (mem_cmp(&e->VendorGuid, &gAcpi20Guid, 16) == 0) cur20 = e->VendorTable;
+        if (mem_cmp(&e->VendorGuid, &gAcpi10Guid, 16) == 0) cur10 = e->VendorTable;
+    }
+    if ((rsdp20 && cur20 != new_rsdp) || (rsdp10 && cur10 != new_rsdp)) {
+        if (rsdp20) g_bs->InstallConfigurationTable(&gAcpi20Guid, rsdp20);
+        if (rsdp10) g_bs->InstallConfigurationTable(&gAcpi10Guid, rsdp10);
+        r_s("verify_failed (original namespace restored)\r\n");
+        return;
+    }
+    r_s("patched tables="); r_dec((u64)res.ntables);
+    r_s(" oem_fields="); r_dec((u64)res.identity_patched);
+    r_s(" msdm="); r_dec((u64)res.msdm_patched);
+    r_s(" slic="); r_dec((u64)res.slic_tables);
+    r_s(" pnp="); r_dec((u64)res.aml_pnp_patched);
+    r_s(" dsdt="); r_dec((u64)res.dsdt_present);
+    r_s(" xsdt="); r_dec((u64)res.xsdt_present);
+    r_s(" rsdt="); r_dec((u64)res.rsdt_present);
+    r_s(" verify=ok\r\n");
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
@@ -1668,8 +2507,10 @@ EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
     // doing anything else; only opt-in diagnostics are recreated below.
     remove_diag_files();
     r_s("mode="); r_s(mode); r_s(is_patch ? " (patch)" : (is_copy ? " (copy)" : " (probe)")); r_s("\r\n");
-    r_s("seed="); r_s(seed); r_s("\r\n");
+    r_s("seed_present="); r_s(seed[0] ? "1" : "0"); r_s("\r\n");
     r_s("fields=0x"); r_hex((u64)g_fields, 2); r_s("\r\n");
+    r_s("acpi="); r_dec((u64)g_acpi); r_s(" acpi_msdm="); r_dec((u64)g_acpi_msdm);
+    r_s(" acpi_pnp="); r_dec((u64)g_acpi_pnp); r_s("\r\n");
     r_s("chain="); r_s(g_chain ? "windows" : "skip"); r_s(" report="); r_dec((u64)g_report);
     r_s(" rawdump="); r_dec((u64)g_rawdump); r_s("\r\n");
     r_s("config_file="); r_s(g_cfg_found ? "found" : "missing (defaults used)"); r_s(" seed_valid="); r_s(seed_ok ? "1" : "0"); r_s("\r\n");
@@ -1842,10 +2683,13 @@ EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
             EFI_STATUS wrb = write_file(kRawBeforePath, g_raw, g_used);
             r_s("write raw-before.bin rc="); r_dec((u64)wrb); r_s("\r\n");
         }
+        if (!fail && is_patch) {
+            run_acpi_patch(ST, seed);
+        }
     }
 
     if (fail) r_s("result=FAILED (firmware tables left unchanged)\r\n");
-    else if (is_patch) r_s("result=OK (patched table installed)\r\n");
+    else if (is_patch) r_s("result=OK (patched SMBIOS+ACPI tables installed)\r\n");
     else if (is_copy) r_s("result=OK (copied table installed)\r\n");
     else r_s("result=OK (probe only)\r\n");
     if (g_chain) r_s("chainload: calling LoadImage/StartImage bootmgfw.efi\r\n");

@@ -61,7 +61,11 @@ $ProcCtl = 'C:\ProgramData\OemCfg\procctl.exe'
 $EdidScript = Join-Path $Repo 'lab\edid-override.ps1'
 $SavedSmbios = 'C:\ProgramData\OemCfg\config.original.txt'
 $SecurityBaseline = 'C:\ProgramData\OemCfg\security-baseline.json'
-$UefiEntryPath = '\EFI\OemCfg\oemcfg.efi'
+$UefiEntryPath = '\EFI\Microsoft\Boot\bootres.efi'
+$LegacyUefiEntryPath = '\EFI\OemCfg\oemcfg.efi'
+$UefiCfgDir = 'EFI\Microsoft\Boot'
+$UefiCfgName = 'bootres.dat'
+$UefiCfgKey = [Text.Encoding]::ASCII.GetBytes('OemCfgCfgV2Key!!')
 $LegacyUefiEntryDesc = 'OEM Configuration Table Loader'
 
 function Test-Admin {
@@ -101,6 +105,26 @@ function Dismount-Esp([string]$letter) {
     if ($letter) { & mountvol.exe ($letter + ':') /d *> $null }
 }
 
+function Read-UefiConfigLines([string]$path) {
+    $bytes = [IO.File]::ReadAllBytes($path)
+    if ($bytes.Length -ge 4 -and $bytes[0] -eq 0x4F -and $bytes[1] -eq 0x43 -and $bytes[2] -eq 0x46 -and $bytes[3] -eq 0x31) {
+        $plain = New-Object byte[] ($bytes.Length - 4)
+        for ($i = 4; $i -lt $bytes.Length; $i++) {
+            $plain[$i - 4] = [byte]($bytes[$i] -bxor $UefiCfgKey[($i - 4) % $UefiCfgKey.Length])
+        }
+        return @([Text.Encoding]::ASCII.GetString($plain) -split "`r?`n")
+    }
+    return @([Text.Encoding]::ASCII.GetString($bytes) -split "`r?`n")
+}
+function Write-UefiConfigFile([string]$path, [string]$text) {
+    $plain = [Text.Encoding]::ASCII.GetBytes($text)
+    $out = New-Object byte[] (4 + $plain.Length)
+    [Text.Encoding]::ASCII.GetBytes('OCF1').CopyTo($out, 0)
+    for ($i = 0; $i -lt $plain.Length; $i++) {
+        $out[4 + $i] = [byte]($plain[$i] -bxor $UefiCfgKey[$i % $UefiCfgKey.Length])
+    }
+    [IO.File]::WriteAllBytes($path, $out)
+}
 function Get-SmbiosConfig {
     # returns hashtable @{mode=...; seed=...; raw=@(...)} or $null
     $res = @{ mode = ''; seed = ''; raw = @() }
@@ -108,9 +132,10 @@ function Get-SmbiosConfig {
     $letter = Mount-Esp
     if (-not $letter) { return $null }
     try {
-        $cfg = ($letter + ':\EFI\OemCfg\config.txt')
-        if (Test-Path -LiteralPath $cfg) {
-            $lines = @(Get-Content -LiteralPath $cfg)
+        $cands = @(($letter + ':\' + $UefiCfgDir + '\' + $UefiCfgName), ($letter + ':\EFI\OemCfg\config.txt'))
+        foreach ($cfg in $cands) {
+            if (-not (Test-Path -LiteralPath $cfg)) { continue }
+            $lines = @(Read-UefiConfigLines $cfg)
             $res.raw = $lines
             foreach ($l in $lines) {
                 if ($l -match '^mode=(.*)$') { $res.mode = $Matches[1].Trim() }
@@ -118,6 +143,7 @@ function Get-SmbiosConfig {
             }
             if ($res.seed -and -not (Test-ValidSeed $res.seed)) { $res.seed = '' }
             $ok = $true
+            break
         }
     } catch { } finally {
         Dismount-Esp $letter
@@ -135,14 +161,17 @@ function Set-SmbiosConfig([string]$newMode, [string]$newSeed) {
     $letter = Mount-Esp
     if (-not $letter) { throw 'mountvol /s failed (no free drive letter)' }
     try {
-        $dir = ($letter + ':\EFI\OemCfg')
+        $dir = ($letter + ':\' + $UefiCfgDir)
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
         # keep a one-time backup of the pre-spoof config (probe/default) for reference
         if (-not (Test-Path -LiteralPath $SavedSmbios)) {
-            $cfg = Join-Path $dir 'config.txt'
-            if (Test-Path -LiteralPath $cfg) { Copy-Item -LiteralPath $cfg -Destination $SavedSmbios -Force }
+            $oldCfg = Join-Path $dir $UefiCfgName
+            if (-not (Test-Path -LiteralPath $oldCfg)) { $oldCfg = ($letter + ':\EFI\OemCfg\config.txt') }
+            if (Test-Path -LiteralPath $oldCfg) { Copy-Item -LiteralPath $oldCfg -Destination $SavedSmbios -Force }
         }
-        Set-Content -LiteralPath (Join-Path $dir 'config.txt') -Value $lines -Encoding ASCII
+        Write-UefiConfigFile (Join-Path $dir $UefiCfgName) (($lines -join "`r`n") + "`r`n")
+        $legacyDir = ($letter + ':\EFI\OemCfg')
+        if (Test-Path -LiteralPath $legacyDir) { Remove-Item -LiteralPath $legacyDir -Recurse -Force -ErrorAction SilentlyContinue }
     } finally {
         Dismount-Esp $letter
     }
@@ -987,12 +1016,12 @@ function Get-StatusReport {
     $missingReport = if ($anyActive) { @($missing) } else { @() }
 
     $L.Add('=== SEED ===')
-    $L.Add('smbios   : mode=' + $smbMode + ' seed=' + $(if ($smbSeed) { $smbSeed } else { '<none>' }))
-    $L.Add('diskdrv  : loaded=' + $diskInfo.loaded + ' loader=' + $diskInfo.loader + ' payload=' + $diskInfo.payload + ' seed=' + $(if ($diskInfo.seed) { $diskInfo.seed } else { '<none>' }))
-    $L.Add('cfgctl  : journal=' + $(if ($ctlJournal) { 'present' } else { 'absent' }) + ' seed=' + $(if ($ctlSeed) { $ctlSeed } else { '<none>' }))
+    $L.Add('smbios   : mode=' + $smbMode + ' seed_present=' + [bool]$smbSeed)
+    $L.Add('diskdrv  : loaded=' + $diskInfo.loaded + ' loader=' + $diskInfo.loader + ' payload=' + $diskInfo.payload + ' seed_present=' + [bool]$diskInfo.seed)
+    $L.Add('cfgctl  : journal=' + $(if ($ctlJournal) { 'present' } else { 'absent' }) + ' seed_present=' + [bool]$ctlSeed)
     $L.Add('proc    : journal=' + $(if ($procInfo.exists) { 'present' } else { 'absent' }) + ' patches=' + $(if ($procInfo.exists) { [string]$procInfo.records } else { '0' }) + $(if ($procInfo.error) { ' error=' + $procInfo.error } else { '' }))
-    $L.Add('mac      : expected=' + $macExpected + ' journal=' + $(if (Test-Path -LiteralPath $MacJournal) { 'present' } else { 'absent' }) + ' entries=' + $macEntries.Count + ' seed=' + $(if ($macSeed) { $macSeed } else { '<none>' }))
-    $L.Add('edid     : expected=' + $edidExpected + ' journal=' + $(if (Test-Path -LiteralPath $EdidJournal) { 'present' } else { 'absent' }) + ' seed=' + $(if ($edidSeed) { $edidSeed } else { '<none>' }))
+    $L.Add('mac      : expected=' + $macExpected + ' journal=' + $(if (Test-Path -LiteralPath $MacJournal) { 'present' } else { 'absent' }) + ' entries=' + $macEntries.Count + ' seed_present=' + [bool]$macSeed)
+    $L.Add('edid     : expected=' + $edidExpected + ' journal=' + $(if (Test-Path -LiteralPath $EdidJournal) { 'present' } else { 'absent' }) + ' seed_present=' + [bool]$edidSeed)
     $L.Add('unified  : ' + $(if ($unified) { 'YES' } else { 'NO' }))
     $L.Add('missing  : ' + $(if ($missingReport.Count -gt 0) { ($missingReport -join ',') } else { 'none' }))
     $L.Add('verify   : ' + (Get-LastVerifySummary))
@@ -1255,8 +1284,13 @@ function Invoke-Uninstall([switch]$NoRebootFlag) {
         $espLetter = Mount-Esp
         if ($espLetter) {
             try {
-                $espDirPath = ($espLetter + ':\EFI\OemCfg')
-                if (Test-Path -LiteralPath $espDirPath) { Remove-Item -LiteralPath $espDirPath -Recurse -Force -ErrorAction SilentlyContinue }
+                $espDirPath = ($espLetter + ':\' + $UefiCfgDir)
+                foreach ($f in @('bootres.efi', $UefiCfgName)) {
+                    $fp = Join-Path $espDirPath $f
+                    if (Test-Path -LiteralPath $fp) { Remove-Item -LiteralPath $fp -Force -ErrorAction SilentlyContinue }
+                }
+                $legacyEspDir = ($espLetter + ':\EFI\OemCfg')
+                if (Test-Path -LiteralPath $legacyEspDir) { Remove-Item -LiteralPath $legacyEspDir -Recurse -Force -ErrorAction SilentlyContinue }
             } finally { Dismount-Esp $espLetter }
             $log.Add('[uninstall] esp_removed=True')
         }
@@ -1623,11 +1657,13 @@ function Clear-DeepTraces {
         $espLetter = Mount-Esp
         if ($espLetter) {
             try {
-                foreach ($f in @('report.txt', 'raw-before.bin', 'raw-after.bin', 'chainload-failed.txt')) {
-                    $p = Join-Path ($espLetter + ':\EFI\OemCfg') $f
-                    if (Test-Path -LiteralPath $p) {
-                        Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
-                        if (-not (Test-Path -LiteralPath $p)) { $uefiDiag++ }
+                foreach ($d in @(($espLetter + ':\' + $UefiCfgDir), ($espLetter + ':\EFI\OemCfg'))) {
+                    foreach ($f in @('report.txt', 'raw-before.bin', 'raw-after.bin', 'chainload-failed.txt')) {
+                        $p = Join-Path $d $f
+                        if (Test-Path -LiteralPath $p) {
+                            Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+                            if (-not (Test-Path -LiteralPath $p)) { $uefiDiag++ }
+                        }
                     }
                 }
             } finally { Dismount-Esp $espLetter }
@@ -1813,6 +1849,7 @@ function Get-FwBootState {
             }
         }
         $ours = @($entries | Where-Object { $_.path -ieq $UefiEntryPath }) | Select-Object -First 1
+        if (-not $ours) { $ours = @($entries | Where-Object { $_.path -ieq $LegacyUefiEntryPath }) | Select-Object -First 1 }
         if (-not $ours) { $ours = @($entries | Where-Object { $_.desc -ieq $LegacyUefiEntryDesc }) | Select-Object -First 1 }
         if ($ours) { $r.entryId = $ours.id; $r.entryPath = $ours.path }
         $ord = @(& bcdedit.exe /enum '{fwbootmgr}' 2>$null)
@@ -1917,7 +1954,7 @@ function Invoke-Repair {
     $cs = Get-HwidctlSeed; $ms = Get-MacSeed; $eds = Get-EdidSeed
     $expected = Get-CurrentSeed
     if (-not $expected) { throw 'no seed found in any layer (SMBIOS config, cfgctl, MAC journal)' }
-    $L.Add('expected_seed=' + $expected)
+    $L.Add('expected_seed_present=' + [bool]$expected)
     $fw = Get-FwBootState
     $stage = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
     if (-not $fw.ok) {
@@ -2178,15 +2215,15 @@ function Get-NewIdentityPlan([string]$SeedIn) {
     $useSeed = if ($SeedIn) { $SeedIn } else { 'master-<random 16 bytes>' }
     $L = New-Object System.Collections.Generic.List[string]
     $L.Add('dry_run=True (no changes made)')
-    $L.Add('requested_seed=' + $useSeed)
-    $L.Add('current_seed=' + (Get-CurrentSeed))
+    $L.Add('requested_seed_present=' + [bool]$useSeed)
+    $L.Add('current_seed_present=' + [bool](Get-CurrentSeed))
     $L.Add('plan_1=procctl restore (if a journal exists)')
     $L.Add('plan_2=cfgctl restore (if a journal exists)')
-    $L.Add('plan_3=cfgctl apply --seed ' + $useSeed + ' --skip-arp' + $(if (Test-Path -LiteralPath $DiskLoader) { '' } else { ' --skip-diskpnp' }))
-    $L.Add('plan_4=SMBIOS ESP config -> mode=patch seed=' + $useSeed + ' (active after restart)')
+    $L.Add('plan_3=cfgctl apply --seed <redacted> --skip-arp' + $(if (Test-Path -LiteralPath $DiskLoader) { '' } else { ' --skip-diskpnp' }))
+    $L.Add('plan_4=SMBIOS ESP config -> mode=patch seed_present=True (active after restart)')
     $ap = @(Get-SpoofAdapterNames | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
     $L.Add('plan_5=mac-spoof apply on adapters=' + $(if ($ap.Count) { $ap -join ',' } else { '(none present)' }))
-    $L.Add('plan_6=EDID override (monitor identity, block 0) + Enum\DISPLAY value/orphan-key scrub seed=' + $useSeed + ' (active PnP key path/kernel ID residual)')
+    $L.Add('plan_6=EDID override (monitor identity, block 0) + Enum\DISPLAY value/orphan-key scrub seed_present=True (active PnP key path/kernel ID residual)')
     if (Test-Path -LiteralPath $DiskLoader) { $L.Add('plan_7=after restart: run manual OemCfgLoader load (BYOVD runtime disk filter, Phase 2)') }
     $L.Add('reboot_required=True')
     return ($L -join [Environment]::NewLine)

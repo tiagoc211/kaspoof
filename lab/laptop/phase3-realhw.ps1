@@ -11,7 +11,7 @@
 #   stage     copy smbios-x64.efi -> oemcfg.efi, run lab\uefi\stage-uefi.ps1, verify
 #             one-shot bootsequence; with -ThenReboot schedules a reboot only if staging verified
 #   bootorder -Move first|ours-then-bootmgr|after-bootmgr : reorder the firmware
-#             displayorder so our SMBIOS loader entry (path \EFI\OemCfg\oemcfg.efi) runs before Windows
+#             displayorder so our loader entry (path \EFI\Microsoft\Boot\bootres.efi) runs before Windows
 #             Boot Manager (auto-every-boot), optionally {bootmgr} right after ours,
 #             or restore our entry to just after {bootmgr}
 #   collect   after Windows boots: collect report/raw tables from ESP, dump Windows
@@ -88,7 +88,7 @@ if ($Step -eq 'status') {
     try { Log ("bitlocker=" + (Get-BitLockerVolume -MountPoint 'C:').VolumeStatus) } catch { Log ("bitlocker=ERROR:" + $_.Exception.Message) }
     $fwAll = (& bcdedit.exe /enum firmware) -join "`n"
     $fwMgr = (& bcdedit.exe /enum '{fwbootmgr}') -join "`n"
-    Log ("fw_hwid_entries=" + ([regex]::Matches($fwAll, '(?im)^\s*path\s+\\EFI\\OemCfg\\oemcfg\.efi\s*$')).Count)
+    Log ("fw_hwid_entries=" + ([regex]::Matches($fwAll, '(?im)^\s*path\s+\\EFI\\Microsoft\\Boot\\bootres\.efi\s*$')).Count)
     Log ("bootsequence_present=" + [bool]($fwMgr -match '(?im)^\s*bootsequence\s+\{'))
     Log ("hwid_uefi_staged=" + (Test-Path (Join-Path $UefiDir 'oemcfg.efi')))
 }
@@ -115,7 +115,7 @@ if ($Step -eq 'stage') {
     $fwAll = (& bcdedit.exe /enum firmware) -join "`n"
     $bm = (& bcdedit.exe /enum '{bootmgr}') -join "`n"
     $bsSet = [bool]($fwMgr -match '(?im)^\s*bootsequence\s+\{')
-    $hwidN = ([regex]::Matches($fwAll, '(?im)^\s*path\s+\\EFI\\OemCfg\\oemcfg\.efi\s*$')).Count
+    $hwidN = ([regex]::Matches($fwAll, '(?im)^\s*path\s+\\EFI\\Microsoft\\Boot\\bootres\.efi\s*$')).Count
     $bmOk = [bool]($bm -match '(?im)^\s*path\s+\\EFI\\Microsoft\\Boot\\bootmgfw\.efi\s*$')
     Log ("stage_rc=" + $rc)
     Log ("stage_config=" + $(if ($cfgLine) { ($cfgLine -replace "`r", '') } else { 'MISSING' }))
@@ -151,7 +151,7 @@ if ($Step -eq 'bootorder') {
             if ($t -match '^\s*path\s+(.+?)\s*$') { $cur.path = $Matches[1].Trim(); continue }
         }
         if ($cur) { $entries += $cur }
-        $ours = @($entries | Where-Object { $_.path -ieq '\EFI\OemCfg\oemcfg.efi' }) | Select-Object -First 1
+        $ours = @($entries | Where-Object { $_.path -ieq '\EFI\Microsoft\Boot\bootres.efi' }) | Select-Object -First 1
         if (-not $ours) { $ours = @($entries | Where-Object { $_.desc -ieq 'OEM Configuration Table Loader' }) | Select-Object -First 1 }
         if ($ours) { return $ours.id }
         return $null

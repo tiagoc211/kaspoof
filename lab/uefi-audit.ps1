@@ -15,6 +15,7 @@ $src = @'
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Security.Cryptography;
 
 public static class UefiAudit
 {
@@ -253,6 +254,87 @@ public static class UefiAudit
         }
         return "len=" + tlen + " structs=" + types + " types=" + sb.ToString();
     }
+
+    static string HashText(string s)
+    {
+        using (var sha = SHA256.Create())
+        {
+            var h = sha.ComputeHash(Encoding.UTF8.GetBytes(s ?? ""));
+            return BitConverter.ToString(h).Replace("-", "").Substring(0, 8).ToLowerInvariant();
+        }
+    }
+
+    static bool ProductKeyShape(byte[] b)
+    {
+        if (b == null || b.Length < 29) return false;
+        for (int i = 0; i < 29; ++i)
+        {
+            byte c = b[i];
+            if (i == 5 || i == 11 || i == 17 || i == 23) { if (c != (byte)'-') return false; }
+            else if (!((c >= (byte)'0' && c <= (byte)'9') || (c >= (byte)'A' && c <= (byte)'Z'))) return false;
+        }
+        return true;
+    }
+
+    // ACPI table identity/checksum summary: signatures, lengths, checksum
+    // validity, hashed OEMID/OEM Table ID and MSDM key shape/hash only. Never
+    // returns raw OEM IDs, OEM table strings or the MSDM product key.
+    public static string AcpiDetail()
+    {
+        uint n = EnumSystemFirmwareTables(0x41435049, null, 0);
+        if (n == 0) return "tables=0";
+        byte[] ids = new byte[n];
+        n = EnumSystemFirmwareTables(0x41435049, ids, n);
+        var sb = new StringBuilder();
+        int tables = 0, checksOk = 0, checksBad = 0, msdm = 0, slic = 0, dsdt = 0, oemidSet = 0;
+        bool msdmShape = false;
+        for (int i = 0; i + 4 <= n; i += 4)
+        {
+            string sig = Encoding.ASCII.GetString(ids, i, 4);
+            byte[] sbSig = Encoding.ASCII.GetBytes(sig);
+            uint id = (uint)(sbSig[0] | (sbSig[1] << 8) | (sbSig[2] << 16) | (sbSig[3] << 24));
+            uint sz = GetSystemFirmwareTable(0x41435049, id, null, 0);
+            if (sz == 0 || sz > 4 * 1024 * 1024) continue;
+            byte[] b = new byte[sz];
+            uint got = GetSystemFirmwareTable(0x41435049, id, b, sz);
+            if (got < 36) continue;
+            tables++;
+            int tlen = BitConverter.ToInt32(b, 4);
+            bool lenOk = tlen >= 36 && tlen <= b.Length;
+            int sum = 0;
+            if (lenOk) { for (int k = 0; k < tlen; ++k) sum = (sum + b[k]) & 0xFF; }
+            bool ck = lenOk && sum == 0;
+            if (ck) checksOk++; else checksBad++;
+            string oemid = Encoding.ASCII.GetString(b, 10, 6);
+            string tableid = Encoding.ASCII.GetString(b, 16, 8);
+            bool oemSet = false;
+            for (int k = 0; k < 6; ++k) if (b[10 + k] != 0 && b[10 + k] != (byte)' ') oemSet = true;
+            if (oemSet) oemidSet++;
+            if (sb.Length > 0) sb.Append(" ");
+            sb.Append(sig.Trim()).Append(":len=").Append(tlen);
+            sb.Append(":ck=").Append(ck ? "ok" : "BAD");
+            sb.Append(":oemid=").Append(HashText(oemid)).Append("/len").Append(oemid.Length);
+            sb.Append(":tableid=").Append(HashText(tableid)).Append("/len").Append(tableid.Length);
+            if (sig == "MSDM")
+            {
+                msdm++;
+                bool meta = tlen >= 85 && BitConverter.ToUInt32(b, 36) == 1u &&
+                    BitConverter.ToUInt32(b, 40) == 0u && BitConverter.ToUInt32(b, 44) == 1u &&
+                    BitConverter.ToUInt32(b, 48) == 0u && BitConverter.ToUInt32(b, 52) == 29u;
+                byte[] key = new byte[29];
+                if (tlen >= 85) Array.Copy(b, 56, key, 0, 29);
+                msdmShape = meta && ProductKeyShape(key);
+                sb.Append(":msdm_meta=").Append(meta ? "ok" : "BAD");
+                sb.Append(":key_shape=").Append(msdmShape ? "ok" : "BAD");
+                sb.Append(":key_sha=").Append(HashText(Encoding.ASCII.GetString(key))).Append("/len29");
+            }
+            if (sig == "SLIC") slic++;
+            if (sig == "DSDT") dsdt++;
+        }
+        return "tables=" + tables + " checks_ok=" + checksOk + " checks_bad=" + checksBad +
+            " oemid_set=" + oemidSet + " msdm=" + msdm + " msdm_key_shape=" + msdmShape +
+            " slic=" + slic + " dsdt=" + dsdt + " detail=[" + sb.ToString() + "]";
+    }
 }
 '@
 Add-Type -TypeDefinition $src -Language CSharp
@@ -270,8 +352,9 @@ if ($ms) {
     Write-Output ("msoemcfg.cache values=" + (($props | ForEach-Object { $_.Name + ':' + $(if ($_.Value -is [byte[]]) { $_.Value.Length } else { [string]$_.Value }) }) -join ','))
 } else { Write-Output 'msoemcfg.cache absent' }
 
-# ACPI tables
+# ACPI tables (signatures/lengths/hashes only; no raw OEM IDs or MSDM key)
 Write-Output ("acpi=" + [UefiAudit]::AcpiTables())
+Write-Output ("acpi.detail=" + [UefiAudit]::AcpiDetail())
 
 # TPM state + registry EK cache presence (booleans/counts/hashes only; never raw EK)
 try {
@@ -320,6 +403,15 @@ foreach ($v in @('BootOrder', 'BootCurrent', 'SecureBoot', 'PK')) {
 }
 $sbVal = [UefiAudit]::FwVarFirstByte('SecureBoot', '{8be4df61-93ca-11d2-aa0d-00e098032b8c}')
 Write-Output ("uefivar SecureBoot.value=" + $(if ($sbVal -ge 0) { [string]$sbVal } else { 'absent' }))
+Write-Output ("secure_boot_off=" + $(if ($sbVal -eq 0) { 'True' } elseif ($sbVal -gt 0) { 'False' } else { 'unknown' }))
+$neutralEntryPath = '\EFI\Microsoft\Boot\bootres.efi'
+$legacyEntryPath = '\EFI\OemCfg\oemcfg.efi'
+try {
+    $fwDump = (@(& bcdedit.exe /enum firmware 2>$null) -join "`n")
+    Write-Output ("uefi.entry_neutral_path_present=" + $fwDump.Contains($neutralEntryPath))
+    Write-Output ("uefi.entry_legacy_path_present=" + $fwDump.Contains($legacyEntryPath))
+    Write-Output ("uefi.entry_legacy_desc_present=" + $fwDump.Contains('OEM Configuration Table Loader'))
+} catch { Write-Output 'uefi.entry_audit=unavailable' }
 foreach ($v in @('KEK', 'db', 'dbx')) {
     $b = [UefiAudit]::FwVarFirstByte($v, '{d719b2cb-3d3a-4596-a3bc-dad00e67656f}')
     Write-Output ("uefivar " + $v + " present=" + ($b -ge 0))

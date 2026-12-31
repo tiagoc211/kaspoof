@@ -10,6 +10,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Security.Cryptography;
 
 public static class HwCheck
 {
@@ -201,6 +202,81 @@ public static class HwCheck
         }
         return "tables=" + tables + " msdm_present=" + (msdm ? "True" : "False") +
             (msdm ? " msdm_len=" + msdmLen : "");
+    }
+
+    static string Hash8(string s)
+    {
+        using (var sha = SHA256.Create())
+        {
+            var h = sha.ComputeHash(Encoding.UTF8.GetBytes(s ?? ""));
+            return BitConverter.ToString(h).Replace("-", "").Substring(0, 8).ToLowerInvariant();
+        }
+    }
+
+    static bool MsdmKeyShape(byte[] b)
+    {
+        if (b == null || b.Length < 29) return false;
+        for (int i = 0; i < 29; ++i)
+        {
+            byte c = b[i];
+            if (i == 5 || i == 11 || i == 17 || i == 23) { if (c != (byte)'-') return false; }
+            else if (!((c >= (byte)'0' && c <= (byte)'9') || (c >= (byte)'A' && c <= (byte)'Z'))) return false;
+        }
+        return true;
+    }
+
+    // Boot-time ACPI table consistency: checksum validity, OEMID presence and
+    // hashes, MSDM metadata/key shape, SLIC/DSDT presence. Never returns raw
+    // OEM IDs or product keys (hash/boolean/count only).
+    public static string AcpiAudit()
+    {
+        uint n = EnumSystemFirmwareTables(0x41435049, null, 0);
+        if (n == 0) return "tables=0 checks_ok=0 checks_bad=0 oemid_set=0 msdm=0 msdm_len=0 msdm_meta=False msdm_key_shape=False slic=0 dsdt=0 oemids_sha8=-";
+        byte[] ids = new byte[n];
+        n = EnumSystemFirmwareTables(0x41435049, ids, n);
+        int tables = 0, checksOk = 0, checksBad = 0, oemidSet = 0, msdm = 0, msdmLen = 0, slic = 0, dsdt = 0;
+        bool msdmMeta = false, msdmShape = false;
+        var oemids = new StringBuilder();
+        for (int i = 0; i + 4 <= n; i += 4)
+        {
+            string sig = Encoding.ASCII.GetString(ids, i, 4);
+            byte[] sbSig = Encoding.ASCII.GetBytes(sig);
+            uint id = (uint)(sbSig[0] | (sbSig[1] << 8) | (sbSig[2] << 16) | (sbSig[3] << 24));
+            uint sz = GetSystemFirmwareTable(0x41435049, id, null, 0);
+            if (sz == 0 || sz > 4 * 1024 * 1024) continue;
+            byte[] b = new byte[sz];
+            uint got = GetSystemFirmwareTable(0x41435049, id, b, sz);
+            if (got < 36) continue;
+            tables++;
+            int tlen = BitConverter.ToInt32(b, 4);
+            bool lenOk = tlen >= 36 && tlen <= b.Length;
+            int sum = 0;
+            if (lenOk) { for (int k = 0; k < tlen; ++k) sum = (sum + b[k]) & 0xFF; }
+            if (lenOk && sum == 0) checksOk++; else checksBad++;
+            string oemid = Encoding.ASCII.GetString(b, 10, 6);
+            bool set = false;
+            for (int k = 0; k < 6; ++k) if (b[10 + k] != 0 && b[10 + k] != (byte)' ') set = true;
+            if (set) oemidSet++;
+            oemids.Append(sig.Trim()).Append(':').Append(Hash8(oemid)).Append(';');
+            if (sig == "MSDM")
+            {
+                msdm++;
+                msdmLen = tlen;
+                msdmMeta = tlen >= 85 && BitConverter.ToUInt32(b, 36) == 1u &&
+                    BitConverter.ToUInt32(b, 40) == 0u && BitConverter.ToUInt32(b, 44) == 1u &&
+                    BitConverter.ToUInt32(b, 48) == 0u && BitConverter.ToUInt32(b, 52) == 29u;
+                byte[] key = new byte[29];
+                if (tlen >= 85) Array.Copy(b, 56, key, 0, 29);
+                msdmShape = msdmMeta && MsdmKeyShape(key);
+            }
+            if (sig == "SLIC") slic++;
+            if (sig == "DSDT") dsdt++;
+        }
+        return "tables=" + tables + " checks_ok=" + checksOk + " checks_bad=" + checksBad +
+            " oemid_set=" + oemidSet + " msdm=" + msdm + " msdm_len=" + msdmLen +
+            " msdm_meta=" + (msdmMeta ? "True" : "False") +
+            " msdm_key_shape=" + (msdmShape ? "True" : "False") +
+            " slic=" + slic + " dsdt=" + dsdt + " oemids_sha8=" + Hash8(oemids.ToString());
     }
 
     // Raw StorageDeviceProperty: vendor, product, revision, serial (trimmed).
@@ -515,6 +591,24 @@ try {
 
 # ---------- ACPI / MSDM and mssmbios cache audit (hash/boolean only) ----------
 try { Write-Output ("INFO acpi." + [HwCheck]::AcpiInfo()) } catch { }
+try {
+    $acpiAudit = [HwCheck]::AcpiAudit()
+    Write-Output ("INFO acpi.audit." + $acpiAudit)
+    $acpiTables = 0; $acpiBad = 0; $acpiMsdm = 0; $acpiShape = ''
+    if ($acpiAudit -match 'tables=(\d+)') { $acpiTables = [int]$Matches[1] }
+    if ($acpiAudit -match 'checks_bad=(\d+)') { $acpiBad = [int]$Matches[1] }
+    if ($acpiAudit -match 'msdm=(\d+)') { $acpiMsdm = [int]$Matches[1] }
+    if ($acpiAudit -match 'msdm_key_shape=(\w+)') { $acpiShape = $Matches[1] }
+    if ($acpiTables -gt 0) {
+        Check 'acpi.table_checksums_valid' ([string]($acpiBad -eq 0)) 'True'
+        Check 'acpi.oemids_present' ([string]($acpiAudit -match 'oemid_set=[1-9]')) 'True'
+    }
+    if ($acpiMsdm -gt 0) {
+        Check 'acpi.msdm.key_shape' $acpiShape 'True'
+    } else {
+        Write-Output 'INFO acpi.msdm_absent'
+    }
+} catch { Write-Output 'INFO acpi.audit=unavailable' }
 try {
     $rawSm = [HwCheck]::RawSmbios()
     $msCache = $null

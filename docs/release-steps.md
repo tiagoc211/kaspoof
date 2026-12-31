@@ -208,6 +208,45 @@ hardware must report `fail=0`.
   exclusion for `C:\ProgramData\OemCfg` + `C:\OemCfgLab` on the test machine.
 - [x] `docs/v2-roadmap.md` residual list updated.
 
+## V5.0.1 firmware/UEFI layer (host-side implementation, hardware validation pending)
+
+Implemented in `lab/uefi/OemCfgUefi.c` + `lab/uefi/stage-uefi.ps1` (+ runtime
+path/config readers in `lab/final/kaspoof.ps1`, diagnostics in
+`lab/uefi-audit.ps1`/`lab/consistency-check.ps1`):
+
+- Copy-on-write ACPI namespace rewrite: validates RSDP/XSDT/RSDT/FADT/DSDT/
+  SSDT/MSDM/SLIC/OEM table headers/checksums, copies into a low-4GB runtime
+  workspace, patches OEMID/OEM Table ID on RSDP/XSDT/RSDT/all tables, rewrites
+  FADT DSDT/X_DSDT to the copied DSDT (FACS untouched), updates XSDT/RSDT
+  entries and all checksums, installs the new RSDP via
+  `InstallConfigurationTable` only after full internal verification; any error
+  leaves the original ACPI namespace intact. MSDM product key is derived only
+  when metadata/key shape validate; SLIC header identity derived with body
+  preserved; vendor AML `_HID`/`_CID` string literals derived in place (standard
+  IDs and non-string EisaId/package forms untouched). Config keys `acpi=`,
+  `acpi_msdm=`, `acpi_pnp=` gate the layer (defaults on).
+- Loader footprint: neutral `\EFI\Microsoft\Boot\bootres.efi` +
+  OCF1-obfuscated `bootres.dat` (no plaintext seed on ESP), legacy
+  `\EFI\OemCfg` config/file migration + cleanup, single generic-description
+  entry, duplicate/legacy entry removal, verified displayorder/bootsequence,
+  Secure Boot guard (patch refuses; probe/restore removes staged loader when
+  Secure Boot is ON), stale diagnostics removed, no raw seed/identifier/keys
+  printed in reports/collect/staging output. Reports only counts/booleans/
+  lengths/hashes.
+- Boot-time / host checks: UEFI app verifies rebuilt SMBIOS/ACPI config tables
+  before chainload; uefi-audit reports ACPI table checksum/OEMID/table-id/MSDM
+  key shape hashes; consistency-check adds `INFO acpi.audit...` +
+  `acpi.table_checksums_valid`/`acpi.oemids_present`/`acpi.msdm.key_shape`.
+- Host validation run: `PYTHONPATH=src python3 -m pytest -q` (full suite
+  including new `tests/test_uefi_acpi.py` vectors + firmware contract tests);
+  `cc -std=c11 -fshort-wchar -Wall -Wextra` clean for UEFI ACPI/SMBIOS vector
+  binaries. No real-hardware/VM firmware boot validation was performed in this
+  worktree (host-side only; Secure Boot OFF and recovery media required before
+  first boot of the rebuilt loader). Residuals: visible neutral Boot#### NVRAM
+  entry, physical firmware flash, non-string/package AML IDs and OEM driver
+  ACPI binding effects, MSDM key readback not a valid licensed key (digital
+  license/service activation unchanged), static OCF1 obfuscation key in source.
+
 ## V5.0.1 hotfix release notes
 
 `lab/final/build-release.ps1` and `lab/final/verify-reproducible-build.ps1`
@@ -424,10 +463,12 @@ Remaining residuals:
   `ProcessorNameString`/microcode registry caches.
 - Direct RAM SPD EEPROM reads over SMBus/I2C (0x50–0x57) bypass SMBIOS Type 17
   and remain hardware-original; SPD writes are unsafe/not attempted (4.5.16).
-- ACPI tables (`MSDM` product key, DSDT/SSDT/FADT/xSDT OEM IDs) and ACPI PnP
-  `ACPI\...` OEM IDs remain unpatched; SMBIOS/OEM IDs and cached OEM/UUID
-  registry copies are covered (4.5.14), but replacing ACPI XSDT/RSDP from the
-  pre-boot app is boot-critical and needs loader/boot changes.
+- ACPI tables (`MSDM` product key, DSDT/SSDT/FADT/xSDT OEM IDs) and vendor
+  AML string `_HID`/`_CID` OEM PNP IDs are now patched copy-on-write by the
+  V5.0.1 firmware/UEFI layer (validation/checksums/Secure Boot guard, original
+  namespace kept on any failure). Residual: non-string EisaId/package AML IDs,
+  Windows ACPI device instance paths/device driver binding, physical firmware
+  flash and real-hardware validation (host-side only in this worktree).
 - Raw disk reads that are partial/entry-array-only, buffered (non-MDL) or
   chained-MDL are left unchanged to keep GPT CRC consistency; only validated
   primary/backup GPT headers + full entry arrays in the same buffer and
@@ -437,12 +478,16 @@ Remaining residuals:
   volume-GUID bytes; 4.5.4 renames only journaled `\??\Volume{GUID}` aliases
   (binary IDs must match boot-time partitions and renaming Enum keys breaks
   volume PnP).
-- UEFI SMBIOS loader artifact: firmware boot entry uses generic description
-  `Windows Boot Manager` but ESP path `\EFI\OemCfg\oemcfg.efi` remains
-  visible in NVRAM/`bcdedit /enum firmware`, and ESP `config.txt` holds mode +
-  seed (unavoidable for an unsigned UEFI boot application). Verbose
-  `report.txt`/raw dumps are opt-in and stale copies are removed at boot and by
-  `stage-uefi.ps1` (4.5.17).
+- UEFI loader artifact (V5.0.1): staging relocated to neutral
+  `\EFI\Microsoft\Boot\bootres.efi` + OCF1-obfuscated `bootres.dat` (legacy
+  `\EFI\OemCfg` files/config removed by staging/restore/uninstall; no
+  plaintext seed on ESP), single generic-description entry first in boot order,
+  duplicate/legacy entries deleted, Secure Boot must remain OFF (patch refuses
+  when ON; probe/restore cleans up). The neutral firmware boot entry/Boot####
+  variable necessarily remains visible in NVRAM/`bcdedit /enum firmware` and
+  physical firmware flash is untouched. Diagnostics are opt-in and never print
+  raw seeds/identifiers; stale copies are removed at boot and by
+  `stage-uefi.ps1`.
 
 ## Recovery notes
 

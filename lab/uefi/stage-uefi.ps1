@@ -1,24 +1,22 @@
-# Stage oemcfg.efi on the ESP as a firmware boot application: bcdedit copy of
-# {bootmgr} + path override, entry made FIRST in the firmware boot order (so
-# the app runs at every boot: patch SMBIOS, chainload bootmgfw.efi) and
-# bootsequence set for the immediate next boot.
-#
-# The entry uses a generic description ("Windows Boot Manager") to blend in
-# with the normal firmware entry; existing legacy entries named "OEM
-# Configuration Table Loader" are recognized and renamed in place. The ESP
-# path \EFI\OemCfg\oemcfg.efi remains visible in NVRAM/bcdedit (unavoidable:
-# firmware must load an actual file from the ESP). Stale diagnostic/staging
-# files in \EFI\OemCfg are removed leaving only oemcfg.efi + config.txt.
+# Stage oemcfg.efi on the ESP as a firmware boot application using a neutral
+# Microsoft boot directory path and an obfuscated config file:
+#   \EFI\Microsoft\Boot\bootres.efi  (application)
+#   \EFI\Microsoft\Boot\bootres.dat  (OCF1 obfuscated mode/seed/config)
+# The firmware entry keeps the generic description "Windows Boot Manager" and
+# is made FIRST in the firmware boot order so the app runs at every boot
+# (patch SMBIOS+ACPI, chainload bootmgfw.efi). Legacy \EFI\OemCfg files,
+# duplicate/legacy entries and stale diagnostic files are removed. If Secure
+# Boot is enabled the unsigned loader cannot run: patch mode refuses, probe/
+# restore removes any staged loader entry/files instead of risking a boot loop.
 #
 # -Mode probe|patch, -Seed <text>, -Fields <decimal bitmask> (optional),
-# -Chain skip (diagnostic: app returns to firmware instead of chainloading;
-# recovery is `vmctl stop --vm work --kill` followed by `vmctl start --vm work`,
-# because bootsequence is already consumed), -NoReport (do not write ESP
-# diagnostic report.txt; production uses this).
+# -Acpi 0|1 (optional), -Chain skip (diagnostic), -NoReport (production uses
+# report=0; verbose report/raw dumps are opt-in). Never prints the raw seed.
 param(
     [string]$Mode = 'probe',
     [string]$Seed = '',
     [string]$Fields = '',
+    [string]$Acpi = '',
     [string]$Chain = '',
     [switch]$NoReport
 )
@@ -36,38 +34,14 @@ if ($Mode -eq 'patch' -and -not $Seed) {
 $uefiDir = 'C:\ProgramData\OemCfg\uefi'
 $desc = 'Windows Boot Manager'
 $legacyDesc = 'OEM Configuration Table Loader'
-$entryPath = '\EFI\OemCfg\oemcfg.efi'
-$keepFiles = @('oemcfg.efi', 'config.txt')
-
-# Choose a free temporary drive letter instead of assuming S: is unused.
-$espLetter = $null
-foreach ($l in @('S','T','R','Q','P','O','N','M','L','K','J','I','H','G','F','E')) {
-    if (Test-Path -LiteralPath ($l + ':\')) { continue }
-    & mountvol.exe ($l + ':') /s *> $null
-    if ($LASTEXITCODE -eq 0) { $espLetter = $l; break }
-}
-if (-not $espLetter) { throw 'mountvol /s failed: no free temporary drive letter' }
-$espRoot = ($espLetter + ':\')
-$espDir = Join-Path $espRoot 'EFI\OemCfg'
-try {
-    New-Item -ItemType Directory -Force -Path $espDir | Out-Null
-    # Clean up leftover diagnostic/staging files from earlier boots/versions.
-    Get-ChildItem -LiteralPath $espDir -File -Force -ErrorAction SilentlyContinue |
-        Where-Object { $keepFiles -notcontains $_.Name } |
-        Remove-Item -Force -ErrorAction SilentlyContinue
-    Copy-Item (Join-Path $uefiDir 'oemcfg.efi') (Join-Path $espDir 'oemcfg.efi') -Force
-    Remove-Item (Join-Path $espRoot 'startup.nsh') -ErrorAction SilentlyContinue
-    $cfg = "mode=$Mode`r`n"
-    if ($Seed -ne '') { $cfg += "seed=$Seed`r`n" }
-    if ($Fields -ne '') { $cfg += "fields=$Fields`r`n" }
-    if ($Chain -eq 'skip') { $cfg += "chain=skip`r`n" }
-    if ($NoReport) { $cfg += "report=0`r`n" } else { $cfg += "report=1`r`n" }
-    [IO.File]::WriteAllText((Join-Path $espDir 'config.txt'), $cfg, [Text.Encoding]::ASCII)
-    Get-ChildItem $espDir | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Output
-    Write-Output ("config: " + $cfg.Trim() -replace "`r`n", ' | ')
-} finally {
-    & mountvol.exe ($espLetter + ':') /d *> $null
-}
+$entryPath = '\EFI\Microsoft\Boot\bootres.efi'
+$legacyEntryPath = '\EFI\OemCfg\oemcfg.efi'
+$espDirRel = 'EFI\Microsoft\Boot'
+$legacyEspDirRel = 'EFI\OemCfg'
+$cfgName = 'bootres.dat'
+$keepFiles = @('bootres.efi', 'bootres.dat')
+$diagFiles = @('report.txt', 'raw-before.bin', 'raw-after.bin', 'chainload-failed.txt')
+$cfgKey = [Text.Encoding]::ASCII.GetBytes('OemCfgCfgV2Key!!')
 
 function ConvertTo-BcdFields([string[]]$Lines) {
     $fields = New-Object System.Collections.ArrayList
@@ -133,38 +107,124 @@ function Get-FwMgrState([string[]]$Lines) {
     }
     return $res
 }
-
-# Reuse an existing entry (matched by our path or the legacy description), else
-# copy {bootmgr} with the generic description. English labels are parsed
-# first; brace-GUID / EFI-path fallbacks keep localized output working.
-$fw = @(& bcdedit.exe /enum firmware)
-$entries = @(); $cur = $null
-foreach ($line in $fw) {
-    $t = [string]$line
-    if ($t -match '^\s*identifier\s+(\{[^}]+\})') {
-        if ($cur) { $entries += $cur }
-        $cur = @{ id = $Matches[1]; desc = ''; path = '' }
-        continue
-    }
-    if ($null -eq $cur) { continue }
-    if ($t -match '^\s*description\s+(.+?)\s*$') { $cur.desc = $Matches[1].Trim(); continue }
-    if ($t -match '^\s*path\s+(.+?)\s*$') { $cur.path = $Matches[1].Trim(); continue }
-}
-if ($cur) { $entries += $cur }
-if ($entries.Count -eq 0) {
-    foreach ($blk in @(Split-BcdBlocks $fw)) {
-        $id = ''; $path = ''; $descVal = ''
-        foreach ($f in @(ConvertTo-BcdFields $blk)) {
-            $gv = @(Get-BcdGuidValues $f)
-            if (-not $id -and $gv.Count -eq 1 -and $f.label -notmatch '^(displayorder|bootsequence|inherit|default|resumeobject|toolsdisplayorder)$') { $id = $gv[0] }
-            if (-not $path -and ([string]$f.raw -match '(\\EFI\\[^\s]+\.efi)')) { $path = $Matches[1] }
-            if (-not $descVal -and ([string]$f.raw -match [regex]::Escape($legacyDesc))) { $descVal = $legacyDesc }
-            elseif (-not $descVal -and ([string]$f.raw -match [regex]::Escape($desc))) { $descVal = $desc }
+function Get-FwEntries {
+    $fw = @(& bcdedit.exe /enum firmware 2>$null)
+    $entries = @(); $cur = $null
+    foreach ($line in $fw) {
+        $t = [string]$line
+        if ($t -match '^\s*identifier\s+(\{[^}]+\})') {
+            if ($cur) { $entries += $cur }
+            $cur = @{ id = $Matches[1]; desc = ''; path = '' }
+            continue
         }
-        if ($id) { $entries += @{ id = $id; desc = $descVal; path = $path } }
+        if ($null -eq $cur) { continue }
+        if ($t -match '^\s*description\s+(.+?)\s*$') { $cur.desc = $Matches[1].Trim(); continue }
+        if ($t -match '^\s*path\s+(.+?)\s*$') { $cur.path = $Matches[1].Trim(); continue }
     }
+    if ($cur) { $entries += $cur }
+    if ($entries.Count -eq 0) {
+        foreach ($blk in @(Split-BcdBlocks $fw)) {
+            $id = ''; $path = ''; $descVal = ''
+            foreach ($f in @(ConvertTo-BcdFields $blk)) {
+                $gv = @(Get-BcdGuidValues $f)
+                if (-not $id -and $gv.Count -eq 1 -and $f.label -notmatch '^(displayorder|bootsequence|inherit|default|resumeobject|toolsdisplayorder)$') { $id = $gv[0] }
+                if (-not $path -and ([string]$f.raw -match '(\\EFI\\[^\s]+\.efi)')) { $path = $Matches[1] }
+                if (-not $descVal -and ([string]$f.raw -match [regex]::Escape($legacyDesc))) { $descVal = $legacyDesc }
+                elseif (-not $descVal -and ([string]$f.raw -match [regex]::Escape($desc))) { $descVal = $desc }
+            }
+            if ($id) { $entries += @{ id = $id; desc = $descVal; path = $path } }
+        }
+    }
+    return @($entries)
 }
+function Remove-LegacyEntries([string]$keepId) {
+    $removed = 0
+    foreach ($e in @(Get-FwEntries)) {
+        if ($keepId -and $e.id -ieq $keepId) { continue }
+        $isOurs = ($e.path -ieq $entryPath) -or ($e.path -ieq $legacyEntryPath) -or ($e.desc -ieq $legacyDesc)
+        if (-not $isOurs) { continue }
+        & bcdedit.exe /delete $e.id *> $null
+        if ($LASTEXITCODE -eq 0) { $removed++ }
+    }
+    return $removed
+}
+function Set-NormalBootOrder {
+    & bcdedit.exe /deletevalue '{fwbootmgr}' bootsequence *> $null
+    & bcdedit.exe /set '{fwbootmgr}' displayorder '{bootmgr}' /addfirst *> $null
+}
+function Write-ObfConfig([string]$path, [string]$text) {
+    $plain = [Text.Encoding]::ASCII.GetBytes($text)
+    $out = New-Object byte[] (4 + $plain.Length)
+    [Text.Encoding]::ASCII.GetBytes('OCF1').CopyTo($out, 0)
+    for ($i = 0; $i -lt $plain.Length; $i++) {
+        $out[4 + $i] = [byte]($plain[$i] -bxor $cfgKey[$i % $cfgKey.Length])
+    }
+    [IO.File]::WriteAllBytes($path, $out)
+}
+
+# Secure Boot state: unsigned UEFI app requires Secure Boot OFF.
+$secureBoot = $null
+try { $secureBoot = [bool](Confirm-SecureBootUEFI -ErrorAction Stop) } catch { $secureBoot = $null }
+if ($secureBoot -eq $true -and $Mode -eq 'patch') {
+    throw 'Secure Boot is enabled: unsigned UEFI loader cannot run; disable Secure Boot in firmware before staging'
+}
+
+# Choose a free temporary drive letter instead of assuming S: is unused.
+$espLetter = $null
+foreach ($l in @('S','T','R','Q','P','O','N','M','L','K','J','I','H','G','F','E')) {
+    if (Test-Path -LiteralPath ($l + ':\')) { continue }
+    & mountvol.exe ($l + ':') /s *> $null
+    if ($LASTEXITCODE -eq 0) { $espLetter = $l; break }
+}
+if (-not $espLetter) { throw 'mountvol /s failed: no free temporary drive letter' }
+$espRoot = ($espLetter + ':\')
+$espDir = Join-Path $espRoot $espDirRel
+$legacyEspDir = Join-Path $espRoot $legacyEspDirRel
+try {
+    if ($secureBoot -eq $true) {
+        # Probe/restore with Secure Boot ON cannot run the unsigned app: remove
+        # staged files and entries so firmware falls back to Windows cleanly.
+        foreach ($f in $keepFiles + $diagFiles) {
+            Remove-Item -LiteralPath (Join-Path $espDir $f) -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $legacyEspDir) {
+            Remove-Item -LiteralPath $legacyEspDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $removed = Remove-LegacyEntries ''
+        Set-NormalBootOrder
+        Write-Output ('secure_boot=True action=loader_removed entries_removed=' + $removed)
+        exit 0
+    }
+    New-Item -ItemType Directory -Force -Path $espDir | Out-Null
+    # Remove legacy footprint directory entirely (old oemcfg.efi + plaintext config).
+    if (Test-Path -LiteralPath $legacyEspDir) {
+        Remove-Item -LiteralPath $legacyEspDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    # Clean stale diagnostic files in the neutral dir; never touch other files.
+    foreach ($f in $diagFiles) {
+        Remove-Item -LiteralPath (Join-Path $espDir $f) -Force -ErrorAction SilentlyContinue
+    }
+    Copy-Item (Join-Path $uefiDir 'oemcfg.efi') (Join-Path $espDir 'bootres.efi') -Force
+    Remove-Item (Join-Path $espRoot 'startup.nsh') -ErrorAction SilentlyContinue
+    $cfg = "mode=$Mode`r`n"
+    if ($Seed -ne '') { $cfg += "seed=$Seed`r`n" }
+    if ($Fields -ne '') { $cfg += "fields=$Fields`r`n" }
+    if ($Acpi -ne '') { $cfg += "acpi=$Acpi`r`n" }
+    if ($Chain -eq 'skip') { $cfg += "chain=skip`r`n" }
+    if ($NoReport) { $cfg += "report=0`r`n" } else { $cfg += "report=1`r`n" }
+    Write-ObfConfig (Join-Path $espDir $cfgName) $cfg
+    Get-ChildItem $espDir -File | Where-Object { $keepFiles -contains $_.Name -or $diagFiles -contains $_.Name } |
+        Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Output
+    # Never echo the raw seed/config; only sanitized metadata.
+    $acpiShow = if ($Acpi -ne '') { $Acpi } else { 'default' }
+    Write-Output ('config: format=ocf1 mode=' + $Mode + ' seed_present=' + [bool]$Seed + ' fields=' + $(if ($Fields) { $Fields } else { 'default' }) + ' acpi=' + $acpiShow + ' report=' + $(if ($NoReport) { '0' } else { '1' }))
+} finally {
+    & mountvol.exe ($espLetter + ':') /d *> $null
+}
+
+$entries = @(Get-FwEntries)
 $existing = @($entries | Where-Object { $_.path -ieq $entryPath }) | Select-Object -First 1
+if (-not $existing) { $existing = @($entries | Where-Object { $_.path -ieq $legacyEntryPath }) | Select-Object -First 1 }
 if (-not $existing) { $existing = @($entries | Where-Object { $_.desc -ieq $legacyDesc }) | Select-Object -First 1 }
 $id = $null
 if ($existing) {
@@ -174,10 +234,6 @@ if ($existing) {
         if ($LASTEXITCODE -ne 0) { throw 'bcdedit /set path failed' }
     }
     if ($existing.desc -ine $desc) {
-        # Best-effort: some firmware/bcdedit builds reject updating the
-        # description of an existing firmware entry ("device does not exist")
-        # even though path/displayorder updates work. Keep the legacy
-        # description rather than failing staging/restore.
         $descOut = (& bcdedit.exe /set $id description $desc 2>&1 | Out-String)
         if ($LASTEXITCODE -ne 0) {
             Write-Output 'description_update=skipped (bcdedit firmware description update unavailable; keeping existing entry description)'
@@ -186,24 +242,18 @@ if ($existing) {
 }
 if (-not $id) {
     $out = (& bcdedit.exe /copy '{bootmgr}' /d $desc) -join "`n"
-    Write-Output $out
     if ($LASTEXITCODE -ne 0) { throw 'bcdedit /copy failed' }
-    if ($out -notmatch '(\{[0-9a-fA-F\-]{36}\})') { throw "could not parse new id from: $out" }
+    if ($out -notmatch '(\{[0-9a-fA-F\-]{36}\})') { throw 'could not parse new bcd entry id' }
     $id = $Matches[1]
     & bcdedit.exe /set $id path $entryPath | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'bcdedit /set path failed' }
 }
-Write-Output "entry: $id"
-& bcdedit.exe /enum $id
+$removed = Remove-LegacyEntries $id
+Write-Output ("entry_path=" + $entryPath)
+Write-Output ("entry_configured=True legacy_entries_removed=" + $removed)
 # Put the loader FIRST in the firmware boot order so it runs at EVERY boot
-# (the app patches SMBIOS and chainloads Windows each time; without this a
-# one-shot bootsequence only covers one boot and later boots see the real
-# SMBIOS again). bootsequence additionally forces the immediate next boot.
-#
-# Some firmware expose an unrelated invalid entry that makes bcdedit print
-# "A device that does not exist was specified" and return exit code 1 even
-# though the displayorder/bootsequence write succeeded. Verify actual state
-# from bcdedit /enum '{fwbootmgr}' before treating the write as failed.
+# (the app patches SMBIOS+ACPI and chainloads Windows each time; without this a
+# one-shot bootsequence only covers one boot and later boots see real firmware).
 & bcdedit.exe /set '{fwbootmgr}' displayorder $id /addfirst 2>&1 | Out-Null
 $fwMgr = @(& bcdedit.exe /enum '{fwbootmgr}' 2>&1)
 $state = Get-FwMgrState $fwMgr
@@ -212,6 +262,9 @@ if ($state.order.Count -eq 0 -or $state.order[0] -ine $id) { throw 'bcdedit disp
 $fwMgr2 = @(& bcdedit.exe /enum '{fwbootmgr}' 2>&1)
 $state2 = Get-FwMgrState $fwMgr2
 if ($state2.bootSeq -ine $id) { throw 'bcdedit bootsequence failed' }
-$fwMgr2
-Write-Output '--- firmware entries referencing our ESP path ---'
-& bcdedit.exe /enum firmware 2>&1 | Select-String -Pattern 'OemCfg|OEM Configuration' -Context 2,2
+$finalEntries = @(Get-FwEntries)
+$newMatches = @($finalEntries | Where-Object { $_.path -ieq $entryPath }).Count
+$oldMatches = @($finalEntries | Where-Object { $_.path -ieq $legacyEntryPath }).Count
+if ($newMatches -ne 1) { throw ('firmware entry verification failed: matching neutral path count=' + $newMatches) }
+if ($oldMatches -ne 0) { throw ('firmware entry verification failed: legacy path still present count=' + $oldMatches) }
+Write-Output ("boot_order_first=True bootsequence_set=True neutral_entries=" + $newMatches + " legacy_entries=" + $oldMatches + " duplicate_entries_removed=" + $removed)

@@ -1,5 +1,82 @@
 # kaspoof v2 roadmap
 
+## V5.0.1 firmware/UEFI surface expansion (ACPI, MSDM/SLIC, PNP, footprint)
+
+Host-side implementation integrated into `lab/uefi/OemCfgUefi.c`,
+`lab/uefi/stage-uefi.ps1`, `lab/uefi/collect-uefi.ps1`,
+`lab/final/kaspoof.ps1`, `lab/uefi-audit.ps1` and
+`lab/consistency-check.ps1` (no real-hardware validation claimed here; see
+`docs/release-steps.md` for pending validation status).
+
+- [x] **ACPI namespace copy-on-write rewrite**: patch mode reads the firmware
+  RSDP (ACPI 2.0/1.0 config table), validates RSDP/XSDT/RSDT/table headers and
+  checksums, builds a complete low-4GB runtime workspace copy containing a new
+  RSDP, new XSDT and/or RSDT, copied FADT/DSDT/SSDT/MSDM/SLIC/OEM tables,
+  rewrites FADT `DSDT`/`X_DSDT` to the copied DSDT (FACS bytes/pointers stay
+  original), updates all XSDT/RSDT entries, and recomputes every ACPI checksum
+  (RSDP first-20 + extended, XSDT/RSDT/table headers). Original firmware tables
+  are never modified. The new RSDP is installed via
+  `InstallConfigurationTable` (ACPI 2.0 and/or 1.0 GUIDs, rollback on failure)
+  only after the built namespace passes validation; any validation/checksum/
+  workspace/install error leaves the original ACPI namespace intact and boot
+  continues. Config `acpi=0` disables ACPI patching.
+- [x] **ACPI OEM IDs and AML OEM PNP IDs**: every copied table header OEMID
+  (6 bytes) and OEM Table ID (8 bytes), plus RSDP OEMID, XSDT/RSDT OEMID/Table
+  ID, are derived with format/length-preserving `hwidlab/acpi/v1/` domains
+  (occurrence-indexed per signature; signature/OEM revision/creator ID/creator
+  revision preserved; all-space/NUL fields kept). Vendor-specific AML
+  `_HID`/`_CID` string literals in DSDT/SSDT/PSDT are derived in place with the
+  same byte length (content-keyed `acpi-pnp:<orig>` domain so equal originals
+  match across tables and distinct HIDs stay distinct); standard
+  `PNP`/`ACPI`/`INT`/`ARM`/`MSFT`/`LNX`/`AMD`/`GOOG`/`NVDA`/`PRP`/`THE` IDs and
+  non-string EisaId/integer/package encodings are left untouched. `acpi_pnp=0`
+  disables AML PNP rewriting.
+- [x] **MSDM/SLIC**: MSDM payload metadata (`version=1`, `data_type=1`,
+  `data_length=29`) and 5x5 key shape are validated; the 29-char OA3 product
+  key is derived from seed preserving hyphens and digit/letter classes using
+  the standard 24-symbol Product Key alphabet (metadata preserved; malformed
+  tables keep the original key and still recompute the checksum). SLIC header
+  OEMID/OEM Table ID are derived while its internal SLIC marker/license body
+  and `MSFT` creator stay intact. Config `acpi_msdm=0` disables key rewriting.
+- [x] **Firmware/UEFI footprint**: loader staging moved from obvious
+  `\EFI\OemCfg\oemcfg.efi` + plaintext `config.txt` to neutral
+  `\EFI\Microsoft\Boot\bootres.efi` + OCF1 XOR-obfuscated `bootres.dat`
+  (config never holds plaintext `seed=` on disk; reports/diagnostics never
+  print raw seeds/identifiers/keys; legacy `\EFI\OemCfg` files/config remain
+  readable only for migration and are deleted by staging/restore/uninstall).
+  `stage-uefi.ps1` migrates/reuses one entry with the generic description
+  `Windows Boot Manager`, deletes duplicate/legacy entries, keeps the neutral
+  entry first in `{fwbootmgr}` displayorder, verifies path/order/bootsequence,
+  removes stale diagnostics and old files, and never echoes the seed. Secure
+  Boot is checked: patch mode refuses when Secure Boot is ON; probe/restore
+  removes staged loader files/entries and restores normal boot order instead of
+  risking a boot loop. Probe mode makes no table changes and is idempotent.
+- [x] **Boot-time consistency checks**: UEFI app verifies rebuilt SMBIOS/ACPI
+  structures, checksums, RSDP/XSDT/RSDT pointers and re-reads the installed
+  config table before chainload; `uefi-audit.ps1` reports ACPI table
+  signature/length/checksum hashes and MSDM key shape/hash plus neutral/legacy
+  entry presence and Secure Boot-off boolean; `consistency-check.ps1` adds
+  `acpi.table_checksums_valid`, `acpi.oemids_present`, `acpi.msdm.key_shape`
+  and hash-only `INFO acpi.audit...` output. New host vectors
+  `tests/test_uefi_acpi.c` / `tests/test_uefi_acpi.py` cover full rewrite,
+  checksums, original-table immutability, FADT DSDT pointer rewrite, AML PNP
+  matching/standard preservation, MSDM key shape/malformed cases, SLIC body
+  preservation, deterministic/seeded derivation and validation failures.
+- **Residual (firmware/boot-layer)**: the firmware boot entry path/Boot####
+  variable remains visible in `bcdedit /enum firmware` NVRAM (obfuscated to a
+  neutral Microsoft boot path/description, but must exist for firmware to load
+  the unsigned app); Secure Boot must remain OFF; physical firmware flash/SPI
+  contents and firmware password/measured-boot PCRs are not modified; ACPI AML
+  device instance paths in Windows, non-string/package EisaId IDs, functional
+  ACPI device bindings, and OEM drivers that hard-code ACPI IDs remain outside
+  safe in-place rewriting; firmware-provided OVMF/vendor tables not exposed
+  through XSDT/RSDT (e.g. FACS bytes) are untouched; Windows caches/registry
+  copies, device driver interpretation of derived MSDM key (digital license
+  still hardware/activation-service backed), and live activation state remain
+  separate residuals. Real-hardware UEFI/ACPI validation has not been run in
+  this worktree (host vectors only); validate on a disposable machine with
+  known-good recovery media first.
+
 ## V5.0.1 hotfix (5.0.1)
 
 `5.0.1` fixes two V5.0.0 regressions and is the current build/verify default.
@@ -113,8 +190,9 @@ are recorded in `runs/release-5.0.0/SHA256SUMS.txt` (not pushed).
   reports `smbios.cache_alignment`, cache/raw header validity, cache-vs-raw
   UUID/serial equality and hashes only (no raw blobs), plus GPU
   `derived_v4` active-only reporting. Residual: firmware raw table stays
-  original until reboot, ACPI/MSDM/SLIC untouched, non-primary structure
-  caches and Wi-Fi LAA suffix edge as documented.
+  original until reboot, ACPI/MSDM/SLIC rewritten per-boot in the V5.0.1
+  firmware/UEFI layer, non-primary structure caches and Wi-Fi LAA suffix edge
+  as documented.
 - [x] **Disk serial manufacturer-prefix realism**: the disk filter preserves a
   bounded leading manufacturer prefix in derived serials (generic serials keep
   at most 6 leading alnum chars, e.g. `JR1000...`; Windows NVMe OUI-style
@@ -1080,12 +1158,14 @@ validated in the same combined cycle (see below).
   network-class/Enum display, vendor and HardwareID registry copies; radio
   address and standalone Bluetooth/USB PnP paths/config IDs remain
   kernel/bus-enumerated)
-- [ ] ACPI tables / `MSDM` / ACPI PnP OEM IDs / firmware NVRAM copies — 4.5.14
-  and 4.5.17 cover SMBIOS Type 2/3/4/11/22 fields, OEM-string token copies,
-  cached Windows OEM/UUID registry values and the generic UEFI boot entry
-  description; actual ACPI XSDT/RSDP/MSDM/SLIC/AML table replacement is not
-  implemented (boot-critical) and the ESP path `\EFI\OemCfg\oemcfg.efi`
-  remains visible in firmware NVRAM/`bcdedit /enum firmware` (4.5.17).
+- [x] ACPI tables / `MSDM` / ACPI PnP OEM IDs / firmware boot footprint —
+  V5.0.1 firmware/UEFI expansion implements copy-on-write RSDP/XSDT/RSDT/FADT/
+  DSDT/SSDT/MSDM/SLIC/OEM table rewriting, AML vendor `_HID`/`_CID` string
+  derivation, MSDM key derivation, neutral boot path/config obfuscation,
+  duplicate/legacy entry cleanup, Secure Boot-off guard and boot-time
+  consistency checks; residual: visible neutral Boot#### NVRAM entry, physical
+  flash, non-string/package AML IDs and device driver binding effects (see
+  V5.0.1 firmware section above); real-hardware validation pending.
 - [ ] Direct RAM SPD EEPROM reads over SMBus/I2C (0x50–0x57): SMBIOS Type 17 is
   spoofed (4.5.16) but hardware SPD stays original; SPD writes are unsafe and
   the runtime filter sees only storage IOCTLs/IRPs, not chipset SMBus I/O.
@@ -1132,14 +1212,16 @@ validated in the same combined cycle (see below).
   chained-MDL reads are left unchanged (4.5.0/4.5.5 patch validated primary/
   backup GPT headers and full entry arrays in the same buffer plus MBR-only
   sector 0; preserving GPT CRC consistency is intentional).
-- [ ] Cross-layer residuals (V5.0.0): live kernel NDIS `PermanentAddress` and
-  Bluetooth radio `BD_ADDR`, firmware raw SMBIOS/ACPI/MSDM (Windows cache is
-  patched immediately, raw firmware table original until UEFI reboot), live GPU
-  kernel-driver/DXGI/NVAPI/NVML UUIDs, live activation/SPP WMI state,
-  `tokens.dat` and product-key bytes, and the temporary two-phase flow without
-  UEFI (user-mode SMBIOS cache only until reboot; manual disk filter load after
-  reboot). Public plaintext ESP `config.txt`/registry seed storage remains a
-  documented residual.
+- [ ] Cross-layer residuals (V5.0.1): live kernel NDIS `PermanentAddress` and
+  Bluetooth radio `BD_ADDR`, live firmware flash/SPI and non-XSDT table bytes
+  (raw firmware SMBIOS/ACPI rewritten per-boot copy-on-write; original firmware
+  flash remains), live GPU kernel-driver/DXGI/NVAPI/NVML UUIDs, live
+  activation/SPP WMI state, `tokens.dat` and product-key bytes, and the
+  temporary two-phase flow without UEFI (user-mode SMBIOS cache only until
+  reboot; manual disk filter load after reboot). ESP config is now OCF1
+  obfuscated with a neutral path (`bootres.dat`); the static obfuscation key is
+  in source and the registry/journal seed storage remains a documented residual
+  (no cryptographic secrecy claim).
 - [x] Windows validation status: combined `4.5.17` x64/arm64 builds and
   reproducibility pass; real x64 LAPTOP E2E validated (ORIGINAL 100/0 →
   apply/reboot/load-driver → SPOOF ACTIVE verify+consistency 94/0 → restore +

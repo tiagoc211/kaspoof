@@ -237,7 +237,8 @@ occurrence 0, `base:<n>` after), while single-structure outputs remain
 deterministic; empty/unset and placeholder fields keep the placeholder-skip
 policy (except the v4.5.18 Type 3 chassis serial rule). Processor Family enum
 (`0x06`) and Processor ID CPUID (`0x08..0x0F`) are intentionally hardware-
-backed and documented residuals; ACPI/MSDM and direct SPD SMBus reads remain
+backed and documented residuals; direct SPD SMBus reads remain (ACPI/MSDM/
+SLIC rewritten copy-on-write by the V5.0.1 UEFI layer)
 unmodified. CfgCtl mirrors the same derivation/date/indexed domains and
 updates cached `SystemInformation`, `HardwareConfig` and
 `HARDWARE\DESCRIPTION\System\BIOS` copies only when the existing value
@@ -294,12 +295,16 @@ variable-offset table instead of a stale fixed `+0xCAA` raw field (legacy
 `Get-Disk.UniqueId == Get-PhysicalDisk.UniqueId` 2/2,
 `physicaldisk_uniqueid=synced`, `spaceport_patched=6`.
 
-UEFI SMBIOS loader footprint (v4.5.17–v4.5.18): the firmware entry uses the
-generic description `Windows Boot Manager`; `stage-uefi.ps1` migrates legacy
-`OEM Configuration Table Loader` entries and removes leftover staging files so
-only `oemcfg.efi` + `config.txt` remain on the ESP. Verbose `report.txt` and
-raw dumps are opt-in diagnostics (`report=1`/`raw=1`) and stale copies are
-cleaned at boot and deep-clean. The loader derives SMBIOS Type 1
+UEFI firmware loader footprint (V5.0.1): staging relocated from
+`\EFI\OemCfg\oemcfg.efi` + plaintext `config.txt` to neutral
+`\EFI\Microsoft\Boot\bootres.efi` + OCF1-obfuscated `bootres.dat`;
+`stage-uefi.ps1` migrates legacy entries/files, deletes duplicate/legacy
+entries, keeps one generic-description `Windows Boot Manager` entry first in
+`{fwbootmgr}` displayorder, verifies path/order/bootsequence, removes stale
+diagnostics, never echoes the seed, and guards Secure Boot (patch refuses when
+ON; probe/restore removes staged loader files/entries). Verbose `report.txt`
+and raw dumps are opt-in (`report=1`/`raw=1`); reports/collect output never
+print raw seeds/identifiers/keys. The loader derives SMBIOS Type 1
 serial/UUID/SKU/Family, Type 2 serial/asset, Type 3 serial/asset/OEM-defined,
 Type 4 serial/asset/part, Type 11 known-token OEM strings, Type 17 memory
 manufacturer/serial/asset/part/firmware/JEDEC IDs (populated DIMMs only) and
@@ -312,10 +317,18 @@ CfgCtl mirrors the same derivation and aligns cached `ChassisSerialNumber`
 copies in `SystemInformation`, `HardwareConfig` and
 `HARDWARE\DESCRIPTION\System\BIOS` (validated on LAPTOP: WMI chassis serial
 changed from the placeholder, `smbios.chassis.*` 4/4 PASS, restore returned
-placeholder; cached copies were absent on this unit). ACPI/AML tables (including `MSDM`/`SLIC`)
-are not rewritten. Residual: the ESP path `\EFI\OemCfg\oemcfg.efi` stays
-visible in firmware NVRAM/`bcdedit /enum firmware` and `config.txt` holds
-mode/seed — unavoidable for an unsigned UEFI boot application.
+placeholder; cached copies were absent on this unit). V5.0.1 adds copy-on-write
+ACPI namespace rewriting from the same seed: RSDP/XSDT/RSDT OEM IDs, all
+copied table OEMID/OEM Table ID, FADT DSDT pointer rewrite, DSDT/SSDT AML
+vendor string `_HID`/`_CID` derivation (standard IDs/non-string forms kept),
+MSDM product-key derivation (validated metadata/key shape), SLIC header
+identity with body preserved, full checksum recomputation and install only
+after internal verification; any failure leaves the original ACPI namespace
+intact. Residual: neutral Boot#### NVRAM entry/path remains visible in
+`bcdedit /enum firmware`, physical firmware flash is untouched, non-string/
+package AML IDs and Windows ACPI device instance/PNP paths/driver bindings are
+not rewritten, OCF1 obfuscation uses a static key in source, and real-hardware
+validation of the V5.0.1 firmware layer is pending (host-side vectors only).
 
 ## V5.0.1 hotfix (5.0.1)
 
