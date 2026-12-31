@@ -91,7 +91,7 @@
   `GET_DRIVES` replies and `load-driver` refreshes the provider cache
   (validated on LAPTOP; non-NAA/EUI provider formats remain residual).
 
-## V4.5 identity surface expansion (4.5.1–4.5.23)
+## V4.5 identity surface expansion (4.5.1–4.5.25)
 
 Each point was implemented on an isolated branch/worktree as `4.5.N` against
 the `4.5.0` baseline and then merged in order into the combined `4.5.17`
@@ -488,6 +488,24 @@ validated in the same combined cycle (see below).
   on original; TPM-off active/restore passed. Residual: early user-mode/EDR
   before task completion still sees original disk identity (two-phase window
   reduced, not eliminated).
+- [x] **4.5.25 — per-disk realistic storage firmware revision**:
+  replaces the single global 4-char seed-only revision with a deterministic
+  per-disk canonical 8-char Crockford token under the versioned `"revision-v2"`
+  domain (`hwidlab/disk-field/v1/revision-v2:<seed>:<context>`). Context uses
+  the normalized original firmware revision (trimmed printable ASCII,
+  case-folded first 4 chars) shared across NVMe Identify Controller FR (8
+  bytes), ATA IDENTIFY firmware (8 bytes, word order preserved), descriptor
+  ProductRevision, STORAGE_HW_FIRMWARE_INFO Revision[16] (8 chars + NUL
+  padding) and SCSI standard INQUIRY revision (4-char prefix of the same
+  token); when the original revision is empty/zero/short/generic ("1.0",
+  numeric-only, all-same, NONE/...) the context falls back to normalized
+  original revision + model + serial so placeholder disks still separate by
+  identity instead of collapsing to one global token. CfgCtl `diskpnp`
+  mirrors the 8-char token using the original PnP revision/model. Host vectors
+  (normal + ASAN/UBSAN) cover two different disks, repeated determinism,
+  same-disk cross-surface agreement, placeholder/zero safety and field
+  bounds/padding; all existing storage patches/tests remain unchanged. Windows
+  x64/arm64 build + LAPTOP validation pending merge/build.
 - [x] **4.5.23 — restore manual two-phase (remove auto-load)**:
   removed the automatic Phase 2 `OemCfgPhase2Load` task registration/wiring and
   the `auto-load-driver`/`phase2-task` modes plus status/preflight/JSON/
