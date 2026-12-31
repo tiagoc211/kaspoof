@@ -615,6 +615,16 @@ new hardware validation:
   restored and replayed idempotently by `scrub-net` (`disk_volume_updated`).
   MountedDevices binary volume IDs stay original for boot safety (helper and
   residual documented; requires boot-start filter/on-disk rewrite).
+- **Supplemental 2026 research (EAC/HWID-Privacy/FACEIT/ACE)**: added
+  `HARDWARE\DEVICEMAP\Scsi` LUN `Identifier`/`SerialNumber` derivation
+  (journaled/restored/scrubbed; LUN topology keys untouched), plausibility
+  fallbacks for blank/zero/NUL serial fields (printable non-blank space-padded
+  NVMe SN 20B/ATA/SCSI; no `000...000`) and blank model fields (real catalog
+  model, capacity-class coherent, NVMe MN 40B space-padded), GPT unique
+  non-zero GUIDs + valid primary/backup CRCs, EAC CPU key coverage via the
+  existing CPU layer, and consistency reporting for DeviceMap/CPU key/BCD
+  volume-reference counts (no raw values). BCD store is deliberately not
+  raw-edited (boot-critical; device elements follow derived volume identities).
 - **ARM64/scripts/consistency/tests**: `kaspoof.ps1` no longer auto-adds
   `--skip-diskpnp` when the x64 loader is absent; `consistency-check.ps1`
   reports new disk/volume counts/shapes/hashes and residuals; host contract

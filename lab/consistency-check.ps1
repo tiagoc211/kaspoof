@@ -1605,6 +1605,65 @@ try {
     Write-Output ("INFO containers.enum_values=" + $cidCount + " device_containers_keys=" + $dcContainerKeys +
         " malformed=" + $cidBad + " residual=kernel_container_association")
 
+    # EAC/HWID scanners also read HARDWARE\DEVICEMAP\Scsi LUN Identifier/
+    # SerialNumber values and HARDWARE\DESCRIPTION\System\CentralProcessor\0.
+    # Report shapes/counts/hashes only; LUN topology key paths remain hardware.
+    try {
+        $dmLuns = 0; $dmIds = 0; $dmSerials = 0; $dmBad = 0
+        $dmRoot = 'HKLM:\HARDWARE\DEVICEMAP\Scsi'
+        if (Test-Path -LiteralPath $dmRoot) {
+            foreach ($dk in @(Get-ChildItem -LiteralPath $dmRoot -Recurse -ErrorAction SilentlyContinue)) {
+                $dp = $null
+                try { $dp = Get-ItemProperty -LiteralPath $dk.PSPath -ErrorAction Stop } catch { }
+                if ($null -eq $dp) { continue }
+                $hasId = $null -ne $dp.PSObject.Properties['Identifier']
+                $hasSn = $null -ne $dp.PSObject.Properties['SerialNumber']
+                if (-not $hasId -and -not $hasSn) { continue }
+                $dmLuns++
+                foreach ($vn in @('Identifier','SerialNumber')) {
+                    if ($null -eq $dp.PSObject.Properties[$vn]) { continue }
+                    $vv = [string]$dp.PSObject.Properties[$vn].Value
+                    if ($vn -eq 'Identifier') { $dmIds++ } else { $dmSerials++ }
+                    $t = $vv.Trim()
+                    $printable = ($t.Length -gt 0) -and ($t -notmatch '[^\x20-\x7E]')
+                    $allSame = $true; $allZero = $true
+                    if ($t.Length -gt 0) {
+                        for ($ci = 0; $ci -lt $t.Length; $ci++) {
+                            if ($t[$ci] -ne $t[0]) { $allSame = $false }
+                            if ($t[$ci] -ne '0' -and $t[$ci] -ne ' ') { $allZero = $false }
+                        }
+                    }
+                    if (-not ($printable -and -not $allSame -and -not $allZero)) { $dmBad++ }
+                }
+            }
+        }
+        Check 'devicemap.scsi_values_plausible' ($dmBad -eq 0) $true
+        Write-Output ("INFO devicemap.scsi luns=" + $dmLuns + " identifiers=" + $dmIds +
+            " serials=" + $dmSerials + " implausible=" + $dmBad +
+            " residual=lun_topology_key_path_kernel")
+        $cpuKeyPath = 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0'
+        if (Test-Path -LiteralPath $cpuKeyPath) {
+            $cp0 = Get-ItemProperty -LiteralPath $cpuKeyPath -ErrorAction SilentlyContinue
+            $nm0 = if ($cp0) { [string]$cp0.ProcessorNameString } else { '' }
+            Write-Output ("INFO cpu.eac_registry_key present=True name_sha8=" + (Sha8 $nm0) +
+                " len=" + $nm0.Length + " residual=cpuid_processorid_hardware")
+        } else {
+            Write-Output "INFO cpu.eac_registry_key present=False"
+        }
+        $bcdEntries = 0; $bcdVolRefs = 0; $bcdOk = $false
+        try {
+            $bcdOut = (& bcdedit.exe /enum all /v 2>$null | Out-String)
+            if ($LASTEXITCODE -eq 0) {
+                $bcdOk = $true
+                $bcdEntries = ([regex]::Matches($bcdOut, '(?im)^\s*(identifier|device|osdevice)\s+')).Count
+                $bcdVolRefs = ([regex]::Matches($bcdOut, '(?i)Volume\{[0-9a-f-]{36}\}')).Count
+            }
+        } catch { }
+        Write-Output ("INFO bcd.store_accessible=" + $bcdOk + " value_lines=" + $bcdEntries +
+            " volume_guid_refs=" + $bcdVolRefs +
+            " residual=bcd_store_boot_critical_device_elements_follow_volume_ids_not_raw_edited")
+    } catch { Write-Output ('INFO devicemap.check_error=' + $_.Exception.Message) }
+
     foreach ($w in $wmiDisks) {
         $pnp = [string]$w.PNPDeviceID
         if ($pnp -notmatch '^SCSI\\(?<dev>[^\\]+)\\(?<inst>.+)$') { continue }

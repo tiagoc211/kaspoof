@@ -128,6 +128,18 @@ V5.0.1 disk/volume full coverage (host-validated; hardware E2E pending):
   rewrite would be required). Kernel PNPDeviceID/Enum instance key paths, USB
   bus instance serials and ARM64 raw disk identity remain kernel/bus residuals.
 
+Supplemental EAC/HWID plausibility (V5.0.1): blank/zero/NUL-only disk serial
+fields now get a deterministic printable, non-blank, non-all-same/non-`000...000`
+space-padded token (NVMe 20-byte SN, ATA/VPD/SCSI serial fields); blank/zero
+model fields select a real catalog model (capacity-class coherent where the
+original model discloses capacity; NVMe 40-byte MN space-padded); GPT derived
+DiskGUID/partition GUIDs are unique/non-zero with valid primary/backup CRCs.
+User-mode CfgCtl also scrubs `HARDWARE\DEVICEMAP\Scsi` LUN
+`Identifier`/`SerialNumber` values (EAC scan surface) and the existing CPU
+layer covers `HARDWARE\DESCRIPTION\System\CentralProcessor\0`; BCD store is
+boot-critical and not raw-edited (device elements follow derived volume IDs),
+while MBR/GPT/volume serial/alias/volume-GUID copies are covered.
+
 Requirements:
 - x64 Windows, administrator, Secure Boot OFF (unsigned UEFI SMBIOS loader),
   DSE ON, Memory Integrity/HVCI OFF.

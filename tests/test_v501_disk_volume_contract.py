@@ -186,6 +186,58 @@ def test_scripts_consistency_and_arm64_behavior() -> None:
     assert "sha8=" in cons[cons.index("services.disk_volume_enum") - 200 : cons.index("services.disk_volume_enum")]
 
 
+def test_device_map_plausibility_and_supplemental_eac_surfaces() -> None:
+    cpp = _read("lab/CfgCtl.cpp")
+    for token in (
+        "kDeviceMapScsiKey",
+        "DeriveDeviceMapValue",
+        "AddDeviceMapScsiPlan",
+        "ScrubDeviceMapScsiNode",
+        "SerialNumber",
+        "IsGenericDeviceMapIdentifier",
+        "deviceMapSurface",
+        "devicemap scsi serial derived with shared serial rule",
+        "devicemap generic identifier preserved",
+        "devicemap model identifier derived",
+        "devicemap blank serial fallback plausible",
+    ):
+        assert token in cpp, token
+    drv = _read("lab/driver/OemCfgFilter.c")
+    for token in (
+        "serial-fallback",
+        "Plausibility rules (EAC/HWID checks)",
+        "Blank/zero/NUL-only model",
+        "no NUL/control",
+        "space-padded",
+    ):
+        assert token in drv, token
+    vec = _read("tests/test_driver_vectors.c")
+    for token in (
+        "test_plausibility_blank_nvme_ata_and_gpt_crc",
+        "blank nvme sn plausible printable non-blank non-zero",
+        "blank nvme mn plausible printable non-blank non-zero",
+        "blank nvme fr plausible 8-byte token",
+        "derived ssd model keeps capacity class and changes model",
+        "derived gpt partition guids unique non-zero changed",
+        "gpt plausibility header crc valid",
+        "gpt plausibility array crc valid",
+    ):
+        assert token in vec, token
+    cons = _read("lab/consistency-check.ps1")
+    for token in (
+        "devicemap.scsi_values_plausible",
+        "INFO devicemap.scsi luns=",
+        "cpu.eac_registry_key",
+        "INFO bcd.store_accessible=",
+        "residual=bcd_store_boot_critical",
+    ):
+        assert token in cons, token
+    for rel in ("docs/v2-roadmap.md", "docs/release-steps.md", "lab/driver/byovd/README.md"):
+        low = _read(rel).lower()
+        for token in ("devicemap", "eac", "bcd", "plausib", "capacity"):
+            assert token in low, (rel, token)
+
+
 def test_disk_volume_docs_and_release_notes() -> None:
     build = _read("lab/final/build-release.ps1")
     roadmap = _read("docs/v2-roadmap.md")

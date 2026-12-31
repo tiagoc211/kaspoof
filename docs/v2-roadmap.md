@@ -560,6 +560,33 @@ real-hardware E2E pending):
   vectors; CfgCtl selftest helpers). Real-hardware E2E remains pending because
   LAPTOP has not been re-baselined/reimaged.
 
+- [x] **EAC/HWID supplemental surfaces + plausibility (2026 research)**: DeviceMap
+  `HARDWARE\DEVICEMAP\Scsi\Scsi Port N\Scsi Bus N\Target Id N\
+  Logical Unit Id N` `Identifier`/`SerialNumber` values are derived with the
+  shared model/serial/path rules (journaled, restored, replayed by scrub-net;
+  LUN topology key names preserved); EAC's
+  `HARDWARE\DESCRIPTION\System\CentralProcessor\0` scan is covered by the
+  existing CPU registry cache layer (CPUID remains hardware). Plausibility
+  hardening: blank/zero/NUL-only disk serial fields now receive deterministic
+  printable non-blank, non-all-same/non-`000...` space-padded tokens (NVMe SN
+  20B, ATA/VPD serials, SCSI serial), blank/zero model fields select a real
+  catalog model coherent with capacity class where disclosed (NVMe MN 40B
+  space-padded, ATA/SCSI fixed fields), firmware remains an 8-char/4-char
+  canonical token, derived GPT DiskGUID/partition GUIDs are non-zero/distinct
+  with primary/backup header+array CRCs valid. BCD/GPT/MBR/volume identities:
+  GPT/MBR raw/layout/signature/partition GUIDs/CRCs, volume serials (VBR +
+  backup), MountedDevices volume aliases/volume-GUID copies and volume
+  service/DeviceClasses/MountPoints2 copies are covered; the BCD store itself
+  is boot-critical and is not raw-edited (its device elements reference the
+  derived volume identities; BCD object GUIDs are boot configuration IDs, not
+  hardware IDs) and `consistency-check.ps1` reports BCD availability/volume
+  reference counts only. Disk LUN/partition numbers and MBR partition-table
+  geometry are preserved (topology/boot stability) while their identity
+  strings/signatures are derived. Residual: BCD raw hive rewrite would require
+  offline NTFS/BCD-store editing with boot-recovery risk; EAC/ACE also collect
+  disk model/serial/firmware/GUID/MBR/GPT hashes built from these covered
+  surfaces.
+
 **Genuinely kernel/bus/firmware/server-only or unsafe-to-change residuals:**
 - Live `PNPDeviceID` and `Enum\*\<dev>\<instance>` key paths are kernel
   Plug-and-Play device instance IDs; renaming registry keys breaks live

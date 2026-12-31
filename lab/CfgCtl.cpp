@@ -9257,6 +9257,135 @@ int AddMountPoints2Plan(Plan& plan, const std::string& seed,
     return changed;
 }
 
+
+// ---------------------------------------------------------------------------
+// HARDWARE\DEVICEMAP\Scsi (EAC/HWID scanners read Identifier + SerialNumber)
+// ---------------------------------------------------------------------------
+// The SCSI port driver exposes a per-port/bus/target/LUN tree at
+// HKLM\HARDWARE\DEVICEMAP\Scsi\Scsi Port N\Scsi Bus N\Target Id N\
+// Logical Unit Id N with string Identifier/SerialNumber values (plus numeric
+// LUN topology). Values are derived with the same model/serial/path rules as
+// Enum\SCSI / USBSTOR and journaled; LUN topology key names are preserved
+// (hardware mapping/boot stability).
+const wchar_t* const kDeviceMapScsiKey = L"HARDWARE\\DEVICEMAP\\SCSI";
+
+bool IsGenericDeviceMapIdentifier(const std::string& text) {
+    static const char* const kGeneric[] = {
+        "disk", "cdrom", "cd-rom", "tape", "scanner", "changer", "worm",
+        "comm", "unknown", "storage", "directaccess", "sequential",
+        "printer", "processor", "communications"};
+    for (const char* g : kGeneric) {
+        if (EqualsFoldAscii(text, g)) return true;
+    }
+    return false;
+}
+
+std::string DeriveDeviceMapValue(const std::string& seed, const std::wstring& valueName,
+                                 const std::string& input,
+                                 const std::map<std::wstring, DiskPnpIdentity>& diskMap,
+                                 const std::map<std::wstring, std::wstring>& volumeMap) {
+    const std::wstring lower = LowerAscii(valueName);
+    const bool isSerial = lower == L"serialnumber";
+    const bool isIdentifier = lower.find(L"identifier") != std::wstring::npos ||
+                              lower == L"vendorid" || lower == L"productid" ||
+                              lower == L"model" || lower == L"devicedesc" ||
+                              lower == L"friendlyname";
+    if (!isSerial && !isIdentifier) {
+        // Other string values: scrub embedded storage paths/volume GUIDs only.
+        if (ContainsFold(input, "SCSI\\") || ContainsFold(input, "USBSTOR\\") ||
+            input.find('{') != std::string::npos) {
+            return RewriteStorageIdentityString(seed, input, diskMap, volumeMap);
+        }
+        return input;
+    }
+    if (input.empty()) return input;
+    size_t a = 0, b = input.size();
+    while (a < b && (input[a] == ' ' || input[a] == '\t' || input[a] == '\0')) a++;
+    while (b > a && (input[b - 1] == ' ' || input[b - 1] == '\t' || input[b - 1] == '\0')) b--;
+    if (a >= b) return input;
+    const std::string core = input.substr(a, b - a);
+    const std::string prefix = input.substr(0, a);
+    const std::string suffix = input.substr(b);
+    std::string repl;
+    if (ContainsFold(core, "SCSI\\") || ContainsFold(core, "USBSTOR\\")) {
+        repl = RewriteStorageIdentityString(seed, core, diskMap, volumeMap);
+    } else if (isSerial) {
+        repl = DerivedStorageSerial(seed, core);
+        bool printable = true, hasAlnum = false, allSame = true, allZero = true;
+        for (size_t i = 0; i < repl.size(); ++i) {
+            unsigned char c = static_cast<unsigned char>(repl[i]);
+            if (c < 0x20 || c > 0x7E) printable = false;
+            if (StorageSerialIsAlnum(repl[i])) hasAlnum = true;
+            if (i > 0 && repl[i] != repl[0]) allSame = false;
+            if (repl[i] != '0' && repl[i] != ' ') allZero = false;
+        }
+        if (repl == core || !printable || !hasAlnum || allSame || allZero) {
+            repl = DerivedStorageSerial(seed, "000000000000");
+        }
+    } else if (isIdentifier) {
+        if (IsGenericDeviceMapIdentifier(core)) return input;
+        repl = DiskProductToken(seed, core);
+        if (repl.empty()) return input;
+    } else {
+        return input;
+    }
+    if (repl == core) return input;
+    return prefix + repl + suffix;
+}
+
+int ScrubDeviceMapScsiNode(Plan& plan, const std::string& seed,
+                           const std::map<std::wstring, DiskPnpIdentity>& diskMap,
+                           const std::map<std::wstring, std::wstring>& volumeMap,
+                           const std::wstring& keyPath, int depth) {
+    int changed = 0;
+    const bool writable = RegKeyWritable(keyPath);
+    std::vector<RegEnumEntry> values;
+    try { values = RegEnumValues(keyPath); } catch (const std::exception&) {}
+    for (const RegEnumEntry& e : values) {
+        if (!writable) break;
+        if (e.type == REG_SZ || e.type == REG_EXPAND_SZ) {
+            const std::wstring oldText = RegStringFromBytes(e.data);
+            const std::string oldUtf8 = WideToUtf8(oldText);
+            const std::string newUtf8 = DeriveDeviceMapValue(seed, e.name, oldUtf8,
+                                                             diskMap, volumeMap);
+            if (newUtf8 != oldUtf8) {
+                Bytes newData = RegStringBytes(Utf8ToWide(newUtf8));
+                RegValue old;
+                old.exists = true;
+                old.type = e.type;
+                old.data = e.data;
+                if (AddRegChangeFromOld(plan, keyPath, e.name, old, e.type, newData)) changed++;
+            }
+        } else if (e.type == REG_MULTI_SZ) {
+            Bytes newData;
+            if (RewriteRegValueDataForDiskVolume(seed, e.type, e.data, diskMap, volumeMap,
+                                                 true, false, newData)) {
+                RegValue old;
+                old.exists = true;
+                old.type = e.type;
+                old.data = e.data;
+                if (AddRegChangeFromOld(plan, keyPath, e.name, old, e.type, newData)) changed++;
+            }
+        }
+    }
+    if (depth > 0) {
+        std::vector<std::wstring> subs;
+        try { subs = RegEnumSubkeys(keyPath); } catch (const std::exception&) {}
+        for (const std::wstring& sub : subs) {
+            changed += ScrubDeviceMapScsiNode(plan, seed, diskMap, volumeMap,
+                                              keyPath + L"\\" + sub, depth - 1);
+        }
+    }
+    return changed;
+}
+
+int AddDeviceMapScsiPlan(Plan& plan, const std::string& seed,
+                         const std::map<std::wstring, DiskPnpIdentity>& diskMap,
+                         const std::map<std::wstring, std::wstring>& volumeMap) {
+    if (!RegKeyExists(kDeviceMapScsiKey)) return 0;
+    return ScrubDeviceMapScsiNode(plan, seed, diskMap, volumeMap, kDeviceMapScsiKey, 6);
+}
+
 // ---------------------------------------------------------------------------
 // nicpnp: network adapter class/Enum registry scrubbing (user-mode, journaled)
 // ---------------------------------------------------------------------------
@@ -10898,6 +11027,9 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
     }
     if (!options.skipRegistry && !options.skipVolume) {
         AddMountPoints2Plan(plan, seedUtf8, volumeMap);
+    }
+    if (!options.skipRegistry && !options.skipDiskPnp) {
+        AddDeviceMapScsiPlan(plan, seedUtf8, diskMap, volumeMap);
     }
 
     if (!options.skipVolume) {
@@ -12850,6 +12982,8 @@ int ScrubDiskVolumeRegistry(const std::string& seed, const std::vector<JournalRe
         const bool serviceEnum = keyLower.find(L"\\services\\") != std::wstring::npos &&
                                  keyLower.size() >= 5 &&
                                  keyLower.compare(keyLower.size() - 5, 5, L"\\enum") == 0;
+        const bool deviceMapSurface =
+            keyLower.find(L"\\hardware\\devicemap\\scsi") != std::wstring::npos;
         const bool storageSurface =
             keyLower.find(L"\\enum\\storage\\") != std::wstring::npos ||
             keyLower.find(L"\\control\\deviceclasses\\") != std::wstring::npos ||
@@ -12859,7 +12993,8 @@ int ScrubDiskVolumeRegistry(const std::string& seed, const std::vector<JournalRe
             keyLower.find(L"\\mountpoints2") != std::wstring::npos ||
             (keyLower == mountedLower && IsMountedVolumeAliasValueName(rec.b));
         const bool containerSurface = nameLower == L"containerid";
-        if (!scsiSurface && !serviceEnum && !storageSurface && !containerSurface) continue;
+        if (!scsiSurface && !serviceEnum && !storageSurface && !containerSurface &&
+            !deviceMapSurface) continue;
 
         RegValue original;
         original.exists = true;
@@ -12925,7 +13060,17 @@ int ScrubDiskVolumeRegistry(const std::string& seed, const std::vector<JournalRe
                 }
             }
         }
-        if (!haveWant && (serviceEnum || storageSurface)) {
+        if (!haveWant && deviceMapSurface &&
+            (origType == REG_SZ || origType == REG_EXPAND_SZ)) {
+            const std::string oldUtf8 = WideToUtf8(RegStringFromBytes(rec.data));
+            const std::string newUtf8 = DeriveDeviceMapValue(seed, rec.b, oldUtf8,
+                                                             diskMap, volumeMap);
+            if (newUtf8 != oldUtf8) {
+                want = RegStringBytes(Utf8ToWide(newUtf8));
+                haveWant = true;
+            }
+        }
+        if (!haveWant && (serviceEnum || storageSurface || deviceMapSurface)) {
             const bool allBraced = keyLower.find(L"\\mountpoints2") != std::wstring::npos;
             if (RewriteRegValueDataForDiskVolume(seed, origType, rec.data, diskMap, volumeMap,
                                                  true, allBraced, want)) {
@@ -14492,6 +14637,25 @@ int CmdSelftest() {
         check(safeLog.find(L"Samsung") == std::wstring::npos &&
                   safeLog.find(L"1234") == std::wstring::npos,
               "registry log path sanitized");
+        // DeviceMap\Scsi identifier/serial plausibility helpers.
+        check(DeriveDeviceMapValue("test-seed", L"SerialNumber", "JR1000BNKPDMVE",
+                                   dmap, vmap) == DerivedStorageSerial("test-seed", "JR1000BNKPDMVE") &&
+                  DeriveDeviceMapValue("test-seed", L"SerialNumber", "JR1000BNKPDMVE",
+                                       dmap, vmap) != "JR1000BNKPDMVE",
+              "devicemap scsi serial derived with shared serial rule");
+        check(DeriveDeviceMapValue("test-seed", L"Identifier", "Disk", dmap, vmap) == "Disk",
+              "devicemap generic identifier preserved");
+        {
+            const std::string dmModel = DeriveDeviceMapValue(
+                "test-seed", L"Identifier", "Samsung SSD 970 EVO Plus 500GB", dmap, vmap);
+            const std::string dmBlank = DeriveDeviceMapValue(
+                "test-seed", L"SerialNumber", "        ", dmap, vmap);
+            check(dmModel != "Samsung SSD 970 EVO Plus 500GB" && !dmModel.empty(),
+                  "devicemap model identifier derived");
+            check(!TrimAsciiWhitespace(dmBlank).empty() &&
+                      TrimAsciiWhitespace(dmBlank) != "000000000000",
+                  "devicemap blank serial fallback plausible");
+        }
     }
 
     // Realistic globally administered unicast MAC (v4.5.24): OUI preservation,

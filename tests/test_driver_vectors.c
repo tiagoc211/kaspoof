@@ -266,13 +266,42 @@ static void test_serial_prefix_and_edges(void)
           "placeholder text derived safely");
     OemCfgFilterDeriveSerial("----", out);
     CHECK(strcmp(out, "----") == 0, "punctuation-only serial stable");
+    /* Empty/blank serials must not expose an all-space/blank or all-zero
+     * serial; they get a deterministic printable token, space-padded. */
     memset(field, 'X', sizeof(field));
     OemCfgFilterWriteSerialField(field, 20, "", 0);
-    for (i = 0; i < 20; ++i) {
-        if (field[i] != ' ') {
-            CHECK(0, "empty serial leaves all-space field");
-            break;
+    {
+        int printable = 1, has_alnum = 0, all_same = 1, all_zero = 1;
+        char first = field[0];
+        for (i = 0; i < 20; ++i) {
+            unsigned char c = (unsigned char)field[i];
+            if (c < 0x20 || c > 0x7E) printable = 0;
+            if (c == 0) printable = 0;
+            if (OemCfgFilterSerialIsAlnum((char)c)) has_alnum = 1;
+            if (c != (unsigned char)first) all_same = 0;
+            if (c != '0' && c != ' ') all_zero = 0;
         }
+        CHECK(printable && has_alnum, "empty serial fills non-blank printable token");
+        CHECK(!all_same && !all_zero, "empty serial skips all-zero/all-same token");
+        CHECK(field[19] == ' ', "empty serial space-padded to field width");
+        {
+            char before[20];
+            char other[20];
+            memcpy(before, field, 20);
+            OemCfgFilterWriteSerialField(field, 20, "", 0);
+            CHECK(memcmp(field, before, 20) == 0, "empty serial fallback deterministic");
+            strcpy(g_Seed, "other-seed");
+            OemCfgFilterWriteSerialField(other, 20, "", 0);
+            CHECK(memcmp(other, before, 20) != 0, "empty serial fallback seed separated");
+            strcpy(g_Seed, "test-seed");
+        }
+        memset(field, 'X', sizeof(field));
+        {
+            char zero[20];
+            memset(zero, 0, sizeof(zero));
+            OemCfgFilterWriteSerialField(field, 20, zero, 20);
+        }
+        CHECK(field[0] != 0 && field[0] != ' ', "zeroed serial field not blank");
     }
 }
 
@@ -2413,6 +2442,136 @@ static void test_raw_read_cache_partial_chained_and_buffered(void)
     OemCfgFilterRawCacheReset();
 }
 
+
+static void test_plausibility_blank_nvme_ata_and_gpt_crc(void)
+{
+    u8 nvme[4096];
+    u8 ata[512];
+    char got[64];
+    int i;
+
+    strcpy(g_Seed, "test-seed");
+
+    /* Blank NVMe Identify Controller: SN (20B), MN (40B), FR (8B) must be
+     * printable, space-padded, non-blank and not all-zero/all-same. */
+    memset(nvme, ' ', sizeof(nvme));
+    OemCfgFilterPatchNvmeIdentify(nvme, sizeof(nvme));
+    {
+        int sn_print = 1, sn_blank = 1, sn_same = 1, sn_zero = 1;
+        int mn_print = 1, mn_blank = 1, mn_same = 1, mn_zero = 1;
+        int fr_print = 1, fr_blank = 1, fr_same = 1, fr_zero = 1;
+        for (i = 0; i < 20; ++i) {
+            unsigned char c = nvme[4 + i];
+            if (c < 0x20 || c > 0x7E || c == 0) sn_print = 0;
+            if (c != ' ') sn_blank = 0;
+            if (c != nvme[4]) sn_same = 0;
+            if (c != '0' && c != ' ') sn_zero = 0;
+        }
+        for (i = 0; i < 40; ++i) {
+            unsigned char c = nvme[24 + i];
+            if (c < 0x20 || c > 0x7E || c == 0) mn_print = 0;
+            if (c != ' ') mn_blank = 0;
+            if (c != nvme[24]) mn_same = 0;
+            if (c != '0' && c != ' ') mn_zero = 0;
+        }
+        for (i = 0; i < 8; ++i) {
+            unsigned char c = nvme[64 + i];
+            if (c < 0x20 || c > 0x7E || c == 0) fr_print = 0;
+            if (c != ' ') fr_blank = 0;
+            if (c != nvme[64]) fr_same = 0;
+            if (c != '0' && c != ' ') fr_zero = 0;
+        }
+        CHECK(sn_print && !sn_blank && !sn_same && !sn_zero,
+              "blank nvme sn plausible printable non-blank non-zero");
+        CHECK(mn_print && !mn_blank && !mn_same && !mn_zero,
+              "blank nvme mn plausible printable non-blank non-zero");
+        CHECK(fr_print && !fr_blank && !fr_same && !fr_zero,
+              "blank nvme fr plausible 8-byte token");
+        CHECK(nvme[4 + 19] == ' ' && nvme[24 + 39] == ' ',
+              "nvme sn/mn space padded fixed fields");
+        trim_field(got, sizeof(got), (const char *)nvme + 24, 40);
+        CHECK(strlen(got) >= 8 && strlen(got) <= 40, "blank nvme model real-length catalog token");
+        {
+            u8 modelOut[64];
+            char trimmed[64];
+            static const char kOrigSsd[] = "Samsung SSD 970 EVO Plus 500GB";
+            OemCfgFilterDeriveModel(kOrigSsd, (ULONG)strlen(kOrigSsd), (char *)modelOut, 40);
+            trim_field(trimmed, sizeof(trimmed), (const char *)modelOut, 40);
+            CHECK(strcmp(trimmed, kOrigSsd) != 0 &&
+                      (strstr(trimmed, "500GB") != NULL || strstr(trimmed, "512G") != NULL),
+                  "derived ssd model keeps capacity class and changes model");
+            {
+                static const char kOrigHdd[] = "WDC WD10EZEX-08WN4A0";
+                OemCfgFilterDeriveModel(kOrigHdd, (ULONG)strlen(kOrigHdd), (char *)modelOut, 40);
+                trim_field(trimmed, sizeof(trimmed), (const char *)modelOut, 40);
+                CHECK(strcmp(trimmed, kOrigHdd) != 0 &&
+                          (strstr(trimmed, "1TB") != NULL || strstr(trimmed, "WD10") != NULL ||
+                           strstr(trimmed, "ST1000") != NULL || strstr(trimmed, "HDWD110") != NULL ||
+                           strstr(trimmed, "DT01ACA100") != NULL || strstr(trimmed, "MQ04ABF100") != NULL ||
+                           strstr(trimmed, "HTS721010") != NULL || strstr(trimmed, "HTS541010") != NULL),
+                      "derived hdd model keeps capacity class and changes model");
+            }
+        }
+        {
+            u8 nvme2[4096];
+            memset(nvme2, ' ', sizeof(nvme2));
+            OemCfgFilterPatchNvmeIdentify(nvme2, sizeof(nvme2));
+            CHECK(memcmp(nvme, nvme2, 4096) == 0, "blank nvme fallback deterministic");
+            strcpy(g_Seed, "other-seed");
+            OemCfgFilterPatchNvmeIdentify(nvme2, sizeof(nvme2));
+            CHECK(memcmp(nvme + 4, nvme2 + 4, 20) != 0 &&
+                      memcmp(nvme + 24, nvme2 + 24, 40) != 0 &&
+                      memcmp(nvme + 64, nvme2 + 64, 8) != 0,
+                  "blank nvme fallback seed separated");
+            strcpy(g_Seed, "test-seed");
+        }
+    }
+
+    /* Blank ATA IDENTIFY: serial/firmware/model space padded printable. */
+    memset(ata, ' ', sizeof(ata));
+    OemCfgFilterPatchAtaIdentify(ata, sizeof(ata));
+    OemCfgFilterAtaReadField(ata + 20, 20, got);
+    trim_field(got, sizeof(got), got, 20);
+    CHECK(strlen(got) > 0 && strncmp(got, "000000", 6) != 0,
+          "blank ata serial plausible non-blank non-zero");
+    OemCfgFilterAtaReadField(ata + 54, 40, got);
+    trim_field(got, sizeof(got), got, 40);
+    CHECK(strlen(got) > 0, "blank ata model plausible model token");
+
+    /* GPT plausibility: derived partition GUIDs are unique/non-zero and both
+     * header and entry-array CRCs validate after patching (including backup). */
+    {
+        u8 gbuf[1024];
+        u8 gorig[1024];
+        GUID diskId, typeG, idG, a, b, e1, e2;
+        u32 arrayCrc;
+        OemCfgFilterRawCacheReset();
+        memset(gbuf, 0, sizeof(gbuf));
+        make_test_guid(&diskId, 0x2a);
+        make_test_guid(&typeG, 0x5a);
+        make_test_guid(&idG, 0x7a);
+        make_gpt_entry(gbuf, 128, 1, 1, &typeG, &idG, 1);
+        make_gpt_entry(gbuf + 128, 128, 1, 1, &typeG, &idG, 2);
+        arrayCrc = OemCfgFilterCrc32(gbuf, 256);
+        build_test_gpt_header(gbuf + 512, 2047, 1, 2046, 2, 128, &diskId, arrayCrc);
+        memcpy(gorig, gbuf, sizeof(gbuf));
+        OemCfgFilterPatchRawDiskRead(gbuf, sizeof(gbuf), 2046 * 512);
+        memcpy(&a, gbuf + 16, 16);
+        memcpy(&b, gbuf + 128 + 16, 16);
+        memcpy(&e1, gorig + 16, 16);
+        memcpy(&e2, gorig + 128 + 16, 16);
+        CHECK(!OemCfgFilterGuidIsZero(&a) && !OemCfgFilterGuidIsZero(&b) &&
+                  memcmp(&a, &b, 16) != 0 && memcmp(&a, &e1, 16) != 0 &&
+                  memcmp(&b, &e2, 16) != 0,
+              "derived gpt partition guids unique non-zero changed");
+        CHECK(OemCfgFilterRd32(gbuf + 512 + 16) ==
+                  OemCfgFilterGptHeaderCrc(gbuf + 512, 92),
+              "gpt plausibility header crc valid");
+        CHECK(OemCfgFilterRd32(gbuf + 512 + 88) == OemCfgFilterCrc32(gbuf, 256),
+              "gpt plausibility array crc valid");
+    }
+}
+
 int main(void)
 {
     test_serial_cross_surface();
@@ -2437,6 +2596,7 @@ int main(void)
     test_spaceport_and_identifier_codesets();
     test_ata_wwn_nvme_ieee_and_protocol_ata();
     test_raw_read_cache_partial_chained_and_buffered();
+    test_plausibility_blank_nvme_ata_and_gpt_crc();
     if (failures != 0) {
         fprintf(stderr, "%d vector check(s) failed\n", failures);
         return 1;

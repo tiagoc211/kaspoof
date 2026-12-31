@@ -920,11 +920,17 @@ static void OemCfgFilterDeriveModel(const char *orig, ULONG origLen, char *out, 
 
     /* Fixed-width fields (ATA 40, NVMe 40, SCSI 16) are space padded: derive
      * from the trimmed original so every surface maps to the same model as the
-     * NUL-terminated StorageDeviceProperty ProductId, then pad with spaces. */
+     * NUL-terminated StorageDeviceProperty ProductId, then pad with spaces.
+     * Blank/zero/NUL-only model fields select a real catalog model of the same
+     * capacity class/length rather than leaving an all-space (implausible) MN. */
     while (origLen > 0 && (orig[origLen - 1] == ' ' || orig[origLen - 1] == 0)) origLen--;
     outLen = (origLen < n) ? origLen : n;
     for (i = 0; i < n; ++i) out[i] = ' ';
-    if (outLen == 0) return;
+    if (outLen == 0) {
+        origLen = 0;
+        outLen = n;
+        if (outLen == 0) return;
+    }
 
     OemCfgFilterBuildDigest(prefix, NULL, g_Seed, orig, origLen, cur);
 
@@ -1245,16 +1251,57 @@ static void OemCfgFilterDeriveSerial(const char *orig, char *out)
 }
 
 /* Trimmed original serial -> format-preserving derived serial (same length and
- * character classes), written into a fixed-width space-padded ASCII field. */
+ * character classes), written into a fixed-width space-padded ASCII field.
+ * Plausibility rules (EAC/HWID checks): every output byte is printable ASCII
+ * (no NUL/control), blank or all-zero fields get a deterministic non-blank
+ * token, and an all-same/placeholder result is perturbed so no "000...000" or
+ * blank serial is ever exposed. */
 static void OemCfgFilterWriteSerialField(char *dst, ULONG fieldLen, const char *orig, ULONG origLen)
 {
     char trimmed[256];
     char pattern[256];
-    ULONG tlen, i;
+    ULONG tlen = 0, i;
+    int have_alnum = 0;
 
+    if (dst == NULL || fieldLen == 0) return;
     pattern[0] = 0;
-    tlen = OemCfgFilterTrimSerialCopy(orig, origLen, trimmed, sizeof(trimmed));
-    if (tlen > 0) OemCfgFilterDeriveSerial(trimmed, pattern);
+    if (orig != NULL) {
+        ULONG start = 0, end = origLen;
+        while (start < end && (orig[start] == ' ' || orig[start] == 0)) start++;
+        while (end > start && (orig[end - 1] == ' ' || orig[end - 1] == 0)) end--;
+        for (i = start; i < end && tlen + 1 < sizeof(trimmed); ++i) {
+            unsigned char c = (unsigned char)orig[i];
+            if (c == 0) break;
+            if (c < 0x20 || c > 0x7E) continue;
+            trimmed[tlen++] = (char)c;
+            if (OemCfgFilterSerialIsAlnum((char)c)) have_alnum = 1;
+        }
+    }
+    trimmed[tlen] = 0;
+    if (tlen == 0 || !have_alnum) {
+        ULONG tok = fieldLen < 16 ? fieldLen : 16;
+        int same = 1;
+        if (tok == 0) tok = 1;
+        OemCfgFilterFillDerived("serial-fallback", "blank", 5, pattern, tok);
+        for (i = 1; i < tok; ++i) if (pattern[i] != pattern[0]) { same = 0; break; }
+        if (same || (pattern[0] == '0' && (tok < 2 || pattern[1] == '0'))) {
+            pattern[tok - 1] = OemCfgFilterSerialNextChar(pattern[tok - 1], 0);
+        }
+        for (i = 0; i < fieldLen; ++i) dst[i] = (i < tok) ? pattern[i] : ' ';
+        return;
+    }
+    OemCfgFilterDeriveSerial(trimmed, pattern);
+    pattern[tlen] = 0;
+    {
+        int same = 1, all_zero = 1;
+        for (i = 1; i < tlen; ++i) if (pattern[i] != pattern[0]) { same = 0; break; }
+        for (i = 0; i < tlen; ++i) {
+            if (pattern[i] != '0' && pattern[i] != ' ') { all_zero = 0; break; }
+        }
+        if ((same || all_zero) && tlen > 0) {
+            pattern[tlen - 1] = OemCfgFilterSerialNextChar(pattern[tlen - 1], 0);
+        }
+    }
     for (i = 0; i < fieldLen; ++i) {
         dst[i] = (i < tlen) ? pattern[i] : ' ';
     }
