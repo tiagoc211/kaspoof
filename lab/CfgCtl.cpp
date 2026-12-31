@@ -2360,15 +2360,54 @@ std::string DerivedDiskVendorId(const std::string& model) {
     return enc.empty() ? "DISK" : enc;
 }
 
-// Canonical firmware revision shared with OemCfgFilter's
-// OemCfgFilterDeriveCanonicalRevision(): FillDerived("revision", "", 0)
-// preimage = "hwidlab/disk-field/v1/" + "revision" + ":" + seed + ":".
-std::string DerivedDiskRevision(const std::string& seed) {
+// Canonical per-disk 8-char firmware revision mirroring OemCfgFilter's
+// OemCfgFilterDeriveCanonicalRevision() (v4.5.25):
+// preimage = "hwidlab/disk-field/v1/revision-v2:" + seed + ":" + context.
+// Usable original revisions use "rev4=<first 4 normalized uppercase chars>";
+// empty/short/placeholder revisions mix normalized model/serial context.
+std::string DerivedDiskRevision(const std::string& seed,
+                                const std::string& originalRev = "",
+                                const std::string& originalModel = "",
+                                const std::string& originalSerial = "") {
     static const char kAlphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    const Hash32 h = Sha256("hwidlab/disk-field/v1/revision:" + seed + ":");
+    auto norm = [](const std::string& s, size_t cap) {
+        std::string out;
+        size_t i = 0;
+        while (i < s.size() && s[i] == ' ') i++;
+        for (; i < s.size() && s[i] != 0; ++i) {
+            const unsigned char c = static_cast<unsigned char>(s[i]);
+            if (c < 0x20 || c > 0x7E) continue;
+            if (out.size() < cap) out.push_back(static_cast<char>(c));
+        }
+        while (!out.empty() && out.back() == ' ') out.pop_back();
+        return out;
+    };
+    const std::string rev = norm(originalRev, 15);
+    const std::string model = norm(originalModel, 63);
+    const std::string serial = norm(originalSerial, 63);
+    std::string up = rev;
+    for (char& c : up) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
+    bool hasAlpha = false;
+    bool same = true;
+    for (size_t i = 0; i < up.size(); ++i) {
+        if (up[i] >= 'A' && up[i] <= 'Z') hasAlpha = true;
+        if (i > 0 && up[i] != up[0]) same = false;
+    }
+    const bool placeholder =
+        up.size() < 4 || !hasAlpha || same || up == "N/A" || up == "NONE" ||
+        up == "NULL" || up == "UNKNOWN" || up == "DEFAULT" || up == "INVALID";
+    std::string context;
+    if (placeholder) {
+        context = "rev=" + rev + ";model=" + model + ";serial=" + serial;
+    } else {
+        context = "rev4=" + up.substr(0, 4);
+    }
+    const Hash32 h = Sha256("hwidlab/disk-field/v1/revision-v2:" + seed + ":" + context);
     std::string out;
-    out.reserve(4);
-    for (size_t i = 0; i < 4; ++i) out.push_back(kAlphabet[h[i] & 31]);
+    out.reserve(8);
+    for (size_t i = 0; i < 8; ++i) out.push_back(kAlphabet[h[i] & 31]);
     return out;
 }
 
@@ -5146,7 +5185,6 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 idn.modelEnc = EncodeDiskHardwareToken(derivedModel);
                 idn.vendorEnc = DerivedDiskVendorId(derivedModel);
                 idn.vendorPad8 = FitDiskHardwareWidth(idn.vendorEnc, 8);
-                idn.revision = DerivedDiskRevision(seedUtf8);
                 idn.oldFriendlyEnc = EncodeDiskHardwareToken(orig);
 
                 // Original vendor/product/revision for rewriting concatenated
@@ -5168,6 +5206,7 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 harvestIdParts(RegQueryValue(instKey, L"HardwareID"));
                 harvestIdParts(RegQueryValue(instKey, L"CompatibleIDs"));
                 if (oldProduct.empty()) oldProduct = orig;
+                idn.revision = DerivedDiskRevision(seedUtf8, oldRev, oldProduct, "");
                 idn.oldProductEnc = EncodeDiskHardwareToken(oldProduct);
                 if (!oldVendor.empty()) {
                     idn.oldVendorPad8 = FitDiskHardwareWidth(EncodeDiskHardwareToken(oldVendor), 8);
@@ -6811,12 +6850,23 @@ int CmdSelftest() {
         expectThrow([&] { DeserializeRegTree(truncated); }, "regtree truncated");
     }
 
-    // Disk PnP / Enum\SCSI value rewrite helpers (v4.5.2).
+    // Disk PnP / Enum\SCSI value rewrite helpers (v4.5.2, per-disk revision 4.5.25).
     {
-        const std::string rev1 = DerivedDiskRevision("seed-a");
-        const std::string rev2 = DerivedDiskRevision("seed-b");
-        check(rev1.size() == 4 && rev1 == DerivedDiskRevision("seed-a") && rev1 != rev2,
-              "disk revision canonical derived");
+        const std::string rev1 = DerivedDiskRevision("seed-a", "JB0OA3T0");
+        const std::string rev2 = DerivedDiskRevision("seed-b", "JB0OA3T0");
+        const std::string rev3 = DerivedDiskRevision("seed-a", "CXB73H1Q");
+        const std::string rev4 = DerivedDiskRevision("seed-a", "1.0", "Disk A", "SER-A");
+        const std::string rev5 = DerivedDiskRevision("seed-a", "1.0", "Disk B", "SER-B");
+        check(rev1.size() == 8 && rev1 == DerivedDiskRevision("seed-a", "JB0OA3T0") &&
+                  rev1 == DerivedDiskRevision("seed-a", "JB0O") &&
+                  rev1 != rev2 && rev1 != rev3 && rev4 != rev5,
+              "disk revision per-disk canonical derived");
+        check(DerivedDiskRevision("test-seed", "JB0OA3T0",
+                                  "Samsung SSD 970 EVO Plus 500GB", "S3Z9N0X12345") == "VAAG05FH",
+              "disk revision v2 golden");
+        check(DerivedDiskRevision("seed-a", "10.0.12", "Disk A", "") !=
+                  DerivedDiskRevision("seed-a", "10.0.12", "Disk B", ""),
+              "disk revision placeholder model context");
         check(EncodeDiskHardwareToken("WDC WD10EZEX-08WN4A0") == "WDC_WD10EZEX-08WN4A0",
               "disk hardware token encode");
         check(DerivedDiskVendorId("Samsung SSD 970 EVO Plus 500GB") == "SAMSUNG" &&

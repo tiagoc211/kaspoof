@@ -156,6 +156,29 @@ hardware-exercised; NVMe passthrough covers only admin IDENTIFY CNS 0/1;
 SAT/VPD 0x89 depend on port/miniport CDB forwarding and leave SAT-layer
 vendor/product/revision strings and non-identify ATA/SCSI commands untouched.
 
+V4.5.25 per-disk firmware revision: the filter no longer emits one global
+4-char seed-only firmware revision for every disk. `OemCfgFilterDeriveCanonicalRevision`
+uses the versioned `"revision-v2"` domain
+(`hwidlab/disk-field/v1/revision-v2:<seed>:<context>`) to produce a
+deterministic 8-char Crockford token per disk from the pre-patch original
+identity context. Realistic field shapes are preserved: NVMe Identify
+Controller FR is 8 chars, ATA IDENTIFY firmware is 8 chars (word-swapped),
+descriptor ProductRevision is up to 8 chars NUL-terminated, SCSI standard
+INQUIRY revision is the 4-char prefix of the same canonical token, and
+STORAGE_HW_FIRMWARE_INFO Revision[16] is 8 chars + NUL padding (no 4-char
+tokens with trailing spaces/garbage in 8-byte fields). The shared context is
+the normalized original revision (trimmed printable ASCII, case-folded first 4
+chars) because those surfaces do not all carry model/serial; when the original
+revision is empty/zero/short/generic (`1.0`, numeric-only, all-same, `NONE`,
+...) the context includes normalized original model and serial, so two disks
+with different model/serial/revision get different tokens while placeholder
+disks still separate by identity. CfgCtl `diskpnp` mirrors the 8-char token
+for Enum\SCSI revision values. Host vectors (normal + ASAN/UBSAN) cover
+distinct disks, repeated determinism, same-disk cross-surface agreement,
+placeholder/zero originals and bounds/padding; all existing storage-surface
+patches and tests are preserved. Pending Windows x64/arm64 build + LAPTOP
+validation after merge.
+
 V4.5.23 manual two-phase: automatic Phase 2 (`OemCfgPhase2Load` task,
 `auto-load-driver`/`phase2-task` modes, auto-load status fields/log) added in
 4.5.22 was removed per deployment preference; two-phase is again manual

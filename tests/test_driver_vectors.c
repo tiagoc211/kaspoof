@@ -184,48 +184,79 @@ static void test_serial_cross_surface(void)
     }
 }
 
+static void build_revision_ctx(OEMCFG_REVISION_CONTEXT *ctx, const char *rev,
+                               const char *model, const char *serial)
+{
+    OemCfgFilterRevisionContextInit(ctx,
+        rev, rev ? (ULONG)strlen(rev) : 0,
+        model, model ? (ULONG)strlen(model) : 0,
+        serial, serial ? (ULONG)strlen(serial) : 0);
+}
+
 static void test_revision_cross_surface(void)
 {
+    static const char kModel[] = "Samsung SSD 970 EVO Plus 500GB";
+    static const char kSerial[] = "S3Z9N0X12345";
+    static const char kRev[] = "JB0OA3T0";
+    static const char kRev4[] = "JB0O";
+    OEMCFG_REVISION_CONTEXT ctx;
     char expected[OEMCFG_REVISION_LEN + 1];
-    char got[64];
+    char repeat[OEMCFG_REVISION_LEN + 1];
 
     strcpy(g_Seed, "test-seed");
-    OemCfgFilterDeriveCanonicalRevision(expected);
+    build_revision_ctx(&ctx, kRev, kModel, kSerial);
+    OemCfgFilterDeriveCanonicalRevision(&ctx, expected);
+    OemCfgFilterDeriveCanonicalRevision(&ctx, repeat);
+    CHECK(strlen(expected) == OEMCFG_REVISION_LEN, "canonical revision length 8");
+    CHECK(strcmp(expected, repeat) == 0, "canonical revision repeated stable");
+    CHECK(strcmp(expected, "VAAG05FH") == 0, "canonical revision v2 golden");
 
-    /* Descriptor ProductRevision. */
+    /* Descriptor ProductRevision (NUL terminated, up to 8 chars). */
     {
         char buf[256];
         PSTORAGE_DEVICE_DESCRIPTOR desc = (PSTORAGE_DEVICE_DESCRIPTOR)buf;
         memset(buf, 0, sizeof(buf));
         desc->Version = 1;
         desc->Size = sizeof(STORAGE_DEVICE_DESCRIPTOR);
-        desc->ProductRevisionOffset = 44;
-        strcpy(buf + 44, "10.0.12");
+        desc->SerialNumberOffset = 40;
+        desc->ProductIdOffset = 64;
+        desc->ProductRevisionOffset = 120;
+        strcpy(buf + 40, kSerial);
+        strcpy(buf + 64, kModel);
+        strcpy(buf + 120, kRev);
+        buf[129] = (char)0xCC;
         OemCfgFilterPatchDescriptor(buf, sizeof(buf));
-        CHECK(strcmp(buf + 44, expected) == 0, "descriptor revision canonical");
+        CHECK(strcmp(buf + 120, expected) == 0, "descriptor revision canonical 8-char");
+        CHECK(buf[128] == 0 && (u8)buf[129] == 0xCC,
+              "descriptor revision NUL and guard preserved");
     }
 
-    /* NVMe Identify Controller FR (8 bytes, space padded). */
+    /* NVMe Identify Controller FR (8 bytes, all token chars). */
     {
         u8 nvme[4096];
         memset(nvme, ' ', sizeof(nvme));
-        memcpy(nvme + 64, "1.0", 3);
+        memcpy(nvme + 4, kSerial, strlen(kSerial));
+        memcpy(nvme + 24, kModel, strlen(kModel));
+        memcpy(nvme + 64, kRev, strlen(kRev));
+        nvme[72] = 0xCC;
         OemCfgFilterPatchNvmeIdentify(nvme, sizeof(nvme));
-        memcpy(got, nvme + 64, OEMCFG_REVISION_LEN);
-        got[OEMCFG_REVISION_LEN] = 0;
-        CHECK(strcmp(got, expected) == 0, "nvme revision canonical");
-        CHECK(nvme[64 + OEMCFG_REVISION_LEN] == ' ', "nvme revision space padded");
+        CHECK(memcmp(nvme + 64, expected, OEMCFG_REVISION_LEN) == 0,
+              "nvme revision canonical 8-char");
+        CHECK(nvme[72] == 0xCC, "nvme revision does not overflow 8-byte FR");
     }
 
-    /* SCSI standard INQUIRY revision (4 bytes). */
+    /* SCSI standard INQUIRY revision (4 bytes = first 4 of canonical token). */
     {
         u8 inq[64];
         UCHAR cdb[6] = { 0x12, 0, 0, 0, 36, 0 };
         memset(inq, ' ', sizeof(inq));
+        memcpy(inq + 16, kModel, 16);
+        memcpy(inq + 32, kRev4, 4);
+        inq[36] = 0xCC;
         OemCfgFilterPatchScsiInquiry(inq, sizeof(inq), cdb, sizeof(cdb));
-        memcpy(got, inq + 32, OEMCFG_REVISION_LEN);
-        got[OEMCFG_REVISION_LEN] = 0;
-        CHECK(strcmp(got, expected) == 0, "scsi inquiry revision canonical");
+        CHECK(memcmp(inq + 32, expected, OEMCFG_SCSI_REVISION_LEN) == 0,
+              "scsi inquiry revision is canonical 4-char prefix");
+        CHECK(inq[36] == 0xCC, "scsi inquiry revision 4-byte field bounded");
     }
 
     /* ATA IDENTIFY firmware (8 bytes, word-swapped). */
@@ -233,31 +264,211 @@ static void test_revision_cross_surface(void)
         u8 ata[512];
         char raw[32];
         memset(ata, ' ', sizeof(ata));
-        OemCfgFilterAtaWriteField(ata + 46, 8, "1.0", 3);
+        OemCfgFilterAtaWriteField(ata + 20, 20, kSerial, strlen(kSerial));
+        OemCfgFilterAtaWriteField(ata + 46, 8, kRev, strlen(kRev));
+        OemCfgFilterAtaWriteField(ata + 54, 40, kModel, strlen(kModel));
         OemCfgFilterPatchAtaIdentify(ata, sizeof(ata));
         OemCfgFilterAtaReadField(ata + 46, 8, raw);
-        trim_field(got, sizeof(got), raw, 8);
-        CHECK(strcmp(got, expected) == 0, "ata firmware canonical");
+        CHECK(memcmp(raw, expected, OEMCFG_REVISION_LEN) == 0,
+              "ata firmware canonical 8-char");
+        CHECK(raw[8] == 0, "ata firmware field terminator");
     }
 
-    /* Storage firmware info slot revision (16 bytes). */
+    /* Storage firmware info slot revision (16 bytes:NUL padded 8-char token). */
     {
         u8 fw[24 + 32];
+        ULONG k;
+        int pad_ok = 1;
         memset(fw, 0, sizeof(fw));
         fw[9] = 1;
-        memcpy(fw + 24 + 16, "1.0", 3);
+        memcpy(fw + 24 + 16, kRev, strlen(kRev));
         OemCfgFilterPatchFirmwareInfo(fw, sizeof(fw));
-        CHECK(strcmp((const char *)fw + 24 + 16, expected) == 0,
-              "firmware info revision canonical");
+        CHECK(memcmp(fw + 24 + 16, expected, OEMCFG_REVISION_LEN) == 0,
+              "firmware info revision canonical 8-char");
+        for (k = OEMCFG_REVISION_LEN; k < 16; ++k) {
+            if (fw[24 + 16 + k] != 0) pad_ok = 0;
+        }
+        CHECK(pad_ok, "firmware info revision NUL padded to 16 bytes");
     }
 
     /* Changing the seed changes the canonical revision. */
     {
+        OEMCFG_REVISION_CONTEXT other_ctx;
         char other[OEMCFG_REVISION_LEN + 1];
         strcpy(g_Seed, "other-seed");
-        OemCfgFilterDeriveCanonicalRevision(other);
+        build_revision_ctx(&other_ctx, kRev, kModel, kSerial);
+        OemCfgFilterDeriveCanonicalRevision(&other_ctx, other);
         CHECK(strcmp(other, expected) != 0, "revision changes with seed");
         strcpy(g_Seed, "test-seed");
+    }
+}
+
+static void test_revision_two_disks_and_edges(void)
+{
+    static const char kModelA[] = "Samsung SSD 970 EVO Plus 500GB";
+    static const char kModelB[] = "WDC WD10EZEX-08WN4A0";
+    static const char kSerialA[] = "S3Z9N0X12345";
+    static const char kSerialB[] = "WX41A8KZ7721";
+    OEMCFG_REVISION_CONTEXT ctx;
+    char revA[OEMCFG_REVISION_LEN + 1];
+    char revB[OEMCFG_REVISION_LEN + 1];
+    char revP1[OEMCFG_REVISION_LEN + 1];
+    char revP2[OEMCFG_REVISION_LEN + 1];
+    char revZ[OEMCFG_REVISION_LEN + 1];
+    char revZ2[OEMCFG_REVISION_LEN + 1];
+    char got[64];
+
+    strcpy(g_Seed, "test-seed");
+
+    /* Two disks with different model/serial/revision get distinct tokens. */
+    build_revision_ctx(&ctx, "JB0OA3T0", kModelA, kSerialA);
+    OemCfgFilterDeriveCanonicalRevision(&ctx, revA);
+    build_revision_ctx(&ctx, "CXB73H1Q", kModelB, kSerialB);
+    OemCfgFilterDeriveCanonicalRevision(&ctx, revB);
+    CHECK(strcmp(revA, revB) != 0, "two disks get different canonical revisions");
+    CHECK(strlen(revA) == 8 && strlen(revB) == 8, "per-disk tokens are 8 chars");
+
+    /* Same disk across NVMe/ATA buffers: fresh originals derive identically. */
+    {
+        u8 nvme[4096];
+        u8 ata[512];
+        char raw[32];
+        memset(nvme, ' ', sizeof(nvme));
+        memcpy(nvme + 4, kSerialB, strlen(kSerialB));
+        memcpy(nvme + 24, kModelB, strlen(kModelB));
+        memcpy(nvme + 64, "CXB73H1Q", 8);
+        OemCfgFilterPatchNvmeIdentify(nvme, sizeof(nvme));
+        memset(ata, ' ', sizeof(ata));
+        OemCfgFilterAtaWriteField(ata + 20, 20, kSerialB, strlen(kSerialB));
+        OemCfgFilterAtaWriteField(ata + 46, 8, "CXB73H1Q", 8);
+        OemCfgFilterAtaWriteField(ata + 54, 40, kModelB, strlen(kModelB));
+        OemCfgFilterPatchAtaIdentify(ata, sizeof(ata));
+        OemCfgFilterAtaReadField(ata + 46, 8, raw);
+        CHECK(memcmp(nvme + 64, revB, 8) == 0 &&
+              memcmp(raw, revB, 8) == 0,
+              "same disk NVMe/ATA firmware agree");
+    }
+
+    /* Placeholder revision ("1.0") still separates by model/serial context. */
+    build_revision_ctx(&ctx, "1.0", kModelA, kSerialA);
+    OemCfgFilterDeriveCanonicalRevision(&ctx, revP1);
+    build_revision_ctx(&ctx, "1.0", kModelB, kSerialB);
+    OemCfgFilterDeriveCanonicalRevision(&ctx, revP2);
+    CHECK(strcmp(revP1, revP2) != 0,
+          "placeholder revision separates disks by model/serial context");
+
+    /* Zero/empty original revision falls back safely and deterministically. */
+    build_revision_ctx(&ctx, "", "", "");
+    OemCfgFilterDeriveCanonicalRevision(&ctx, revZ);
+    OemCfgFilterDeriveCanonicalRevision(&ctx, revZ2);
+    CHECK(strlen(revZ) == 8 && strcmp(revZ, revZ2) == 0,
+          "zero original revision deterministic 8-char token");
+    {
+        u8 fw[24 + 32];
+        u8 fw2[24 + 32];
+        ULONG k;
+        memset(fw, 0, sizeof(fw));
+        memset(fw2, 0, sizeof(fw2));
+        fw[9] = 1;
+        fw2[9] = 1;
+        OemCfgFilterPatchFirmwareInfo(fw, sizeof(fw));
+        OemCfgFilterPatchFirmwareInfo(fw2, sizeof(fw2));
+        CHECK(memcmp(fw + 40, fw2 + 40, 16) == 0,
+              "zero firmware-info revision repeated stable");
+        CHECK(memcmp(fw + 40, revZ, 8) == 0,
+              "zero firmware-info revision matches empty context token");
+        for (k = 8; k < 16; ++k) CHECK(fw[40 + k] == 0, "zero firmware-info NUL padded");
+    }
+    {
+        u8 nvme[4096];
+        memset(nvme, 0, sizeof(nvme));
+        nvme[72] = 0xCC;
+        OemCfgFilterPatchNvmeIdentify(nvme, sizeof(nvme));
+        CHECK(memcmp(nvme + 64, revZ, 8) == 0, "zero nvme FR handled safely");
+        CHECK(nvme[72] == 0xCC, "zero nvme guard untouched");
+    }
+    {
+        u8 ata[512 + 16];
+        ULONG k;
+        memset(ata, 0, sizeof(ata));
+        memset(ata + 512, 0xCC, 16);
+        OemCfgFilterPatchAtaIdentify(ata, 512);
+        OemCfgFilterAtaReadField(ata + 46, 8, got);
+        CHECK(memcmp(got, revZ, 8) == 0, "zero ata firmware handled safely");
+        for (k = 0; k < 16; ++k) {
+            if (ata[512 + k] != 0xCC) {
+                CHECK(0, "zero ata guard untouched");
+                break;
+            }
+        }
+    }
+
+    /* Descriptor short revision: preserves field length and trailing guard. */
+    {
+        char buf[256];
+        PSTORAGE_DEVICE_DESCRIPTOR desc = (PSTORAGE_DEVICE_DESCRIPTOR)buf;
+        memset(buf, 0, sizeof(buf));
+        desc->Version = 1;
+        desc->Size = sizeof(STORAGE_DEVICE_DESCRIPTOR);
+        desc->SerialNumberOffset = 40;
+        desc->ProductIdOffset = 64;
+        desc->ProductRevisionOffset = 120;
+        strcpy(buf + 40, kSerialA);
+        strcpy(buf + 64, kModelA);
+        strcpy(buf + 120, "1.0");
+        buf[124] = (char)0xCC;
+        OemCfgFilterPatchDescriptor(buf, sizeof(buf));
+        CHECK(strlen(buf + 120) == 3, "descriptor short revision keeps length");
+        CHECK(buf[123] == 0 && (u8)buf[124] == 0xCC,
+              "descriptor short revision NUL and guard preserved");
+        CHECK(strncmp(buf + 120, revP1, 3) == 0,
+              "descriptor short revision uses canonical prefix");
+    }
+
+    /* Empty descriptor revision left unchanged (no writes/Garbage). */
+    {
+        char buf[128];
+        PSTORAGE_DEVICE_DESCRIPTOR desc = (PSTORAGE_DEVICE_DESCRIPTOR)buf;
+        memset(buf, 0, sizeof(buf));
+        desc->Version = 1;
+        desc->Size = sizeof(STORAGE_DEVICE_DESCRIPTOR);
+        desc->ProductRevisionOffset = 44;
+        buf[44] = 0;
+        buf[45] = (char)0xAA;
+        OemCfgFilterPatchDescriptor(buf, sizeof(buf));
+        CHECK(buf[44] == 0 && (u8)buf[45] == 0xAA,
+              "empty descriptor revision untouched");
+    }
+
+    /* Firmware info multiple slots + truncated buffer bounds. */
+    {
+        u8 fw[24 + 32 + 16];
+        ULONG k;
+        memset(fw, 0, sizeof(fw));
+        fw[9] = 2;
+        memcpy(fw + 24 + 16, "JB0OA3T0", 8);
+        memset(fw + 24 + 32, 0xCC, 16);
+        OemCfgFilterPatchFirmwareInfo(fw, sizeof(fw));
+        CHECK(memcmp(fw + 24 + 16, revA, 8) == 0,
+              "firmware info first slot patched");
+        for (k = 0; k < 16; ++k) {
+            if (fw[24 + 32 + k] != 0xCC) {
+                CHECK(0, "firmware info truncated slot untouched");
+                break;
+            }
+        }
+    }
+
+    /* SCSI inquiry short/zero original revision: bounded 4-byte output. */
+    {
+        u8 inq[40];
+        UCHAR cdb[6] = { 0x12, 0, 0, 0, 36, 0 };
+        memset(inq, 0, sizeof(inq));
+        inq[36] = 0xCC;
+        OemCfgFilterPatchScsiInquiry(inq, sizeof(inq), cdb, sizeof(cdb));
+        CHECK(memcmp(inq + 32, revZ, OEMCFG_SCSI_REVISION_LEN) == 0,
+              "zero scsi inquiry revision derived");
+        CHECK(inq[36] == 0xCC, "zero scsi inquiry guard untouched");
     }
 }
 
@@ -1338,7 +1549,6 @@ static void test_storage_protocol_command(void)
     int k;
 
     strcpy(g_Seed, "test-seed");
-    OemCfgFilterDeriveCanonicalRevision(rev);
     CHECK(OEMCFG_IOCTL_STORAGE_PROTOCOL_CMD == 0x002DD3C0u,
           "IOCTL_STORAGE_PROTOCOL_COMMAND CTL_CODE");
     CHECK(OEMCFG_SPC_OFF_COMMAND == 80u, "STORAGE_PROTOCOL_COMMAND Command offset");
@@ -1351,6 +1561,11 @@ static void test_storage_protocol_command(void)
     memcpy(data + 4, kOrig, sizeof(kOrig) - 1);
     memcpy(data + 24, "ACME NVME DISK", 14);
     memcpy(data + 64, "1.0", 3);
+    {
+        OEMCFG_REVISION_CONTEXT revCtx;
+        build_revision_ctx(&revCtx, "1.0", "ACME NVME DISK", kOrig);
+        OemCfgFilterDeriveCanonicalRevision(&revCtx, rev);
+    }
     memset(data + kDataLen, 0xCC, kGuard);
     memcpy(beforeBad, buf, sizeof(buf));
     CHECK(OemCfgFilterPatchProtocolCommand(buf, sizeof(buf)) == 1,
@@ -1512,7 +1727,11 @@ static void test_scsi_ata_and_vpd89(void)
     int k;
 
     strcpy(g_Seed, "test-seed");
-    OemCfgFilterDeriveCanonicalRevision(rev);
+    {
+        OEMCFG_REVISION_CONTEXT revCtx;
+        build_revision_ctx(&revCtx, "1.0", "ACME DISK MODEL", "S3Z9N0X12345");
+        OemCfgFilterDeriveCanonicalRevision(&revCtx, rev);
+    }
 
     /* SAT ATA PASS-THROUGH (16), PIO Data-In IDENTIFY DEVICE 0xEC. */
     init_ata_identify(data);
@@ -1667,6 +1886,7 @@ int main(void)
 {
     test_serial_cross_surface();
     test_revision_cross_surface();
+    test_revision_two_disks_and_edges();
     test_spaceport_uniqueid();
     test_raw_read_primary_gpt_and_mbr();
     test_raw_read_backup_gpt();
