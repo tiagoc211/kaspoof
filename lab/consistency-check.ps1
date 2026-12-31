@@ -259,6 +259,82 @@ public static class HwCheck
         return empty;
     }
 
+    // Type 4 Processor Information: manufacturer, version, family byte,
+    // family2 word, ProcessorId text (EDX:EAX hex, WMI format), max/current
+    // speed, cores, threads. Empty strings when absent/malformed.
+    public static string[] SmbiosType4(byte[] b)
+    {
+        string[] empty = new string[] { "", "", "", "", "", "", "", "" };
+        if (!SmbiosBlobHeaderValid(b)) return empty;
+        int end = 8 + BitConverter.ToInt32(b, 4);
+        int p = 8;
+        while (p + 4 <= end)
+        {
+            byte type = b[p], slen = b[p + 1];
+            if (slen < 4 || p + slen > end) break;
+            int s = p + slen, e = s;
+            while (e + 1 < end && !(b[e] == 0 && b[e + 1] == 0)) e++;
+            if (e + 1 >= end) break;
+            if (type == 4 && slen >= 0x10)
+            {
+                string mfg = Str(b, s, e, b[p + 0x07]);
+                string ver = slen > 0x10 ? Str(b, s, e, b[p + 0x10]) : "";
+                int fam = b[p + 0x06];
+                int fam2 = slen >= 0x2A ? (b[p + 0x28] | (b[p + 0x29] << 8)) : 0;
+                uint eax = BitConverter.ToUInt32(b, p + 0x08);
+                uint edx = BitConverter.ToUInt32(b, p + 0x0C);
+                string pid = edx.ToString("X8") + eax.ToString("X8");
+                int maxs = slen >= 0x16 ? (b[p + 0x14] | (b[p + 0x15] << 8)) : 0;
+                int curs = slen >= 0x18 ? (b[p + 0x16] | (b[p + 0x17] << 8)) : 0;
+                int cores = slen >= 0x26 ? b[p + 0x23] : 0;
+                int threads = slen >= 0x26 ? b[p + 0x25] : 0;
+                return new string[] { mfg, ver, fam.ToString(), fam2.ToString(), pid,
+                    maxs.ToString(), curs.ToString(), cores.ToString() + "/" + threads.ToString() };
+            }
+            p = e + 2;
+        }
+        return empty;
+    }
+
+    // Type 17 populated memory devices flattened, 7 fields per DIMM:
+    // manufacturer, serial, part, mfgIdHex, prodIdHex, capacityMb, speedMts.
+    public static string[] SmbiosMemory(byte[] b)
+    {
+        var outv = new List<string>();
+        if (!SmbiosBlobHeaderValid(b)) return outv.ToArray();
+        int end = 8 + BitConverter.ToInt32(b, 4);
+        int p = 8;
+        while (p + 4 <= end)
+        {
+            byte type = b[p], slen = b[p + 1];
+            if (slen < 4 || p + slen > end) break;
+            int s = p + slen, e = s;
+            while (e + 1 < end && !(b[e] == 0 && b[e + 1] == 0)) e++;
+            if (e + 1 >= end) break;
+            if (type == 17 && slen >= 0x1B)
+            {
+                int sz = b[p + 0x0C] | (b[p + 0x0D] << 8);
+                int cap = sz & 0x7FFF;
+                if (cap == 0 && slen >= 0x20) cap = BitConverter.ToInt32(b, p + 0x1C);
+                if (cap != 0)
+                {
+                    int speed = b[p + 0x15] | (b[p + 0x16] << 8);
+                    int mfgId = slen >= 0x2E ? (b[p + 0x2C] | (b[p + 0x2D] << 8)) : 0;
+                    int prodId = slen >= 0x30 ? (b[p + 0x2E] | (b[p + 0x2F] << 8)) : 0;
+                    outv.Add(Str(b, s, e, b[p + 0x17]));
+                    outv.Add(Str(b, s, e, b[p + 0x18]));
+                    outv.Add(Str(b, s, e, b[p + 0x1A]));
+                    outv.Add(mfgId.ToString("X4"));
+                    outv.Add(prodId.ToString("X4"));
+                    outv.Add(cap.ToString());
+                    outv.Add(speed.ToString());
+                }
+            }
+            p = e + 2;
+        }
+        return outv.ToArray();
+    }
+
     // ACPI table summary: signatures/counts and MSDM presence/length only; never
     // returns table contents (MSDM contains the OEM product key).
     public static string AcpiInfo()
@@ -2028,12 +2104,51 @@ try {
 
 # ---------- CPU identity cache diagnostics (cosmetic; direct CPUID stays hardware) ----------
 try {
+    $rawSmCpu = [HwCheck]::RawSmbios()
+    $t4 = if ($rawSmCpu) { [HwCheck]::SmbiosType4($rawSmCpu) } else { @('', '', '', '', '', '', '', '') }
     $cpuReg = Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -ErrorAction SilentlyContinue
-    $cpuWmi = Get-CimInstance Win32_Processor | Select-Object -First 1
+    $cpuWmi = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+    $envReg = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -ErrorAction SilentlyContinue
     if ($cpuReg -and $cpuWmi) {
-        $cacheMatch = ([string]$cpuReg.ProcessorNameString -eq [string]$cpuWmi.Name)
+        $regName = [string]$cpuReg.ProcessorNameString
+        $wmiName = [string]$cpuWmi.Name
+        $regId = [string]$cpuReg.Identifier
+        $regVendor = [string]$cpuReg.VendorIdentifier
+        $regPid = [string]$cpuReg.ProcessorId
+        $wmiPid = [string]$cpuWmi.ProcessorId
+        $nameMatch = ($regName -ceq $wmiName)
+        $smVerMatch = [bool]($t4[1] -and ($t4[1] -ceq $wmiName))
+        $pidShape = [bool](-not [string]::IsNullOrWhiteSpace($wmiPid) -and ($wmiPid -match '^[0-9A-Fa-f]{16}$'))
+        $regPidShape = [bool](-not [string]::IsNullOrWhiteSpace($regPid) -and ($regPid -match '^[0-9A-Fa-f]{16}$'))
+        $smPidMatch = [bool]($t4[4] -and $wmiPid -and ($t4[4] -ieq $wmiPid))
+        $envIdent = [string]$envReg.PROCESSOR_IDENTIFIER
+        $envExpected = if ($regId -and $regVendor) { $regId + ', ' + $regVendor } else { '' }
+        Check 'cpu.name_cache_matches_wmi' $regName $wmiName
+        Check 'cpu.env_identifier==reg' $envIdent $envExpected
+        Check 'cpu.processor_id_shape' ([string]$pidShape) ([string]$true)
+        Check 'cpu.registry_processor_id_shape' ([string]$regPidShape) ([string]$true)
         $hasUcode = $null -ne $cpuReg.PSObject.Properties['Update Revision']
-        Write-Output ("INFO cpu.name_cache_matches_wmi=" + $cacheMatch + " ucode_cache_present=" + $hasUcode + " processor_id_present=" + [bool]$cpuWmi.ProcessorId)
+        $ucodeLen = if ($hasUcode) { ([byte[]]$cpuReg.'Update Revision').Length } else { 0 }
+        $hasMhz = $null -ne $cpuReg.PSObject.Properties['~MHz']
+        $regMhz = if ($hasMhz) { [int]$cpuReg.'~MHz' } else { 0 }
+        $wmiCurMhz = [int]$cpuWmi.CurrentClockSpeed
+        Write-Output ('INFO cpu.smbios_alignment version_matches_wmi=' + $smVerMatch +
+            ' pid_matches_wmi=' + $smPidMatch +
+            ' manufacturer_present=' + [bool]($t4[0]) +
+            ' family=' + $t4[2] + ' family2=' + $t4[3] +
+            ' wmi_manufacturer_present=' + [bool]$cpuWmi.Manufacturer +
+            ' cores_threads=' + $t4[7] + ' wmi_cores=' + [string]$cpuWmi.NumberOfCores +
+            ' wmi_threads=' + [string]$cpuWmi.NumberOfLogicalProcessors +
+            ' max_mhz=' + $t4[5] + ' cur_mhz=' + $t4[6] +
+            ' wmi_max_mhz=' + [string]$cpuWmi.MaxClockSpeed + ' wmi_cur_mhz=' + [string]$wmiCurMhz +
+            ' mhz_cache_match=' + [bool]($hasMhz -and $regMhz -eq $wmiCurMhz) +
+            ' ucode_cache_present=' + $hasUcode + ' ucode_cache_len=' + $ucodeLen +
+            ' smbios_hash8=' + (Sha8 ($t4[1] + '|' + $t4[4])))
+        Write-Output ('INFO cpu.cache_hash8 name=' + (Sha8 $regName) + ' identifier=' + (Sha8 $regId) +
+            ' pid=' + (Sha8 $wmiPid) + ' vendor=' + (Sha8 $regVendor))
+        Write-Output ('INFO cpu.residual direct_cpuid=hardware_backed actual_microcode=hardware_backed ' +
+            'scheduler_core_count=hardware_backed live_process_env=requires_restart ' +
+            'writable=false')
     }
 } catch { }
 
@@ -2060,6 +2175,30 @@ try {
 } catch {
     Write-Output ('INFO version.check_error=' + $_.Exception.Message)
 }
+
+# ---------- SPD / SMBIOS Type 17 memory consistency (hash/boolean only) ----------
+try {
+    $rawSmMem = [HwCheck]::RawSmbios()
+    $memFlat = if ($rawSmMem) { @([HwCheck]::SmbiosMemory($rawSmMem)) } else { @() }
+    $dimmCount = [int]($memFlat.Count / 7)
+    $memWmi = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue)
+    $mfgMatch = 0; $serialMatch = 0; $partMatch = 0; $checked = 0
+    for ($i = 0; $i -lt $dimmCount -and $i -lt $memWmi.Count; $i++) {
+        $base = $i * 7
+        $checked++
+        if ([string]$memFlat[$base] -eq [string]$memWmi[$i].Manufacturer) { $mfgMatch++ }
+        if ([string]$memFlat[$base + 1] -eq [string]$memWmi[$i].SerialNumber) { $serialMatch++ }
+        if ([string]$memFlat[$base + 2] -eq [string]$memWmi[$i].PartNumber) { $partMatch++ }
+    }
+    Check 'spd.type17.present' ([string]($dimmCount -gt 0)) ([string]$true)
+    Write-Output ('INFO spd.type17_alignment dimms=' + $dimmCount + ' wmi_memory=' + $memWmi.Count +
+        ' checked=' + $checked + ' manufacturer_matches=' + $mfgMatch +
+        ' serial_matches=' + $serialMatch + ' part_matches=' + $partMatch +
+        ' smbios_hash8=' + (Sha8 (($memFlat | Select-Object -First 14) -join '|')))
+    Write-Output ('INFO spd.residual direct_smbus_eeprom_0x50_0x57=hardware_backed ' +
+        'driver_virtual_cache_ioctl_only=spd_read_0x220004 ' +
+        'smbios_type17_covered=True writable=false')
+} catch { }
 
 Write-Output ("SUMMARY pass=" + $script:pass + " fail=" + $script:fail + " residual=" + $script:baselineResiduals + " active_journal=" + [bool]$script:spoofActive)
 exit $(if ($script:fail -gt 0) { 1 } else { 0 })

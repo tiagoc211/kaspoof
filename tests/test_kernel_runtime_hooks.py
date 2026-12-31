@@ -119,10 +119,10 @@ def test_runtime_integrated_into_filter_loader_build() -> None:
     assert "OemCfgRuntimeShutdown();" in flt
     assert "OemCfgRuntimeRestoreAll()" in flt
     assert "OemCfgRuntimeGetStats(&rt)" in flt
-    assert "OEMCFG_IOCTL_RUNTIME_RESTORE" in flt and "0x00222004u" in flt
+    assert "OEMCFG_IOCTL_RUNTIME_RESTORE" in flt and "0x00222014u" in flt
     assert "runtime_magic" in flt and "runtime_last_status" in flt
 
-    assert "OEMCFG_IOCTL_RUNTIME_RESTORE" in loader and "0x00222004u" in loader
+    assert "OEMCFG_IOCTL_RUNTIME_RESTORE" in loader and "0x00222014u" in loader
     assert "RestoreRuntimeHooks" in loader
     assert "runtime_magic" in loader and "runtime_last_status" in loader
     assert "runtime_selftest_hook=%u" in loader and "runtime_resolver_ok=%u" in loader

@@ -331,12 +331,15 @@ static void test_identity_patches(void) {
     if (t4) {
         CHECK(get_string(t4, 0x04, val, sizeof(val)) && strcmp(val, "CPU Socket") == 0,
               "type4 socket designation kept");
-        CHECK(t4->fmt[0x06] == 0xB3, "type4 processor family enum kept");
-        CHECK(t4->fmt[0x08] == 0xAA && t4->fmt[0x0F] == 0x55,
-              "type4 CPUID bytes kept");
-        CHECK(get_string(t4, 0x07, val, sizeof(val)) && strcmp(val, "HgcfatdNghag") == 0,
+        CHECK(t4->fmt[0x06] == 0xCF, "type4 processor family enum derived");
+        CHECK(rd32(t4->fmt + 0x08) == 0x000B0671u &&
+                  rd32(t4->fmt + 0x0C) == 0xBFEBFBFFu,
+              "type4 CPUID bytes derived");
+        CHECK(get_string(t4, 0x07, val, sizeof(val)) &&
+                  strcmp(val, "Intel(R) Corporation") == 0,
               "type4 manufacturer derived");
-        CHECK(get_string(t4, 0x10, val, sizeof(val)) && strcmp(val, "Efsl TOI") == 0,
+        CHECK(get_string(t4, 0x10, val, sizeof(val)) &&
+                  strcmp(val, "Intel(R) Core(TM) i9-13900K") == 0,
               "type4 version derived");
         CHECK(get_string(t4, 0x20, val, sizeof(val)) && strcmp(val, "T77462") == 0,
               "type4 serial derived");
@@ -702,17 +705,17 @@ static void test_multistructure_indexing(void) {
     CHECK(p0 && p1, "two Type 4 structures present");
     if (p0 && p1) {
         CHECK(get_string(p0, 0x07, val, sizeof(val)) &&
-                  strcmp(val, "HgcfatdNghag") == 0,
-              "type4[0] manufacturer legacy domain");
+                  strcmp(val, "Intel(R) Corporation") == 0,
+              "type4[0] manufacturer coherent profile");
         CHECK(get_string(p1, 0x07, val, sizeof(val)) &&
-                  strcmp(val, "KzknkykTagvn") == 0,
-              "type4[1] manufacturer indexed domain");
+                  strcmp(val, "Intel(R) Corporation") == 0,
+              "type4[1] manufacturer coherent profile");
         derive_pattern("test-seed", "processor-serial:1", "P12345", exp);
         CHECK(get_string(p1, 0x20, val, sizeof(val)) && strcmp(val, exp) == 0,
               "type4[1] serial indexed derivation");
-        derive_pattern("test-seed", "processor-version:1", "Test CPU", exp);
-        CHECK(get_string(p1, 0x10, val, sizeof(val)) && strcmp(val, exp) == 0,
-              "type4[1] version indexed derivation");
+        CHECK(get_string(p1, 0x10, val, sizeof(val)) &&
+                  strcmp(val, "Intel(R) Core(TM) i9-13900K") == 0,
+              "type4[1] version coherent profile");
     }
 
     STRUC *bat0 = find_type(22, 0);
@@ -1141,6 +1144,101 @@ static void test_tpm_smbios_type43_hide(void) {
     CHECK(find_type(43, 0) != 0, "t43 present when normal");
 }
 
+static void test_cpu_profile_and_cache_fields(void) {
+    u8 t4[0x34];
+    u8 t7[0x1B];
+    u8 end[4];
+    static const char *const s4[] = {
+        "CPU Socket", "GenuineIntel", "Intel(R) Core(TM) i7-1165G7 @ 2.80GHz",
+        "P12345", "PASSET", "PPART"
+    };
+    static const char *const s7[] = { "L3 Cache" };
+
+    /* Type 4: full modern structure with strings at 0x07/0x10/0x20..0x22. */
+    mem_zero(t4, sizeof(t4));
+    t4[0] = 4; t4[1] = 0x34; t4[2] = 0x00; t4[3] = 0x05;
+    t4[0x04] = 1; t4[0x05] = 3; t4[0x06] = 0xC6; t4[0x07] = 2;
+    t4[0x08] = 0xEA; t4[0x09] = 0x06; t4[0x0A] = 0x09; t4[0x0B] = 0x00;
+    t4[0x0C] = 0xFF; t4[0x0D] = 0xFB; t4[0x0E] = 0xEB; t4[0x0F] = 0xBF;
+    t4[0x10] = 3; t4[0x12] = 100; t4[0x14] = 0x70; t4[0x15] = 0x17;
+    t4[0x16] = 0xF0; t4[0x17] = 0x0A; t4[0x23] = 4; t4[0x24] = 4; t4[0x25] = 8;
+    t4[0x28] = 0x02; t4[0x29] = 0x03; t4[0x2A] = 4; t4[0x2C] = 4; t4[0x2E] = 8;
+    t4[0x20] = 4; t4[0x21] = 5; t4[0x22] = 6;
+    raw_reset();
+    add_struct(4, 0x0500, t4, sizeof(t4), s4, 6);
+
+    /* Type 7: L3 unified cache (level bits 0..2 = 3), placeholder size 0. */
+    mem_zero(t7, sizeof(t7));
+    t7[0] = 7; t7[1] = 0x1B; t7[2] = 0x01; t7[3] = 0x06;
+    wr16(t7 + 0x05, 0x01A3); /* enabled, level 3 */
+    t7[0x04] = 1;
+    add_struct(7, 0x0700, t7, sizeof(t7), s7, 1);
+
+    mem_zero(end, sizeof(end));
+    end[0] = 127; end[1] = 4; wr16(end + 2, 0xFFFF);
+    add_struct(127, 0xFFFF, end, sizeof(end), 0, 0);
+
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "parse cpu/cache table");
+    u32 applied = 0, skipped = 0;
+    g_fields = 0x1FF;
+    apply_patches("test-seed", &applied, &skipped);
+
+    STRUC *t = find_type(4, 0);
+    CHECK(t != NULL, "cpu type4 present");
+    if (t) {
+        char val[STR_MAX + 1];
+        CHECK(t->fmt[0x06] == 0xCF, "cpu family enum derived");
+        CHECK(rd32(t->fmt + 0x08) == 0x000B0671u, "cpu cpuID signature derived");
+        CHECK(rd32(t->fmt + 0x0C) == 0xBFEBFBFFu, "cpu cpuID feature flags derived");
+        CHECK(rd16(t->fmt + 0x12) == 100 && rd16(t->fmt + 0x14) == 5800 &&
+                  rd16(t->fmt + 0x16) == 3000, "cpu clocks derived");
+        CHECK(t->fmt[0x23] == 24 && t->fmt[0x24] == 24 && t->fmt[0x25] == 32,
+              "cpu core/thread counts derived");
+        CHECK(rd16(t->fmt + 0x28) == 0x0303u, "cpu family2 derived");
+        CHECK(rd16(t->fmt + 0x2A) == 24 && rd16(t->fmt + 0x2C) == 24 &&
+                  rd16(t->fmt + 0x2E) == 32, "cpu core/thread count2 derived");
+        CHECK(get_string(t, 0x07, val, sizeof(val)) &&
+                  strcmp(val, "Intel(R) Corporation") == 0, "cpu manufacturer aligned");
+        CHECK(get_string(t, 0x10, val, sizeof(val)) &&
+                  strcmp(val, "Intel(R) Core(TM) i9-13900K @ 2.80GHz") == 0,
+              "cpu version aligned with preserved suffix");
+        CHECK(get_string(t, 0x20, val, sizeof(val)) && strcmp(val, "T77462") == 0,
+              "cpu serial still derived");
+    }
+    STRUC *c = find_type(7, 0);
+    CHECK(c != NULL, "cache type7 present");
+    if (c) {
+        CHECK(rd16(c->fmt + 0x05) == 0x01A3, "cache config preserved");
+        CHECK(rd16(c->fmt + 0x07) == 0x8240u && rd16(c->fmt + 0x09) == 0x8240u,
+              "cache 16-bit sizes derived from profile L3");
+        CHECK(rd32(c->fmt + 0x13) == 0x80000240u && rd32(c->fmt + 0x17) == 0x80000240u,
+              "cache 32-bit sizes derived from profile L3");
+    }
+
+    /* Seed separation selects another Intel profile (i5-12400). */
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "reparse cpu table other seed");
+    applied = 0; skipped = 0; g_fields = 0x1FF;
+    apply_patches("other-seed", &applied, &skipped);
+    t = find_type(4, 0);
+    if (t) {
+        char val[STR_MAX + 1];
+        CHECK(rd32(t->fmt + 0x08) == 0x00090672u &&
+                  get_string(t, 0x10, val, sizeof(val)) &&
+                  strcmp(val, "Intel(R) Core(TM) i5-12400 @ 2.80GHz") == 0,
+              "cpu profile seed separated");
+    }
+
+    /* fields bit 32 disabled leaves Type 4/7 CPU fields hardware-original. */
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "reparse cpu table gated");
+    applied = 0; skipped = 0; g_fields = 0x1FF & ~32u;
+    apply_patches("test-seed", &applied, &skipped);
+    t = find_type(4, 0);
+    if (t) {
+        CHECK(t->fmt[0x06] == 0xC6 && rd32(t->fmt + 0x08) == 0x000906EAu,
+              "cpu profile bit32 gate");
+    }
+}
+
 int main(void) {
     test_identity_patches();
     test_placeholders_kept();
@@ -1155,6 +1253,7 @@ int main(void) {
     test_placeholder_parity_and_seed_contract();
     test_tpm2_acpi_hide();
     test_tpm_smbios_type43_hide();
+    test_cpu_profile_and_cache_fields();
     if (failures != 0) {
         fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

@@ -437,6 +437,33 @@ hardware validation pending):**
 - **Host validation**: `PYTHONPATH=src python3 -m pytest -q` (including
   `tests/test_status_verify_robustness_contract.py`) passes. Hardware E2E for
   this layer is not performed on host and remains pending on DESKTOP/LAPTOP.
+## V5.0.1 CPU and SPD identity layer
+
+Implemented on top of the 5.0.1 baseline (version stays `5.0.1`; no auto-load):
+shared CPU profile catalog/selection mirrored in `lab/CfgCtl.cpp`,
+`lab/uefi/OemCfgUefi.c` and `lab/driver/OemCfgFilter.c`; journaled CfgCtl
+registry/WMI alignment for `ProcessorNameString`, `Identifier`,
+`VendorIdentifier`, `ProcessorId`, `FeatureSet`, `~MHz`, microcode
+`Update Revision`/`Previous Update Revision` and `PROCESSOR_*` environment
+registry copies; idempotent `scrub-net` replay; SMBIOS Type 4 CPUID/family/
+clocks/cores/Family2 + Type 7 L1/L2/L3 cache sizes in UEFI and live
+`SMBiosData` (variable-length profile strings rebuilt with header length
+updated); x64 BYOVD helper virtual CPUID provider (IOCTL `0x00222008`) and
+virtualized DDR4 SPD cache/read/patch (IOCTL `0x00222004`/`0x0022200C`,
+0x50..0x57) built from patched SMBIOS Type 17; loader stats additions; CPU/SPD
+consistency booleans/hashes only. Host validation:
+`PYTHONPATH=src python3 -m pytest -q` (including
+`tests/test_cpu_spd_contract.py`, compiled CPU/SPD vectors normal +
+ASAN/UBSAN), UEFI/CfgCtl SMBIOS vectors; real-hardware validation pending.
+Residuals (honest): direct ring-3 CPUID instructions are not trapped globally
+(hypervisor/CPUID-faulting/firmware needed), direct MSR microcode / actual
+scheduler topology / live process environments / P-state clocks remain
+hardware-backed, WMI providers executing CPUID directly remain original;
+direct SPD SMBus EEPROM reads through chipset I/O ports/MMIO by third-party
+kernel drivers bypass the safe virtualized SPD cache; SPD writes, DDR5
+128-byte/SPD-hub banking beyond the 512-byte DDR4 image and raw timing bytes
+are not attempted; ARM64 has no kernel helper; normal reboot restores firmware
+SMBIOS.
 
 ## V5.0.0 release notes and validation status
 

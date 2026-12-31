@@ -233,6 +233,79 @@ It also carries the status/verify/preflight/repair/install robustness layer
   (`tests/test_status_verify_robustness_contract.py`) only; no hardware
   validation is claimed for this layer in this environment.
 
+## V5.0.1 CPU and SPD identity layer
+
+Implements the local CPU + SPD layer, integrated across `CfgCtl.cpp`,
+`OemCfgUefi.c`, the x64 BYOVD runtime helper `OemCfgFilter.c`/`OemCfgLoader.cpp`
+and `consistency-check.ps1`. DSE stays ON, Secure Boot stays OFF, no firmware
+is flashed and no auto-load task is added (manual two-phase remains).
+
+- **Shared CPU identity profile model**: 16 curated real CPU profiles (Intel,
+  AMD, ARM/Qualcomm, virtual, generic) selected deterministically by
+  `SHA-256("hwidlab/cpu-profile/v2/" + seed + ":" + vendor_class)[0] % count`
+  with the original ` @ x.xxGHz` suffix preserved and deterministic collision
+  advance when the selected profile equals the original. Each profile carries
+  vendor, SMBIOS/WMI manufacturer, brand string, CPUID family/model/stepping
+  signature, EDX feature flags, SMBIOS Processor Family (0x06) and Family 2
+  (0x28), cores/threads, base/max clock, L1/L2/L3 cache sizes and microcode
+  revision. The exact catalog and rule are mirrored in all three layers; host
+  golden vectors are in `tests/test_cpu_spd_vectors.c` and
+  `tests/test_cpu_spd_contract.py`.
+- **CfgCtl registry/WMI caches (journaled)**: every
+  `HARDWARE\DESCRIPTION\System\CentralProcessor\<N>` key now derives
+  `ProcessorNameString`, `Identifier` (vendor-family-model-stepping text),
+  `VendorIdentifier`, `ProcessorId` (EDX:EAX uppercase hex),
+  `FeatureSet`, `~MHz`, and `Update Revision` / `Previous Update Revision`
+  (profile microcode mixed with seed, zero-padded shape preserved). Registry
+  `Session Manager\Environment` copies `PROCESSOR_IDENTIFIER`,
+  `PROCESSOR_LEVEL`, `PROCESSOR_REVISION` are aligned journaledly. Apply hides
+  CPU identity values in logs (`<derived CPU identity>`), restore puts exact
+  originals back, and `scrub-net` idempotently re-derives all journaled CPU
+  values after boot because the volatile HARDWARE hive is rebuilt from CPUID.
+- **SMBIOS Type 4 + Type 7 alignment**: UEFI and live `mssmbios\Data\SMBiosData`
+  rewrite Type 4 Processor Information fields: family (0x06), CPUID
+  signature/feature bytes at 0x08..0x0F (`Win32_Processor.ProcessorId` /
+  CPUID-format source), canonical profile manufacturer (0x07) and version
+  (0x10, matching `ProcessorNameString`), external/max/current clocks
+  (0x12/0x14/0x16), core/enabled/thread counts (0x23..0x25 and 0x2A..0x2E),
+  Family 2 (0x28), and existing indexed serial/asset/part domains. Type 7 cache
+  structures have 16-bit and 32-bit installed/max sizes derived from the same
+  profile (level 1/2/3). CfgCtl supports variable-length canonical strings by
+  rebuilding the RawSMBIOSData table (header length updated, Type 127 kept,
+  journal/restore exact).
+- **x64 runtime helper (existing BYOVD loader)**: `OemCfgFilter.sys` now derives
+  the same CPU profile at DriverEntry from real CPUID vendor/brand + seed and
+  exposes a virtual CPUID leaf provider (leaf 0 vendor, leaf 1
+  signature/feature/flags, leaf 7, leaf 0x16 clocks, 0x80000000/1 and
+  0x80000002..4 brand string) via control IOCTL `0x00222008`; non-identity
+  leaves are not intercepted. It also builds a safe virtualized DDR4 SPD cache
+  (512-byte images, identity fields at 0x140..0x161 from the already-patched
+  SMBIOS Type 17 records, CRC16 at 0x7E and 0xFE) for populated DIMMs and serves
+  0x50..0x57 SMBus-style reads via IOCTL `0x00222004`; IOCTL `0x0022200C`
+  format-preservingly patches an existing SPD snapshot and repairs CRCs.
+  `OemCfgLoader stats` prints `cpuid_hook_active/cpuid_requests/cpuid_patched/
+  spd_cache_slots/spd_reads_served/spd_patched`.
+- **Consistency reporting**: `consistency-check.ps1` now parses `SmbiosType4`
+  and `SmbiosMemory` in C# and reports CPU/SPD alignment as booleans/hashes only
+  (`cpu.name_cache_matches_wmi`, `cpu.env_identifier==reg`,
+  `cpu.processor_id_shape`, registry ProcessorId shape, `INFO cpu.smbios_alignment`,
+  `INFO spd.type17_alignment`, `INFO spd.type17.present`) plus explicit residual
+  lines. No raw CPUID/ProcessorId/serial/part strings are printed.
+- **Honest hardware/firmware residuals**: direct ring-3/inline CPUID instructions
+  are not trapped globally (requires a hypervisor/CPUID-faulting VM-exit or
+  firmware); direct MSR reads (actual microcode), real scheduler core/thread
+  topology, P-state/clock hardware, and live per-process environment blocks
+  remain hardware/restart-bound. WMI providers that read SMBIOS Type 4 /
+  registry caches are covered; a provider that executes CPUID directly still
+  sees hardware CPUID leaves. Direct SPD SMBus EEPROM reads via chipset I/O
+  ports/MMIO by third-party kernel drivers bypass the driver's virtual SPD
+  cache (only the control-device IOCTL path serves the derived cache); SPD
+  writes, DDR5 1024-byte/SPD-hub banking and raw hardware timing bytes are not
+  attempted, and firmware SPD remains original. ARM64 keeps user-mode/UEFI-only
+  coverage (no kernel helper). SMBIOS Type 4/7 changes are volatile pre-boot /
+  cache changes; a normal reboot restores firmware tables.
+
+
 ## V5.0 identity realism, activation and cross-layer coherence (5.0.0)
 
 V5.0.0 is the post-4.5.27 release line. The build/verify scripts default to
@@ -1285,9 +1358,17 @@ validated in the same combined cycle (see below).
   unless TPM is hidden/disabled; Secure Boot/TPM2/VBS/HVCI/IOMMU anti-cheat
   requirements are never spoofed and are reported honestly as booleans.
 - [ ] CPUID / `Win32_Processor.ProcessorId` / CPU vendor-family-model-stepping,
-  core/clock/cache specs, actual microcode revision (4.5.15 only derives
-  cosmetic `ProcessorNameString` + microcode registry caches; full CPUID/MSR
-  spoofing needs hypervisor/firmware support)
+  core/clock/cache specs, actual microcode revision — V5.0.1 covers the local
+  surfaces with a shared 16-profile CPU catalog: CfgCtl journaled registry/WMI
+  caches (`ProcessorNameString`, `Identifier`, `VendorIdentifier`,
+  `ProcessorId`, `FeatureSet`, `~MHz`, microcode caches, `PROCESSOR_*` env
+  copies + boot `scrub-net` replay), UEFI + live SMBIOS Type 4
+  CPUID/family/Family2/version/manufacturer/clocks/cores/threads and Type 7
+  cache sizes, and x64 BYOVD helper virtual CPUID leaves via control IOCTL
+  `0x00222008`. Residual: direct ring-3/inline CPUID instructions are not
+  trapped globally (requires hypervisor/CPUID-faulting VM-exit or firmware),
+  direct MSR microcode, real scheduler topology, live process environments
+  and WMI providers that execute CPUID directly remain hardware-original.
 - [ ] GPU PCI ID / `PNPDeviceID` / VBIOS / driver version/date / GPU UUID / board
   serial — 4.5.10 derived registry PCI ID copies (`HardwareID`/`CompatibleIDs`/
   `MatchingDeviceId` as decoys), 4.5.11 derived registry VBIOS strings
@@ -1315,8 +1396,13 @@ validated in the same combined cycle (see below).
   NVRAM variables and real-hardware validation pending (see V5.0.1 firmware
   section above).
 - [ ] Direct RAM SPD EEPROM reads over SMBus/I2C (0x50–0x57): SMBIOS Type 17 is
-  spoofed (4.5.16) but hardware SPD stays original; SPD writes are unsafe and
-  the runtime filter sees only storage IOCTLs/IRPs, not chipset SMBus I/O.
+  spoofed (4.5.16) and V5.0.1 adds a safe virtualized DDR4 SPD cache in the
+  x64 BYOVD helper built from the patched Type 17 records (control IOCTL
+  `0x00222004` serves 0x50..0x57 reads; IOCTL `0x0022200C` patches existing
+  SPD snapshots + CRCs). Residual: third-party kernel drivers reading chipset
+  SMBus I/O ports/MMIO bypass this cache and still see hardware SPD; SPD
+  writes, DDR5 1024-byte/SPD-hub banking and raw timing bytes are not
+  attempted; ARM64 has no kernel helper.
 - [ ] `DigitalProductId` / Windows activation blobs / live activation state —
   V5.0.0 derives journaled `DigitalProductId` v2/v3 and `DigitalProductId4`
   registry caches (ProductId alignment, AdvancedPid, ActivationId, Hash256),

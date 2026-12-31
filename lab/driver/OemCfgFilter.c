@@ -36,6 +36,12 @@
 //   * IOCTL_STORAGE_FIRMWARE_GET_INFO (0x2D1C00): each STORAGE_HW_FIRMWARE_SLOT_INFO
 //       Revision[16] -> canonical per-disk 8-char revision token, NUL padded
 //       (Storage WMI FirmwareVersion / Get-StorageFirmwareInformation).
+//   * V5.0.1 CPU/SPD helper: shared CPU profile catalog (hwidlab/cpu-profile/v2)
+//       + virtual CPUID identity leaf provider (control IOCTL 0x00222008) and
+//       safe virtualized DDR4 SPD cache built from patched SMBIOS Type 17
+//       (read 0x50..0x57 via IOCTL 0x00222004; patch existing SPD 0x0022200C).
+//       Direct ring-3 CPUID and third-party SMBus port/MMIO reads remain
+//       documented hardware residuals (no hypervisor/firmware flash).
 //   * Additional IOCTL_STORAGE_QUERY_PROPERTY ids (v4.5.6):
 //       StorageAdapterSerialNumberProperty (57): printable ASCII wide serial ->
 //         same-length format-preserving derived token
@@ -101,6 +107,7 @@ typedef struct _GUID {
 #include <ntddstor.h>
 #include <ntddscsi.h>
 #include <ntdddisk.h>
+#include <intrin.h>
 #endif
 
 #include "OemCfgRuntime.h"
@@ -196,7 +203,25 @@ static WCHAR g_CtlLinkNameBuf[64];
  * dynamic-attach and new-IOCTL counters (mirrored in OemCfgLoader.cpp). */
 #define OEMCFG_IOCTL_STATS 0x00222000u
 /* Restore runtime hooks/data patches without detaching live disk filters. */
-#define OEMCFG_IOCTL_RUNTIME_RESTORE 0x00222004u
+#define OEMCFG_IOCTL_RUNTIME_RESTORE 0x00222014u
+/* V5.0.1 CPU/SPD virtual helper IOCTLs (METHOD_BUFFERED, FILE_ANY_ACCESS):
+ *   CPUID_QUERY: in {leaf,subleaf} out {leaf,subleaf,regs[4]}
+ *   SPD_READ:    in {address,offset,length} out {address,offset,length,data[]}
+ *   SPD_PATCH:   in/out 512-byte DDR4 SPD image (identity derived + CRC fixed) */
+#define OEMCFG_IOCTL_CPUID_QUERY 0x00222008u
+#define OEMCFG_IOCTL_SPD_READ    0x00222004u
+#define OEMCFG_IOCTL_SPD_PATCH   0x0022200Cu
+typedef struct _OEMCFG_CPUID_QUERY {
+    ULONG leaf;
+    ULONG subleaf;
+    ULONG regs[4];
+} OEMCFG_CPUID_QUERY, *POEMCFG_CPUID_QUERY;
+typedef struct _OEMCFG_SPD_READ_REQ {
+    ULONG address;
+    ULONG offset;
+    ULONG length;
+    UCHAR data[512];
+} OEMCFG_SPD_READ_REQ, *POEMCFG_SPD_READ_REQ;
 typedef struct _OEMCFG_STATS {
     ULONG magic;
     ULONG total_dev_control;
@@ -248,8 +273,18 @@ typedef struct _OEMCFG_STATS {
     ULONG runtime_guard_rejects;
     ULONG runtime_restore_all_ok;
     ULONG runtime_last_status;
+    ULONG cpuid_hook_active;
+    ULONG cpuid_requests;
+    ULONG cpuid_patched;
+    ULONG spd_cache_slots;
+    ULONG spd_reads_served;
+    ULONG spd_patched;
 } OEMCFG_STATS, *POEMCFG_STATS;
 static OEMCFG_STATS g_Stats = { 0x4F454D53u, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0 };
+static OEMCFG_CPU_PROFILE g_CpuProfile;
+static int g_CpuProfileValid = 0;
+static u8 g_SpdCache[8][OEMCFG_SPD_LEN];
+static ULONG g_SpdCacheSlots = 0;
 
 /* CTL_CODE(IOCTL_STORAGE_BASE=0x2D, 0x0700, METHOD_BUFFERED, FILE_ANY_ACCESS) */
 #define OEMCFG_IOCTL_FW_GET_INFO   0x002D1C00u
@@ -2603,6 +2638,625 @@ static ULONG OemCfgFilterClassifyStandardProperty(ULONG propertyId)
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// CPU identity + SPD virtual cache (V5.0.1 CPU/SPD layer, host-testable)
+//
+// The runtime helper derives a coherent CPU identity profile from the seed
+// and the original CPU vendor/brand class. The exact same profile catalog and
+// selection rule are mirrored in CfgCtl.cpp (registry/WMI caches and live
+// SMBIOS Type 4/7) and OemCfgUefi.c (firmware SMBIOS Type 4/7) so every view
+// agrees. CPUID identity leaves are exposed through the control-device
+// virtual CPUID query; direct ring-3 CPUID instructions still require a
+// hypervisor/CPUID-faulting trap and remain a documented residual.
+//
+// SPD: builds a safe virtualized DDR4 SPD image per populated DIMM from the
+// patched SMBIOS Type 17 identity (manufacturer/serial/part/JEDEC IDs,
+// capacity/speed) and serves 0x50..0x57 SMBus-style reads via the control
+// device. Existing SPD snapshots can be format-preservingly patched + CRC
+// repaired. Direct hardware SMBus port/MMIO reads by third-party kernel
+// drivers remain a documented residual.
+// ---------------------------------------------------------------------------
+typedef struct _OEMCFG_CPU_PROFILE {
+    const char *brand;
+    const char *vendor;
+    const char *manufacturer;
+    u8 family;
+    u8 model;
+    u8 stepping;
+    u32 signature;
+    u32 feature_edx;
+    u8 family_enum;
+    USHORT family2_enum;
+    USHORT cores;
+    USHORT threads;
+    USHORT base_mhz;
+    USHORT max_mhz;
+    u32 microcode;
+    u32 l1_kb;
+    u32 l2_kb;
+    u32 l3_kb;
+} OEMCFG_CPU_PROFILE;
+
+static const OEMCFG_CPU_PROFILE kCpuIntelProfiles[] = {
+    {"Intel(R) Core(TM) i7-1165G7", "GenuineIntel", "Intel(R) Corporation",
+     6, 140, 1, 0x000806C1u, 0xBFEBFBFFu, 0xC6, 0x0302u, 4, 8, 2800, 4700,
+     0x000000B4u, 320, 5120, 12288},
+    {"Intel(R) Core(TM) i5-12400", "GenuineIntel", "Intel(R) Corporation",
+     6, 151, 2, 0x00090672u, 0xBFEBFBFFu, 0xCD, 0x0301u, 6, 12, 2500, 4400,
+     0x00000032u, 480, 7680, 18432},
+    {"Intel(R) Core(TM) i9-13900K", "GenuineIntel", "Intel(R) Corporation",
+     6, 183, 1, 0x000B0671u, 0xBFEBFBFFu, 0xCF, 0x0303u, 24, 32, 3000, 5800,
+     0x00000113u, 1920, 32768, 36864},
+    {"Intel(R) Xeon(R) Silver 4314 CPU", "GenuineIntel", "Intel(R) Corporation",
+     6, 106, 4, 0x000606A4u, 0xBFEBFBFFu, 0xB3, 0x0000u, 16, 32, 2400, 3400,
+     0x0D000375u, 1280, 20480, 24576}
+};
+static const OEMCFG_CPU_PROFILE kCpuAmdProfiles[] = {
+    {"AMD Ryzen 5 5600X 6-Core Processor", "AuthenticAMD", "Advanced Micro Devices, Inc.",
+     25, 33, 0, 0x00A20F10u, 0x178BFBFFu, 0x6B, 0x0000u, 6, 12, 3700, 4600,
+     0x0A201025u, 384, 3072, 32768},
+    {"AMD Ryzen 7 5800X 8-Core Processor", "AuthenticAMD", "Advanced Micro Devices, Inc.",
+     25, 33, 0, 0x00A20F10u, 0x178BFBFFu, 0x6B, 0x0000u, 8, 16, 3800, 4700,
+     0x0A201025u, 512, 4096, 32768},
+    {"AMD Ryzen 9 7945HX with Radeon Graphics", "AuthenticAMD", "Advanced Micro Devices, Inc.",
+     25, 97, 1, 0x00A60F11u, 0x178BFBFFu, 0x6B, 0x0000u, 16, 32, 2500, 5400,
+     0x0A201025u, 1024, 16384, 65536},
+    {"AMD EPYC 7543 32-Core Processor", "AuthenticAMD", "Advanced Micro Devices, Inc.",
+     25, 1, 1, 0x00A00F11u, 0x178BFBFFu, 0x6B, 0x0000u, 32, 64, 2800, 3700,
+     0x0A201025u, 2048, 16384, 262144}
+};
+static const OEMCFG_CPU_PROFILE kCpuArmProfiles[] = {
+    {"Snapdragon(R) X Elite - X1E78100 - Qualcomm(R) Oryon(TM) CPU", "Qualcomm",
+     "Qualcomm Technologies, Inc.", 0xFE, 0, 0, 0x00000000u, 0x00000000u,
+     0xFE, 0x0101u, 12, 12, 3400, 4200, 0x00000000u, 0, 12288, 0},
+    {"Snapdragon(R) 8cx Gen 3 Compute Platform", "Qualcomm",
+     "Qualcomm Technologies, Inc.", 0xFE, 0, 0, 0x00000000u, 0x00000000u,
+     0xFE, 0x0101u, 8, 8, 2400, 3000, 0x00000000u, 512, 2048, 0},
+    {"Neoverse-N1", "ARM", "Arm Limited", 0xFE, 0, 0, 0x00000000u, 0x00000000u,
+     0xFE, 0x0101u, 16, 16, 2000, 2600, 0x00000000u, 1024, 8192, 32768}
+};
+static const OEMCFG_CPU_PROFILE kCpuVirtualProfiles[] = {
+    {"Intel(R) Xeon(R) Platinum 8375C CPU", "GenuineIntel", "Intel(R) Corporation",
+     6, 106, 6, 0x000606A6u, 0xBFEBFBFFu, 0xB3, 0x0000u, 32, 64, 2900, 3500,
+     0x0D000375u, 2560, 40960, 55296},
+    {"AMD EPYC 7R13 Processor", "AuthenticAMD", "Advanced Micro Devices, Inc.",
+     25, 1, 1, 0x00A00F11u, 0x178BFBFFu, 0x6B, 0x0000u, 48, 96, 2650, 3725,
+     0x0A201025u, 3072, 24576, 196608},
+    {"Intel(R) Xeon(R) Gold 6248R CPU", "GenuineIntel", "Intel(R) Corporation",
+     6, 85, 7, 0x00050657u, 0xBFEBFBFFu, 0xB3, 0x0000u, 24, 48, 3000, 4000,
+     0x05003604u, 1536, 24576, 36864}
+};
+static const OEMCFG_CPU_PROFILE kCpuGenericProfiles[] = {
+    {"Intel(R) Core(TM) i5-10400 CPU", "GenuineIntel", "Intel(R) Corporation",
+     6, 165, 5, 0x000A0655u, 0xBFEBFBFFu, 0xCD, 0x0301u, 6, 12, 2900, 4300,
+     0x000000ECu, 384, 1536, 12288},
+    {"AMD Ryzen 5 3600 6-Core Processor", "AuthenticAMD", "Advanced Micro Devices, Inc.",
+     25, 113, 0, 0x00A70F10u, 0x178BFBFFu, 0x6B, 0x0000u, 6, 12, 3600, 4200,
+     0x08701021u, 384, 3072, 32768}
+};
+
+static int OemCfgFilterCpuTextHas(const char *a, const char *b, const char *needle)
+{
+    return (a != NULL && OemCfgFilterContainsCI(a, needle)) ||
+           (b != NULL && OemCfgFilterContainsCI(b, needle));
+}
+
+/* Same class order as CfgCtl.cpp CpuClassForText() and OemCfgUefi.c. */
+static const char *OemCfgFilterCpuClassFromText(const char *version, const char *manufacturer)
+{
+    if (OemCfgFilterCpuTextHas(version, manufacturer, "qemu") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "virtual") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "kvm") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "vmware") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "hyper-v")) return "virtual";
+    if (OemCfgFilterCpuTextHas(version, manufacturer, "amd") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "ryzen") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "epyc") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "athlon") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "sempron") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "authenticamd") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "fx-")) return "amd";
+    if (OemCfgFilterCpuTextHas(version, manufacturer, "intel") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "xeon") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "pentium") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "celeron") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "genuineintel")) return "intel";
+    if (OemCfgFilterCpuTextHas(version, manufacturer, "arm") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "qualcomm") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "snapdragon") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "oryon") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "cortex") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "neoverse") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "apple") ||
+        OemCfgFilterCpuTextHas(version, manufacturer, "mediatek")) return "arm";
+    return "generic";
+}
+
+static void OemCfgFilterCpuProfileSet(const char *cls, const OEMCFG_CPU_PROFILE **items,
+                                      ULONG *count)
+{
+    if (strcmp(cls, "virtual") == 0) {
+        *items = kCpuVirtualProfiles;
+        *count = (ULONG)(sizeof(kCpuVirtualProfiles) / sizeof(kCpuVirtualProfiles[0]));
+    } else if (strcmp(cls, "amd") == 0) {
+        *items = kCpuAmdProfiles;
+        *count = (ULONG)(sizeof(kCpuAmdProfiles) / sizeof(kCpuAmdProfiles[0]));
+    } else if (strcmp(cls, "intel") == 0) {
+        *items = kCpuIntelProfiles;
+        *count = (ULONG)(sizeof(kCpuIntelProfiles) / sizeof(kCpuIntelProfiles[0]));
+    } else if (strcmp(cls, "arm") == 0) {
+        *items = kCpuArmProfiles;
+        *count = (ULONG)(sizeof(kCpuArmProfiles) / sizeof(kCpuArmProfiles[0]));
+    } else {
+        *items = kCpuGenericProfiles;
+        *count = (ULONG)(sizeof(kCpuGenericProfiles) / sizeof(kCpuGenericProfiles[0]));
+    }
+}
+
+static const char *OemCfgFilterCpuClockSuffix(const char *orig)
+{
+    ULONG i, n = 0, last = 0xFFFFFFFFu;
+    if (orig == NULL) return "";
+    while (orig[n] != 0) n++;
+    for (i = 0; i + 2 < n; ++i) {
+        if (orig[i] == ' ' && orig[i + 1] == '@' && orig[i + 2] == ' ') last = i;
+    }
+    return (last == 0xFFFFFFFFu) ? "" : orig + last;
+}
+
+/* Deterministic profile selection: SHA-256("hwidlab/cpu-profile/v2/"+seed+":"+class)[0].
+ * If the selected brand+suffix equals the original string, advance to the next
+ * profile in the same class (same rule in CfgCtl/UEFI). */
+static const OEMCFG_CPU_PROFILE *OemCfgFilterSelectCpuProfile(const char *seed,
+                                                              const char *version,
+                                                              const char *manufacturer)
+{
+    const char *cls = OemCfgFilterCpuClassFromText(version, manufacturer);
+    const OEMCFG_CPU_PROFILE *items = NULL;
+    ULONG count = 0, start, attempt;
+    char key[256];
+    char orig[96];
+    ULONG pos = 0, olen = 0;
+    u8 digest[32];
+    const char *p;
+
+    OemCfgFilterCpuProfileSet(cls, &items, &count);
+    if (items == NULL || count == 0) return NULL;
+    if (seed == NULL) seed = "";
+    for (p = "hwidlab/cpu-profile/v2/"; *p && pos < sizeof(key) - 1; ++p) key[pos++] = *p;
+    for (p = seed; *p && pos < sizeof(key) - 1; ++p) key[pos++] = *p;
+    if (pos < sizeof(key) - 1) key[pos++] = ':';
+    for (p = cls; *p && pos < sizeof(key) - 1; ++p) key[pos++] = *p;
+    key[pos] = 0;
+    Sha256((const u8 *)key, (ULONG)pos, digest);
+    start = (ULONG)digest[0] % count;
+    if (version != NULL) {
+        while (version[olen] != 0 && olen + 1 < sizeof(orig)) { orig[olen] = version[olen]; ++olen; }
+        while (olen > 0 && (orig[olen - 1] == ' ' || orig[olen - 1] == '\t')) --olen;
+        orig[olen] = 0;
+    } else {
+        orig[0] = 0;
+    }
+    for (attempt = 0; attempt < count; ++attempt) {
+        const OEMCFG_CPU_PROFILE *cand = &items[(start + attempt) % count];
+        const char *suffix = OemCfgFilterCpuClockSuffix(orig);
+        char full[160];
+        ULONG fp = 0, k;
+        for (k = 0; cand->brand[k] && fp < sizeof(full) - 1; ++k) full[fp++] = cand->brand[k];
+        for (k = 0; suffix[k] && fp < sizeof(full) - 1; ++k) full[fp++] = suffix[k];
+        full[fp] = 0;
+        if (strcmp(full, orig) != 0) return cand;
+    }
+    return &items[start];
+}
+
+static void OemCfgFilterDeriveCpuBrand(const char *seed, const char *version,
+                                       const char *manufacturer, char *out, ULONG cap)
+{
+    const OEMCFG_CPU_PROFILE *prof = OemCfgFilterSelectCpuProfile(seed, version, manufacturer);
+    const char *suffix;
+    ULONG pos = 0, k;
+    if (out == NULL || cap == 0) return;
+    out[0] = 0;
+    if (prof == NULL) return;
+    if (version == NULL || version[0] == 0) return;
+    suffix = OemCfgFilterCpuClockSuffix(version);
+    for (k = 0; prof->brand[k] && pos + 1 < cap; ++k) out[pos++] = prof->brand[k];
+    for (k = 0; suffix[k] && pos + 1 < cap; ++k) out[pos++] = suffix[k];
+    out[pos] = 0;
+}
+
+static void OemCfgFilterCpuProcessorIdText(const OEMCFG_CPU_PROFILE *prof, char *out, ULONG cap)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    ULONG i;
+    if (out == NULL || cap < 17 || prof == NULL) { if (cap) out[0] = 0; return; }
+    for (i = 0; i < 8; ++i) out[i] = hex[(prof->feature_edx >> (28 - i * 4)) & 0xF];
+    for (i = 0; i < 8; ++i) out[8 + i] = hex[(prof->signature >> (28 - i * 4)) & 0xF];
+    out[16] = 0;
+}
+
+/* Virtual CPUID leaf provider: identity leaves are derived from the selected
+ * profile; non-identity leaves return 0 and leave regs untouched. */
+static int OemCfgFilterVirtualCpuid(const OEMCFG_CPU_PROFILE *prof, u32 leaf, u32 subleaf,
+                                    u32 regs[4])
+{
+    u32 a = 0, b = 0, c = 0, d = 0;
+    if (prof == NULL || regs == NULL) return 0;
+    if (leaf == 0) {
+        const char *v = prof->vendor;
+        a = 0x16u;
+        b = ((u32)(u8)v[0]) | ((u32)(u8)v[1] << 8) | ((u32)(u8)v[2] << 16) | ((u32)(u8)v[3] << 24);
+        d = ((u32)(u8)v[4]) | ((u32)(u8)v[5] << 8) | ((u32)(u8)v[6] << 16) | ((u32)(u8)v[7] << 24);
+        c = ((u32)(u8)v[8]) | ((u32)(u8)v[9] << 8) | ((u32)(u8)v[10] << 16) | ((u32)(u8)v[11] << 24);
+    } else if (leaf == 1) {
+        u32 threads = prof->threads ? prof->threads : 1;
+        a = prof->signature;
+        b = 0x00080000u | ((threads & 0xFFu) << 16) | (1u << 24);
+        c = 0x7FFAFBBFu;
+        d = prof->feature_edx;
+    } else if (leaf == 7) {
+        a = 0; b = 0; c = 0; d = 0;
+        if (subleaf != 0) return 0;
+    } else if (leaf == 0x16u) {
+        a = prof->base_mhz;
+        b = prof->max_mhz;
+        c = 100;
+        d = 0;
+    } else if (leaf == 0x40000000u) {
+        return 0;
+    } else if (leaf == 0x80000000u) {
+        a = 0x80000008u; b = 0; c = 0; d = 0;
+    } else if (leaf == 0x80000001u) {
+        a = 0; b = 0; c = 0; d = prof->feature_edx;
+    } else if (leaf >= 0x80000002u && leaf <= 0x80000004u) {
+        char brand[49];
+        ULONG off = (ULONG)(leaf - 0x80000002u) * 16u, k;
+        for (k = 0; k < 48; ++k) brand[k] = ' ';
+        for (k = 0; prof->brand[k] && k < 48; ++k) brand[k] = prof->brand[k];
+        brand[48] = 0;
+        a = ((u32)(u8)brand[off + 0]) | ((u32)(u8)brand[off + 1] << 8) |
+            ((u32)(u8)brand[off + 2] << 16) | ((u32)(u8)brand[off + 3] << 24);
+        b = ((u32)(u8)brand[off + 4]) | ((u32)(u8)brand[off + 5] << 8) |
+            ((u32)(u8)brand[off + 6] << 16) | ((u32)(u8)brand[off + 7] << 24);
+        c = ((u32)(u8)brand[off + 8]) | ((u32)(u8)brand[off + 9] << 8) |
+            ((u32)(u8)brand[off + 10] << 16) | ((u32)(u8)brand[off + 11] << 24);
+        d = ((u32)(u8)brand[off + 12]) | ((u32)(u8)brand[off + 13] << 8) |
+            ((u32)(u8)brand[off + 14] << 16) | ((u32)(u8)brand[off + 15] << 24);
+    } else {
+        return 0;
+    }
+    regs[0] = a; regs[1] = b; regs[2] = c; regs[3] = d;
+    return 1;
+}
+
+/* ---------------- SPD virtual cache helpers ---------------- */
+#define OEMCFG_SPD_LEN 512u
+#define OEMCFG_SPD_BASE_ADDR 0x50u
+#define OEMCFG_SPD_DDR4_TYPE 0x0Cu
+
+typedef struct _OEMCFG_DIMM_INFO {
+    USHORT handle;
+    USHORT capacity_mb;
+    USHORT speed_mts;
+    u8 form_factor;
+    u8 memory_type;
+    USHORT module_mfg_id;
+    USHORT module_prod_id;
+    USHORT ctrl_mfg_id;
+    USHORT ctrl_prod_id;
+    char manufacturer[32];
+    char serial[32];
+    char part[32];
+} OEMCFG_DIMM_INFO;
+
+static USHORT OemCfgFilterRd16(const u8 *p)
+{
+    return (USHORT)((USHORT)p[0] | ((USHORT)p[1] << 8));
+}
+
+static void OemCfgFilterWr16(u8 *p, USHORT v) { p[0] = (u8)(v & 0xFF); p[1] = (u8)(v >> 8); }
+
+static USHORT OemCfgFilterSpdCrc16(const u8 *data, ULONG len)
+{
+    USHORT crc = 0;
+    ULONG i;
+    int bit;
+    if (data == NULL) return 0;
+    for (i = 0; i < len; ++i) {
+        crc ^= (USHORT)((USHORT)data[i] << 8);
+        for (bit = 0; bit < 8; ++bit) {
+            if (crc & 0x8000u) crc = (USHORT)((crc << 1) ^ 0x1021u);
+            else crc = (USHORT)(crc << 1);
+        }
+    }
+    return crc;
+}
+
+static void OemCfgFilterSpdCopyField(char *dst, ULONG width, const char *src)
+{
+    ULONG i;
+    char c;
+    for (i = 0; i < width; ++i) dst[i] = ' ';
+    if (src == NULL) return;
+    for (i = 0; i < width && src[i] != 0; ++i) {
+        c = src[i];
+        if ((unsigned char)c < 0x20 || (unsigned char)c > 0x7E) c = ' ';
+        dst[i] = c;
+    }
+    while (width > 0 && dst[width - 1] == ' ') --width;
+}
+
+static u32 OemCfgFilterSpdSerialFromText(const char *seed, ULONG index, const char *serial, u8 out[32])
+{
+    char key[256];
+    ULONG pos = 0;
+    const char *p;
+    for (p = "hwidlab/cpu-spd/v1/serial:"; *p && pos < sizeof(key) - 1; ++p) key[pos++] = *p;
+    for (p = seed ? seed : ""; *p && pos < sizeof(key) - 1; ++p) key[pos++] = *p;
+    if (pos < sizeof(key) - 1) key[pos++] = ':';
+    key[pos++] = (char)('0' + (index % 10));
+    if (pos < sizeof(key) - 1) key[pos++] = ':';
+    for (p = serial ? serial : ""; *p && pos < sizeof(key) - 1; ++p) key[pos++] = *p;
+    key[pos] = 0;
+    Sha256((const u8 *)key, (ULONG)pos, out);
+    return OemCfgFilterRd32(out);
+}
+
+static void OemCfgFilterSpdFillTemplate(u8 out[OEMCFG_SPD_LEN])
+{
+    RtlZeroMemory(out, OEMCFG_SPD_LEN);
+    out[0] = 0x23; /* bytes used / total */
+    out[1] = 0x11; /* SPD revision 1.1 */
+    out[2] = OEMCFG_SPD_DDR4_TYPE;
+    out[3] = 0x01; /* UDIMM */
+    out[4] = 0x85; /* density/banks */
+    out[5] = 0x29; /* addressing */
+    out[6] = 0x00;
+    out[7] = 0x00;
+    out[8] = 0x00;
+    out[9] = 0x00;
+    out[10] = 0x00;
+    out[11] = 0x00;
+    out[12] = 0x0A; /* tCKAVGmin */
+    out[13] = 0x00;
+    out[14] = 0x0C; /* tCKAVGmax */
+    out[15] = 0x00;
+}
+
+static void OemCfgFilterSpdFinalizeCrc(u8 out[OEMCFG_SPD_LEN])
+{
+    OemCfgFilterWr16(out + 126, OemCfgFilterSpdCrc16(out, 126));
+    OemCfgFilterWr16(out + 254, OemCfgFilterSpdCrc16(out + 128, 126));
+}
+
+static void OemCfgFilterSpdFillIdentity(u8 out[OEMCFG_SPD_LEN], const char *seed, ULONG index,
+                                        const OEMCFG_DIMM_INFO *dimm)
+{
+    u8 h[32];
+    char key[256];
+    ULONG pos = 0, i;
+    const char *p;
+    USHORT mfg_id = 0, dram_id = 0;
+    u32 serial = 0;
+    USHORT rev = 0;
+
+    for (p = "hwidlab/cpu-spd/v1/identity:"; *p && pos < sizeof(key) - 1; ++p) key[pos++] = *p;
+    for (p = seed ? seed : ""; *p && pos < sizeof(key) - 1; ++p) key[pos++] = *p;
+    if (pos < sizeof(key) - 1) key[pos++] = ':';
+    key[pos++] = (char)('0' + (index % 10));
+    key[pos] = 0;
+    Sha256((const u8 *)key, (ULONG)pos, h);
+
+    if (dimm != NULL && dimm->module_mfg_id != 0) mfg_id = dimm->module_mfg_id;
+    else mfg_id = (USHORT)(0x8001u | ((USHORT)h[0] << 8) | h[1]);
+    if (dimm != NULL && dimm->ctrl_mfg_id != 0) dram_id = dimm->ctrl_mfg_id;
+    else dram_id = (USHORT)(0x8001u | ((USHORT)h[2] << 8) | h[3]);
+    if (dram_id == mfg_id) dram_id ^= 0x0101u;
+
+    if (dimm != NULL && dimm->serial[0] != 0) {
+        serial = OemCfgFilterSpdSerialFromText(seed, index, dimm->serial, h);
+    } else {
+        serial = OemCfgFilterRd32(h + 4);
+    }
+    if (serial == 0) serial = 0xA5C30001u ^ (u32)index;
+    rev = (USHORT)(h[8] | ((USHORT)h[9] << 8));
+    if (rev == 0) rev = 0x0101u;
+
+    OemCfgFilterWr16(out + 320, mfg_id);
+    out[322] = (u8)(h[10] % 8); /* manufacturing location */
+    out[323] = (u8)(24 + (h[11] % 4)); /* year since 2000 */
+    out[324] = (u8)(1 + (h[12] % 52)); /* week */
+    OemCfgFilterWr32(out + 325, serial);
+    if (dimm != NULL && dimm->part[0] != 0) {
+        OemCfgFilterSpdCopyField((char *)out + 329, 20, dimm->part);
+    } else {
+        char token[24];
+        for (i = 0; i < 20; ++i) {
+            if (i < 8) token[i] = kCrockford[h[(13 + i) % 32] & 31];
+            else token[i] = (char)('0' + (h[(13 + i) % 32] % 10));
+        }
+        token[20] = 0;
+        OemCfgFilterSpdCopyField((char *)out + 329, 20, token);
+    }
+    OemCfgFilterWr16(out + 349, rev);
+    OemCfgFilterWr16(out + 351, dram_id);
+    out[353] = (u8)(h[14] & 0x0F);
+    out[354] = (u8)(dimm != NULL ? (dimm->capacity_mb & 0xFF) : 0);
+    out[355] = (u8)(dimm != NULL ? ((dimm->speed_mts >> 8) & 0xFF) : 0);
+    out[356] = (u8)(dimm != NULL ? (dimm->speed_mts & 0xFF) : 0);
+}
+
+static void OemCfgFilterSpdBuildVirtual(const char *seed, ULONG index,
+                                        const OEMCFG_DIMM_INFO *dimm, u8 out[OEMCFG_SPD_LEN])
+{
+    OemCfgFilterSpdFillTemplate(out);
+    OemCfgFilterSpdFillIdentity(out, seed, index, dimm);
+    OemCfgFilterSpdFinalizeCrc(out);
+}
+
+static void OemCfgFilterSpdDerivePattern(const char *seed, const char *domain,
+                                         const char *orig, char *out)
+{
+    u8 digest[32], tmp[32];
+    ULONG i, idx = 0;
+    OemCfgFilterBuildDigest("hwidlab/cpu-spd/v1/", domain, seed ? seed : "", orig,
+                            OemCfgFilterStrLen(orig, OEMCFG_HASH_MAX), digest);
+    for (i = 0; orig[i] != 0; ++i) {
+        char c = orig[i];
+        if (idx >= 32) {
+            RtlCopyMemory(tmp, digest, 32);
+            Sha256(tmp, 32, digest);
+            idx = 0;
+        }
+        if (c >= '0' && c <= '9') out[i] = (char)('0' + (digest[idx++] % 10));
+        else if (c >= 'A' && c <= 'Z') out[i] = (char)('A' + (digest[idx++] % 26));
+        else if (c >= 'a' && c <= 'z') out[i] = (char)('a' + (digest[idx++] % 26));
+        else out[i] = c;
+    }
+    out[i] = 0;
+}
+
+/* Patch an existing SPD snapshot in place: format-preserving identity fields
+ * + recomputed CRCs; all non-identity (timing/topology) bytes are preserved. */
+static int OemCfgFilterSpdPatchExisting(const char *seed, ULONG index, u8 *spd, ULONG len)
+{
+    char part[21], derived[21], origser[9];
+    u8 h[32];
+    char key[256];
+    ULONG pos = 0, i;
+    const char *p;
+    u32 serial;
+    USHORT mfg, dram, rev;
+    if (spd == NULL || len < OEMCFG_SPD_LEN) return 0;
+    for (i = 0; i < 20; ++i) {
+        char c = (char)spd[329 + i];
+        if (c == 0) c = ' ';
+        part[i] = c;
+    }
+    part[20] = 0;
+    while (i > 0 && part[i - 1] == ' ') --i;
+    part[i] = 0;
+    OemCfgFilterSpdDerivePattern(seed, "part", part, derived);
+    for (i = 0; i < 20; ++i) spd[329 + i] = (derived[i] != 0 && (unsigned char)derived[i] >= 0x20) ? (u8)derived[i] : (u8)' ';
+    for (i = 0; i < 8; ++i) origser[i] = (char)('0' + ((spd[325 + (i / 2)] >> ((i & 1) * 4)) & 0xF));
+    origser[8] = 0;
+    serial = OemCfgFilterSpdSerialFromText(seed, index, origser, h);
+    if (serial == OemCfgFilterRd32(spd + 325)) serial ^= 0x00000001u;
+    OemCfgFilterWr32(spd + 325, serial);
+    pos = 0;
+    for (p = "hwidlab/cpu-spd/v1/patch:"; *p && pos < sizeof(key) - 1; ++p) key[pos++] = *p;
+    for (p = seed ? seed : ""; *p && pos < sizeof(key) - 1; ++p) key[pos++] = *p;
+    key[pos++] = ':'; key[pos++] = (char)('0' + (index % 10));
+    key[pos] = 0;
+    Sha256((const u8 *)key, (ULONG)pos, h);
+    mfg = (USHORT)(0x8001u | ((USHORT)h[0] << 8) | h[1]);
+    dram = (USHORT)(0x8002u | ((USHORT)h[2] << 8) | h[3]);
+    rev = (USHORT)(h[4] | ((USHORT)h[5] << 8));
+    if (rev == 0) rev = 0x0101u;
+    OemCfgFilterWr16(spd + 320, mfg);
+    OemCfgFilterWr16(spd + 351, dram);
+    OemCfgFilterWr16(spd + 349, rev);
+    spd[353] = (u8)(h[6] & 0x0F);
+    OemCfgFilterSpdFinalizeCrc(spd);
+    return 1;
+}
+
+/* Serve an SMBus-style SPD read from a virtualized 512-byte image. Address
+ * must be one of the SPD EEPROM 7-bit addresses 0x50..0x57; read must stay
+ * inside the image. Returns 1 and copies outLen bytes on success. */
+static int OemCfgFilterSpdSMBusRead(const u8 *image, ULONG imageLen, ULONG addr7,
+                                    ULONG offset, u8 *out, ULONG outLen)
+{
+    if (image == NULL || out == NULL || outLen == 0) return 0;
+    if (addr7 < OEMCFG_SPD_BASE_ADDR || addr7 > 0x57u) return 0;
+    if (imageLen < OEMCFG_SPD_LEN || offset >= imageLen) return 0;
+    if (outLen > imageLen - offset) return 0;
+    RtlCopyMemory(out, image + offset, outLen);
+    return 1;
+}
+
+/* Parse RawSMBIOSData (8-byte header + table) and extract populated Type 17
+ * DIMM identity records (used to build the virtual SPD cache from the already
+ * patched SMBiosData registry value). Returns populated-slot count. */
+static ULONG OemCfgFilterSmbiosStr(const u8 *tab, ULONG tlen, ULONG strStart, u32 idx,
+                                   char *out, ULONG cap)
+{
+    ULONG p = strStart, cur = 1;
+    if (out == NULL || cap == 0) return 0;
+    out[0] = 0;
+    if (idx == 0) return 0;
+    while (p < tlen) {
+        ULONG st;
+        if (tab[p] == 0) return 0;
+        st = p;
+        while (p < tlen && tab[p] != 0) ++p;
+        if (cur == idx) {
+            ULONG n = p - st, k;
+            if (n > cap - 1) n = cap - 1;
+            for (k = 0; k < n; ++k) {
+                char c = (char)tab[st + k];
+                out[k] = ((unsigned char)c >= 0x20 && (unsigned char)c <= 0x7E) ? c : ' ';
+            }
+            out[n] = 0;
+            return n;
+        }
+        ++cur;
+        if (p < tlen) ++p;
+    }
+    return 0;
+}
+
+static ULONG OemCfgFilterParseSmbiosType17(const u8 *blob, ULONG blobLen,
+                                           OEMCFG_DIMM_INFO *out, ULONG maxOut)
+{
+    ULONG tlen, p = 0, count = 0;
+    if (blob == NULL || blobLen < 12 || out == NULL || maxOut == 0) return 0;
+    tlen = OemCfgFilterRd32(blob + 4);
+    if (tlen < 4 || tlen > blobLen - 8) return 0;
+    {
+        const u8 *tab = blob + 8;
+        while (p + 4 <= tlen) {
+            u8 type = tab[p];
+            u8 slen = tab[p + 1];
+            ULONG q, qe, strStart;
+            if (slen < 4 || p + slen > tlen) break;
+            q = p + slen;
+            qe = q;
+            while (qe + 1 < tlen && !(tab[qe] == 0 && tab[qe + 1] == 0)) ++qe;
+            if (qe + 1 >= tlen) break;
+            strStart = q;
+            if (type == 17 && slen >= 0x1B && count < maxOut) {
+                const u8 *f = tab + p;
+                USHORT size = OemCfgFilterRd16(f + 0x0C);
+                u32 extSize = (slen >= 0x20) ? OemCfgFilterRd32(f + 0x1C) : 0;
+                USHORT cap = (size != 0xFFFFu) ? (USHORT)(size & 0x7FFFu) : 0;
+                if (cap == 0 && extSize != 0) cap = (USHORT)(extSize > 0xFFFFu ? 0xFFFFu : extSize);
+                if (cap != 0) {
+                    OEMCFG_DIMM_INFO *d = &out[count];
+                    RtlZeroMemory(d, sizeof(*d));
+                    d->handle = OemCfgFilterRd16(f + 2);
+                    d->capacity_mb = cap;
+                    d->form_factor = f[0x0E];
+                    d->memory_type = f[0x12];
+                    d->speed_mts = OemCfgFilterRd16(f + 0x15);
+                    OemCfgFilterSmbiosStr(tab, tlen, strStart, f[0x17], d->manufacturer, sizeof(d->manufacturer));
+                    OemCfgFilterSmbiosStr(tab, tlen, strStart, f[0x18], d->serial, sizeof(d->serial));
+                    OemCfgFilterSmbiosStr(tab, tlen, strStart, f[0x1A], d->part, sizeof(d->part));
+                    if (slen >= 0x2E) d->module_mfg_id = OemCfgFilterRd16(f + 0x2C);
+                    if (slen >= 0x30) d->module_prod_id = OemCfgFilterRd16(f + 0x2E);
+                    if (slen >= 0x32) d->ctrl_mfg_id = OemCfgFilterRd16(f + 0x30);
+                    if (slen >= 0x34) d->ctrl_prod_id = OemCfgFilterRd16(f + 0x32);
+                    count++;
+                }
+            }
+            p = qe + 2;
+            if (type == 127) break;
+        }
+    }
+    return count;
+}
+
 #ifndef OEMCFG_HOST_TEST
 static POEMCFG_PATCH_CTX OemCfgFilterPrepareBuffered(OEMCFG_PATCH_KIND kind, PVOID data, ULONG len,
                                                    PUCHAR cdb, UCHAR cdbLen)
@@ -2877,6 +3531,68 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
                 Irp->IoStatus.Information = (ULONG)sizeof(ULONG);
             }
             Irp->IoStatus.Status = (rc == OEMCFG_RUNTIME_OK) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return Irp->IoStatus.Status;
+        }
+        if (code == OEMCFG_IOCTL_CPUID_QUERY &&
+            irpSp->Parameters.DeviceIoControl.InputBufferLength >= sizeof(OEMCFG_CPUID_QUERY) &&
+            irpSp->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(OEMCFG_CPUID_QUERY) &&
+            Irp->AssociatedIrp.SystemBuffer != NULL) {
+            POEMCFG_CPUID_QUERY q = (POEMCFG_CPUID_QUERY)Irp->AssociatedIrp.SystemBuffer;
+            u32 r[4] = { 0, 0, 0, 0 };
+            InterlockedIncrement((LONG*)&g_Stats.cpuid_requests);
+            if (g_CpuProfileValid &&
+                OemCfgFilterVirtualCpuid(&g_CpuProfile, q->leaf, q->subleaf, r)) {
+                q->regs[0] = r[0]; q->regs[1] = r[1]; q->regs[2] = r[2]; q->regs[3] = r[3];
+                InterlockedIncrement((LONG*)&g_Stats.cpuid_patched);
+                Irp->IoStatus.Information = sizeof(*q);
+                Irp->IoStatus.Status = STATUS_SUCCESS;
+            } else {
+                Irp->IoStatus.Information = 0;
+                Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+            }
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return Irp->IoStatus.Status;
+        }
+        if (code == OEMCFG_IOCTL_SPD_READ &&
+            irpSp->Parameters.DeviceIoControl.InputBufferLength >= 12 &&
+            irpSp->Parameters.DeviceIoControl.OutputBufferLength >= 12 &&
+            Irp->AssociatedIrp.SystemBuffer != NULL) {
+            POEMCFG_SPD_READ_REQ q = (POEMCFG_SPD_READ_REQ)Irp->AssociatedIrp.SystemBuffer;
+            ULONG outCap = irpSp->Parameters.DeviceIoControl.OutputBufferLength;
+            ULONG addr = q->address, off = q->offset, reqLen = q->length;
+            ULONG slot = (addr >= OEMCFG_SPD_BASE_ADDR) ? (addr - OEMCFG_SPD_BASE_ADDR) : 0xFFFFFFFFu;
+            int ok = 0;
+            if (slot < g_SpdCacheSlots && slot < 8 && reqLen > 0 && reqLen <= 512 &&
+                outCap >= 12 + reqLen) {
+                ok = OemCfgFilterSpdSMBusRead(g_SpdCache[slot], OEMCFG_SPD_LEN, addr, off,
+                                              (u8 *)q->data, reqLen);
+            }
+            if (ok) {
+                InterlockedIncrement((LONG*)&g_Stats.spd_reads_served);
+                q->length = reqLen;
+                Irp->IoStatus.Information = 12 + reqLen;
+                Irp->IoStatus.Status = STATUS_SUCCESS;
+            } else {
+                Irp->IoStatus.Information = 0;
+                Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+            }
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return Irp->IoStatus.Status;
+        }
+        if (code == OEMCFG_IOCTL_SPD_PATCH &&
+            irpSp->Parameters.DeviceIoControl.OutputBufferLength >= OEMCFG_SPD_LEN &&
+            irpSp->Parameters.DeviceIoControl.InputBufferLength >= 12 &&
+            Irp->AssociatedIrp.SystemBuffer != NULL) {
+            u8 *spd = (u8 *)Irp->AssociatedIrp.SystemBuffer;
+            if (OemCfgFilterSpdPatchExisting(g_Seed, 0, spd, OEMCFG_SPD_LEN)) {
+                InterlockedIncrement((LONG*)&g_Stats.spd_patched);
+                Irp->IoStatus.Information = OEMCFG_SPD_LEN;
+                Irp->IoStatus.Status = STATUS_SUCCESS;
+            } else {
+                Irp->IoStatus.Information = 0;
+                Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+            }
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
             return Irp->IoStatus.Status;
         }
@@ -3435,6 +4151,152 @@ static VOID OemCfgFilterUnload(PDRIVER_OBJECT DriverObject)
     }
 }
 
+/* Read the mssmbios RawSMBIOSData value into a paged pool buffer. Returns
+ * length (0 on unavailable/invalid). Caller frees with ExFreePoolWithTag. */
+static ULONG OemCfgFilterReadSmbiosData(u8 **outBuf)
+{
+    UNICODE_STRING keyName, valName;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE hKey = NULL;
+    NTSTATUS status;
+    u8 *buf = NULL;
+    ULONG len = 0;
+    *outBuf = NULL;
+    RtlInitUnicodeString(&keyName, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\mssmbios\\Data");
+    InitializeObjectAttributes(&oa, &keyName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    status = ZwOpenKey(&hKey, KEY_READ, &oa);
+    if (!NT_SUCCESS(status)) return 0;
+    RtlInitUnicodeString(&valName, L"SMBiosData");
+    status = ZwQueryValueKey(hKey, &valName, KeyValuePartialInformation, NULL, 0, &len);
+    if (status != STATUS_BUFFER_TOO_SMALL && status != STATUS_BUFFER_OVERFLOW) {
+        ZwClose(hKey);
+        return 0;
+    }
+    if (len == 0 || len > 0x20000u) {
+        ZwClose(hKey);
+        return 0;
+    }
+    buf = (u8 *)ExAllocatePool2(POOL_FLAG_PAGED, len, 'kdiS');
+    if (buf == NULL) {
+        ZwClose(hKey);
+        return 0;
+    }
+    status = ZwQueryValueKey(hKey, &valName, KeyValuePartialInformation, buf, len, &len);
+    ZwClose(hKey);
+    if (!NT_SUCCESS(status) || len < sizeof(KEY_VALUE_PARTIAL_INFORMATION)) {
+        ExFreePoolWithTag(buf, 'kdiS');
+        return 0;
+    }
+    {
+        KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
+        if (info->Type != REG_BINARY || info->DataLength < 8 ||
+            info->DataLength > len - sizeof(KEY_VALUE_PARTIAL_INFORMATION)) {
+            ExFreePoolWithTag(buf, 'kdiS');
+            return 0;
+        }
+        RtlMoveMemory(buf, info->Data, info->DataLength);
+        *outBuf = buf;
+        return info->DataLength;
+    }
+}
+
+#if !defined(_M_IX86) && !defined(_M_X64)
+static void OemCfgFilterCopyText(char *dst, ULONG cap, const char *src)
+{
+    ULONG i = 0;
+    if (dst == NULL || cap == 0) return;
+    while (src != NULL && src[i] != 0 && i + 1 < cap) { dst[i] = src[i]; ++i; }
+    dst[i] = 0;
+}
+#endif
+
+static void OemCfgFilterReadCpuVendorBrand(char *vendor, ULONG vcap, char *brand, ULONG bcap)
+{
+    RtlZeroMemory(vendor, vcap);
+    RtlZeroMemory(brand, bcap);
+#if defined(_M_IX86) || defined(_M_X64)
+    {
+        int regs[4];
+        ULONG i, cpubrandLen = 0;
+        __cpuid(regs, 0);
+        vendor[0] = (char)(regs[1] & 0xFF); vendor[1] = (char)((regs[1] >> 8) & 0xFF);
+        vendor[2] = (char)((regs[1] >> 16) & 0xFF); vendor[3] = (char)(regs[1] >> 24);
+        vendor[4] = (char)(regs[3] & 0xFF); vendor[5] = (char)((regs[3] >> 8) & 0xFF);
+        vendor[6] = (char)((regs[3] >> 16) & 0xFF); vendor[7] = (char)(regs[3] >> 24);
+        vendor[8] = (char)(regs[2] & 0xFF); vendor[9] = (char)((regs[2] >> 8) & 0xFF);
+        vendor[10] = (char)((regs[2] >> 16) & 0xFF); vendor[11] = (char)(regs[2] >> 24);
+        vendor[12] = 0;
+        __cpuid(regs, 0x80000000);
+        if ((u32)regs[0] >= 0x80000004u) {
+            int r2[4];
+            ULONG off = 0, k;
+            for (i = 0; i < 3; ++i) {
+                __cpuid(r2, (int)(0x80000002u + i));
+                for (k = 0; k < 16 && off + 1 < bcap; ++k) {
+                    brand[off++] = (char)((r2[k / 4] >> ((k % 4) * 8)) & 0xFF);
+                }
+            }
+            brand[off] = 0;
+            while (cpubrandLen < off && brand[cpubrandLen] != 0) ++cpubrandLen;
+            while (cpubrandLen > 0 && brand[cpubrandLen - 1] == ' ') brand[--cpubrandLen] = 0;
+        }
+    }
+#else
+    OemCfgFilterCopyText(vendor, vcap, "ARM");
+    OemCfgFilterCopyText(brand, bcap, "ARMv8 (64-bit) Processor");
+#endif
+}
+
+/* Initialize the virtual CPU profile (from real CPUID vendor/brand + seed)
+ * and the virtualized SPD cache (from the patched SMBIOS Type 17 records).
+ * Safe no-op if the seed is missing/invalid. Must run at PASSIVE_LEVEL. */
+static void OemCfgFilterInitCpuSpd(void)
+{
+    char vendor[16];
+    char brand[64];
+    char pid[17];
+    const char *profClass;
+    ULONG i;
+    u8 *smbios = NULL;
+    ULONG smbiosLen;
+
+    if (!OemCfgFilterSeedValid()) return;
+    OemCfgFilterReadCpuVendorBrand(vendor, sizeof(vendor), brand, sizeof(brand));
+    profClass = OemCfgFilterCpuClassFromText(brand, vendor);
+    {
+        const OEMCFG_CPU_PROFILE *prof = OemCfgFilterSelectCpuProfile(g_Seed, brand, vendor);
+        if (prof != NULL) {
+            char derivedBrand[96];
+            g_CpuProfile = *prof;
+            g_CpuProfileValid = 1;
+            OemCfgFilterDeriveCpuBrand(g_Seed, brand, vendor, derivedBrand, sizeof(derivedBrand));
+            if (derivedBrand[0] == 0) g_CpuProfileValid = 0;
+            OemCfgFilterCpuProcessorIdText(&g_CpuProfile, pid, sizeof(pid));
+            if (pid[0] == 0) g_CpuProfileValid = 0;
+        }
+    }
+    if (profClass == NULL) g_CpuProfileValid = 0;
+    g_Stats.cpuid_hook_active = g_CpuProfileValid ? 1u : 0u;
+
+    /* Build virtual SPD image(s) from the current (already patched) SMBIOS. */
+    g_SpdCacheSlots = 0;
+    smbiosLen = OemCfgFilterReadSmbiosData(&smbios);
+    if (smbiosLen != 0 && smbios != NULL) {
+        OEMCFG_DIMM_INFO dimms[8];
+        ULONG dimmCount = OemCfgFilterParseSmbiosType17(smbios, smbiosLen, dimms, 8);
+        for (i = 0; i < dimmCount && i < 8; ++i) {
+            OemCfgFilterSpdBuildVirtual(g_Seed, i, &dimms[i], g_SpdCache[i]);
+            g_SpdCacheSlots++;
+        }
+        ExFreePoolWithTag(smbios, 'kdiS');
+    }
+    if (g_SpdCacheSlots == 0) {
+        OemCfgFilterSpdBuildVirtual(g_Seed, 0, NULL, g_SpdCache[0]);
+        g_SpdCacheSlots = 1;
+    }
+    g_Stats.spd_cache_slots = g_SpdCacheSlots;
+}
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     ULONG i;
@@ -3452,6 +4314,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         }
         (void)OemCfgRuntimeApplySharedUserDataFeatures(g_Seed, runtimeSeedLen);
     }
+    OemCfgFilterInitCpuSpd();
 
     g_DriverObject = DriverObject;
     OemCfgFilterTrackerInit(&g_AttachTracker);

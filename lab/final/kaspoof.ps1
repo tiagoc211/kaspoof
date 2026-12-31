@@ -1343,6 +1343,24 @@ function Get-StatusReport {
         $gpu = Get-CimInstance Win32_VideoController -ErrorAction Stop | Select-Object -First 1
         $L.Add('gpu      : ' + $gpu.Name + ' / ' + $gpu.AdapterCompatibility)
     } catch { }
+    try {
+        $cpuWmi = Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1
+        $cpuReg = Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -ErrorAction SilentlyContinue
+        if ($cpuWmi) {
+            $cpuCacheMatch = [bool]($cpuReg -and ([string]$cpuReg.ProcessorNameString -eq [string]$cpuWmi.Name))
+            $cpuIdPresent = [bool]($cpuWmi.ProcessorId -match '^[0-9A-Fa-f]{16}$')
+            $cpuMicrocode = [bool]($cpuReg -and $null -ne $cpuReg.PSObject.Properties['Update Revision'])
+            $L.Add('cpu      : ' + [string]$cpuWmi.Name + ' cores=' + [string]$cpuWmi.NumberOfCores +
+                   ' threads=' + [string]$cpuWmi.NumberOfLogicalProcessors +
+                   ' mhz=' + [string]$cpuWmi.CurrentClockSpeed + '/' + [string]$cpuWmi.MaxClockSpeed +
+                   ' id_present=' + $cpuIdPresent + ' name_cache_match=' + $cpuCacheMatch +
+                   ' microcode_cache=' + $cpuMicrocode + ' (id value hidden; direct CPUID/MSR hardware residual)')
+        }
+    } catch { }
+    try {
+        $memWmi = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction Stop)
+        $L.Add('memory   : dimms=' + $memWmi.Count + ' serial_present=' + [bool]($memWmi | Where-Object { $_.SerialNumber }) + ' (values hidden; direct SPD SMBus hardware residual, virtual cache via driver IOCTL)')
+    } catch { }
     if ($diskInfo.loaded -and -not $diskInfo.seed) { $L.Add(''); $L.Add('STATE: RESTART REQUIRED (runtime disk filter still attached until restart)') }
     elseif ($unified -and $diskExpected -and -not $diskInfo.loaded) { $L.Add(''); $L.Add('STATE: PHASE 2 PENDING (run Load disk driver to activate disk identity)') }
     elseif ($unified) { $L.Add(''); $L.Add('STATE: SPOOF ACTIVE (all required layers active and seeds match)') }

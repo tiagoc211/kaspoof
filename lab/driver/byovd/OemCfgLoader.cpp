@@ -134,7 +134,7 @@ static std::string g_sExFreePool, g_sExAllocPoolWithTag, g_sExFreePoolWithTag, g
 
 #define IOCTL_IQVW64E 0x80862007u
 #define OEMCFG_IOCTL_STATS 0x00222000u
-#define OEMCFG_IOCTL_RUNTIME_RESTORE 0x00222004u
+#define OEMCFG_IOCTL_RUNTIME_RESTORE 0x00222014u
 
 typedef struct _OEMCFG_STATS {
     uint32_t magic;
@@ -186,6 +186,12 @@ typedef struct _OEMCFG_STATS {
     uint32_t runtime_guard_rejects;
     uint32_t runtime_restore_all_ok;
     uint32_t runtime_last_status;
+    uint32_t cpuid_hook_active;
+    uint32_t cpuid_requests;
+    uint32_t cpuid_patched;
+    uint32_t spd_cache_slots;
+    uint32_t spd_reads_served;
+    uint32_t spd_patched;
 } OEMCFG_STATS;
 
 typedef struct _COPY_MEMORY_BUFFER_INFO {
@@ -1568,6 +1574,9 @@ int wmain(int argc, wchar_t** argv) {
                 st.runtime_hooks_removed, st.runtime_hooks_active,
                 st.runtime_patches_active, st.runtime_guard_rejects,
                 st.runtime_restore_all_ok, (int32_t)st.runtime_last_status);
+        wprintf(L" cpuid_hook_active=%u cpuid_requests=%u cpuid_patched=%u spd_cache_slots=%u spd_reads_served=%u spd_patched=%u\n",
+                st.cpuid_hook_active, st.cpuid_requests, st.cpuid_patched,
+                st.spd_cache_slots, st.spd_reads_served, st.spd_patched);
         return st.attached_count > 0 ? 0 : 1;
     }
     if (cmd == L"unload" || cmd == L"remove") {

@@ -164,6 +164,63 @@ def _build_raw(seed: str, structs: list[Struct]) -> bytearray:
     return hdr + table
 
 
+CPU_PROFILES = {
+    "intel": [
+        ("Intel(R) Core(TM) i7-1165G7", "GenuineIntel", "Intel(R) Corporation", 6, 140, 1, 0x000806C1, 0xBFEBFBFF, 0xC6, 0x0302, 4, 8, 2800, 4700, 0x000000B4, 320, 5120, 12288),
+        ("Intel(R) Core(TM) i5-12400", "GenuineIntel", "Intel(R) Corporation", 6, 151, 2, 0x00090672, 0xBFEBFBFF, 0xCD, 0x0301, 6, 12, 2500, 4400, 0x00000032, 480, 7680, 18432),
+        ("Intel(R) Core(TM) i9-13900K", "GenuineIntel", "Intel(R) Corporation", 6, 183, 1, 0x000B0671, 0xBFEBFBFF, 0xCF, 0x0303, 24, 32, 3000, 5800, 0x00000113, 1920, 32768, 36864),
+        ("Intel(R) Xeon(R) Silver 4314 CPU", "GenuineIntel", "Intel(R) Corporation", 6, 106, 4, 0x000606A4, 0xBFEBFBFF, 0xB3, 0x0000, 16, 32, 2400, 3400, 0x0D000375, 1280, 20480, 24576),
+    ],
+    "amd": [
+        ("AMD Ryzen 5 5600X 6-Core Processor", "AuthenticAMD", "Advanced Micro Devices, Inc.", 25, 33, 0, 0x00A20F10, 0x178BFBFF, 0x6B, 0x0000, 6, 12, 3700, 4600, 0x0A201025, 384, 3072, 32768),
+        ("AMD Ryzen 7 5800X 8-Core Processor", "AuthenticAMD", "Advanced Micro Devices, Inc.", 25, 33, 0, 0x00A20F10, 0x178BFBFF, 0x6B, 0x0000, 8, 16, 3800, 4700, 0x0A201025, 512, 4096, 32768),
+        ("AMD Ryzen 9 7945HX with Radeon Graphics", "AuthenticAMD", "Advanced Micro Devices, Inc.", 25, 97, 1, 0x00A60F11, 0x178BFBFF, 0x6B, 0x0000, 16, 32, 2500, 5400, 0x0A201025, 1024, 16384, 65536),
+        ("AMD EPYC 7543 32-Core Processor", "AuthenticAMD", "Advanced Micro Devices, Inc.", 25, 1, 1, 0x00A00F11, 0x178BFBFF, 0x6B, 0x0000, 32, 64, 2800, 3700, 0x0A201025, 2048, 16384, 262144),
+    ],
+    "arm": [
+        ("Snapdragon(R) X Elite - X1E78100 - Qualcomm(R) Oryon(TM) CPU", "Qualcomm", "Qualcomm Technologies, Inc.", 0xFE, 0, 0, 0, 0, 0xFE, 0x0101, 12, 12, 3400, 4200, 0, 0, 12288, 0),
+        ("Snapdragon(R) 8cx Gen 3 Compute Platform", "Qualcomm", "Qualcomm Technologies, Inc.", 0xFE, 0, 0, 0, 0, 0xFE, 0x0101, 8, 8, 2400, 3000, 0, 512, 2048, 0),
+        ("Neoverse-N1", "ARM", "Arm Limited", 0xFE, 0, 0, 0, 0, 0xFE, 0x0101, 16, 16, 2000, 2600, 0, 1024, 8192, 32768),
+    ],
+    "virtual": [
+        ("Intel(R) Xeon(R) Platinum 8375C CPU", "GenuineIntel", "Intel(R) Corporation", 6, 106, 6, 0x000606A6, 0xBFEBFBFF, 0xB3, 0x0000, 32, 64, 2900, 3500, 0x0D000375, 2560, 40960, 55296),
+        ("AMD EPYC 7R13 Processor", "AuthenticAMD", "Advanced Micro Devices, Inc.", 25, 1, 1, 0x00A00F11, 0x178BFBFF, 0x6B, 0x0000, 48, 96, 2650, 3725, 0x0A201025, 3072, 24576, 196608),
+        ("Intel(R) Xeon(R) Gold 6248R CPU", "GenuineIntel", "Intel(R) Corporation", 6, 85, 7, 0x00050657, 0xBFEBFBFF, 0xB3, 0x0000, 24, 48, 3000, 4000, 0x05003604, 1536, 24576, 36864),
+    ],
+    "generic": [
+        ("Intel(R) Core(TM) i5-10400 CPU", "GenuineIntel", "Intel(R) Corporation", 6, 165, 5, 0x000A0655, 0xBFEBFBFF, 0xCD, 0x0301, 6, 12, 2900, 4300, 0x000000EC, 384, 1536, 12288),
+        ("AMD Ryzen 5 3600 6-Core Processor", "AuthenticAMD", "Advanced Micro Devices, Inc.", 25, 113, 0, 0x00A70F10, 0x178BFBFF, 0x6B, 0x0000, 6, 12, 3600, 4200, 0x08701021, 384, 3072, 32768),
+    ],
+}
+
+
+def _cpu_class(version: str, mfg: str) -> str:
+    t = (version + " " + mfg).lower()
+    if any(x in t for x in ("qemu", "virtual", "kvm", "vmware", "hyper-v")):
+        return "virtual"
+    if any(x in t for x in ("amd", "ryzen", "epyc", "athlon", "sempron", "authenticamd", "fx-")):
+        return "amd"
+    if any(x in t for x in ("intel", "xeon", "pentium", "celeron", "genuineintel")):
+        return "intel"
+    if any(x in t for x in ("arm", "qualcomm", "snapdragon", "oryon", "cortex", "neoverse", "apple", "mediatek")):
+        return "arm"
+    return "generic"
+
+
+def _cpu_profile(seed: str, version: str, mfg: str):
+    cls = _cpu_class(version, mfg)
+    items = CPU_PROFILES[cls]
+    h = _sha(f"hwidlab/cpu-profile/v2/{seed}:{cls}")
+    start = h[0] % len(items)
+    orig = version.rstrip(" \t\0")
+    suffix = orig[orig.rfind(" @ "):] if (" @ " in orig and orig.rfind(" @ ") + 3 < len(orig)) else ""
+    for attempt in range(len(items)):
+        cand = items[(start + attempt) % len(items)]
+        if cand[0] + suffix != orig:
+            return cand
+    return items[start]
+
+
 def _derive_table(seed: str, raw: bytes) -> tuple[bool, bytes, int]:
     """Independent reference for CfgCtl BuildDerivedSmbiosTable (same rules)."""
     out = bytearray(raw)
@@ -175,6 +232,7 @@ def _derive_table(seed: str, raw: bytes) -> tuple[bool, bytes, int]:
     table = raw[8:8 + tlen]
     p = 0
     structs = []
+    orig_strings = []
     saw_end = False
     while p < len(table):
         if p + 4 > len(table):
@@ -201,6 +259,7 @@ def _derive_table(seed: str, raw: bytes) -> tuple[bool, bytes, int]:
             spans.append((r, e - r))
             r = e + 1
         structs.append((ty, p, slen, spans))
+        orig_strings.append([raw[8 + so:8 + so + sl].decode("latin1") for so, sl in spans])
         p = qe + 2
         if ty == 127:
             saw_end = True
@@ -231,6 +290,16 @@ def _derive_table(seed: str, raw: bytes) -> tuple[bool, bytes, int]:
         out[8 + so:8 + so + sl] = val.encode("ascii")
         return True
 
+    def get_orig_str(si: int, off: int) -> str:
+        _, foff, flen, spans = structs[si]
+        if off >= flen:
+            return ""
+        idx = raw[8 + foff + off]
+        if idx == 0 or idx > len(orig_strings[si]):
+            return ""
+        return orig_strings[si][idx - 1]
+
+    overrides: list[tuple[int, int, str]] = []
     tokens: list[tuple[str, str]] = []
 
     def record(orig: str, repl: str) -> None:
@@ -269,7 +338,15 @@ def _derive_table(seed: str, raw: bytes) -> tuple[bool, bytes, int]:
         return base if idx == 0 else f"{base}:{idx}"
 
     t2 = t3 = t4 = t22 = mem = 0
-    for s in structs:
+    cpu_prof = None
+    for si0, s0 in enumerate(structs):
+        if s0[0] == 4:
+            om = get_orig_str(si0, 0x07)
+            ov = get_orig_str(si0, 0x10)
+            if om or ov:
+                cpu_prof = _cpu_profile(seed, ov, om)
+            break
+    for si, s in enumerate(structs):
         ty, foff, flen, spans = s
         if ty == 0:
             patch_str(s, 4, "bios-vendor")
@@ -322,10 +399,53 @@ def _derive_table(seed: str, raw: bytes) -> tuple[bool, bytes, int]:
         elif ty == 4:
             idx = t4
             t4 += 1
+            om = get_orig_str(si, 0x07)
+            ov = get_orig_str(si, 0x10)
             for off, dom in ((7, "processor-manufacturer"), (0x10, "processor-version"),
                              (0x20, "processor-serial"), (0x21, "processor-asset"),
                              (0x22, "processor-part")):
                 patch_str(s, off, occ(dom, idx))
+            prof = _cpu_profile(seed, ov, om) if (om or ov) else None
+            if prof is not None:
+                (brand, vendor, mfgname, fam, model, step, sig, fedx, fenum, fenum2,
+                 cores, threads, base_mhz, max_mhz, ucode, l1, l2, l3) = prof
+                if flen > 0x06:
+                    out[8 + foff + 0x06] = fenum
+                if flen >= 0x10:
+                    struct.pack_into("<I", out, 8 + foff + 0x08, sig)
+                    struct.pack_into("<I", out, 8 + foff + 0x0C, fedx)
+                if flen >= 0x18:
+                    struct.pack_into("<H", out, 8 + foff + 0x12, 100)
+                    struct.pack_into("<H", out, 8 + foff + 0x14, max_mhz)
+                    struct.pack_into("<H", out, 8 + foff + 0x16, base_mhz)
+                if flen >= 0x26:
+                    out[8 + foff + 0x23] = min(cores, 255)
+                    out[8 + foff + 0x24] = min(cores, 255)
+                    out[8 + foff + 0x25] = min(threads, 255)
+                if flen >= 0x2A:
+                    struct.pack_into("<H", out, 8 + foff + 0x28, fenum2)
+                if flen >= 0x30:
+                    struct.pack_into("<H", out, 8 + foff + 0x2A, cores)
+                    struct.pack_into("<H", out, 8 + foff + 0x2C, cores)
+                    struct.pack_into("<H", out, 8 + foff + 0x2E, threads)
+                if flen > 0x07:
+                    overrides.append((si, 0x07, mfgname))
+                if flen > 0x10:
+                    o = ov.rstrip(" \t\0")
+                    suffix = o[o.rfind(" @ "):] if (" @ " in o and o.rfind(" @ ") + 3 < len(o)) else ""
+                    overrides.append((si, 0x10, brand + suffix))
+        elif ty == 7:
+            if cpu_prof is not None and flen >= 0x1B:
+                cfg = struct.unpack_from("<H", out, 8 + foff + 0x05)[0]
+                level = cfg & 0x7
+                kb = cpu_prof[15] if level == 1 else (cpu_prof[16] if level == 2 else (cpu_prof[17] if level == 3 else 0))
+                if kb:
+                    word = (0x8000 | ((kb // 64) & 0x7FFF)) if (kb >= 32768 or kb > 0x7FFF) else kb
+                    struct.pack_into("<H", out, 8 + foff + 0x07, word)
+                    struct.pack_into("<H", out, 8 + foff + 0x09, word)
+                    dword = (0x80000000 | (kb // 64)) if kb >= 32768 else kb
+                    struct.pack_into("<I", out, 8 + foff + 0x13, dword)
+                    struct.pack_into("<I", out, 8 + foff + 0x17, dword)
         elif ty == 22:
             idx = t22
             t22 += 1
@@ -365,6 +485,32 @@ def _derive_table(seed: str, raw: bytes) -> tuple[bool, bytes, int]:
                         i += 1
             if changed:
                 pass
+    if overrides:
+        rebuilt = bytearray(out[:8])
+        table = bytearray()
+        for si, (ty, foff, flen, spans) in enumerate(structs):
+            fmt = bytearray(out[8 + foff:8 + foff + flen])
+            strs = [out[8 + so:8 + so + sl].decode("latin1") for so, sl in spans]
+            for osi, off, val in overrides:
+                if osi != si:
+                    continue
+                oi = fmt[off] if off < len(fmt) else 0
+                shared = any(ref != off and ref < len(fmt) and fmt[ref] == oi and oi != 0
+                             for ref in (0x04, 0x07, 0x10, 0x20, 0x21, 0x22, 0x32))
+                if 1 <= oi <= len(strs) and not shared:
+                    strs[oi - 1] = val
+                elif len(strs) < 24:
+                    strs.append(val)
+                    fmt[off] = len(strs)
+                elif 1 <= oi <= len(strs):
+                    strs[oi - 1] = val
+            table += fmt
+            for st in strs:
+                table += st.encode("latin1") + b"\0"
+            table += b"\0"
+        struct.pack_into("<I", rebuilt, 4, len(table))
+        rebuilt += table
+        out = rebuilt
     return True, bytes(out), len(tokens)
 
 
@@ -419,8 +565,16 @@ def test_smbios_table_rewrite_reference_and_cfgctl_contract() -> None:
     seed = "test-seed"
     raw = bytes(_build_raw(seed, _synthetic_structs()))
     ok, derived, tokens = _derive_table(seed, raw)
-    assert ok and len(derived) == len(raw) and derived != raw
-    assert derived[:4] == raw[:4] and derived[4:8] == raw[4:8]
+    assert ok and len(derived) >= len(raw) and derived != raw
+    assert derived[:4] == raw[:4] and struct.unpack_from("<I", derived, 4)[0] == len(derived) - 8
+    # CPU identity profile overlay (Type 4 canonical strings + fixed fields).
+    assert b"Intel(R) Corporation" in derived
+    assert b"Intel(R) Core(TM) i9-13900K" in derived
+    assert b"Test CPU" not in derived and b"GenuineIntel" not in derived
+    t4_off = derived.index(b"\x04\x23")
+    assert struct.unpack_from("<I", derived, t4_off + 0x08)[0] == 0x000B0671
+    assert struct.unpack_from("<I", derived, t4_off + 0x0C)[0] == 0xBFEBFBFF
+    assert derived[t4_off + 0x06] == 0xCF
     # Golden MAC-coherent Type1 UUID and shared serial relation.
     assert "AAAB674C-5F50-4900-92D3-001B2164A8DE".encode() in derived
     assert b"JCB41848" in derived  # system-serial and Type 11 scrub

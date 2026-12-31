@@ -48,7 +48,7 @@ def test_uefi_smbios_remaining_fields_and_indexing_contract() -> None:
         "static u32 g_fields = 0x1FF;",
         "if (index == 0) { s_copy(out, 64, base); return; }",
         "Processor Family",
-        "Processor ID CPUID (0x08..0x0F) and hardware topology",
+        "ProcessorId CPUID",
         "u32 idx = t2_idx++;",
         "u32 idx = t3_idx++;",
         "u32 idx = t4_idx++;",

@@ -513,7 +513,7 @@ kernel data-patch engine (expected-byte guard, idempotence, confirmed exact
 restore), a PE export resolver, and an init self-test of hook + trampoline +
 patch/guard/restore. `OEMCFG_STATS` appends `runtime_*` counters after the
 existing v4.5.21 prefix (loader `stats` prints them); `OemCfgLoader unload/remove`
-sends the new control-device `OEMCFG_IOCTL_RUNTIME_RESTORE` (`0x00222004`) so
+sends the new control-device `OEMCFG_IOCTL_RUNTIME_RESTORE` (`0x00222014`) so
 runtime hooks/patches are restored live while the disk filter remains attached
 until reboot. `consistency-check.ps1` reports `INFO runtime_hook.*` counts and
 `runtime.selftest_ok` when loaded. No domain hooks are installed beyond the
@@ -550,3 +550,37 @@ the user-mode journaled layers; `HARDWARE\DEVICEMAP\Scsi\...\Logical Unit Id 0`
 Store\MachineId` are explicitly documented as not yet covered by V5.0.1 CfgCtl
 (see `docs/kernel-runtime-hooks.md`). Host vectors cover the ProcessorFeatures
 derivation; Windows validation still pending.
+
+## V5.0.1 CPU and SPD helper
+
+`OemCfgFilter.sys` (mapped by the same `OemCfgLoader.exe`, DSE ON / Secure Boot
+OFF, no service or boot driver) now also runs a lightweight CPU/SPD helper:
+
+- **CPU profile / virtual CPUID**: derives the shared 16-entry CPU profile
+  (ProcessorId EDX:EAX text, SMBIOS Type 4 CPUID/family/version/manufacturer/
+  clocks/cores, microcode registry caches and Type 7 cache sizes are aligned
+  by CfgCtl/UEFI; journaled, restored and boot-scrubbed)
+  catalog (`hwidlab/cpu-profile/v2/<seed>:<vendor_class>`, suffix preserved,
+  collision advance) from real CPUID vendor/brand + seed. Exposes virtual CPUID
+  identity leaves (0 vendor, 1 signature/feature/flags, 7, 0x16 clocks,
+  0x80000000/1, 0x80000002..4 brand string) through the seed-derived control
+  device IOCTL `0x00222008` (`{leaf,subleaf} -> {leaf,subleaf,regs[4]}`);
+  non-identity leaves are left untouched. It does not install a global CPUID
+  fault/hypervisor trap, so direct ring-3/inline CPUID execution by third-party
+  software remains hardware-original (documented residual).
+- **Virtualized SPD cache**: parses the current patched
+  `mssmbios\Data\SMBiosData` Type 17 populated DIMM records and builds a
+  512-byte DDR4 SPD image per DIMM (manufacturer/serial/part/JEDEC IDs at
+  `0x140..0x161`, CRC16 at `0x7E`/`0xFE`, timing/template bytes preserved).
+  IOCTL `0x00222004` serves SMBus-style reads for addresses `0x50..0x57`;
+  IOCTL `0x0022200C` format-preservingly patches an existing SPD snapshot and
+  repairs CRCs. Direct hardware SMBus port/MMIO reads by third-party kernel
+  drivers bypass this cache (residual); SPD writes, DDR5 1024-byte / SPD-hub
+  banking and raw timing bytes are not attempted.
+- `OemCfgLoader stats` appends `cpuid_hook_active`, `cpuid_requests`,
+  `cpuid_patched`, `spd_cache_slots`, `spd_reads_served`, `spd_patched` after
+  all existing fields (prefix order preserved). Host vectors:
+  `tests/test_cpu_spd_vectors.c` (normal + ASAN/UBSAN) and
+  `tests/test_cpu_spd_contract.py`; registry/WMI/SMBIOS alignment lives in
+  `CfgCtl.cpp` / `OemCfgUefi.c` (journaled, restored, boot-scrubbed) and
+  `consistency-check.ps1` reports booleans/hashes only.

@@ -16,8 +16,14 @@
 //                    (fields present in firmware)
 //            Type 3  Manufacturer, Version, Serial Number, Asset Tag,
 //                    4-byte OEM-defined field
-//            Type 4  Processor Manufacturer, Version, Serial Number, Asset
-//                    Tag, Part Number (if present; CPUID/family enum kept)
+//            Type 4  coherent CPU profile (V5.0.1): Manufacturer (0x07),
+//                    Version (0x10, same brand as ProcessorNameString),
+//                    Processor Family (0x06)/Family2 (0x28), ProcessorId
+//                    CPUID EAX+EDX (0x08..0x0F), external/max/current clocks
+//                    (0x12/0x14/0x16), core/thread counts (0x23..0x25 and
+//                    0x2A..0x2E), Serial Number, Asset Tag, Part Number
+//            Type 7  L1/L2/L3 cache installed/max sizes aligned to the same
+//                    CPU profile (16-bit 0x07/0x09 and 32-bit 0x13/0x17)
 //            Type 11 OEM Strings: only tokens matching a known original identity
 //                    string/UUID are replaced (unrelated OEM strings are kept)
 //            Type 17 Manufacturer, Serial Number, Asset Tag, Part Number,
@@ -807,6 +813,232 @@ static void derive_family(const char *seed, const char *domain, const char *orig
     }
     out[p] = 0;
     if (!changed) derive_pattern(seed, domain, orig, out);
+}
+
+// ---------------------------------------------------------------------------
+// CPU identity profiles (V5.0.1 CPU/SPD layer)
+// Mirrors CfgCtl.cpp SelectCpuProfile and OemCfgFilter.c. Selection:
+//   SHA-256("hwidlab/cpu-profile/v2/" + seed + ":" + vendor_class)[0] % count
+// where vendor_class is virtual|amd|intel|arm|generic from the original
+// Type 4 Processor Version (falling back to Manufacturer). Original clock
+// suffix (" @ x.xxGHz") is preserved; if the selected brand+suffix equals the
+// original, advance to the next profile in the same class.
+// ---------------------------------------------------------------------------
+typedef struct {
+    const char *brand;
+    const char *vendor;
+    const char *manufacturer;
+    u8 family;
+    u8 model;
+    u8 stepping;
+    u32 signature;
+    u32 feature_edx;
+    u8 family_enum;
+    u16 family2_enum;
+    u16 cores;
+    u16 threads;
+    u16 base_mhz;
+    u16 max_mhz;
+    u32 microcode;
+    u32 l1_kb;
+    u32 l2_kb;
+    u32 l3_kb;
+} CPU_PROFILE;
+
+static const CPU_PROFILE kCpuIntelProfiles[] = {
+    {"Intel(R) Core(TM) i7-1165G7", "GenuineIntel", "Intel(R) Corporation",
+     6, 140, 1, 0x000806C1u, 0xBFEBFBFFu, 0xC6, 0x0302u, 4, 8, 2800, 4700,
+     0x000000B4u, 320, 5120, 12288},
+    {"Intel(R) Core(TM) i5-12400", "GenuineIntel", "Intel(R) Corporation",
+     6, 151, 2, 0x00090672u, 0xBFEBFBFFu, 0xCD, 0x0301u, 6, 12, 2500, 4400,
+     0x00000032u, 480, 7680, 18432},
+    {"Intel(R) Core(TM) i9-13900K", "GenuineIntel", "Intel(R) Corporation",
+     6, 183, 1, 0x000B0671u, 0xBFEBFBFFu, 0xCF, 0x0303u, 24, 32, 3000, 5800,
+     0x00000113u, 1920, 32768, 36864},
+    {"Intel(R) Xeon(R) Silver 4314 CPU", "GenuineIntel", "Intel(R) Corporation",
+     6, 106, 4, 0x000606A4u, 0xBFEBFBFFu, 0xB3, 0x0000u, 16, 32, 2400, 3400,
+     0x0D000375u, 1280, 20480, 24576}
+};
+static const CPU_PROFILE kCpuAmdProfiles[] = {
+    {"AMD Ryzen 5 5600X 6-Core Processor", "AuthenticAMD", "Advanced Micro Devices, Inc.",
+     25, 33, 0, 0x00A20F10u, 0x178BFBFFu, 0x6B, 0x0000u, 6, 12, 3700, 4600,
+     0x0A201025u, 384, 3072, 32768},
+    {"AMD Ryzen 7 5800X 8-Core Processor", "AuthenticAMD", "Advanced Micro Devices, Inc.",
+     25, 33, 0, 0x00A20F10u, 0x178BFBFFu, 0x6B, 0x0000u, 8, 16, 3800, 4700,
+     0x0A201025u, 512, 4096, 32768},
+    {"AMD Ryzen 9 7945HX with Radeon Graphics", "AuthenticAMD", "Advanced Micro Devices, Inc.",
+     25, 97, 1, 0x00A60F11u, 0x178BFBFFu, 0x6B, 0x0000u, 16, 32, 2500, 5400,
+     0x0A201025u, 1024, 16384, 65536},
+    {"AMD EPYC 7543 32-Core Processor", "AuthenticAMD", "Advanced Micro Devices, Inc.",
+     25, 1, 1, 0x00A00F11u, 0x178BFBFFu, 0x6B, 0x0000u, 32, 64, 2800, 3700,
+     0x0A201025u, 2048, 16384, 262144}
+};
+static const CPU_PROFILE kCpuArmProfiles[] = {
+    {"Snapdragon(R) X Elite - X1E78100 - Qualcomm(R) Oryon(TM) CPU", "Qualcomm",
+     "Qualcomm Technologies, Inc.", 0xFE, 0, 0, 0x00000000u, 0x00000000u,
+     0xFE, 0x0101u, 12, 12, 3400, 4200, 0x00000000u, 0, 12288, 0},
+    {"Snapdragon(R) 8cx Gen 3 Compute Platform", "Qualcomm",
+     "Qualcomm Technologies, Inc.", 0xFE, 0, 0, 0x00000000u, 0x00000000u,
+     0xFE, 0x0101u, 8, 8, 2400, 3000, 0x00000000u, 512, 2048, 0},
+    {"Neoverse-N1", "ARM", "Arm Limited", 0xFE, 0, 0, 0x00000000u, 0x00000000u,
+     0xFE, 0x0101u, 16, 16, 2000, 2600, 0x00000000u, 1024, 8192, 32768}
+};
+static const CPU_PROFILE kCpuVirtualProfiles[] = {
+    {"Intel(R) Xeon(R) Platinum 8375C CPU", "GenuineIntel", "Intel(R) Corporation",
+     6, 106, 6, 0x000606A6u, 0xBFEBFBFFu, 0xB3, 0x0000u, 32, 64, 2900, 3500,
+     0x0D000375u, 2560, 40960, 55296},
+    {"AMD EPYC 7R13 Processor", "AuthenticAMD", "Advanced Micro Devices, Inc.",
+     25, 1, 1, 0x00A00F11u, 0x178BFBFFu, 0x6B, 0x0000u, 48, 96, 2650, 3725,
+     0x0A201025u, 3072, 24576, 196608},
+    {"Intel(R) Xeon(R) Gold 6248R CPU", "GenuineIntel", "Intel(R) Corporation",
+     6, 85, 7, 0x00050657u, 0xBFEBFBFFu, 0xB3, 0x0000u, 24, 48, 3000, 4000,
+     0x05003604u, 1536, 24576, 36864}
+};
+static const CPU_PROFILE kCpuGenericProfiles[] = {
+    {"Intel(R) Core(TM) i5-10400 CPU", "GenuineIntel", "Intel(R) Corporation",
+     6, 165, 5, 0x000A0655u, 0xBFEBFBFFu, 0xCD, 0x0301u, 6, 12, 2900, 4300,
+     0x000000ECu, 384, 1536, 12288},
+    {"AMD Ryzen 5 3600 6-Core Processor", "AuthenticAMD", "Advanced Micro Devices, Inc.",
+     25, 113, 0, 0x00A70F10u, 0x178BFBFFu, 0x6B, 0x0000u, 6, 12, 3600, 4200,
+     0x08701021u, 384, 3072, 32768}
+};
+
+static int cpu_text_has(const char *a, const char *b, const char *needle) {
+    for (int which = 0; which < 2; ++which) {
+        const char *s = which == 0 ? a : b;
+        u32 nl = s_len(needle);
+        if (!s || nl == 0) continue;
+        for (u32 i = 0; s[i]; ++i) {
+            u32 k = 0;
+            for (; k < nl && s[i + k]; ++k) {
+                char x = s[i + k], y = needle[k];
+                if (x >= 'A' && x <= 'Z') x = (char)(x - 'A' + 'a');
+                if (y >= 'A' && y <= 'Z') y = (char)(y - 'A' + 'a');
+                if (x != y) break;
+            }
+            if (k == nl) return 1;
+        }
+    }
+    return 0;
+}
+
+static const char *cpu_class_from_text(const char *version, const char *manufacturer) {
+    if (cpu_text_has(version, manufacturer, "qemu") ||
+        cpu_text_has(version, manufacturer, "virtual") ||
+        cpu_text_has(version, manufacturer, "kvm") ||
+        cpu_text_has(version, manufacturer, "vmware") ||
+        cpu_text_has(version, manufacturer, "hyper-v")) return "virtual";
+    if (cpu_text_has(version, manufacturer, "amd") ||
+        cpu_text_has(version, manufacturer, "ryzen") ||
+        cpu_text_has(version, manufacturer, "epyc") ||
+        cpu_text_has(version, manufacturer, "athlon") ||
+        cpu_text_has(version, manufacturer, "sempron") ||
+        cpu_text_has(version, manufacturer, "authenticamd") ||
+        cpu_text_has(version, manufacturer, "fx-")) return "amd";
+    if (cpu_text_has(version, manufacturer, "intel") ||
+        cpu_text_has(version, manufacturer, "xeon") ||
+        cpu_text_has(version, manufacturer, "pentium") ||
+        cpu_text_has(version, manufacturer, "celeron") ||
+        cpu_text_has(version, manufacturer, "genuineintel")) return "intel";
+    if (cpu_text_has(version, manufacturer, "arm") ||
+        cpu_text_has(version, manufacturer, "qualcomm") ||
+        cpu_text_has(version, manufacturer, "snapdragon") ||
+        cpu_text_has(version, manufacturer, "oryon") ||
+        cpu_text_has(version, manufacturer, "cortex") ||
+        cpu_text_has(version, manufacturer, "neoverse") ||
+        cpu_text_has(version, manufacturer, "apple") ||
+        cpu_text_has(version, manufacturer, "mediatek")) return "arm";
+    return "generic";
+}
+
+static void cpu_profiles_for_class(const char *cls, const CPU_PROFILE **items, u32 *count) {
+    if (s_eq(cls, "virtual")) {
+        *items = kCpuVirtualProfiles;
+        *count = (u32)(sizeof(kCpuVirtualProfiles) / sizeof(kCpuVirtualProfiles[0]));
+    } else if (s_eq(cls, "amd")) {
+        *items = kCpuAmdProfiles;
+        *count = (u32)(sizeof(kCpuAmdProfiles) / sizeof(kCpuAmdProfiles[0]));
+    } else if (s_eq(cls, "intel")) {
+        *items = kCpuIntelProfiles;
+        *count = (u32)(sizeof(kCpuIntelProfiles) / sizeof(kCpuIntelProfiles[0]));
+    } else if (s_eq(cls, "arm")) {
+        *items = kCpuArmProfiles;
+        *count = (u32)(sizeof(kCpuArmProfiles) / sizeof(kCpuArmProfiles[0]));
+    } else {
+        *items = kCpuGenericProfiles;
+        *count = (u32)(sizeof(kCpuGenericProfiles) / sizeof(kCpuGenericProfiles[0]));
+    }
+}
+
+static const char *cpu_clock_suffix(const char *orig) {
+    const char *last = 0;
+    if (!orig) return "";
+    u32 n = s_len(orig);
+    for (u32 i = 0; i + 2 < n; ++i) {
+        if (orig[i] == ' ' && orig[i + 1] == '@' && orig[i + 2] == ' ') last = orig + i;
+    }
+    return last ? last : "";
+}
+
+static const CPU_PROFILE *select_cpu_profile(const char *seed, const char *version,
+                                             const char *manufacturer) {
+    const char *cls = cpu_class_from_text(version, manufacturer);
+    const CPU_PROFILE *items = 0;
+    u32 count = 0, pos = 0;
+    char msg[256];
+    u8 h[32];
+    char orig[96];
+    u32 olen = 0;
+    cpu_profiles_for_class(cls, &items, &count);
+    if (!items || count == 0) return 0;
+    pos = append_str(msg, pos, "hwidlab/cpu-profile/v2/");
+    pos = append_str(msg, pos, seed ? seed : "");
+    msg[pos++] = ':';
+    pos = append_str(msg, pos, cls);
+    sha256((const u8 *)msg, pos, h);
+    if (version) {
+        while (version[olen] && olen + 1 < sizeof(orig)) { orig[olen] = version[olen]; ++olen; }
+        while (olen > 0 && (orig[olen - 1] == ' ' || orig[olen - 1] == '\t')) --olen;
+        orig[olen] = 0;
+    } else {
+        orig[0] = 0;
+    }
+    const char *suffix = cpu_clock_suffix(orig);
+    u32 start = (u32)h[0] % count;
+    for (u32 attempt = 0; attempt < count; ++attempt) {
+        const CPU_PROFILE *cand = &items[(start + attempt) % count];
+        char full[160];
+        u32 fp = 0;
+        fp = append_str(full, fp, cand->brand);
+        fp = append_str(full, fp, suffix);
+        full[fp] = 0;
+        if (!s_eq(full, orig)) return cand;
+    }
+    return &items[start];
+}
+
+static void derive_cpu_brand(const char *seed, const char *version, const char *manufacturer,
+                             char *out, u32 cap) {
+    const CPU_PROFILE *prof = select_cpu_profile(seed, version, manufacturer);
+    u32 p = 0;
+    if (cap == 0) return;
+    out[0] = 0;
+    if (!prof || !version || !version[0]) return;
+    const char *suffix = cpu_clock_suffix(version);
+    p = append_str(out, p, prof->brand);
+    p = append_str(out, p, suffix);
+    if (p >= cap) p = cap - 1;
+    out[p] = 0;
+}
+
+static u16 cache_size_word(u32 kb) {
+    if (kb >= 32768u || kb > 0x7FFFu) return (u16)(0x8000u | ((kb / 64u) & 0x7FFFu));
+    return (u16)kb;
+}
+
+static u32 cache_size_dword(u32 kb) {
+    if (kb >= 32768u) return 0x80000000u | (kb / 64u);
+    return kb;
 }
 
 static void make_domain(char *out, const char *base, u32 index) {
@@ -2296,8 +2528,23 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
     u32 t30_idx = 0, t39_idx = 0, t43_idx = 0;
     char val[STR_MAX + 1];
     char orig[STR_MAX + 1];
+    char cpu_mfg_ctx[STR_MAX + 1];
+    char cpu_ver_ctx[STR_MAX + 1];
+    const CPU_PROFILE *cpu_prof = 0;
     g_ntokens = 0;
     g_oem_tokens_scrubbed = 0;
+    cpu_mfg_ctx[0] = 0;
+    cpu_ver_ctx[0] = 0;
+    for (u32 ci = 0; ci < g_nstruc; ++ci) {
+        STRUC *cs = &g_struc[ci];
+        if (cs->fmt[0] != 4) continue;
+        get_string(cs, 0x07, cpu_mfg_ctx, sizeof(cpu_mfg_ctx));
+        get_string(cs, 0x10, cpu_ver_ctx, sizeof(cpu_ver_ctx));
+        if (cpu_ver_ctx[0] || cpu_mfg_ctx[0]) {
+            cpu_prof = select_cpu_profile(seed, cpu_ver_ctx, cpu_mfg_ctx);
+        }
+        break;
+    }
     for (u32 i = 0; i < g_nstruc; ++i) {
         STRUC *s = &g_struc[i];
         u8 type = s->fmt[0];
@@ -2445,12 +2692,17 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                 }
             }
         } else if (type == 4) {
-            // Processor manufacturer/version are strings; Processor Family
-            // (0x06), Processor ID CPUID (0x08..0x0F) and hardware topology
-            // are left intact. Serial/asset/part are optional SMBIOS 2.3+
-            // strings at 0x20/0x21/0x22.
+            // Processor Manufacturer/Version + optional Serial/Asset/Part
+            // strings at 0x07/0x10/0x20/0x21/0x22, plus coherent CPU profile
+            // fields: Processor Family 0x06/Family2 0x28, ProcessorId CPUID
+            // EAX+EDX at 0x08..0x0F, clocks 0x12/0x14/0x16, core/thread counts
+            // 0x23..0x25 and 0x2A..0x2F.
             u32 idx = t4_idx++;
             if (g_fields & 32) {
+                char orig_mfg[STR_MAX + 1] = {0};
+                char orig_ver[STR_MAX + 1] = {0};
+                get_string(s, 0x07, orig_mfg, sizeof(orig_mfg));
+                get_string(s, 0x10, orig_ver, sizeof(orig_ver));
                 patch_indexed_string(s, seed, "processor-manufacturer", idx,
                                      0x07, "processor-manufacturer", applied, skipped);
                 patch_indexed_string(s, seed, "processor-version", idx,
@@ -2461,6 +2713,66 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                                      0x21, "processor-asset", applied, skipped);
                 patch_indexed_string(s, seed, "processor-part", idx,
                                      0x22, "processor-part", applied, skipped);
+                const CPU_PROFILE *prof = (orig_ver[0] || orig_mfg[0])
+                                              ? select_cpu_profile(seed, orig_ver, orig_mfg)
+                                              : 0;
+                if (prof) {
+                    if ((u32)s->fmt[1] > 0x06) s->fmt[0x06] = prof->family_enum;
+                    if ((u32)s->fmt[1] >= 0x10) {
+                        wr32(s->fmt + 0x08, prof->signature);
+                        wr32(s->fmt + 0x0C, prof->feature_edx);
+                        *applied += 1;
+                    }
+                    if ((u32)s->fmt[1] >= 0x18) {
+                        wr16(s->fmt + 0x12, 100);
+                        wr16(s->fmt + 0x14, prof->max_mhz);
+                        wr16(s->fmt + 0x16, prof->base_mhz);
+                        *applied += 1;
+                    }
+                    if ((u32)s->fmt[1] >= 0x26) {
+                        s->fmt[0x23] = (u8)(prof->cores > 255 ? 255 : prof->cores);
+                        s->fmt[0x24] = s->fmt[0x23];
+                        s->fmt[0x25] = (u8)(prof->threads > 255 ? 255 : prof->threads);
+                        *applied += 1;
+                    }
+                    if ((u32)s->fmt[1] >= 0x2A) {
+                        wr16(s->fmt + 0x28, prof->family2_enum);
+                        *applied += 1;
+                    }
+                    if ((u32)s->fmt[1] >= 0x30) {
+                        wr16(s->fmt + 0x2A, prof->cores);
+                        wr16(s->fmt + 0x2C, prof->cores);
+                        wr16(s->fmt + 0x2E, prof->threads);
+                        *applied += 1;
+                    }
+                    if ((u32)s->fmt[1] > 0x07) {
+                        set_string_logged_opt(s, 0x07, prof->manufacturer,
+                                              "cpu-manufacturer", applied, 0);
+                    }
+                    if ((u32)s->fmt[1] > 0x10) {
+                        char brand[STR_MAX + 1];
+                        derive_cpu_brand(seed, orig_ver, orig_mfg, brand, sizeof(brand));
+                        set_string_logged_opt(s, 0x10, brand, "cpu-version", applied, 0);
+                    }
+                }
+            }
+        } else if (type == 7) {
+            if ((g_fields & 32) && cpu_prof && (u32)s->fmt[1] >= 0x1B) {
+                u16 cfg = rd16(s->fmt + 0x05);
+                u32 level = (u32)(cfg & 0x7u);
+                u32 kb = level == 1 ? cpu_prof->l1_kb
+                                     : (level == 2 ? cpu_prof->l2_kb
+                                                   : (level == 3 ? cpu_prof->l3_kb : 0));
+                if (kb != 0) {
+                    wr16(s->fmt + 0x07, cache_size_word(kb));
+                    wr16(s->fmt + 0x09, cache_size_word(kb));
+                    wr32(s->fmt + 0x13, cache_size_dword(kb));
+                    wr32(s->fmt + 0x17, cache_size_dword(kb));
+                    r_s("patch type=7 handle=0x"); r_hex(s->handle, 4);
+                    r_s(" cache level="); r_dec(level);
+                    r_s(" size_kb="); r_dec(kb); r_s(" derived\r\n");
+                    *applied += 1;
+                }
             }
         } else if (type == 22) {
             // Portable Battery: 0x05 Manufacturer, 0x07 Serial Number,

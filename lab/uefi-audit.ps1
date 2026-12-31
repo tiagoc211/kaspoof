@@ -202,7 +202,19 @@ public static class UefiAudit
                 string asset = slen > 0x21 ? Str(b, s, e, b[p + 0x21]) : "";
                 string part = slen > 0x22 ? Str(b, s, e, b[p + 0x22]) : "";
                 string cpuid = slen >= 0x10 ? BitConverter.ToString(b, p + 8, 8) : "";
-                sb.Append("T4{socket=" + Sha8(Str(b, s, e, b[p + 4])) + ",family=" + b[p + 6] + ",mfg=" + Sha8(Str(b, s, e, b[p + 7])) + ",ver=" + Sha8(Str(b, s, e, b[p + 0x10])) + ",cpuid=" + Sha8(cpuid) + ",serial=" + Sha8(ser) + ",asset=" + Sha8(asset) + ",part=" + Sha8(part) + "} ");
+                int family2 = slen >= 0x2A ? (b[p + 0x28] | (b[p + 0x29] << 8)) : 0;
+                int maxs = slen >= 0x16 ? (b[p + 0x14] | (b[p + 0x15] << 8)) : 0;
+                int curs = slen >= 0x18 ? (b[p + 0x16] | (b[p + 0x17] << 8)) : 0;
+                int cores = slen >= 0x26 ? b[p + 0x23] : 0;
+                int threads = slen >= 0x26 ? b[p + 0x25] : 0;
+                sb.Append("T4{socket=" + Sha8(Str(b, s, e, b[p + 4])) + ",family=" + b[p + 6] + ",family2=" + family2 + ",max_mhz=" + maxs + ",cur_mhz=" + curs + ",cores=" + cores + ",threads=" + threads + ",mfg=" + Sha8(Str(b, s, e, b[p + 7])) + ",ver=" + Sha8(Str(b, s, e, b[p + 0x10])) + ",cpuid=" + Sha8(cpuid) + ",serial=" + Sha8(ser) + ",asset=" + Sha8(asset) + ",part=" + Sha8(part) + "} ");
+            }
+            else if (type == 7 && slen >= 0x13)
+            {
+                int cfg = b[p + 5] | (b[p + 6] << 8);
+                int inst = b[p + 9] | (b[p + 10] << 8);
+                int inst2 = slen >= 0x1B ? BitConverter.ToInt32(b, p + 0x17) : 0;
+                sb.Append("T7{level=" + (cfg & 7) + ",installed=" + inst + ",installed2=0x" + inst2.ToString("X8") + "} ");
             }
             else if (type == 11)
             {
