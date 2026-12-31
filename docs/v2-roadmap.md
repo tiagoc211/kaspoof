@@ -113,6 +113,64 @@ Host-side implementation integrated into `lab/uefi/OemCfgUefi.c`,
 ## V5.0.1 hotfix (5.0.1)
 
 `5.0.1` fixes two V5.0.0 regressions and is the current build/verify default.
+It also carries the status/verify/preflight/repair/install robustness layer
+(host-tested; see `docs/release-steps.md` for validation state):
+- **Honest status journals**: `netcfg-journal.dat` is parsed as an explicit
+  absent/valid/empty/corrupt state; an empty or corrupt leftover MAC journal is
+  reported with a warning and never counted as an active layer, so an otherwise
+  ORIGINAL machine no longer reports `STATE: PARTIAL / PENDING SEED`. The same
+  valid-parsed gating is applied to the cfgctl journal (`journal unreadable` is
+  reported and ignored for active-state calculation). Status/JSON/preflight/repair
+  expose the state, entries, seed presence and error; repair removes stale
+  corrupt/empty MAC journal files; restore/uninstall also remove them.
+- **UEFI firmware boot state**: `Get-FwBootState` reports entry presence, path
+  validity, first/in-order, duplicate entry count, bootsequence arm/stale state
+  and stale probe-entry detection (config not in patch mode while our ESP entry
+  or bootsequence remains). `stage-uefi.ps1` deletes duplicate/stale entries
+  pointing at our ESP path or legacy description before arming; repair cleans
+  stale probe entry/order/bootsequence even with no active seed, repairs patch
+  mode via `stage-uefi` (with rc capture) and verifies readiness including
+  first-position and duplicate checks; uninstall removes all our entries and
+  resets firmware order.
+- **Active-aware verify/consistency gating**: `consistency-check.ps1` uses
+  `CheckBaseline` for baseline-variable cross-view surfaces (SMBIOS vs WMI,
+  cached BIOS/SystemInformation/HardwareConfig/HP copies, productId copies incl.
+  DefaultProductKey2 and IE Registration, disk WMI/raw model/serial/fw/UniqueId,
+  GPU DriverDesc/ChipType/AdapterString/class matching/UUID shape, monitor
+  PnP/override, NIC NetworkAddress/class/default, NetworkList/DHCP/profile
+  links, telemetry/event-log history, install date). With no active spoof
+  journal these mismatches are emitted as explicit `INFO original_residual=...`
+  with reason + short hashes and counted in `SUMMARY ... residual=N`; with an
+  active `cfg-journal.dat` the same mismatch remains `FAIL` with
+  `active_journal=True`.
+- **Mixed-version detection**: build-release writes deterministic `VERSION.txt`
+  (`version=5.0.1`) stamps into the package root, `OemCfgLab` and `OemCfgData`;
+  installer writes/verifies both installed stamps and reports before/after
+  legacy/mixed state; kaspoof status/JSON/preflight/repair compare the 5.0.1
+  app version, installed runtime/ProgramData stamps and installed script
+  version; consistency-check fails a present-but-mismatched/partial stamp pair
+  and reports stems absent for source checkouts.
+- **Preflight prerequisites**: reports admin, Secure Boot (known/unknown),
+  TPM present/ready/off, BitLocker protection/volume/lock state, testsigning +
+  nointegritychecks/DSE state, HVCI/VBS registry values + Win32_DeviceGuard
+  effective state/locked, AV product count + Defender enabled/realtime +
+  repo/ProgramData exclusion presence, vulnerable-driver blocklist value, UEFI
+  duplicates/stale probe, pending reboot, version state and both
+  `prereq_failures`/`prereq_warnings` with `prereq_ready` and existing
+  `boot_ready`; x64-only checks are keyed on the disk loader presence.
+- **Repair restore error handling**: `Invoke-Repair` calls `cfgctl restore`
+  through `Invoke-NativeCapture` (EAP=Continue) and checks the exit code before
+  re-applying; a non-zero restore keeps the journal and aborts with the
+  sanitized tail. cfgctl apply/scrub-net, mac-spoof and EDID repair calls also
+  capture rc; missing `cfgctl.exe` is reported explicitly in new-identity,
+  restore and repair.
+- **Installer/upgrade/uninstall cleanup**: installer mirrors the payload tree
+  (removing stale runtime files no longer shipped), clears known obsolete
+  ProgramData artifacts/alternate-arch UEFI leaf/out, legacy services
+  (`OemCfgFilter`, `OemCfgByovd`, `OemCfgNet`), legacy tasks/certs/sys/logs,
+  preserves journals/profiles/security baseline, and writes version stamps;
+  uninstall removes both scheduled tasks, all firmware entries/order reset,
+  ESP files, legacy shortcuts/certs and schedules verified scoped cleanup.
 - Restore recreates Windows' self-healing `HKLM\SYSTEM\HardwareConfig\Current`
   key after deep-clean removed it while a spoof journal was active; deep-clean
   skips deleting `Current`/`LastConfig` while `cfg-journal.dat` exists;
@@ -150,6 +208,9 @@ Host-side implementation integrated into `lab/uefi/OemCfgUefi.c`,
 - Host tests/contracts updated for `5.0.1`; artifacts and hashes are in
   `runs/release-5.0.1/SHA256SUMS.txt` (not pushed). Full V5 hardware E2E
   remains pending until the laptop is re-baselined/reimaged.
+- Status/verify/preflight/repair/install robustness layer is host-tested
+  (`tests/test_status_verify_robustness_contract.py`) only; no hardware
+  validation is claimed for this layer in this environment.
 
 ## V5.0 identity realism, activation and cross-layer coherence (5.0.0)
 

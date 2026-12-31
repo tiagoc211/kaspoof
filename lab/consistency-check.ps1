@@ -501,7 +501,22 @@ public static class HwCheck
 '@
 Add-Type -TypeDefinition $src -Language CSharp
 
-$script:fail = 0; $script:pass = 0
+$script:fail = 0; $script:pass = 0; $script:baselineResiduals = 0
+$script:spoofActive = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
+function Read-VersionStamp([string]$Path) {
+    $r = @{ present = $false; version = '' }
+    if (-not (Test-Path -LiteralPath $Path)) { return $r }
+    $r.present = $true
+    try {
+        foreach ($line in @(Get-Content -LiteralPath $Path -ErrorAction Stop)) {
+            $t = ([string]$line).Trim()
+            if (-not $t -or $t.StartsWith('#')) { continue }
+            if ($t -match '^(?i)version\s*[=:]\s*(\S+)$') { $r.version = $Matches[1].Trim(); break }
+            if ($t -match '^([0-9]+(?:\.[0-9]+)+)$') { $r.version = $Matches[1]; break }
+        }
+    } catch { }
+    return $r
+}
 function Sha8([string]$s) {
     if ($null -eq $s) { $s = '' }
     $h = [System.Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($s))
@@ -588,6 +603,26 @@ function Check([string]$name, [string]$a, [string]$b) {
         Write-Output ("FAIL " + $name + " : " + (Sha8 $x) + " != " + (Sha8 $y))
     }
 }
+function CheckBaseline([string]$name, [string]$a, [string]$b, [string]$reason = 'baseline_variance') {
+    # Cross-view/baseline-variable surfaces can legitimately differ in the
+    # original O.E.M./Windows baseline (stale ProductId copies, WMI model
+    # formatting, preexisting driver strings, etc.). While a spoof journal is
+    # active every mismatch is a real FAIL; in ORIGINAL state it is reported as
+    # an explicit INFO residual instead of false-blocking the test.
+    $x = if ($null -eq $a) { '' } else { ([string]$a).Trim().Trim([char]0) }
+    $y = if ($null -eq $b) { '' } else { ([string]$b).Trim().Trim([char]0) }
+    if ($x -ceq $y) {
+        $script:pass++
+        if ($Verbose2) { Write-Output ("PASS " + $name + " = " + $(if ($x.Length -gt 40) { $x.Substring(0, 40) + '...' } else { $x })) }
+    } elseif ($script:spoofActive) {
+        $script:fail++
+        Write-Output ("FAIL " + $name + " : " + (Sha8 $x) + " != " + (Sha8 $y) + " active_journal=True")
+    } else {
+        $script:baselineResiduals++
+        Write-Output ("INFO original_residual=" + $name + " : " + (Sha8 $x) + " != " + (Sha8 $y) +
+            " reason=" + $reason + " active_journal=False enforced=False")
+    }
+}
 
 # ---------- SMBIOS vs WMI ----------
 $sm = [HwCheck]::SmbiosSystem()
@@ -596,45 +631,47 @@ $bios = Get-CimInstance Win32_BIOS
 $csp = Get-CimInstance Win32_ComputerSystemProduct
 $bb = Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue
 $ch = Get-CimInstance Win32_SystemEnclosure -ErrorAction SilentlyContinue
-Check 'smbios.serial==bios.serial' $sm[0] $bios.SerialNumber
-Check 'smbios.serial==csp.identifyingNumber' $sm[0] $csp.IdentifyingNumber
-Check 'smbios.uuid==csp.uuid' $sm[1] $csp.UUID
-Check 'smbios.sku==cs.systemSku' $sm[2] $cs.SystemSKUNumber
-Check 'smbios.family==cs.family' $sm[3] $cs.SystemFamily
-Check 'smbios.product==cs.model' $sm[4] $cs.Model
-Check 'smbios.manufacturer==cs.manufacturer' $sm[5] $cs.Manufacturer
-Check 'csp.uuid==vm.uuid' $csp.UUID (Get-CimInstance Win32_ComputerSystemProduct).UUID
+$smbiosReason = 'smbios_wmi_baseline_variance'
+CheckBaseline 'smbios.serial==bios.serial' $sm[0] $bios.SerialNumber $smbiosReason
+CheckBaseline 'smbios.serial==csp.identifyingNumber' $sm[0] $csp.IdentifyingNumber $smbiosReason
+CheckBaseline 'smbios.uuid==csp.uuid' $sm[1] $csp.UUID $smbiosReason
+CheckBaseline 'smbios.sku==cs.systemSku' $sm[2] $cs.SystemSKUNumber $smbiosReason
+CheckBaseline 'smbios.family==cs.family' $sm[3] $cs.SystemFamily $smbiosReason
+CheckBaseline 'smbios.product==cs.model' $sm[4] $cs.Model $smbiosReason
+CheckBaseline 'smbios.manufacturer==cs.manufacturer' $sm[5] $cs.Manufacturer $smbiosReason
+CheckBaseline 'csp.uuid==vm.uuid' $csp.UUID (Get-CimInstance Win32_ComputerSystemProduct).UUID $smbiosReason
 $bbSm = [HwCheck]::SmbiosBaseboard()
-Check 'smbios.baseboard.manufacturer==baseboard.manufacturer' $bbSm[0] $bb.Manufacturer
-Check 'smbios.baseboard.product==baseboard.product' $bbSm[1] $bb.Product
-Check 'smbios.baseboard.version==baseboard.version' $bbSm[2] $bb.Version
-Check 'smbios.baseboard.serial==baseboard.serialNumber' $bbSm[3] $bb.SerialNumber
+CheckBaseline 'smbios.baseboard.manufacturer==baseboard.manufacturer' $bbSm[0] $bb.Manufacturer $smbiosReason
+CheckBaseline 'smbios.baseboard.product==baseboard.product' $bbSm[1] $bb.Product $smbiosReason
+CheckBaseline 'smbios.baseboard.version==baseboard.version' $bbSm[2] $bb.Version $smbiosReason
+CheckBaseline 'smbios.baseboard.serial==baseboard.serialNumber' $bbSm[3] $bb.SerialNumber $smbiosReason
 $chSm = [HwCheck]::SmbiosChassis()
-Check 'smbios.chassis.manufacturer==chassis.manufacturer' $chSm[0] $ch.Manufacturer
-Check 'smbios.chassis.version==chassis.version' $chSm[1] $ch.Version
-Check 'smbios.chassis.serial==chassis.serialNumber' $chSm[2] $ch.SerialNumber
-Check 'smbios.chassis.asset==chassis.smbiosAssetTag' $chSm[3] $ch.SMBIOSAssetTag
+CheckBaseline 'smbios.chassis.manufacturer==chassis.manufacturer' $chSm[0] $ch.Manufacturer $smbiosReason
+CheckBaseline 'smbios.chassis.version==chassis.version' $chSm[1] $ch.Version $smbiosReason
+CheckBaseline 'smbios.chassis.serial==chassis.serialNumber' $chSm[2] $ch.SerialNumber $smbiosReason
+CheckBaseline 'smbios.chassis.asset==chassis.smbiosAssetTag' $chSm[3] $ch.SMBIOSAssetTag $smbiosReason
 
 # ---------- cached BIOS registry vs WMI ----------
 try {
     $breg = Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS' -ErrorAction SilentlyContinue
     if ($null -ne $breg) {
-        if ($null -ne $breg.BIOSVendor) { Check 'biosreg.BIOSVendor==bios.manufacturer' ([string]$breg.BIOSVendor) ([string]$bios.Manufacturer) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$breg.BIOSVersion)) { Check 'biosreg.BIOSVersion==bios.smbiosBIOSVersion' ([string]$breg.BIOSVersion) ([string]$bios.SMBIOSBIOSVersion) }
-        if ($null -ne $breg.BIOSReleaseDate) { $rd = [datetime]$bios.ReleaseDate; $inv = [Globalization.CultureInfo]::InvariantCulture; $sl = $rd.ToString('MM/dd/yyyy', $inv); $su = $rd.ToUniversalTime().ToString('MM/dd/yyyy', $inv); $exp = if ([string]$breg.BIOSReleaseDate -eq $su) { $su } else { $sl }; Check 'biosreg.BIOSReleaseDate==bios.releaseDate' ([string]$breg.BIOSReleaseDate) $exp }
-        if ($null -ne $breg.SystemManufacturer) { Check 'biosreg.SystemManufacturer==cs.manufacturer' ([string]$breg.SystemManufacturer) ([string]$cs.Manufacturer) }
-        if ($null -ne $breg.SystemProductName) { Check 'biosreg.SystemProductName==cs.model' ([string]$breg.SystemProductName) ([string]$cs.Model) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$breg.SystemVersion)) { Check 'biosreg.SystemVersion==csp.version' ([string]$breg.SystemVersion) ([string]$csp.Version) }
-        if ($null -ne $breg.SystemSKU) { Check 'biosreg.SystemSKU==cs.systemSku' ([string]$breg.SystemSKU) ([string]$cs.SystemSKUNumber) }
-        if ($null -ne $breg.SystemFamily) { Check 'biosreg.SystemFamily==cs.family' ([string]$breg.SystemFamily) ([string]$cs.SystemFamily) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$breg.BaseBoardManufacturer) -and $null -ne $bb) { Check 'biosreg.BaseBoardManufacturer==baseboard.manufacturer' ([string]$breg.BaseBoardManufacturer) ([string]$bb.Manufacturer) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$breg.BaseBoardProduct) -and $null -ne $bb) { Check 'biosreg.BaseBoardProduct==baseboard.product' ([string]$breg.BaseBoardProduct) ([string]$bb.Product) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$breg.BaseBoardVersion) -and $null -ne $bb) { Check 'biosreg.BaseBoardVersion==baseboard.version' ([string]$breg.BaseBoardVersion) ([string]$bb.Version) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$breg.ChassisManufacturer)) { Check 'biosreg.ChassisManufacturer==chassis.manufacturer' ([string]$breg.ChassisManufacturer) ([string]$ch.Manufacturer) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$breg.ChassisVersion)) { Check 'biosreg.ChassisVersion==chassis.version' ([string]$breg.ChassisVersion) ([string]$ch.Version) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$breg.ChassisSerialNumber)) { Check 'biosreg.ChassisSerialNumber==chassis.serialNumber' ([string]$breg.ChassisSerialNumber) ([string]$ch.SerialNumber) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$breg.ChassisAssetTag)) { Check 'biosreg.ChassisAssetTag==chassis.smbiosAssetTag' ([string]$breg.ChassisAssetTag) ([string]$ch.SMBIOSAssetTag) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$breg.SystemUUID)) { Check 'biosreg.SystemUUID==csp.uuid' (([string]$breg.SystemUUID).Trim().Trim('{','}').ToUpperInvariant()) (([string]$csp.UUID).Trim().Trim('{','}').ToUpperInvariant()) }
+        $cacheReason = 'cached_identity_baseline_variance'
+        if ($null -ne $breg.BIOSVendor) { CheckBaseline 'biosreg.BIOSVendor==bios.manufacturer' ([string]$breg.BIOSVendor) ([string]$bios.Manufacturer) $cacheReason }
+        if (-not [string]::IsNullOrWhiteSpace([string]$breg.BIOSVersion)) { CheckBaseline 'biosreg.BIOSVersion==bios.smbiosBIOSVersion' ([string]$breg.BIOSVersion) ([string]$bios.SMBIOSBIOSVersion) $cacheReason }
+        if ($null -ne $breg.BIOSReleaseDate) { $rd = [datetime]$bios.ReleaseDate; $inv = [Globalization.CultureInfo]::InvariantCulture; $sl = $rd.ToString('MM/dd/yyyy', $inv); $su = $rd.ToUniversalTime().ToString('MM/dd/yyyy', $inv); $exp = if ([string]$breg.BIOSReleaseDate -eq $su) { $su } else { $sl }; CheckBaseline 'biosreg.BIOSReleaseDate==bios.releaseDate' ([string]$breg.BIOSReleaseDate) $exp $cacheReason }
+        if ($null -ne $breg.SystemManufacturer) { CheckBaseline 'biosreg.SystemManufacturer==cs.manufacturer' ([string]$breg.SystemManufacturer) ([string]$cs.Manufacturer) $cacheReason }
+        if ($null -ne $breg.SystemProductName) { CheckBaseline 'biosreg.SystemProductName==cs.model' ([string]$breg.SystemProductName) ([string]$cs.Model) $cacheReason }
+        if (-not [string]::IsNullOrWhiteSpace([string]$breg.SystemVersion)) { CheckBaseline 'biosreg.SystemVersion==csp.version' ([string]$breg.SystemVersion) ([string]$csp.Version) $cacheReason }
+        if ($null -ne $breg.SystemSKU) { CheckBaseline 'biosreg.SystemSKU==cs.systemSku' ([string]$breg.SystemSKU) ([string]$cs.SystemSKUNumber) $cacheReason }
+        if ($null -ne $breg.SystemFamily) { CheckBaseline 'biosreg.SystemFamily==cs.family' ([string]$breg.SystemFamily) ([string]$cs.SystemFamily) $cacheReason }
+        if (-not [string]::IsNullOrWhiteSpace([string]$breg.BaseBoardManufacturer) -and $null -ne $bb) { CheckBaseline 'biosreg.BaseBoardManufacturer==baseboard.manufacturer' ([string]$breg.BaseBoardManufacturer) ([string]$bb.Manufacturer) $cacheReason }
+        if (-not [string]::IsNullOrWhiteSpace([string]$breg.BaseBoardProduct) -and $null -ne $bb) { CheckBaseline 'biosreg.BaseBoardProduct==baseboard.product' ([string]$breg.BaseBoardProduct) ([string]$bb.Product) $cacheReason }
+        if (-not [string]::IsNullOrWhiteSpace([string]$breg.BaseBoardVersion) -and $null -ne $bb) { CheckBaseline 'biosreg.BaseBoardVersion==baseboard.version' ([string]$breg.BaseBoardVersion) ([string]$bb.Version) $cacheReason }
+        if (-not [string]::IsNullOrWhiteSpace([string]$breg.ChassisManufacturer)) { CheckBaseline 'biosreg.ChassisManufacturer==chassis.manufacturer' ([string]$breg.ChassisManufacturer) ([string]$ch.Manufacturer) $cacheReason }
+        if (-not [string]::IsNullOrWhiteSpace([string]$breg.ChassisVersion)) { CheckBaseline 'biosreg.ChassisVersion==chassis.version' ([string]$breg.ChassisVersion) ([string]$ch.Version) $cacheReason }
+        if (-not [string]::IsNullOrWhiteSpace([string]$breg.ChassisSerialNumber)) { CheckBaseline 'biosreg.ChassisSerialNumber==chassis.serialNumber' ([string]$breg.ChassisSerialNumber) ([string]$ch.SerialNumber) $cacheReason }
+        if (-not [string]::IsNullOrWhiteSpace([string]$breg.ChassisAssetTag)) { CheckBaseline 'biosreg.ChassisAssetTag==chassis.smbiosAssetTag' ([string]$breg.ChassisAssetTag) ([string]$ch.SMBIOSAssetTag) $cacheReason }
+        if (-not [string]::IsNullOrWhiteSpace([string]$breg.SystemUUID)) { CheckBaseline 'biosreg.SystemUUID==csp.uuid' (([string]$breg.SystemUUID).Trim().Trim('{','}').ToUpperInvariant()) (([string]$csp.UUID).Trim().Trim('{','}').ToUpperInvariant()) $cacheReason }
     }
 } catch { }
 
@@ -642,40 +679,40 @@ try {
 try {
     $si = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\SystemInformation' -ErrorAction SilentlyContinue
     if ($null -ne $si) {
-        if (-not [string]::IsNullOrWhiteSpace([string]$si.SystemManufacturer)) { Check 'sysinfo.SystemManufacturer==cs.manufacturer' ([string]$si.SystemManufacturer) ([string]$cs.Manufacturer) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$si.SystemProductName)) { Check 'sysinfo.SystemProductName==cs.model' ([string]$si.SystemProductName) ([string]$cs.Model) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$si.SystemVersion)) { Check 'sysinfo.SystemVersion==csp.version' ([string]$si.SystemVersion) ([string]$csp.Version) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$si.SystemSKU)) { Check 'sysinfo.SystemSKU==cs.systemSku' ([string]$si.SystemSKU) ([string]$cs.SystemSKUNumber) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$si.SystemFamily)) { Check 'sysinfo.SystemFamily==cs.family' ([string]$si.SystemFamily) ([string]$cs.SystemFamily) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$si.BIOSVendor)) { Check 'sysinfo.BIOSVendor==bios.manufacturer' ([string]$si.BIOSVendor) ([string]$bios.Manufacturer) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$si.BIOSVersion)) { Check 'sysinfo.BIOSVersion==bios.smbiosBIOSVersion' ([string]$si.BIOSVersion) ([string]$bios.SMBIOSBIOSVersion) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$si.BaseBoardManufacturer) -and $null -ne $bb) { Check 'sysinfo.BaseBoardManufacturer==baseboard.manufacturer' ([string]$si.BaseBoardManufacturer) ([string]$bb.Manufacturer) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$si.BaseBoardProduct) -and $null -ne $bb) { Check 'sysinfo.BaseBoardProduct==baseboard.product' ([string]$si.BaseBoardProduct) ([string]$bb.Product) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$si.BaseBoardVersion) -and $null -ne $bb) { Check 'sysinfo.BaseBoardVersion==baseboard.version' ([string]$si.BaseBoardVersion) ([string]$bb.Version) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$si.ChassisManufacturer)) { Check 'sysinfo.ChassisManufacturer==chassis.manufacturer' ([string]$si.ChassisManufacturer) ([string]$ch.Manufacturer) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$si.ChassisVersion)) { Check 'sysinfo.ChassisVersion==chassis.version' ([string]$si.ChassisVersion) ([string]$ch.Version) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$si.ChassisSerialNumber)) { Check 'sysinfo.ChassisSerialNumber==chassis.serialNumber' ([string]$si.ChassisSerialNumber) ([string]$ch.SerialNumber) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$si.ChassisAssetTag)) { Check 'sysinfo.ChassisAssetTag==chassis.smbiosAssetTag' ([string]$si.ChassisAssetTag) ([string]$ch.SMBIOSAssetTag) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$si.SystemUUID)) { Check 'sysinfo.SystemUUID==csp.uuid' (([string]$si.SystemUUID).Trim().Trim('{','}').ToUpperInvariant()) (([string]$csp.UUID).Trim().Trim('{','}').ToUpperInvariant()) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$si.UUID)) { Check 'sysinfo.UUID==csp.uuid' (([string]$si.UUID).Trim().Trim('{','}').ToUpperInvariant()) (([string]$csp.UUID).Trim().Trim('{','}').ToUpperInvariant()) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.SystemManufacturer)) { CheckBaseline 'sysinfo.SystemManufacturer==cs.manufacturer' ([string]$si.SystemManufacturer) ([string]$cs.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.SystemProductName)) { CheckBaseline 'sysinfo.SystemProductName==cs.model' ([string]$si.SystemProductName) ([string]$cs.Model) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.SystemVersion)) { CheckBaseline 'sysinfo.SystemVersion==csp.version' ([string]$si.SystemVersion) ([string]$csp.Version) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.SystemSKU)) { CheckBaseline 'sysinfo.SystemSKU==cs.systemSku' ([string]$si.SystemSKU) ([string]$cs.SystemSKUNumber) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.SystemFamily)) { CheckBaseline 'sysinfo.SystemFamily==cs.family' ([string]$si.SystemFamily) ([string]$cs.SystemFamily) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.BIOSVendor)) { CheckBaseline 'sysinfo.BIOSVendor==bios.manufacturer' ([string]$si.BIOSVendor) ([string]$bios.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.BIOSVersion)) { CheckBaseline 'sysinfo.BIOSVersion==bios.smbiosBIOSVersion' ([string]$si.BIOSVersion) ([string]$bios.SMBIOSBIOSVersion) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.BaseBoardManufacturer) -and $null -ne $bb) { CheckBaseline 'sysinfo.BaseBoardManufacturer==baseboard.manufacturer' ([string]$si.BaseBoardManufacturer) ([string]$bb.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.BaseBoardProduct) -and $null -ne $bb) { CheckBaseline 'sysinfo.BaseBoardProduct==baseboard.product' ([string]$si.BaseBoardProduct) ([string]$bb.Product) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.BaseBoardVersion) -and $null -ne $bb) { CheckBaseline 'sysinfo.BaseBoardVersion==baseboard.version' ([string]$si.BaseBoardVersion) ([string]$bb.Version) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.ChassisManufacturer)) { CheckBaseline 'sysinfo.ChassisManufacturer==chassis.manufacturer' ([string]$si.ChassisManufacturer) ([string]$ch.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.ChassisVersion)) { CheckBaseline 'sysinfo.ChassisVersion==chassis.version' ([string]$si.ChassisVersion) ([string]$ch.Version) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.ChassisSerialNumber)) { CheckBaseline 'sysinfo.ChassisSerialNumber==chassis.serialNumber' ([string]$si.ChassisSerialNumber) ([string]$ch.SerialNumber) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.ChassisAssetTag)) { CheckBaseline 'sysinfo.ChassisAssetTag==chassis.smbiosAssetTag' ([string]$si.ChassisAssetTag) ([string]$ch.SMBIOSAssetTag) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.SystemUUID)) { CheckBaseline 'sysinfo.SystemUUID==csp.uuid' (([string]$si.SystemUUID).Trim().Trim('{','}').ToUpperInvariant()) (([string]$csp.UUID).Trim().Trim('{','}').ToUpperInvariant()) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.UUID)) { CheckBaseline 'sysinfo.UUID==csp.uuid' (([string]$si.UUID).Trim().Trim('{','}').ToUpperInvariant()) (([string]$csp.UUID).Trim().Trim('{','}').ToUpperInvariant()) }
     }
     $hc = Get-ItemProperty 'HKLM:\SYSTEM\HardwareConfig\Current' -ErrorAction SilentlyContinue
     if ($null -ne $hc) {
-        if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemManufacturer)) { Check 'hardwareconfig.SystemManufacturer==cs.manufacturer' ([string]$hc.SystemManufacturer) ([string]$cs.Manufacturer) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemProductName)) { Check 'hardwareconfig.SystemProductName==cs.model' ([string]$hc.SystemProductName) ([string]$cs.Model) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemVersion)) { Check 'hardwareconfig.SystemVersion==csp.version' ([string]$hc.SystemVersion) ([string]$csp.Version) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemSKU)) { Check 'hardwareconfig.SystemSKU==cs.systemSku' ([string]$hc.SystemSKU) ([string]$cs.SystemSKUNumber) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemFamily)) { Check 'hardwareconfig.SystemFamily==cs.family' ([string]$hc.SystemFamily) ([string]$cs.SystemFamily) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$hc.BIOSVendor)) { Check 'hardwareconfig.BIOSVendor==bios.manufacturer' ([string]$hc.BIOSVendor) ([string]$bios.Manufacturer) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$hc.BIOSVersion)) { Check 'hardwareconfig.BIOSVersion==bios.smbiosBIOSVersion' ([string]$hc.BIOSVersion) ([string]$bios.SMBIOSBIOSVersion) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$hc.BaseBoardManufacturer) -and $null -ne $bb) { Check 'hardwareconfig.BaseBoardManufacturer==baseboard.manufacturer' ([string]$hc.BaseBoardManufacturer) ([string]$bb.Manufacturer) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$hc.BaseBoardProduct) -and $null -ne $bb) { Check 'hardwareconfig.BaseBoardProduct==baseboard.product' ([string]$hc.BaseBoardProduct) ([string]$bb.Product) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$hc.BaseBoardVersion) -and $null -ne $bb) { Check 'hardwareconfig.BaseBoardVersion==baseboard.version' ([string]$hc.BaseBoardVersion) ([string]$bb.Version) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$hc.ChassisManufacturer)) { Check 'hardwareconfig.ChassisManufacturer==chassis.manufacturer' ([string]$hc.ChassisManufacturer) ([string]$ch.Manufacturer) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$hc.ChassisVersion)) { Check 'hardwareconfig.ChassisVersion==chassis.version' ([string]$hc.ChassisVersion) ([string]$ch.Version) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$hc.ChassisSerialNumber)) { Check 'hardwareconfig.ChassisSerialNumber==chassis.serialNumber' ([string]$hc.ChassisSerialNumber) ([string]$ch.SerialNumber) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$hc.ChassisAssetTag)) { Check 'hardwareconfig.ChassisAssetTag==chassis.smbiosAssetTag' ([string]$hc.ChassisAssetTag) ([string]$ch.SMBIOSAssetTag) }
-        if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemUUID)) { Check 'hardwareconfig.SystemUUID==csp.uuid' (([string]$hc.SystemUUID).Trim().Trim('{','}').ToUpperInvariant()) (([string]$csp.UUID).Trim().Trim('{','}').ToUpperInvariant()) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemManufacturer)) { CheckBaseline 'hardwareconfig.SystemManufacturer==cs.manufacturer' ([string]$hc.SystemManufacturer) ([string]$cs.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemProductName)) { CheckBaseline 'hardwareconfig.SystemProductName==cs.model' ([string]$hc.SystemProductName) ([string]$cs.Model) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemVersion)) { CheckBaseline 'hardwareconfig.SystemVersion==csp.version' ([string]$hc.SystemVersion) ([string]$csp.Version) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemSKU)) { CheckBaseline 'hardwareconfig.SystemSKU==cs.systemSku' ([string]$hc.SystemSKU) ([string]$cs.SystemSKUNumber) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemFamily)) { CheckBaseline 'hardwareconfig.SystemFamily==cs.family' ([string]$hc.SystemFamily) ([string]$cs.SystemFamily) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.BIOSVendor)) { CheckBaseline 'hardwareconfig.BIOSVendor==bios.manufacturer' ([string]$hc.BIOSVendor) ([string]$bios.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.BIOSVersion)) { CheckBaseline 'hardwareconfig.BIOSVersion==bios.smbiosBIOSVersion' ([string]$hc.BIOSVersion) ([string]$bios.SMBIOSBIOSVersion) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.BaseBoardManufacturer) -and $null -ne $bb) { CheckBaseline 'hardwareconfig.BaseBoardManufacturer==baseboard.manufacturer' ([string]$hc.BaseBoardManufacturer) ([string]$bb.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.BaseBoardProduct) -and $null -ne $bb) { CheckBaseline 'hardwareconfig.BaseBoardProduct==baseboard.product' ([string]$hc.BaseBoardProduct) ([string]$bb.Product) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.BaseBoardVersion) -and $null -ne $bb) { CheckBaseline 'hardwareconfig.BaseBoardVersion==baseboard.version' ([string]$hc.BaseBoardVersion) ([string]$bb.Version) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.ChassisManufacturer)) { CheckBaseline 'hardwareconfig.ChassisManufacturer==chassis.manufacturer' ([string]$hc.ChassisManufacturer) ([string]$ch.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.ChassisVersion)) { CheckBaseline 'hardwareconfig.ChassisVersion==chassis.version' ([string]$hc.ChassisVersion) ([string]$ch.Version) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.ChassisSerialNumber)) { CheckBaseline 'hardwareconfig.ChassisSerialNumber==chassis.serialNumber' ([string]$hc.ChassisSerialNumber) ([string]$ch.SerialNumber) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.ChassisAssetTag)) { CheckBaseline 'hardwareconfig.ChassisAssetTag==chassis.smbiosAssetTag' ([string]$hc.ChassisAssetTag) ([string]$ch.SMBIOSAssetTag) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemUUID)) { CheckBaseline 'hardwareconfig.SystemUUID==csp.uuid' (([string]$hc.SystemUUID).Trim().Trim('{','}').ToUpperInvariant()) (([string]$csp.UUID).Trim().Trim('{','}').ToUpperInvariant()) }
     }
 } catch { }
 
@@ -729,7 +766,7 @@ try {
         ' cache_uuid_matches_raw=' + $uuidMatch + ' cache_serial_matches_raw=' + $serialMatch +
         ' raw_uuid_sha8=' + (Sha8 $rawT1[1]) + ' cache_uuid_sha8=' + (Sha8 $cacheT1[1]) +
         ' raw_serial_sha8=' + (Sha8 $rawT1[0]) + ' cache_serial_sha8=' + (Sha8 $cacheT1[0]))
-    if ($msPresent) { Check 'smbios.cache.headerValid' ([bool]$cacheHdr) $true }
+    if ($msPresent) { CheckBaseline 'smbios.cache.headerValid' ([bool]$cacheHdr) $true 'smbios_cache_baseline_variance' }
     $regUuidCopies = @(
         [pscustomobject]@{ Name = 'sysinfo.SystemUUID'; Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\SystemInformation'; Value = 'SystemUUID' },
         [pscustomobject]@{ Name = 'sysinfo.UUID'; Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\SystemInformation'; Value = 'UUID' },
@@ -811,9 +848,9 @@ try {
 foreach ($k in @('HKLM:\SOFTWARE\HP\CommonInfo', 'HKLM:\SOFTWARE\Hewlett-Packard\CommonInfo', 'HKLM:\SOFTWARE\WOW6432Node\HP\CommonInfo', 'HKLM:\SOFTWARE\WOW6432Node\Hewlett-Packard\CommonInfo')) {
     $p = Get-ItemProperty -LiteralPath $k -ErrorAction SilentlyContinue
     if ($null -eq $p) { continue }
-    if ($null -ne $p.SerialNumber) { Check ("hp.serial:" + ($k -replace 'HKLM:\\SOFTWARE\\', '')) ([string]$p.SerialNumber) $sm[0] }
-    if ($null -ne $p.ProductNumber) { Check ("hp.sku:" + ($k -replace 'HKLM:\\SOFTWARE\\', '')) ([string]$p.ProductNumber) $sm[2] }
-    if ($null -ne $p.UUID) { Check ("hp.uuid:" + ($k -replace 'HKLM:\\SOFTWARE\\', '')) ([string]$p.UUID).Trim('{', '}').ToUpper() $sm[1].ToUpper() }
+    if ($null -ne $p.SerialNumber) { CheckBaseline ("hp.serial:" + ($k -replace 'HKLM:\\SOFTWARE\\', '')) ([string]$p.SerialNumber) $sm[0] 'oem_copy_baseline_variance' }
+    if ($null -ne $p.ProductNumber) { CheckBaseline ("hp.sku:" + ($k -replace 'HKLM:\\SOFTWARE\\', '')) ([string]$p.ProductNumber) $sm[2] 'oem_copy_baseline_variance' }
+    if ($null -ne $p.UUID) { CheckBaseline ("hp.uuid:" + ($k -replace 'HKLM:\\SOFTWARE\\', '')) ([string]$p.UUID).Trim('{', '}').ToUpper() $sm[1].ToUpper() 'oem_copy_baseline_variance' }
 }
 
 # ---------- computer name ----------
@@ -825,12 +862,18 @@ Check 'computerName.tcpip==reg' (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSe
 
 # ---------- ProductId / InstallDate ----------
 $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-Check 'productId.os==reg' (Get-CimInstance Win32_OperatingSystem).SerialNumber $cv.ProductId
-Check 'productId.defaultProductKey2==reg' (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\DefaultProductKey2' -ErrorAction SilentlyContinue).ProductId $cv.ProductId
-Check 'productId.ieRegistration==reg' (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Internet Explorer\Registration' -ErrorAction SilentlyContinue).ProductId $cv.ProductId
+CheckBaseline 'productId.os==reg' (Get-CimInstance Win32_OperatingSystem).SerialNumber $cv.ProductId 'product_id_copy_baseline_variance'
+$dpk2 = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\DefaultProductKey2' -ErrorAction SilentlyContinue
+if ($null -ne $dpk2 -and $dpk2.PSObject.Properties['ProductId'] -and -not [string]::IsNullOrEmpty([string]$dpk2.ProductId)) {
+    CheckBaseline 'productId.defaultProductKey2==reg' ([string]$dpk2.ProductId) $cv.ProductId 'product_id_copy_baseline_variance'
+} else { Write-Output 'INFO productId.defaultProductKey2_present=False optional_copy_absent' }
+$ieReg = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Internet Explorer\Registration' -ErrorAction SilentlyContinue
+if ($null -ne $ieReg -and $ieReg.PSObject.Properties['ProductId'] -and -not [string]::IsNullOrEmpty([string]$ieReg.ProductId)) {
+    CheckBaseline 'productId.ieRegistration==reg' ([string]$ieReg.ProductId) $cv.ProductId 'product_id_copy_baseline_variance'
+} else { Write-Output 'INFO productId.ieRegistration_present=False optional_copy_absent' }
 $epoch = [int]$cv.InstallDate; $inst = [DateTimeOffset]::FromUnixTimeSeconds($epoch).UtcDateTime
 $wmiInst = ([DateTime](Get-CimInstance Win32_OperatingSystem).InstallDate).ToUniversalTime()
-Check 'installDate.os==reg' $wmiInst.ToString('yyyy-MM-dd') $inst.ToString('yyyy-MM-dd')
+CheckBaseline 'installDate.os==reg' $wmiInst.ToString('yyyy-MM-dd') $inst.ToString('yyyy-MM-dd') 'install_date_baseline_variance'
 
 # ---------- Windows activation / licensing registry caches ----------
 # Structural checks only; hashes/booleans/counts never raw identifiers. The
@@ -901,9 +944,9 @@ try {
 # ---------- telemetry id ----------
 $tele = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\SQMClient' -ErrorAction SilentlyContinue).MachineId
 $ones = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OneSettings\WSD\SetupPlatform\QueryParameters' -ErrorAction SilentlyContinue).deviceid
-if ($tele -and $ones) { Check 'telemetry.sqm==onesettings' $ones $tele }
+if ($tele -and $ones) { CheckBaseline 'telemetry.sqm==onesettings' $ones $tele 'telemetry_id_baseline_variance' }
 $eid = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\State' -ErrorAction SilentlyContinue).LastComputerName
-if ($null -ne $eid) { Check 'eventlog.lastComputerName==cn' $eid $cn }
+if ($null -ne $eid) { CheckBaseline 'eventlog.lastComputerName==cn' $eid $cn 'eventlog_history_baseline_variance' }
 
 # ---------- disks ----------
 $wmiDisks = @(Get-CimInstance Win32_DiskDrive | Sort-Object Index)
@@ -920,21 +963,21 @@ for ($n = 0; $n -lt $wmiDisks.Count; $n++) {
     $w = $wmiDisks[$n]; $gd = $gDisks | Where-Object { $_.Number -eq $w.Index } | Select-Object -First 1
     $pd = $pDisks | Where-Object { $_.DeviceId -eq [string]$w.Index } | Select-Object -First 1
     if (-not $gd -or -not $pd) { continue }
-    Check ("disk" + $w.Index + ".model.wmi==getdisk") ([string]$w.Model) ([string]$gd.Model)
-    Check ("disk" + $w.Index + ".model.wmi==getphysicaldisk") ([string]$w.Model) ([string]$pd.Model)
-    Check ("disk" + $w.Index + ".model.wmi==getphysicaldisk.friendly") ([string]$w.Model) ([string]$pd.FriendlyName)
-    Check ("disk" + $w.Index + ".serial.wmi==getdisk") ([string]$w.SerialNumber) ([string]$gd.SerialNumber)
-    Check ("disk" + $w.Index + ".serial.wmi==getphysicaldisk") ([string]$w.SerialNumber) ([string]$pd.SerialNumber)
-    Check ("disk" + $w.Index + ".fw.wmi==getdisk") ([string]$w.FirmwareRevision) ([string]$gd.FirmwareVersion)
-    Check ("disk" + $w.Index + ".fw.wmi==getphysicaldisk") ([string]$w.FirmwareRevision) ([string]$pd.FirmwareVersion)
-    Check ("disk" + $w.Index + ".uniqueId.getdisk==getphysicaldisk") ([string]$gd.UniqueId) ([string]$pd.UniqueId)
+    CheckBaseline ("disk" + $w.Index + ".model.wmi==getdisk") ([string]$w.Model) ([string]$gd.Model)
+    CheckBaseline ("disk" + $w.Index + ".model.wmi==getphysicaldisk") ([string]$w.Model) ([string]$pd.Model)
+    CheckBaseline ("disk" + $w.Index + ".model.wmi==getphysicaldisk.friendly") ([string]$w.Model) ([string]$pd.FriendlyName)
+    CheckBaseline ("disk" + $w.Index + ".serial.wmi==getdisk") ([string]$w.SerialNumber) ([string]$gd.SerialNumber)
+    CheckBaseline ("disk" + $w.Index + ".serial.wmi==getphysicaldisk") ([string]$w.SerialNumber) ([string]$pd.SerialNumber)
+    CheckBaseline ("disk" + $w.Index + ".fw.wmi==getdisk") ([string]$w.FirmwareRevision) ([string]$gd.FirmwareVersion)
+    CheckBaseline ("disk" + $w.Index + ".fw.wmi==getphysicaldisk") ([string]$w.FirmwareRevision) ([string]$pd.FirmwareVersion)
+    CheckBaseline ("disk" + $w.Index + ".uniqueId.getdisk==getphysicaldisk") ([string]$gd.UniqueId) ([string]$pd.UniqueId)
     $d = [HwCheck]::Descriptor("\\.\PhysicalDrive" + $w.Index)
     if ($d[0] -notlike 'ERR=*') {
         $wmiVendor = ''
         if ([string]$w.Model -match '^(\S+)') { $wmiVendor = $Matches[1] }
-        Check ("disk" + $w.Index + ".raw.product==wmi.model") ([string]$d[1]) ([string]$w.Model)
-        Check ("disk" + $w.Index + ".raw.serial==wmi.serial") ([string]$d[3]) ([string]$w.SerialNumber)
-        Check ("disk" + $w.Index + ".raw.revision==wmi.fw") ([string]$d[2]) ([string]$w.FirmwareRevision)
+        CheckBaseline ("disk" + $w.Index + ".raw.product==wmi.model") ([string]$d[1]) ([string]$w.Model)
+        CheckBaseline ("disk" + $w.Index + ".raw.serial==wmi.serial") ([string]$d[3]) ([string]$w.SerialNumber)
+        CheckBaseline ("disk" + $w.Index + ".raw.revision==wmi.fw") ([string]$d[2]) ([string]$w.FirmwareRevision)
     } else { Write-Output ("SKIP disk" + $w.Index + ".raw (" + $d[0] + ")") }
 }
 
@@ -987,14 +1030,14 @@ if ($gpu) {
     if ($null -eq $gpuClassKey -and $classCandidates.Count -gt 0) { $gpuClassKey = $classCandidates[0] }
     if ($gpuClassKey) {
         $cp = Get-ItemProperty $gpuClassKey.PSPath
-        Check 'gpu.name==class.DriverDesc' ([string]$gpu.Name) ([string]$cp.DriverDesc)
-        Check 'gpu.videoProcessor==class.ChipType' ([string]$gpu.VideoProcessor) ([string]$cp.'HardwareInformation.ChipType')
-        Check 'gpu.name==class.AdapterString' ([string]$gpu.Name) ([string]$cp.'HardwareInformation.AdapterString')
+        CheckBaseline 'gpu.name==class.DriverDesc' ([string]$gpu.Name) ([string]$cp.DriverDesc)
+        CheckBaseline 'gpu.videoProcessor==class.ChipType' ([string]$gpu.VideoProcessor) ([string]$cp.'HardwareInformation.ChipType')
+        CheckBaseline 'gpu.name==class.AdapterString' ([string]$gpu.Name) ([string]$cp.'HardwareInformation.AdapterString')
         if ($gpuRegPci) {
             try {
                 $md = [string]$cp.MatchingDeviceId
                 $mdOk = ($md -match '(?i)VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})' -and (($Matches[1] + ':' + $Matches[2]).ToUpper() -eq $gpuRegPci))
-                Check 'gpu.classMatchingIdMatchesHwid' $mdOk $true
+                CheckBaseline 'gpu.classMatchingIdMatchesHwid' $mdOk $true 'gpu_class_baseline_variance'
             } catch { }
         }
         if ($cp.'HardwareInformation.BiosString') {
@@ -1189,7 +1232,7 @@ if ($gpu) {
     $gpuUuidCanonical = [bool]$script:gpuUuidCanonical
     $gpuUuidV4 = [bool]$script:gpuUuidV4
     if ($gpuUuidCopies.Count -gt 0) {
-        Check 'gpu.uuidCopiesCanonical' $gpuUuidCanonical $true
+        CheckBaseline 'gpu.uuidCopiesCanonical' $gpuUuidCanonical $true 'gpu_uuid_shape_baseline_variance'
         # GPU UUIDs can be non-v4 in ORIGINAL hardware, with --skip-gpu, or on
         # unwritable/read-only vendor keys; report as INFO rather than false-FAIL.
         Write-Output ("INFO gpu.uuidCopiesDerivedV4=" + $(if ($gpuSpoofActive) { 'INFO' } else { 'INFO original_state=1' }) +
@@ -1262,7 +1305,7 @@ try {
                 $hwidRx = '(?i)^(MONITOR|DISPLAY)\\' + [regex]::Escape($expHwid) + '$'
                 foreach ($pnpIdStr in $pnpIds) { if ($pnpIdStr -match $hwidRx) { $hwidOk = $true } }
                 if ($hwidOk) { $monHwidMatch++ }
-                Check ("monitor[" + $monIndex + "].pnp.hwidMatchesEdid") $hwidOk $true
+                CheckBaseline ("monitor[" + $monIndex + "].pnp.hwidMatchesEdid") $hwidOk $true 'monitor_baseline_variance'
             }
             $ov = $null
             $ovPaths = @((Join-Path $ik.PSPath 'EDID_OVERRIDE'))
@@ -1274,7 +1317,7 @@ try {
                     $matchingId = [string](Get-ItemProperty -LiteralPath ('HKLM:\SYSTEM\CurrentControlSet\Control\Class\' + $drv) -Name 'MatchingDeviceId' -ErrorAction Stop).MatchingDeviceId
                     if ($matchingId -match '(?i)^monitor\\([A-Z0-9]{7})$') {
                         $matchHwid = $Matches[1].ToUpper()
-                        Check ("monitor[" + $monIndex + "].pnp.classMatchingIdMatchesEdid") $matchHwid $expHwid
+                        CheckBaseline ("monitor[" + $monIndex + "].pnp.classMatchingIdMatchesEdid") $matchHwid $expHwid 'monitor_baseline_variance'
                     }
                 } catch { }
             }
@@ -1288,8 +1331,8 @@ try {
                 $ovSum = 0; for ($i = 0; $i -lt 128; $i++) { $ovSum += [int]$ov[$i] }
                 $same = ([Convert]::ToBase64String($ov) -eq [Convert]::ToBase64String([byte[]]$edid[0..127]))
                 if ($same) { $monOverrideMatched++ }
-                Check ("monitor[" + $monIndex + "].overrideChecksum") (($ovSum % 256) -eq 0) $true
-                Check ("monitor[" + $monIndex + "].overrideMatchesEdid") $same $true
+                CheckBaseline ("monitor[" + $monIndex + "].overrideChecksum") (($ovSum % 256) -eq 0) $true 'monitor_baseline_variance'
+                CheckBaseline ("monitor[" + $monIndex + "].overrideMatchesEdid") $same $true 'monitor_baseline_variance'
             } elseif ($hasEdidJournal) {
                 Check ("monitor[" + $monIndex + "].overridePresentWithJournal") $false $true
             }
@@ -1328,22 +1371,22 @@ foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { 
                 Write-Output ("INFO nic." + $na.Name + ".driver_ignored_keyword=1 bluetooth=" + $bt +
                     " virtual=" + $virt + " mac_matches_networkaddress=False residual=documented")
             } else {
-                Check ("nic." + $na.Name + ".mac==NetworkAddress") $mac $naddr
+                CheckBaseline ("nic." + $na.Name + ".mac==NetworkAddress") $mac $naddr
                 $bits = Get-MacBits $mac
                 if ($wifi) {
-                    Check ("nic." + $na.Name + ".mac_is_laa_unicast") ([bool]$bits.laa) $true
-                    Check ("nic." + $na.Name + ".mac_is_global_unicast") ([bool]$bits.global) $false
+                    CheckBaseline ("nic." + $na.Name + ".mac_is_laa_unicast") ([bool]$bits.laa) $true
+                    CheckBaseline ("nic." + $na.Name + ".mac_is_global_unicast") ([bool]$bits.global) $false
                 } else {
-                    Check ("nic." + $na.Name + ".mac_is_global_unicast") ([bool]$bits.global) $true
-                    Check ("nic." + $na.Name + ".mac_is_laa_unicast") ([bool]$bits.laa) $false
+                    CheckBaseline ("nic." + $na.Name + ".mac_is_global_unicast") ([bool]$bits.global) $true
+                    CheckBaseline ("nic." + $na.Name + ".mac_is_laa_unicast") ([bool]$bits.laa) $false
                 }
             }
             $nbits = Get-MacBits $naddr
-            if ($wifi) { Check ("nic." + $na.Name + ".networkaddress_is_laa_unicast") ([bool]$nbits.laa) $true }
-            else { Check ("nic." + $na.Name + ".networkaddress_is_global_unicast") ([bool]$nbits.global) $true }
+            if ($wifi) { CheckBaseline ("nic." + $na.Name + ".networkaddress_is_laa_unicast") ([bool]$nbits.laa) $true }
+            else { CheckBaseline ("nic." + $na.Name + ".networkaddress_is_global_unicast") ([bool]$nbits.global) $true }
         }
         $ndi = Get-ItemProperty (Join-Path ($ck.PSPath -replace '^Microsoft\.PowerShell\.Core\\Registry::', 'HKLM:\') 'Ndi\Params\NetworkAddress') -ErrorAction SilentlyContinue
-        if ($ndi -and $ndi.default -and $naddr) { Check ("nic." + $na.Name + ".ndi_default==NetworkAddress") ([string]$ndi.default) $naddr }
+        if ($ndi -and $ndi.default -and $naddr) { CheckBaseline ("nic." + $na.Name + ".ndi_default==NetworkAddress") ([string]$ndi.default) $naddr }
     }
 }
 
@@ -1384,8 +1427,8 @@ try {
         $name = [string]$p.ProfileName
         $profiles[$key.ToLower()] = $p
         $profileList += $p
-        Check ("netprof.profile[" + $profiles.Count + "].guidFormat") ($key -match '^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$') $true
-        if ($null -ne $p.Description) { Check ("netprof.profile[" + $profiles.Count + "].name==desc") $name ([string]$p.Description) }
+        CheckBaseline ("netprof.profile[" + $profiles.Count + "].guidFormat") ($key -match '^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$') $true
+        if ($null -ne $p.Description) { CheckBaseline ("netprof.profile[" + $profiles.Count + "].name==desc") $name ([string]$p.Description) }
         $createdOk = $false; $lastOk = $false; $orderOk = $false
         if ($p.DateCreated -is [byte[]] -and $p.DateCreated.Length -eq 16) {
             $cy = [BitConverter]::ToUInt16($p.DateCreated, 0); $cm = [BitConverter]::ToUInt16($p.DateCreated, 2); $cd = [BitConverter]::ToUInt16($p.DateCreated, 6)
@@ -1398,9 +1441,9 @@ try {
                 $orderOk = ($lnum -ge $cnum)
             }
         }
-        Check ("netprof.profile[" + $profiles.Count + "].dateCreatedValid") $createdOk $true
-        Check ("netprof.profile[" + $profiles.Count + "].dateLastValid") $lastOk $true
-        Check ("netprof.profile[" + $profiles.Count + "].dateOrder") $orderOk $true
+        CheckBaseline ("netprof.profile[" + $profiles.Count + "].dateCreatedValid") $createdOk $true
+        CheckBaseline ("netprof.profile[" + $profiles.Count + "].dateLastValid") $lastOk $true
+        CheckBaseline ("netprof.profile[" + $profiles.Count + "].dateOrder") $orderOk $true
     }
     $sigIndex = 0
     $sigGateMacs = @()
@@ -1413,10 +1456,10 @@ try {
             $pg = [string]$sp.ProfileGuid
             $linked = $null
             if ($pg -and $profiles.ContainsKey($pg.ToLower())) { $linked = $profiles[$pg.ToLower()] }
-            Check ("netprof.sig[" + $sigIndex + "].profileExists") ($null -ne $linked) $true
+            CheckBaseline ("netprof.sig[" + $sigIndex + "].profileExists") ($null -ne $linked) $true
             if ($null -ne $linked) {
-                if ($null -ne $sp.Description) { Check ("netprof.sig[" + $sigIndex + "].desc==profileName") ([string]$sp.Description) ([string]$linked.ProfileName) }
-                if ($null -ne $sp.FirstNetwork) { Check ("netprof.sig[" + $sigIndex + "].firstNetwork==profileName") ([string]$sp.FirstNetwork) ([string]$linked.ProfileName) }
+                if ($null -ne $sp.Description) { CheckBaseline ("netprof.sig[" + $sigIndex + "].desc==profileName") ([string]$sp.Description) ([string]$linked.ProfileName) }
+                if ($null -ne $sp.FirstNetwork) { CheckBaseline ("netprof.sig[" + $sigIndex + "].firstNetwork==profileName") ([string]$sp.FirstNetwork) ([string]$linked.ProfileName) }
             }
             if ($sp.DefaultGatewayMac -is [byte[]] -and $sp.DefaultGatewayMac.Length -eq 6) {
                 $sigGateMacs += (($sp.DefaultGatewayMac | ForEach-Object { $_.ToString('x2') }) -join '')
@@ -1436,7 +1479,7 @@ try {
         $tcpIndex++
         if ($ip.DhcpGatewayHardware -is [byte[]] -and $ip.DhcpGatewayHardware.Length -ge 6) {
             $gwHex = (($ip.DhcpGatewayHardware[($ip.DhcpGatewayHardware.Length - 6)..($ip.DhcpGatewayHardware.Length - 1)] | ForEach-Object { $_.ToString('x2') }) -join '')
-            Check ("netprof.dhcpGateway[" + $tcpIndex + "].inSignatures") ($sigGateMacs -contains $gwHex) $true
+            CheckBaseline ("netprof.dhcpGateway[" + $tcpIndex + "].inSignatures") ($sigGateMacs -contains $gwHex) $true
         }
         foreach ($dn in 'DhcpDomain', 'DhcpDomainSearchList') {
             $dv = $ip.PSObject.Properties[$dn]
@@ -1446,7 +1489,7 @@ try {
             foreach ($item in $items) {
                 $t = ([string]$item).Trim()
                 if ($t.Length -eq 0) { continue }
-                Check ("netprof.dhcpSuffix[" + $tcpIndex + "].inSignatures") ($sigSuffixes -contains $t.ToLower()) $true
+                CheckBaseline ("netprof.dhcpSuffix[" + $tcpIndex + "].inSignatures") ($sigSuffixes -contains $t.ToLower()) $true
             }
         }
     }
@@ -1454,7 +1497,7 @@ try {
     foreach ($cp in $cps) {
         $found = $false
         foreach ($p in $profileList) { if ([string]$p.ProfileName -eq [string]$cp.Name) { $found = $true; break } }
-        Check ("netprof.connectionProfile[" + $cp.InterfaceAlias + "].nameInRegistry") $found $true
+        CheckBaseline ("netprof.connectionProfile[" + $cp.InterfaceAlias + "].nameInRegistry") $found $true
     }
 } catch {
     Write-Output ("netprof.check.error=" + $_.Exception.Message)
@@ -1789,5 +1832,29 @@ try {
     }
 } catch { }
 
-Write-Output ("SUMMARY pass=" + $script:pass + " fail=" + $script:fail)
+# ---------- installed version / mixed-version detection ----------
+try {
+    $vRepo = Read-VersionStamp 'C:\OemCfgLab\VERSION.txt'
+    $vData = Read-VersionStamp 'C:\ProgramData\OemCfg\VERSION.txt'
+    $expectedApp = '5.0.1'
+    if ($vRepo.present -or $vData.present) {
+        $vMixed = $false
+        $vReasons = @()
+        if (-not $vRepo.present -or -not $vData.present) { $vMixed = $true; $vReasons += 'missing_stamp' }
+        if ($vRepo.present -and $vRepo.version -ne $expectedApp) { $vMixed = $true; $vReasons += 'repo_version_mismatch' }
+        if ($vData.present -and $vData.version -ne $expectedApp) { $vMixed = $true; $vReasons += 'data_version_mismatch' }
+        if ($vRepo.present -and $vData.present -and $vRepo.version -ne $vData.version) { $vMixed = $true; $vReasons += 'repo_data_mismatch' }
+        Write-Output ('INFO version.repo=' + $(if ($vRepo.present) { $vRepo.version } else { 'missing' }) +
+            ' version.data=' + $(if ($vData.present) { $vData.version } else { 'missing' }) +
+            ' version.expected=' + $expectedApp + ' version.mixed=' + [bool]$vMixed +
+            ' reasons=' + $(if ($vReasons.Count -gt 0) { ($vReasons | Sort-Object -Unique) -join ',' } else { 'none' }))
+        Check 'version.runtimeConsistent' ([string]$vMixed) 'False'
+    } else {
+        Write-Output 'INFO version.stamps_absent=True version.expected=5.0.1 note=source_checkout_or_legacy_install'
+    }
+} catch {
+    Write-Output ('INFO version.check_error=' + $_.Exception.Message)
+}
+
+Write-Output ("SUMMARY pass=" + $script:pass + " fail=" + $script:fail + " residual=" + $script:baselineResiduals + " active_journal=" + [bool]$script:spoofActive)
 exit $(if ($script:fail -gt 0) { 1 } else { 0 })

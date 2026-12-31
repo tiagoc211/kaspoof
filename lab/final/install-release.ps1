@@ -23,13 +23,27 @@ param(
     [switch]$SkipSign
 )
 $ErrorActionPreference = 'Stop'
+$ReleaseVersion = '5.0.1'
 function Say([string]$m) { Write-Output $m }
+function Read-ReleaseVersionFile([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return '' }
+    try {
+        foreach ($line in @(Get-Content -LiteralPath $Path -ErrorAction Stop)) {
+            $t = ([string]$line).Trim()
+            if (-not $t -or $t.StartsWith('#')) { continue }
+            if ($t -match '^(?i)version\s*[=:]\s*(\S+)$') { return $Matches[1].Trim() }
+            if ($t -match '^([0-9]+(?:\.[0-9]+)+)$') { return $Matches[1] }
+        }
+    } catch { }
+    return ''
+}
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 Say ("admin=" + $isAdmin)
 if (-not $isAdmin) { throw 'run install-release.ps1 from an elevated PowerShell' }
 if (-not (Test-Path -LiteralPath (Join-Path $Source 'OemCfgLab\lab\final\kaspoof.ps1'))) { throw ('release payload not found under ' + $Source) }
 if (-not (Test-Path -LiteralPath (Join-Path $Source 'OemCfgData\cfgctl.exe'))) { throw 'release payload incomplete (OemCfgData\cfgctl.exe missing)' }
+if (-not (Test-Path -LiteralPath (Join-Path $Source 'OemCfgLab\lab\consistency-check.ps1'))) { throw 'release payload incomplete (OemCfgLab\lab\consistency-check.ps1 missing)' }
 $arch = if ($Arch -eq 'auto') {
     $pa = $env:PROCESSOR_ARCHITECTURE
     try { $pa = [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name PROCESSOR_ARCHITECTURE -ErrorAction Stop).PROCESSOR_ARCHITECTURE } catch { }
@@ -38,7 +52,25 @@ $arch = if ($Arch -eq 'auto') {
 $uefiLeaf = 'oemcfg-' + $arch + '.efi'
 if (-not (Test-Path -LiteralPath (Join-Path $Source ('OemCfgData\uefi\' + $uefiLeaf)))) { throw ('release payload missing uefi\' + $uefiLeaf) }
 Say ('arch=' + $arch)
+$payloadVersion = Read-ReleaseVersionFile (Join-Path $Source 'OemCfgData\VERSION.txt')
+if (-not $payloadVersion) { $payloadVersion = Read-ReleaseVersionFile (Join-Path $Source 'OemCfgLab\VERSION.txt') }
+if (-not $payloadVersion) { $payloadVersion = $ReleaseVersion }
+Say ('payload_version=' + $payloadVersion + ' installer_version=' + $ReleaseVersion)
 if (-not (Test-Path -LiteralPath (Join-Path $Source 'OemCfgData\procctl.exe'))) { Say 'warning: OemCfgData\procctl.exe missing (process memory/thread-control layer will be unavailable)' }
+$prevRepoVersion = Read-ReleaseVersionFile (Join-Path $Repo 'VERSION.txt')
+$prevDataVersion = Read-ReleaseVersionFile (Join-Path $Pd 'VERSION.txt')
+$hadExistingInstall = (Test-Path -LiteralPath (Join-Path $Pd 'cfg-journal.dat')) -or (Test-Path -LiteralPath (Join-Path $Repo 'kaspoof.ps1')) -or
+                      (Test-Path -LiteralPath (Join-Path $Repo 'lab\final\kaspoof.ps1'))
+if ($hadExistingInstall) {
+    $prevMixed = $false
+    if ($prevRepoVersion -and ($prevRepoVersion -ne $payloadVersion)) { $prevMixed = $true }
+    if ($prevDataVersion -and ($prevDataVersion -ne $payloadVersion)) { $prevMixed = $true }
+    if ($prevRepoVersion -and $prevDataVersion -and ($prevRepoVersion -ne $prevDataVersion)) { $prevMixed = $true }
+    if (-not $prevRepoVersion -or -not $prevDataVersion) { $prevMixed = $true }
+    Say ('installed_version_before repo=' + $(if ($prevRepoVersion) { $prevRepoVersion } else { 'missing_legacy' }) +
+        ' data=' + $(if ($prevDataVersion) { $prevDataVersion } else { 'missing_legacy' }) +
+        ' mixed_version_before=' + $prevMixed + ' legacy_install=' + ((-not $prevRepoVersion) -and (-not $prevDataVersion)))
+}
 
 # 0) environment status/preconditions
 # Secure Boot must be OFF because the SMBIOS loader is an unsigned UEFI app.
@@ -290,14 +322,71 @@ if (Test-Path -LiteralPath $oldLoader) { try { & $oldLoader remove 2>&1 | Out-Nu
 
 # 1) copy the runtime tree (includes loader + driver payload on x64)
 foreach ($d in $Repo, $Pd, (Join-Path $Pd 'uefi'), (Join-Path $Pd 'profiles')) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+$payloadRepoRoot = Join-Path $Source 'OemCfgLab'
+$payloadRepoSet = @{}
+foreach ($pf in @(Get-ChildItem -LiteralPath $payloadRepoRoot -Recurse -File -Force)) {
+    $rel = $pf.FullName.Substring($payloadRepoRoot.Length).TrimStart('\').ToLowerInvariant()
+    $payloadRepoSet[$rel] = $true
+}
 Copy-Item -Path (Join-Path $Source 'OemCfgLab\*') -Destination $Repo -Recurse -Force
 Copy-Item -Path (Join-Path $Source 'OemCfgData\*') -Destination $Pd -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $Pd ('uefi\' + $uefiLeaf)) -Destination (Join-Path $Pd 'uefi\oemcfg.efi') -Force
-# v4: the loader embeds the filter/vulnerable payload; remove legacy plain .sys copies
-foreach ($oldSys in @((Join-Path $Pd 'driver\OemCfgFilter.sys'), (Join-Path $Pd 'driver\iqvw64e.sys'))) {
-    if (Test-Path -LiteralPath $oldSys) { Remove-Item -LiteralPath $oldSys -Force -ErrorAction SilentlyContinue }
+# Remove stale runtime-tree files that are no longer part of the payload so an
+# in-place upgrade cannot leave mixed old/new scripts or helper artifacts.
+$staleRepoRemoved = 0
+foreach ($tf in @(Get-ChildItem -LiteralPath $Repo -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+    $rel = $tf.FullName.Substring($Repo.Length).TrimStart('\')
+    if ($rel -ieq 'VERSION.txt') { continue }
+    if (-not $payloadRepoSet.ContainsKey($rel.ToLowerInvariant())) {
+        Remove-Item -LiteralPath $tf.FullName -Force -ErrorAction SilentlyContinue
+        if (-not (Test-Path -LiteralPath $tf.FullName)) { $staleRepoRemoved++ }
+    }
 }
-if (Test-Path -LiteralPath (Join-Path $Pd 'loader.log')) { Remove-Item -LiteralPath (Join-Path $Pd 'loader.log') -Force -ErrorAction SilentlyContinue }
+# v4: the loader embeds the filter/vulnerable payload; remove legacy plain .sys copies
+# and known obsolete ProgramData helper/log artifacts (journals, profiles,
+# security baseline and current uefi payload are preserved).
+$stalePd = @(
+    'driver\OemCfgFilter.sys', 'driver\iqvw64e.sys', 'loader.log', 'phase2-autoload.log', 'config.original.txt',
+    'OemCfg.ps1', 'kaspoof.ps1', 'netcfg.ps1', 'CfgCtl.cpp', 'ProcCtl.cpp', 'cfgctl.obj', 'procctl.obj',
+    'inventory.exe', 'inventory.obj', 'Inventory.cpp', 'OemCfgNet.c', 'OemCfgNet.inf', 'OemCfgNet.sys',
+    'OemCfgNet.cat', 'OemCfgFilter.c', 'CfgEcho.sys', 'disk-probe.ps1', 'nvme_variants.ps1',
+    'mac-apply.log', 'mac-revert.log', 'mac-apply-run.ps1', 'mac-revert-run.ps1',
+    'unify-run.log', 'unify-run.ps1', 'rebuild-mac-journal.ps1', 'idtest.log', 'j.log',
+    'laptop-provision.json', 'computerhardwareids.exe', 'cfgctl-restore.log', 'cfgctl-apply.log',
+    'procctl-journal.dat.tmp', 'winget-Git.Git.err.log', 'winget-Git.Git.out.log',
+    'winget-Python.Python.3.12.err.log', 'winget-Python.Python.3.12.out.log'
+)
+$stalePdRemoved = 0
+foreach ($rel in $stalePd) {
+    $fp = Join-Path $Pd $rel
+    if (Test-Path -LiteralPath $fp) {
+        Remove-Item -LiteralPath $fp -Force -ErrorAction SilentlyContinue
+        if (-not (Test-Path -LiteralPath $fp)) { $stalePdRemoved++ }
+    }
+}
+# Remove stale alternate-architecture UEFI leaf and diagnostic output copies.
+foreach ($uf in @(Get-ChildItem -LiteralPath (Join-Path $Pd 'uefi') -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'oemcfg-*.efi' -and $_.Name -ine $uefiLeaf })) {
+    Remove-Item -LiteralPath $uf.FullName -Force -ErrorAction SilentlyContinue
+    if (-not (Test-Path -LiteralPath $uf.FullName)) { $stalePdRemoved++ }
+}
+$uefiOutDir = Join-Path $Pd 'uefi\out'
+if (Test-Path -LiteralPath $uefiOutDir) {
+    Get-ChildItem -LiteralPath $uefiOutDir -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        if (-not (Test-Path -LiteralPath $_.FullName)) { $stalePdRemoved++ }
+    }
+}
+# Write authoritative version stamps into both installed trees so status/
+# preflight/verify can detect old or mixed-version installs.
+foreach ($vf in @((Join-Path $Repo 'VERSION.txt'), (Join-Path $Pd 'VERSION.txt'))) {
+    [IO.File]::WriteAllText($vf, ("version=" + $payloadVersion + "`r`n"), [Text.Encoding]::ASCII)
+}
+$repoVerAfter = Read-ReleaseVersionFile (Join-Path $Repo 'VERSION.txt')
+$pdVerAfter = Read-ReleaseVersionFile (Join-Path $Pd 'VERSION.txt')
+if (($repoVerAfter -ne $payloadVersion) -or ($pdVerAfter -ne $payloadVersion)) {
+    throw ('mixed version detected after install: repo=' + $repoVerAfter + ' data=' + $pdVerAfter + ' expected=' + $payloadVersion)
+}
+Say ("version_after=" + $repoVerAfter + " version_match=True mixed_version_after=False stale_repo_files_removed=" + $staleRepoRemoved + " stale_pd_files_removed=" + $stalePdRemoved)
 Say ("repo_files=" + @(Get-ChildItem -LiteralPath $Repo -Recurse -File).Count + " pd_files=" + ((Get-ChildItem -LiteralPath $Pd | ForEach-Object Name) -join ','))
 
 # 2) clean up legacy V2 kernel filter/cert if upgrading from 2.x
@@ -312,12 +401,14 @@ try {
         $legacy = $true
     }
 } catch { }
-try {
-    if (Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue) {
-        & sc.exe delete OemCfgFilter *> $null
-        $legacy = $true
-    }
-} catch { }
+foreach ($svcName in @('OemCfgFilter', 'OemCfgByovd', 'OemCfgNet')) {
+    try {
+        if (Get-Service -Name $svcName -ErrorAction SilentlyContinue) {
+            & sc.exe delete $svcName *> $null
+            $legacy = $true
+        }
+    } catch { }
+}
 $legacySys = 'C:\Windows\System32\drivers\OemCfgFilter.sys'
 if (Test-Path -LiteralPath $legacySys) { Remove-Item -LiteralPath $legacySys -Force -ErrorAction SilentlyContinue; $legacy = $true }
 $legacyCerts = 0

@@ -293,7 +293,17 @@ if (-not $id) {
     & bcdedit.exe /set $id path $entryPath | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'bcdedit /set path failed' }
 }
+$staleEntries = @($entries | Where-Object { $_.id -and ($_.id -ne $id) -and (($_.path -ieq $entryPath) -or ($_.path -ieq $legacyEntryPath) -or ($_.desc -ieq $legacyDesc)) })
+$staleRemoved = 0
+$staleSeen = @{}
+foreach ($se in $staleEntries) {
+    if ($staleSeen.ContainsKey($se.id)) { continue }
+    $staleSeen[$se.id] = $true
+    & bcdedit.exe /delete $se.id *> $null
+    if ($LASTEXITCODE -eq 0) { $staleRemoved++ }
+}
 $removed = Remove-LegacyEntries $id
+Write-Output ("stale_entries_removed=" + $staleRemoved)
 Write-Output ("entry_path=" + $entryPath)
 Write-Output ("entry_configured=True legacy_entries_removed=" + $removed)
 # Put the loader FIRST in the firmware boot order so it runs at EVERY boot

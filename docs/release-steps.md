@@ -361,6 +361,63 @@ hardware validation pending):**
   may repopulate caches/logs between task ticks; firmware raw SMBIOS/ACPI
   tables stay original until reboot (UEFI changes are volatile per boot).
   Secure Boot/TPM2/VBS/HVCI/IOMMU anti-cheat requirements are not spoofed.
+### V5.0.1 status/verify/preflight/repair/install robustness (host-side)
+
+- **Status journal accuracy**: `Get-MacJournalState` /
+  `Get-HwidctlJournalState` distinguish absent vs valid vs empty/corrupt
+  journals. Empty/corrupt `netcfg-journal.dat` or unreadable `cfg-journal.dat`
+  are shown with warnings and excluded from active-layer/`anyActive` state, so
+  ORIGINAL hosts report `STATE: ORIGINAL` and `missing: none` instead of false
+  `PARTIAL / PENDING`. Repair removes stale empty/corrupt MAC journals; restore
+  and uninstall do the same; preflight/status JSON expose state/error/seed.
+- **UEFI boot state and repair**: `Get-FwBootState` now reports entry id list
+  count, duplicate count, path validity, first/in-order, bootsequence
+  arm/stale state and stale probe-entry detection. `stage-uefi.ps1` deletes
+  duplicate/stale entries matching our ESP path or legacy description before
+  ordering/arming. Repair detects stale probe entry/order/bootsequence even
+  with no active seed and clears them; patch-mode repair re-stages via
+  `stage-uefi.ps1` with rc capture and checks failures. `Test-BootReadiness`
+  now also fails duplicate entries, not-first order and stale bootsequence;
+  uninstall uses the same complete firmware cleanup helper.
+- **Verify/consistency gating**: `CheckBaseline` reports baseline-variable
+  mismatches as `INFO original_residual=<name> sha_a=... sha_b=... reason=...`
+  when no `cfg-journal.dat` exists, and as `FAIL ... active_journal=True` when
+  the journal is active. Covered surfaces include productId copies (CurrentVersion,
+  DefaultProductKey2, IE Registration), SMBIOS/WMI/cached identity copies,
+  OEM/HP copies, disk WMI/Get-Disk/Get-PhysicalDisk/raw model/serial/fw/UniqueId,
+  GPU DriverDesc/ChipType/AdapterString/class matching/UUID shape, monitor
+  PnP/override, NIC NetworkAddress/class/default, NetworkList/DHCP/profile and
+  telemetry/event-log/install-date history. `SUMMARY` includes `residual=N
+  active_journal=True|False`; verify output/cache/JSON include the original
+  baseline residual count and version line.
+- **Mixed-version detection**: build-release writes deterministic
+  `VERSION.txt` (`version=5.0.1`) at package root, `OemCfgLab\VERSION.txt` and
+  `OemCfgData\VERSION.txt`; installer writes/verifies both installed stamps
+  and reports `installed_version_before`/`mixed_version_before`/`version_after`;
+  kaspoof status/JSON/preflight/repair compare app 5.0.1, repo/data stamps and
+  installed script version and report `mixed=True` with component mismatch
+  reasons; consistency-check fails partial/mismatched present stamps and emits
+  INFO `version.stamps_absent` for source checkouts/legacy installs.
+- **Preflight prerequisites**: reports admin, Secure Boot (known/unknown),
+  TPM, BitLocker protection/volume/lock, testsigning/nointegritychecks + DSE,
+  HVCI/VBS registry + effective state/locked, AV products/Defender status +
+  exclusion presence, vulnerable-driver blocklist, stale UEFI/duplicates,
+  pending reboot and version state; emits `prereq_failures`,
+  `prereq_warnings`, `prereq_ready` alongside `boot_ready`.
+- **Repair/restore error handling**: `Invoke-Repair` captures `cfgctl restore`
+  with `EAP=Continue`, checks rc before applying, and aborts with journal kept
+  on non-zero restore; apply/scrub-net/mac/EDID rc are checked/captured; missing
+  `cfgctl.exe` is explicit in new-identity/restore/repair.
+- **Installer/upgrade/uninstall cleanup**: installer mirrors the payload runtime
+  tree (removing stale files), clears known obsolete ProgramData files,
+  alternate-arch UEFI leaf/out, legacy services (`OemCfgFilter`, `OemCfgByovd`,
+  `OemCfgNet`), legacy tasks/certs/sys, preserves journals/profiles/security
+  baseline, and writes version stamps; uninstall removes both tasks, all
+  firmware entries/order, ESP/config, shortcuts/certs and schedules scoped
+  cleanup; cleanup never changes Defender real-time/behavior/tamper settings.
+- **Host validation**: `PYTHONPATH=src python3 -m pytest -q` (including
+  `tests/test_status_verify_robustness_contract.py`) passes. Hardware E2E for
+  this layer is not performed on host and remains pending on DESKTOP/LAPTOP.
 
 ## V5.0.0 release notes and validation status
 

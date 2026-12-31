@@ -50,6 +50,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $AppTitle = 'kaspoof'
+$AppVersion = '5.0.1'
 $Repo = 'C:\OemCfgLab'
 $Hwidctl = 'C:\ProgramData\OemCfg\cfgctl.exe'
 $DiskLoader = 'C:\ProgramData\OemCfg\OemCfgLoader.exe'
@@ -69,6 +70,8 @@ $LegacyUefiEntryPath = '\EFI\OemCfg\oemcfg.efi'
 $UefiCfgDir = 'EFI\Microsoft\Boot'
 $UefiCfgName = 'bootres.dat'
 $UefiCfgKey = [Text.Encoding]::ASCII.GetBytes('OemCfgCfgV2Key!!')
+$RepoVersionFile = 'C:\OemCfgLab\VERSION.txt'
+$DataVersionFile = 'C:\ProgramData\OemCfg\VERSION.txt'
 $LegacyUefiEntryDesc = 'OEM Configuration Table Loader'
 
 function Test-Admin {
@@ -192,14 +195,94 @@ function Set-SmbiosConfig([string]$newMode, [string]$newSeed, [string]$newTpm = 
     }
 }
 
-function Get-HwidctlSeed {
-    if (-not (Test-Path -LiteralPath $HwidJournal)) { return '' }
+function Get-HwidctlJournalState {
+    $r = @{ exists = $false; parsed = $false; records = 0; seed = ''; error = '' }
+    $r.exists = Test-Path -LiteralPath $HwidJournal
+    if (-not $r.exists) { return $r }
+    if (-not (Test-Path -LiteralPath $Hwidctl)) { $r.error = 'cfgctl.exe missing'; return $r }
     try {
-        $out = & powershell.exe -NoProfile -Command "& '$Hwidctl' status --json" 2>$null
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try { $out = & powershell.exe -NoProfile -Command "& '$Hwidctl' status --json" 2>$null }
+        finally { $ErrorActionPreference = $prev }
         $j = ($out -join "`n") | ConvertFrom-Json
-        if ($j.journal -and $j.journal.exists -and $j.journal.seed) { return [string]$j.journal.seed }
+        if ($j -and $j.journal -and $j.journal.exists) {
+            $r.parsed = [bool]$j.journal.parsed
+            if ($r.parsed) {
+                $r.records = [int]$j.journal.records
+                $r.seed = [string]$j.journal.seed
+                if (-not $r.seed) { $r.parsed = $false; $r.error = 'journal parsed without seed' }
+            } else {
+                $r.error = [string]$j.journal.error
+                if (-not $r.error) { $r.error = 'journal unreadable' }
+            }
+        } else {
+            $r.error = 'journal status unavailable'
+        }
+    } catch { $r.error = 'journal status unreadable' }
+    return $r
+}
+function Get-HwidctlSeed {
+    $st = Get-HwidctlJournalState
+    if ($st.exists -and $st.parsed -and $st.seed) { return [string]$st.seed }
+    return ''
+}
+function Read-VersionStamp([string]$Path) {
+    $r = @{ present = $false; version = ''; error = '' }
+    if (-not (Test-Path -LiteralPath $Path)) { return $r }
+    $r.present = $true
+    try {
+        foreach ($line in @(Get-Content -LiteralPath $Path -ErrorAction Stop)) {
+            $t = ([string]$line).Trim()
+            if (-not $t -or $t.StartsWith('#')) { continue }
+            if ($t -match '^(?i)version\s*[=:]\s*(\S+)$') { $r.version = $Matches[1].Trim(); break }
+            if ($t -match '^([0-9]+(?:\.[0-9]+)+)$') { $r.version = $Matches[1]; break }
+        }
+        if (-not $r.version) { $r.error = 'version missing in stamp' }
+    } catch { $r.error = 'version stamp unreadable' }
+    return $r
+}
+function Get-InstalledScriptVersion {
+    $p = Join-Path $Repo 'lab\final\kaspoof.ps1'
+    try {
+        if (-not (Test-Path -LiteralPath $p)) { return '' }
+        $m = Select-String -LiteralPath $p -Pattern '^\$AppVersion\s*=\s*''([^'']+)''' -List -ErrorAction Stop
+        if ($m -and $m.Matches.Count -gt 0) { return [string]$m.Matches[0].Groups[1].Value }
     } catch { }
     return ''
+}
+function Get-VersionState {
+    $repo = Read-VersionStamp $RepoVersionFile
+    $data = Read-VersionStamp $DataVersionFile
+    $scriptVer = Get-InstalledScriptVersion
+    $app = [string]$script:AppVersion
+    $states = @()
+    $missing = @()
+    if ($repo.present) { $states += [string]$repo.version } else { $missing += 'repo_stamp' }
+    if ($data.present) { $states += [string]$data.version } else { $missing += 'data_stamp' }
+    if ($scriptVer) { $states += $scriptVer }
+    $anyStamp = ($repo.present -or $data.present)
+    $installedScript = Test-Path -LiteralPath (Join-Path $Repo 'lab\final\kaspoof.ps1')
+    $mixed = $false; $mismatch = @()
+    if ($anyStamp) {
+        if (-not $repo.present -or -not $data.present) { $mixed = $true; $mismatch += 'partial_stamps' }
+        foreach ($v in @($states)) {
+            if (-not $v -or $v -ne $app) { $mixed = $true; $mismatch += 'component_mismatch' }
+        }
+        if ($repo.present -and $data.present -and $repo.version -ne $data.version) { $mixed = $true; $mismatch += 'repo_data_mismatch' }
+    } elseif ($installedScript) {
+        $mixed = $true; $mismatch += 'legacy_install_missing_stamps'
+    } elseif ($scriptVer -and $scriptVer -ne $app) {
+        $mixed = $true; $mismatch += 'script_version_mismatch'
+    }
+    if ($installedScript -and -not $scriptVer) { $mixed = $true; $mismatch += 'legacy_script_no_version' }
+    if ($installedScript -and $scriptVer -and ($scriptVer -ne $app)) { $mixed = $true; $mismatch += 'script_version_mismatch' }
+    return @{
+        app = $app; repo_present = [bool]$repo.present; repo_version = [string]$repo.version
+        data_present = [bool]$data.present; data_version = [string]$data.version
+        script_version = $scriptVer; stamps_present = $anyStamp
+        mixed = $mixed; missing = @($missing); mismatch = @($mismatch | Sort-Object -Unique)
+    }
 }
 function Convert-MacJournalXor([string]$seed, [byte[]]$data) {
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -217,42 +300,62 @@ function Convert-MacJournalXor([string]$seed, [byte[]]$data) {
     } finally { $sha.Dispose() }
 }
 
-function Get-MacJournalEntries {
-    # reads netcfg-journal.dat: v2 (obfuscated "# netcfg journal v2") or legacy v1 JSON
-    if (-not (Test-Path -LiteralPath $MacJournal)) { return @() }
+function Get-MacJournalState {
+    # reads netcfg-journal.dat: v2 (obfuscated "# netcfg journal v2") or legacy v1 JSON.
+    # Returns explicit exists/valid/empty/corrupt so an empty or corrupt leftover
+    # file is reported honestly and never counted as an active spoof layer.
+    $r = @{ exists = $false; valid = $false; empty = $false; corrupt = $false; entries = @(); seed = ''; error = '' }
+    if (-not (Test-Path -LiteralPath $MacJournal)) { return $r }
+    $r.exists = $true
     try {
-        $raw = Get-Content -LiteralPath $MacJournal -Raw
-        if (-not $raw -or $raw.Trim().Length -eq 0) { return @() }
+        $raw = Get-Content -LiteralPath $MacJournal -Raw -ErrorAction Stop
+        if (-not $raw -or $raw.Trim().Length -eq 0) { $r.empty = $true; $r.error = 'empty file'; return $r }
         $parsed = $null
         if ($raw.StartsWith('# netcfg journal v2') -or $raw.StartsWith('# mac journal v2')) {
             $lines = @($raw -split "`r?`n")
             $seedHex = ''
             if ($lines.Count -gt 1 -and $lines[1] -match '^# seed ([0-9a-fA-F]+)$') { $seedHex = $Matches[1] }
+            if (-not $seedHex -or ($seedHex.Length % 2) -ne 0) { $r.corrupt = $true; $r.error = 'seed header missing or invalid'; return $r }
             $seedStr = ''
             for ($i = 0; $i + 1 -lt $seedHex.Length; $i += 2) {
                 $seedStr += [char][Convert]::ToByte($seedHex.Substring($i, 2), 16)
             }
-            if ($lines.Count -ge 3) {
-                $blob = (($lines[2..($lines.Count - 1)]) -join '').Trim()
-                if ($blob.Length -gt 0) {
-                    $plain = Convert-MacJournalXor $seedStr ([Convert]::FromBase64String($blob))
-                    $parsed = ([Text.Encoding]::UTF8.GetString($plain)) | ConvertFrom-Json
-                }
-            }
+            if (-not (Test-ValidSeed $seedStr)) { $r.corrupt = $true; $r.error = 'seed header invalid'; return $r }
+            if ($lines.Count -lt 3) { $r.corrupt = $true; $r.error = 'body missing'; return $r }
+            $blob = (($lines[2..($lines.Count - 1)]) -join '').Trim()
+            if (-not $blob) { $r.corrupt = $true; $r.error = 'body empty'; return $r }
+            $plain = Convert-MacJournalXor $seedStr ([Convert]::FromBase64String($blob))
+            $parsed = ([Text.Encoding]::UTF8.GetString($plain)) | ConvertFrom-Json
         } else {
             $parsed = $raw | ConvertFrom-Json
         }
-        if ($null -eq $parsed) { return @() }
-        return $parsed
-    } catch { return @() }
+        if ($null -eq $parsed) { $r.corrupt = $true; $r.error = 'unparseable JSON'; return $r }
+        $good = @()
+        foreach ($e in @($parsed)) {
+            if ($null -eq $e) { continue }
+            if ($e -is [string] -or $e -is [ValueType]) { continue }
+            if ($e.guid -or $e.seed -or $e.spoof) { $good += $e }
+        }
+        if ($good.Count -eq 0) { $r.empty = $true; $r.error = 'no entries'; return $r }
+        $seed = ''
+        foreach ($e in $good) { if ($e.seed) { $seed = [string]$e.seed; break } }
+        if (-not $seed) { $r.corrupt = $true; $r.error = 'entry seed missing'; return $r }
+        if (-not (Test-ValidSeed $seed)) { $r.corrupt = $true; $r.error = 'entry seed invalid'; return $r }
+        $r.entries = @($good); $r.seed = $seed; $r.valid = $true
+        return $r
+    } catch {
+        $r.corrupt = $true; $r.error = 'unreadable or malformed'
+        return $r
+    }
+}
+function Get-MacJournalEntries {
+    return @((Get-MacJournalState).entries)
 }
 function Get-MacSeed {
-    $entries = @(Get-MacJournalEntries)
-    foreach ($e in $entries) { if ($e.seed) { return [string]$e.seed } }
-    return ''
+    return [string]((Get-MacJournalState).seed)
 }
 function Get-MacEntries {
-    return @(Get-MacJournalEntries)
+    return @((Get-MacJournalState).entries)
 }
 function Get-NetPermanentResidualInfo {
     # Report only counts/booleans: PermanentAddress is the original hardware MAC
@@ -1008,7 +1111,7 @@ function Get-TpmCacheInfo {
 }
 
 function Test-MacLayerExpected {
-    if (Test-Path -LiteralPath $MacJournal) { return $true }
+    if ((Get-MacJournalState).valid) { return $true }
     if (-not (Test-Path -LiteralPath $MacSpoof)) { return $false }
     try { return (@(Get-PhysicalAdapterNames).Count -gt 0) } catch { return $false }
 }
@@ -1036,16 +1139,23 @@ function Get-StatusReport {
     $smb = Get-SmbiosConfig
     $smbSeed = if ($smb -and $smb.mode -eq 'patch') { [string]$smb.seed } else { '' }
     $smbMode = if ($smb) { $smb.mode } else { '(no config)' }
-    $ctlSeed = Get-HwidctlSeed
+    $ctlState = Get-HwidctlJournalState
+    $ctlSeed = if ($ctlState.parsed) { [string]$ctlState.seed } else { '' }
     $procInfo = Get-ProcCtlInfo
-    $macSeed = Get-MacSeed
-    $macEntries = @(Get-MacEntries)
+    $macState = Get-MacJournalState
+    $macSeed = if ($macState.valid) { [string]$macState.seed } else { '' }
+    $macEntries = @($macState.entries)
     $edidSeed = Get-EdidSeed
     $diskInfo = Get-DiskDriverInfo
     $diskExpected = $diskInfo.loader
-    $ctlJournal = Test-Path -LiteralPath $HwidJournal
+    $ctlJournal = ($ctlState.exists -and $ctlState.parsed)
     $macExpected = Test-MacLayerExpected
     $edidExpected = Test-EdidLayerExpected
+    $fwState = Get-FwBootState
+    $smbActive = ($smb -and $smb.mode -eq 'patch' -and [bool]$smbSeed)
+    $staleProbeEntry = ((-not $smbActive) -and (
+        ($fwState.entryIds.Count -gt 0) -or $fwState.oursInOrder -or $fwState.oursFirst -or $fwState.bootSeqIsOurs))
+    $verState = Get-VersionState
     $seedList = @(@($smbSeed, $ctlSeed, $macSeed, $edidSeed) | Where-Object { $_ -ne '' })
     if ($diskInfo.loaded -and $diskInfo.seed) { $seedList += [string]$diskInfo.seed }
     $seeds = @($seedList)
@@ -1060,19 +1170,38 @@ function Get-StatusReport {
     $missing = @($coreMissing)
     if ($diskExpected -and -not $diskInfo.loaded) { $missing += 'disk_phase2' }
     if ($missing.Count -eq 0 -and -not $unified) { $missing += 'seed_mismatch' }
-    $anyActive = ($seeds.Count -gt 0) -or $ctlJournal -or (Test-Path -LiteralPath $MacJournal) -or
-                 (Test-Path -LiteralPath $EdidJournal) -or $diskInfo.loaded -or ($smb -and $smb.mode -eq 'patch')
+    # Only a valid parsed journal/JOURNAL-backed layer counts as active; stale
+    # empty/corrupt MAC or cfgctl journals are reported but never flip an
+    # otherwise ORIGINAL machine into PARTIAL/PENDING.
+    $macJournalActive = ($macState.exists -and $macState.valid)
+    $anyActive = ($seeds.Count -gt 0) -or $ctlJournal -or $macJournalActive -or
+                 [bool]$edidSeed -or $diskInfo.loaded -or $smbActive
     $missingReport = if ($anyActive) { @($missing) } else { @() }
+    $macJournalDesc = if (-not $macState.exists) { 'absent' } elseif ($macState.valid) { 'present' } elseif ($macState.empty) { 'empty(ignored)' } else { 'corrupt(ignored)' }
+    $ctlJournalDesc = if (-not $ctlState.exists) { 'absent' } elseif ($ctlState.parsed) { 'present' } else { 'unreadable(ignored)' }
 
     $L.Add('=== SEED ===')
     $L.Add('smbios   : mode=' + $smbMode + ' seed_present=' + [bool]$smbSeed)
     $L.Add('diskdrv  : loaded=' + $diskInfo.loaded + ' loader=' + $diskInfo.loader + ' payload=' + $diskInfo.payload + ' seed_present=' + [bool]$diskInfo.seed)
-    $L.Add('cfgctl  : journal=' + $(if ($ctlJournal) { 'present' } else { 'absent' }) + ' seed_present=' + [bool]$ctlSeed)
+    $L.Add('cfgctl  : journal=' + $ctlJournalDesc + ' seed_present=' + [bool]$ctlSeed + $(if ($ctlState.error) { ' error=' + $ctlState.error } else { '' }) + $(if ($ctlState.parsed) { ' records=' + $ctlState.records } else { '' }))
     $L.Add('proc    : journal=' + $(if ($procInfo.exists) { 'present' } else { 'absent' }) + ' patches=' + $(if ($procInfo.exists) { [string]$procInfo.records } else { '0' }) + $(if ($procInfo.error) { ' error=' + $procInfo.error } else { '' }))
-    $L.Add('mac      : expected=' + $macExpected + ' journal=' + $(if (Test-Path -LiteralPath $MacJournal) { 'present' } else { 'absent' }) + ' entries=' + $macEntries.Count + ' seed_present=' + [bool]$macSeed)
+    $L.Add('mac      : expected=' + $macExpected + ' journal=' + $macJournalDesc + ' entries=' + $macEntries.Count + ' seed_present=' + [bool]$macSeed + $(if ($macState.error) { ' error=' + $macState.error } else { '' }))
     $L.Add('edid     : expected=' + $edidExpected + ' journal=' + $(if (Test-Path -LiteralPath $EdidJournal) { 'present' } else { 'absent' }) + ' seed_present=' + [bool]$edidSeed)
+    $L.Add('uefi     : config=' + $smbMode + ' entry=' + [bool]$fwState.entryId + ' path_ok=' + ($fwState.entryId -and ($fwState.entryPath -ieq $UefiEntryPath)) +
+           ' in_order=' + $fwState.oursInOrder + ' first=' + $fwState.oursFirst + ' entries=' + $fwState.entryIds.Count +
+           ' duplicates=' + $fwState.duplicates + ' bootsequence_arm=' + $fwState.bootSeqIsOurs +
+           ' stale_probe_entry=' + $staleProbeEntry + ' stale_bootsequence=' + $fwState.staleBootSeq)
+    $L.Add('version  : app=' + $verState.app + ' repo=' + $(if ($verState.repo_present) { $verState.repo_version } else { 'missing' }) +
+           ' data=' + $(if ($verState.data_present) { $verState.data_version } else { 'missing' }) +
+           ' mixed=' + [bool]$verState.mixed + ' stamps_present=' + [bool]$verState.stamps_present)
     $L.Add('unified  : ' + $(if ($unified) { 'YES' } else { 'NO' }))
     $L.Add('missing  : ' + $(if ($missingReport.Count -gt 0) { ($missingReport -join ',') } else { 'none' }))
+    if ($macState.exists -and -not $macState.valid) { $L.Add('warnings : mac_journal=' + $(if ($macState.empty) { 'empty' } else { 'corrupt' }) + ' ignored=True (not an active layer)') }
+    if ($ctlState.exists -and -not $ctlState.parsed) { $L.Add('warnings : cfgctl_journal=unreadable ignored=True (not an active layer)') }
+    if ((Test-Path -LiteralPath $EdidJournal) -and -not $edidSeed) { $L.Add('warnings : edid_journal=unreadable_or_empty ignored=True (not an active layer)') }
+    if ($staleProbeEntry) { $L.Add('warnings : stale_probe_entry=True (restore/uninstall or run repair to clean)') }
+    if ($fwState.duplicates -gt 0) { $L.Add('warnings : uefi_duplicate_entries=' + $fwState.duplicates) }
+    if ($verState.mixed) { $L.Add('warnings : mixed_version=' + [bool]$verState.mixed + ' components=' + ($verState.mismatch -join ',')) }
     $L.Add('verify   : ' + (Get-LastVerifySummary))
     $L.Add('leak     : ' + (Get-LeakAuditSummary))
     $tpmState = Get-TpmStateInfo
@@ -1162,6 +1291,9 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag, [switch]$Hi
     $du = Invoke-UnloadDiskDriver -RemoveService
     if ($du.out -notmatch 'loader_missing') { $log.Add('[oemcfgfilter] detach skipped at runtime (filter stays attached until restart)') }
     if (Test-Path -LiteralPath $HwidJournal) {
+        if (-not (Test-Path -LiteralPath $Hwidctl)) {
+            throw ('existing spoof restore failed before new identity (journal kept, rc=1): cfgctl.exe missing')
+        }
         $r = Invoke-NativeCapture { & $Hwidctl restore }
         $rTail = (($r.text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 1))
         $log.Add('[cfgctl restore] rc=' + $r.rc + ' ' + $rTail)
@@ -1268,7 +1400,11 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag, [switch]$Hi
     try {
         $scrubTask = Ensure-NetScrubTask
         $log.Add('[net-scrub] task registered=' + $scrubTask)
-        if ($scrubTask) { $null = & $Hwidctl scrub-net --quiet 2>&1 | Out-String }
+        if ($scrubTask) {
+            $scr = Invoke-NativeCapture { & $Hwidctl scrub-net --quiet }
+            $log.Add('[cfgctl scrub-net] rc=' + $scr.rc)
+            if ($scr.rc -ne 0) { throw ('cfgctl scrub-net failed rc=' + $scr.rc) }
+        }
 
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
@@ -1348,18 +1484,14 @@ function Invoke-Uninstall([switch]$NoRebootFlag) {
     $restoreText = Invoke-RestoreOriginals -NoRebootFlag
     foreach ($ln in ($restoreText -split "`r?`n")) { if ($ln.Trim()) { $log.Add($ln) } }
 
+    $netTaskRemoved = Remove-NetScrubTask
+    $legacyTaskRemoved = Remove-LegacyPhase2Task
+    $log.Add('[uninstall] scheduled_tasks_removed net_scrub=' + $netTaskRemoved + ' legacy_phase2=' + $legacyTaskRemoved)
     try {
         $fw = Get-FwBootState
-        $b1 = $false; $b2 = $false; $b3 = $false
-        & bcdedit.exe /set '{fwbootmgr}' displayorder '{bootmgr}' /addfirst *> $null
-        $b1 = ($LASTEXITCODE -eq 0)
-        & bcdedit.exe /deletevalue '{fwbootmgr}' bootsequence *> $null
-        $b2 = ($LASTEXITCODE -eq 0)
-        if ($fw.entryId) {
-            & bcdedit.exe /delete $fw.entryId *> $null
-            $b3 = ($LASTEXITCODE -eq 0)
-        }
-        $log.Add('[uninstall] fw_order_reset=' + $b1 + ' bootsequence_cleared=' + $b2 + ' entry_removed=' + $b3)
+        $cl = Clear-FwBootEntries $fw
+        $log.Add('[uninstall] fw_order_reset=' + $cl.order_ok + ' bootsequence_cleared=' + $cl.bootsequence_cleared +
+            ' entry_removed=' + ($cl.total -eq 0 -or $cl.removed -eq $cl.total) + ' entries_removed=' + $cl.removed + '/' + $cl.total)
     } catch { $log.Add('[uninstall] fw_cleanup_error=' + $_.Exception.Message) }
     try {
         $espLetter = Mount-Esp
@@ -1372,16 +1504,22 @@ function Invoke-Uninstall([switch]$NoRebootFlag) {
                 }
                 $legacyEspDir = ($espLetter + ':\EFI\OemCfg')
                 if (Test-Path -LiteralPath $legacyEspDir) { Remove-Item -LiteralPath $legacyEspDir -Recurse -Force -ErrorAction SilentlyContinue }
+                foreach ($extra in @('startup.nsh')) {
+                    $ep = Join-Path ($espLetter + ':\') $extra
+                    if (Test-Path -LiteralPath $ep) { Remove-Item -LiteralPath $ep -Force -ErrorAction SilentlyContinue }
+                }
             } finally { Dismount-Esp $espLetter }
-            $log.Add('[uninstall] esp_removed=True')
+            $log.Add('[uninstall] esp_removed=' + (-not (Test-Path -LiteralPath ($espLetter + ':\EFI\OemCfg'))))
         }
     } catch { $log.Add('[uninstall] esp_cleanup_error=' + $_.Exception.Message) }
 
     $removedShortcuts = 0
     foreach ($d in @([Environment]::GetFolderPath('CommonDesktopDirectory'), [Environment]::GetFolderPath('CommonPrograms'))) {
         if (-not $d -or -not (Test-Path -LiteralPath $d)) { continue }
-        $lnk = Join-Path $d 'kaspoof.lnk'
-        if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath $lnk)) { $removedShortcuts++ } }
+        foreach ($nm in @('kaspoof.lnk', 'OemCfgLab.lnk', 'OemCfg.lnk')) {
+            $lnk = Join-Path $d $nm
+            if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath $lnk)) { $removedShortcuts++ } }
+        }
     }
     $log.Add('[uninstall] shortcuts_removed=' + $removedShortcuts)
 
@@ -1399,10 +1537,10 @@ function Invoke-Uninstall([switch]$NoRebootFlag) {
     if (Test-Path -LiteralPath $SecurityBaseline) {
         $log.Add('[uninstall] security_baseline_present=True; cleanup_scheduled=False (restore incomplete; baseline kept for retry)')
     } else {
-        $cleanup = 'ping 127.0.0.1 -n 4 >nul & rmdir /s /q "C:\OemCfgLab" & rmdir /s /q "C:\ProgramData\OemCfg"'
+        $cleanup = 'ping 127.0.0.1 -n 4 >nul & rmdir /s /q "C:\OemCfgLab" & rmdir /s /q "C:\ProgramData\OemCfg" & del /f /q "C:\Windows\System32\drivers\OemCfgFilter.sys" >nul 2>&1'
         try {
             Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', $cleanup -WindowStyle Hidden | Out-Null
-            $log.Add('[uninstall] cleanup_scheduled=True')
+            $log.Add('[uninstall] cleanup_scheduled=True cleanup_scope=repo+programdata+legacy_driver')
         } catch { $log.Add('[uninstall] cleanup_schedule_error=' + $_.Exception.Message) }
     }
     $log.Add('uninstall_staged=True')
@@ -1444,13 +1582,24 @@ function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
     $cfgRestoreRc = 0
     $cfgRestoreTail = ''
     if (Test-Path -LiteralPath $HwidJournal) {
-        $r = Invoke-NativeCapture { & $Hwidctl restore }
-        $cfgRestoreRc = $r.rc
-        $cfgRestoreTail = (($r.text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 2) -join ' ')
-        $log.Add('[cfgctl restore] rc=' + $r.rc + ' ' + (($r.text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 1)))
+        if (-not (Test-Path -LiteralPath $Hwidctl)) {
+            $cfgRestoreRc = 1
+            $cfgRestoreTail = 'cfgctl.exe missing'
+            $log.Add('[cfgctl restore] rc=1 cfgctl.exe missing (journal kept at ' + $HwidJournal + ')')
+        } else {
+            $r = Invoke-NativeCapture { & $Hwidctl restore }
+            $cfgRestoreRc = $r.rc
+            $cfgRestoreTail = (($r.text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 2) -join ' ')
+            $log.Add('[cfgctl restore] rc=' + $r.rc + ' ' + (($r.text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 1)))
+        }
     } else { $log.Add('[cfgctl restore] no journal - nothing to undo') }
     $scrubRemoved = Remove-NetScrubTask
     $log.Add('[net-scrub] task removed=' + $scrubRemoved)
+    $macRestoreState = Get-MacJournalState
+    if ($macRestoreState.exists -and -not $macRestoreState.valid) {
+        Remove-Item -LiteralPath $MacJournal -Force -ErrorAction SilentlyContinue
+        $log.Add('[mac-spoof revert] stale ' + $(if ($macRestoreState.empty) { 'empty' } else { 'corrupt' }) + ' journal removed=' + (-not (Test-Path -LiteralPath $MacJournal)))
+    }
     if (Test-Path -LiteralPath $MacSpoof) {
         $revertAdapters = @(Get-RestoreAdapterNames)
         if ($revertAdapters.Count -gt 0) {
@@ -1669,8 +1818,8 @@ function Clear-DeepTraces {
     # seed-derived via CfgCtl scrub-net (no-op without an active journal/seed).
     try {
         if ((Test-Path -LiteralPath $Hwidctl) -and (Test-Path -LiteralPath $HwidJournal)) {
-            $null = & $Hwidctl scrub-net --quiet 2>&1 | Out-String
-            $done.Add('network_copies_scrubbed=' + ($LASTEXITCODE -eq 0))
+            $scrDc = Invoke-NativeCapture { & $Hwidctl scrub-net --quiet }
+            $done.Add('network_copies_scrubbed=' + ($scrDc.rc -eq 0) + ' rc=' + $scrDc.rc)
         } else {
             $done.Add('network_copies_scrubbed=skipped_no_active_journal')
         }
@@ -1897,7 +2046,10 @@ function Split-BcdBlocks([string[]]$Lines) {
 }
 
 function Get-FwBootState {
-    $r = @{ entryId = ''; entryPath = ''; order = @(); oursInOrder = $false; oursFirst = $false; ok = $false }
+    $r = @{
+        entryId = ''; entryIds = @(); entryPath = ''; order = @(); oursInOrder = $false; oursFirst = $false
+        ok = $false; duplicates = 0; bootSeq = ''; bootSeqIsOurs = $false; staleBootSeq = $false; error = ''
+    }
     try {
         $fw = @(& bcdedit.exe /enum firmware 2>$null)
         # bcdedit prints identifier, device, path, description; parse English
@@ -1929,9 +2081,12 @@ function Get-FwBootState {
                 if ($id) { $entries += @{ id = $id; desc = $desc; path = $path } }
             }
         }
-        $ours = @($entries | Where-Object { $_.path -ieq $UefiEntryPath }) | Select-Object -First 1
-        if (-not $ours) { $ours = @($entries | Where-Object { $_.path -ieq $LegacyUefiEntryPath }) | Select-Object -First 1 }
-        if (-not $ours) { $ours = @($entries | Where-Object { $_.desc -ieq $LegacyUefiEntryDesc }) | Select-Object -First 1 }
+        $oursAll = @($entries | Where-Object { $_.path -ieq $UefiEntryPath -or $_.path -ieq $LegacyUefiEntryPath -or $_.desc -ieq $LegacyUefiEntryDesc })
+        $r.entryIds = @($oursAll | ForEach-Object { $_.id } | Sort-Object -Unique)
+        $r.duplicates = [Math]::Max(0, $r.entryIds.Count - 1)
+        $ours = @($oursAll | Where-Object { $_.path -ieq $UefiEntryPath }) | Select-Object -First 1
+        if (-not $ours) { $ours = @($oursAll | Where-Object { $_.path -ieq $LegacyUefiEntryPath }) | Select-Object -First 1 }
+        if (-not $ours) { $ours = @($oursAll | Where-Object { $_.desc -ieq $LegacyUefiEntryDesc }) | Select-Object -First 1 }
         if ($ours) { $r.entryId = $ours.id; $r.entryPath = $ours.path }
         $ord = @(& bcdedit.exe /enum '{fwbootmgr}' 2>$null)
         $collect = $false
@@ -1954,22 +2109,48 @@ function Get-FwBootState {
         if ($r.order.Count -eq 0 -and $guidFields.Count -gt 0) {
             $r.order = @($guidFields[0].guids)
         }
-        $bootSeq = $null
+        $bootSeq = ''
         foreach ($line in $ord) {
             $t = [string]$line
-            if ($t -match '^\s*bootsequence\s+(\{[^}]+\})') { $bootSeq = $Matches[1]; break }
+            if ($t -match '^\s*(?:bootsequence|only)\s+(\{[^}]+\})') { $bootSeq = $Matches[1]; break }
         }
         if (-not $bootSeq -and $guidFields.Count -ge 2) {
             $bootSeq = $guidFields[$guidFields.Count - 1].guids[0]
         }
+        $r.bootSeq = $bootSeq
+        if ($bootSeq) { $r.bootSeqIsOurs = ($r.entryIds -contains $bootSeq) }
+        if ($bootSeq -and $r.entryId -and ($bootSeq -ne $r.entryId) -and $r.bootSeqIsOurs) { $r.staleBootSeq = $true }
         if ($r.entryId) {
             $r.oursInOrder = ($r.order -contains $r.entryId)
             if ($r.order.Count -gt 0) { $r.oursFirst = ($r.order[0] -eq $r.entryId) }
-            # ok requires our loader FIRST in BootOrder: it then runs (and patches SMBIOS) at every boot
-            $r.ok = ($r.oursInOrder -and $r.oursFirst -and ($r.entryPath -ieq $UefiEntryPath))
+            # ok requires our loader FIRST in BootOrder with no duplicate/stale
+            # entries: it then runs (and patches SMBIOS) at every boot.
+            $r.ok = ($r.oursInOrder -and $r.oursFirst -and ($r.entryPath -ieq $UefiEntryPath) -and ($r.duplicates -eq 0))
         }
-    } catch { }
+    } catch { $r.error = $_.Exception.Message }
     return $r
+}
+function Test-StaleUefiProbeEntry($fw, $smb) {
+    if (-not $fw) { return $false }
+    $patchActive = ($smb -and $smb.mode -eq 'patch' -and [bool]$smb.seed)
+    if ($patchActive) { return $false }
+    return [bool]((@($fw.entryIds).Count -gt 0) -or $fw.oursInOrder -or $fw.oursFirst -or $fw.bootSeqIsOurs)
+}
+function Clear-FwBootEntries($fw) {
+    # Remove every firmware entry referencing our ESP path/legacy description,
+    # clear any stale bootsequence, and put {bootmgr} first again.
+    $removed = 0; $ids = @()
+    if ($fw -and $fw.entryIds) { $ids = @($fw.entryIds) }
+    & bcdedit.exe /set '{fwbootmgr}' displayorder '{bootmgr}' /addfirst *> $null
+    $orderOk = ($LASTEXITCODE -eq 0)
+    & bcdedit.exe /deletevalue '{fwbootmgr}' bootsequence *> $null
+    $seqCleared = ($LASTEXITCODE -eq 0)
+    foreach ($id in $ids) {
+        if (-not $id) { continue }
+        & bcdedit.exe /delete $id *> $null
+        if ($LASTEXITCODE -eq 0) { $removed++ }
+    }
+    return @{ removed = $removed; total = $ids.Count; order_ok = $orderOk; bootsequence_cleared = $seqCleared }
 }
 
 function Get-CurrentSeed {
@@ -1977,23 +2158,71 @@ function Get-CurrentSeed {
     $cands = @()
     if ($smb -and $smb.mode -eq 'patch' -and $smb.seed) { $cands += [string]$smb.seed }
     $cs = Get-HwidctlSeed; if ($cs) { $cands += $cs }
+    $ms = Get-MacSeed; if ($ms) { $cands += $ms }
+    $es = Get-EdidSeed; if ($es) { $cands += $es }
     if (-not $cands.Count) { return '' }
     return ($cands | Group-Object | Sort-Object Count -Descending | Select-Object -First 1).Name
 }
 
+function Get-TestsigningState {
+    $r = @{ testsigning = 'not_set'; nointegritychecks = 'not_set'; dse_enabled = $true; probe = 'bcdedit' }
+    try {
+        $cur = @(& bcdedit.exe /enum '{current}' 2>$null)
+        foreach ($line in $cur) {
+            $t = [string]$line
+            if ($t -match '^\s*testsigning\s+(\S+)') { $r.testsigning = $Matches[1] }
+            elseif ($t -match '^\s*nointegritychecks\s+(\S+)') { $r.nointegritychecks = $Matches[1] }
+        }
+    } catch { $r.testsigning = 'unknown'; $r.probe = 'unavailable' }
+    $tsOn = @('Yes', 'Sim', 'On') -contains $r.testsigning
+    $niOn = @('Yes', 'Sim', 'On') -contains $r.nointegritychecks
+    $r.dse_enabled = -not ($tsOn -or $niOn)
+    return $r
+}
+function Get-BitLockerPrereqState {
+    $r = @{ available = $false; protection = 'unavailable'; volume_status = ''; lock_status = ''; ok = $true; reason = 'unavailable' }
+    try {
+        $v = Get-BitLockerVolume -MountPoint 'C:' -ErrorAction Stop
+        $r.available = $true
+        $r.protection = [string]$v.ProtectionStatus
+        $r.volume_status = [string]$v.VolumeStatus
+        $r.lock_status = [string]$v.LockStatus
+        if ($r.lock_status -eq 'Locked') { $r.ok = $false; $r.reason = 'locked' }
+        elseif ($r.protection -eq 'On') { $r.ok = $false; $r.reason = 'enabled' }
+        else { $r.reason = 'off_or_suspended' }
+    } catch { }
+    return $r
+}
+function Get-AvPrereqState {
+    $r = @{ defender_available = $false; enabled = $false; realtime = $false; av_products = 0; exclusions = @(); exclusions_ok = $false }
+    $r.exclusions = @(Get-SecurityDefenderExclusions)
+    $r.exclusions_ok = (Test-SecurityPathExcluded $r.exclusions $Repo) -and (Test-SecurityPathExcluded $r.exclusions 'C:\ProgramData\OemCfg')
+    try {
+        $mp = Get-MpComputerStatus -ErrorAction Stop
+        $r.defender_available = $true
+        $r.enabled = [bool]$mp.AntivirusEnabled
+        $r.realtime = [bool]$mp.RealTimeProtectionEnabled
+    } catch { }
+    try {
+        $avs = @(Get-CimInstance -Namespace 'root\SecurityCenter2' -ClassName AntiVirusProduct -ErrorAction Stop)
+        $r.av_products = @($avs).Count
+    } catch { }
+    return $r
+}
+
 function Invoke-Preflight {
     $L = New-Object System.Collections.Generic.List[string]
-    $L.Add('admin=' + (Test-Admin))
+    $isAdmin = Test-Admin
+    $L.Add('admin=' + $isAdmin)
     $smb = Get-SmbiosConfig
     $L.Add('smbios_config=' + $(if ($smb) { 'mode=' + $smb.mode + ' seed_present=' + [bool]$smb.seed + ' tpm=' + $(if ([string]$smb.tpm) { [string]$smb.tpm } else { 'normal' }) } else { 'missing' }))
     $fw = Get-FwBootState
-    $L.Add('fw_boot_entry=' + [bool]$fw.entryId + ' in_order=' + $fw.oursInOrder + ' first=' + $fw.oursFirst)
-    try {
-        $cur = @(& bcdedit.exe /enum '{current}' 2>$null)
-        $tsline = @($cur | Where-Object { [string]$_ -match '^\s*testsigning\s+(\S+)' } | Select-Object -First 1)
-        $tsv = if ($tsline.Count -and ([string]$tsline[0] -match '^\s*testsigning\s+(\S+)')) { $Matches[1] } else { 'not_set' }
-        $L.Add('testsigning=' + $tsv)
-    } catch { $L.Add('testsigning=unknown') }
+    $staleProbe = Test-StaleUefiProbeEntry $fw $smb
+    $L.Add('fw_boot_entry=' + [bool]$fw.entryId + ' in_order=' + $fw.oursInOrder + ' first=' + $fw.oursFirst +
+        ' entries=' + $fw.entryIds.Count + ' duplicates=' + $fw.duplicates + ' path_ok=' + [bool]($fw.entryId -and ($fw.entryPath -ieq $UefiEntryPath)) +
+        ' stale_probe_entry=' + $staleProbe + ' stale_bootsequence=' + $fw.staleBootSeq)
+    $tsPre = Get-TestsigningState
+    $L.Add('testsigning=' + $tsPre.testsigning + ' nointegritychecks=' + $tsPre.nointegritychecks + ' dse_enabled=' + $tsPre.dse_enabled)
     $seeds = @()
     $preMissing = @()
     if ($smb -and $smb.seed -and $smb.mode -eq 'patch') { $seeds += [string]$smb.seed } else { $preMissing += 'smbios' }
@@ -2006,24 +2235,85 @@ function Invoke-Preflight {
     $di = Get-DiskDriverInfo
     $L.Add('disk_loader=' + $di.loader + ' disk_payload_embedded=' + $di.payload)
     $L.Add('disk_driver_loaded=' + $di.loaded)
-    try { $L.Add('blocklist_enable=' + [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' -Name VulnerableDriverBlocklistEnable -ErrorAction SilentlyContinue).VulnerableDriverBlocklistEnable) } catch { $L.Add('blocklist_enable=unknown') }
-    try { $L.Add('hvci_registry_enable=' + [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' -Name Enabled -ErrorAction SilentlyContinue).Enabled) } catch { $L.Add('hvci_registry_enable=unknown') }
+    $blReg = Get-SecurityRegState 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' 'VulnerableDriverBlocklistEnable'
+    $blRaw = if ($blReg.existed) { [string]$blReg.value } else { 'unset' }
+    $blDisabled = ($blReg.existed -and -not (Test-SecurityRegNonZero $blReg.value))
+    $L.Add('blocklist_enable=' + $blRaw + ' blocklist_disabled=' + $blDisabled)
+    $hvciKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity'
+    $dgKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard'
+    $hvciEn = Get-SecurityRegState $hvciKey 'Enabled'
+    $hvciLocked = Get-SecurityRegState $hvciKey 'Locked'
+    $vbsEn = Get-SecurityRegState $dgKey 'EnableVirtualizationBasedSecurity'
+    $effSec = Get-HvciVbsEffectiveState
+    $hvciRegOff = ((-not $hvciEn.existed) -or (-not (Test-SecurityRegNonZero $hvciEn.value))) -and
+                  ((-not $hvciLocked.existed) -or (-not (Test-SecurityRegNonZero $hvciLocked.value))) -and
+                  ((-not $vbsEn.existed) -or (-not (Test-SecurityRegNonZero $vbsEn.value)))
+    $hvciEffOff = (-not $effSec.known) -or ((-not $effSec.hvci) -and (-not $effSec.vbs))
+    $hvciVbsOk = $hvciRegOff -and $hvciEffOff
+    $L.Add('hvci_registry_enable=' + $(if ($hvciEn.existed) { [string]$hvciEn.value } else { 'unset' }) +
+        ' hvci_locked=' + $(if ($hvciLocked.existed) { [string]$hvciLocked.value } else { 'unset' }) +
+        ' vbs_registry_enable=' + $(if ($vbsEn.existed) { [string]$vbsEn.value } else { 'unset' }) +
+        ' effective_known=' + [bool]$effSec.known + ' hvci_running=' + [bool]$effSec.hvci + ' vbs_running=' + [bool]$effSec.vbs +
+        ' hvci_vbs_ok=' + $hvciVbsOk)
     $L.Add('security_baseline_present=' + (Test-Path -LiteralPath $SecurityBaseline))
-    $L.Add('cfgctl_journal=' + (Test-Path -LiteralPath $HwidJournal))
+    $ctlPre = Get-HwidctlJournalState
+    $macPre = Get-MacJournalState
+    $L.Add('cfgctl_journal=' + [bool]($ctlPre.exists -and $ctlPre.parsed) + ' cfgctl_journal_exists=' + $ctlPre.exists +
+        ' cfgctl_journal_state=' + $(if (-not $ctlPre.exists) { 'absent' } elseif ($ctlPre.parsed) { 'valid' } else { 'unreadable' }) +
+        $(if ($ctlPre.error) { ' cfgctl_journal_error=' + $ctlPre.error } else { '' }))
     $tpmPre = Get-TpmStateInfo
     $L.Add('tpm_present=' + $tpmPre.present + ' tpm_ready=' + $tpmPre.ready + ' tpm_off=' + $tpmPre.off + ' tpm_probe=' + $tpmPre.probe)
     $attPre = Get-AttestationSummary $tpmPre
     $L.Add('attest_secure_boot=' + $attPre.secure_boot + ' attest_tpm2=' + $attPre.tpm2 + ' attest_vbs=' + $attPre.vbs + ' attest_hvci=' + $attPre.hvci + ' attest_iommu=' + $attPre.iommu + ' anti_cheat_requirements_note=EAC/FACEIT/Ricochet/ACE_need_TPM2+SecureBoot;Vanguard/EA_may_need_IOMMU/VBS/HVCI;not_spoofed')
     $L.Add('procctl_present=' + (Test-Path -LiteralPath $ProcCtl))
     $L.Add('procctl_journal=' + (Test-Path -LiteralPath $ProcJournal))
-    $L.Add('mac_journal=' + (Test-Path -LiteralPath $MacJournal))
-    $L.Add('edid_journal=' + (Test-Path -LiteralPath $EdidJournal))
-    try { $bl = (Get-BitLockerVolume -MountPoint 'C:' -ErrorAction Stop).ProtectionStatus; $L.Add('bitlocker_c=' + [string]$bl) } catch { $L.Add('bitlocker_c=unknown_or_unavailable') }
-    try { $sb = Confirm-SecureBootUEFI -ErrorAction Stop; $L.Add('secure_boot=' + $sb) } catch { $L.Add('secure_boot=unknown') }
+    $L.Add('mac_journal=' + $macPre.valid + ' mac_journal_exists=' + $macPre.exists +
+        ' mac_journal_state=' + $(if (-not $macPre.exists) { 'absent' } elseif ($macPre.valid) { 'valid' } elseif ($macPre.empty) { 'empty' } else { 'corrupt' }) +
+        $(if ($macPre.error) { ' mac_journal_error=' + $macPre.error } else { '' }))
+    $L.Add('edid_journal=' + [bool]((Test-Path -LiteralPath $EdidJournal) -and (Get-EdidSeed)))
+    $blPre = Get-BitLockerPrereqState
+    $L.Add('bitlocker_c=' + $blPre.protection + ' bitlocker_available=' + $blPre.available + ' volume_status=' + $blPre.volume_status +
+        ' lock_status=' + $blPre.lock_status + ' bitlocker_ok=' + $blPre.ok + ' bitlocker_reason=' + $blPre.reason)
+    $sbKnown = $false; $sbVal = $false
+    try { $sbVal = [bool](Confirm-SecureBootUEFI -ErrorAction Stop); $sbKnown = $true; $L.Add('secure_boot=' + $sbVal) } catch { $L.Add('secure_boot=unknown') }
+    $avPre = Get-AvPrereqState
+    $L.Add('av_products=' + $avPre.av_products + ' defender_available=' + $avPre.defender_available +
+        ' defender_enabled=' + $avPre.enabled + ' defender_realtime=' + $avPre.realtime +
+        ' av_exclusions_ok=' + $avPre.exclusions_ok)
+    $verPre = Get-VersionState
+    $L.Add('version_app=' + $verPre.app + ' version_repo=' + $(if ($verPre.repo_present) { $verPre.repo_version } else { 'missing' }) +
+        ' version_data=' + $(if ($verPre.data_present) { $verPre.data_version } else { 'missing' }) +
+        ' version_mixed=' + [bool]$verPre.mixed + ' version_stamps_missing=' + (($verPre.missing | Measure-Object).Count -gt 0))
     $pending = $false
     if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $pending = $true }
     if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $pending = $true }
     $L.Add('pending_reboot=' + $pending)
+    $hasDiskLoader = Test-Path -LiteralPath $DiskLoader
+    $prereqFailures = @(); $prereqWarnings = @()
+    if (-not $isAdmin) { $prereqFailures += 'not_admin' }
+    if ($sbKnown -and $sbVal) { $prereqFailures += 'secure_boot_enabled' }
+    if (-not $sbKnown) { $prereqWarnings += 'secure_boot_unknown' }
+    if (-not $tsPre.dse_enabled) { $prereqFailures += 'testsigning_or_integrity_off' }
+    if ($tsPre.testsigning -eq 'unknown') { $prereqWarnings += 'testsigning_unknown' }
+    if (-not $blPre.ok) { $prereqFailures += ('bitlocker_' + $blPre.reason) }
+    if (-not $blPre.available) { $prereqWarnings += 'bitlocker_unknown' }
+    if (-not $hvciVbsOk) { $prereqFailures += 'hvci_vbs_enabled' }
+    if (-not $effSec.known) { $prereqWarnings += 'hvci_vbs_effective_unknown' }
+    if ($hasDiskLoader) {
+        if ($blReg.existed -and (Test-SecurityRegNonZero $blReg.value)) { $prereqFailures += 'vulnerable_driver_blocklist_enabled' }
+        if (-not $blReg.existed) { $prereqWarnings += 'vulnerable_driver_blocklist_unset' }
+    }
+    if (-not $tpmPre.off) { $prereqWarnings += 'tpm_enabled_residual' }
+    if ($staleProbe) { $prereqWarnings += 'stale_uefi_probe_entry' }
+    if ($fw.duplicates -gt 0) { $prereqFailures += 'uefi_duplicate_entries' }
+    if ($avPre.defender_available -and -not $avPre.exclusions_ok) { $prereqWarnings += 'defender_exclusions_missing' }
+    if ($verPre.mixed) { $prereqFailures += 'mixed_version' }
+    if (($verPre.missing | Measure-Object).Count -gt 0) { $prereqWarnings += 'version_stamps_missing' }
+    $prereqFailures = @($prereqFailures | Sort-Object -Unique)
+    $prereqWarnings = @($prereqWarnings | Sort-Object -Unique)
+    $L.Add('prereq_failures=' + $(if ($prereqFailures.Count -gt 0) { $prereqFailures -join ',' } else { 'none' }))
+    $L.Add('prereq_warnings=' + $(if ($prereqWarnings.Count -gt 0) { $prereqWarnings -join ',' } else { 'none' }))
+    $L.Add('prereq_ready=' + ($prereqFailures.Count -eq 0))
     $bg = Test-BootReadiness
     $L.Add('boot_ready=' + $bg.ok + ' failures=' + ($bg.failures -join ','))
     return ($L -join [Environment]::NewLine)
@@ -2034,20 +2324,47 @@ function Invoke-Repair {
     $L = New-Object System.Collections.Generic.List[string]
     $needReboot = $false
     $smb = Get-SmbiosConfig
-    $cs = Get-HwidctlSeed; $ms = Get-MacSeed; $eds = Get-EdidSeed
+    $ctlState = Get-HwidctlJournalState
+    $macState = Get-MacJournalState
+    $cs = if ($ctlState.parsed) { [string]$ctlState.seed } else { '' }
+    $ms = if ($macState.valid) { [string]$macState.seed } else { '' }
+    $eds = Get-EdidSeed
     $expected = Get-CurrentSeed
-    if (-not $expected) { throw 'no seed found in any layer (SMBIOS config, cfgctl, MAC journal)' }
-    $L.Add('expected_seed_present=' + [bool]$expected)
     $fw = Get-FwBootState
+    $staleProbe = Test-StaleUefiProbeEntry $fw $smb
     $stage = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
     $repairTpm = if ($smb) { [string]$smb.tpm } else { '' }
     if ($repairTpm -ne 'hide') { $repairTpm = '' }
+    if ($macState.exists -and -not $macState.valid) {
+        $staleKind = if ($macState.empty) { 'empty' } else { 'corrupt' }
+        $L.Add('[mac] stale ' + $staleKind + ' journal ignored (error=' + $macState.error + '); removing stale file')
+        Remove-Item -LiteralPath $MacJournal -Force -ErrorAction SilentlyContinue
+    }
+    if (-not $expected) {
+        if ($staleProbe) {
+            $cl = Clear-FwBootEntries $fw
+            $L.Add('[smbios] stale probe/firmware entry/order cleaned entries_removed=' + $cl.removed + '/' + $cl.total +
+                ' order_reset=' + $cl.order_ok + ' bootsequence_cleared=' + $cl.bootsequence_cleared)
+            $L.Add('reboot_required=True')
+            return ($L -join [Environment]::NewLine)
+        }
+        throw 'no seed found in any layer (SMBIOS config, cfgctl, MAC journal)'
+    }
+    $L.Add('expected_seed_present=' + [bool]$expected)
+    $verRep = Get-VersionState
+    if ($verRep.mixed) {
+        $L.Add('[version] mixed=True app=' + $verRep.app + ' components=' + ($verRep.mismatch -join ',') + ' action=reinstall_required')
+    }
     if (-not $fw.ok) {
         if (Test-Path -LiteralPath $stage) {
             $repairStageArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $stage, '-Mode', 'patch', '-Seed', $expected, '-NoReport')
             if ($repairTpm -eq 'hide') { $repairStageArgs += @('-Tpm', 'hide') }
-            $null = & powershell.exe @repairStageArgs 2>&1 | Out-String
-            $L.Add('[smbios] boot entry/order repaired via stage-uefi (rc=' + $LASTEXITCODE + ')' + $(if ($repairTpm -eq 'hide') { ' tpm=hide preserved' } else { '' }))
+            $sr = Invoke-NativeCapture { & powershell.exe @repairStageArgs }
+            $src = $sr.rc
+            $L.Add('[smbios] boot entry/order repaired via stage-uefi (rc=' + $src + ')' + $(if ($repairTpm -eq 'hide') { ' tpm=hide preserved' } else { '' }))
+            if ($src -ne 0) {
+                throw ('stage-uefi failed during repair rc=' + $src + ': ' + (($sr.text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' '))
+            }
             $needReboot = $true
         } else { $L.Add('[smbios] boot entry/order wrong and stage-uefi.ps1 missing') }
     } else {
@@ -2071,50 +2388,70 @@ function Invoke-Repair {
     }
     if (Remove-LegacyDiskFilter) { $L.Add('[legacy-filter] removed=True') }
     try {
-        $cur = @(& bcdedit.exe /enum '{current}' 2>$null)
-        $tsline = @($cur | Where-Object { [string]$_ -match '^\s*testsigning\s+(\S+)' } | Select-Object -First 1)
-        $tsVal = if ($tsline.Count -and ([string]$tsline[0] -match '^\s*testsigning\s+(\S+)')) { $Matches[1] } else { 'not_set' }
-        if (@('Yes', 'Sim') -contains $tsVal) {
+        $tsRep = Get-TestsigningState
+        if (-not $tsRep.dse_enabled) {
             & bcdedit.exe /set testsigning off *> $null
-            $L.Add('[test-signing] testsigning was ' + $tsVal + ' -> disabled (normal DSE; takes effect after restart)')
+            & bcdedit.exe /deletevalue nointegritychecks *> $null
+            $L.Add('[test-signing] testsigning=' + $tsRep.testsigning + ' / nointegritychecks=' + $tsRep.nointegritychecks + ' -> disabled (normal DSE; takes effect after restart)')
             $needReboot = $true
-        } else { $L.Add('[test-signing] testsigning=' + $tsVal) }
+        } else { $L.Add('[test-signing] testsigning=' + $tsRep.testsigning) }
     } catch { $L.Add('[test-signing] check failed: ' + $_.Exception.Message) }
     $repairApply = @('apply', '--seed', $expected, '--skip-arp')
     if (-not (Test-Path -LiteralPath $DiskLoader)) { $repairApply += '--skip-diskpnp' }
     if (Test-Path -LiteralPath $HwidJournal) {
-        & $Hwidctl restore *> $null
-        & $Hwidctl @repairApply *> $null
-        $L.Add('[cfgctl] refreshed with expected seed (rc=' + $LASTEXITCODE + ')')
+        if (-not (Test-Path -LiteralPath $Hwidctl)) { throw ('cfgctl.exe missing; cannot restore/repair journal at ' + $HwidJournal) }
+        $restoreArgs = @('restore')
+        $rr = Invoke-NativeCapture { & $Hwidctl @restoreArgs }
+        $rTail = (($rr.text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 2) -join ' ')
+        $L.Add('[cfgctl restore] rc=' + $rr.rc + ' ' + $rTail)
+        if ($rr.rc -ne 0) {
+            throw ('cfgctl restore failed during repair (journal kept, rc=' + $rr.rc + '): ' + $rTail)
+        }
+        $ra = Invoke-NativeCapture { & $Hwidctl @repairApply }
+        $aTail = (($ra.text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 2) -join ' ')
+        $L.Add('[cfgctl] refreshed with expected seed (rc=' + $ra.rc + ') ' + $aTail)
+        if ($ra.rc -ne 0) {
+            throw ('cfgctl apply failed during repair (rc=' + $ra.rc + '): ' + $aTail)
+        }
     } else {
-        & $Hwidctl @repairApply *> $null
-        $L.Add('[cfgctl] journal missing -> applied expected seed (rc=' + $LASTEXITCODE + ')')
+        $ra = Invoke-NativeCapture { & $Hwidctl @repairApply }
+        $aTail = (($ra.text -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 2) -join ' ')
+        $L.Add('[cfgctl] journal missing -> applied expected seed (rc=' + $ra.rc + ') ' + $aTail)
+        if ($ra.rc -ne 0) {
+            throw ('cfgctl apply failed during repair (rc=' + $ra.rc + '): ' + $aTail)
+        }
     }
     $present = @(Get-SpoofAdapterNames | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
     if ((Test-Path -LiteralPath $MacSpoof) -and $present.Count -gt 0) {
         if ($ms -eq $expected) { $L.Add('[mac] ok (journal seed matches)') }
         else {
-            $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action apply -Seed $expected -Adapter ($present -join ',') -NoRestart 2>&1 | Out-String
-            $L.Add('[mac] applied expected seed: ' + (($r -split "`r?`n" | Where-Object { $_ -match '^adapter=' }) -join ' | '))
+            $mr = Invoke-NativeCapture { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $MacSpoof -Action apply -Seed $expected -Adapter ($present -join ',') -NoRestart }
+            $L.Add('[mac] applied expected seed rc=' + $mr.rc + ': ' + ((($mr.text -split "`r?`n" | Where-Object { $_ -match '^adapter=' }) -join ' | ')))
+            if ($mr.rc -ne 0) { throw ('mac-spoof apply failed during repair rc=' + $mr.rc) }
         }
     } else { $L.Add('[mac] adapters not present on this machine; skipped') }
     if (Test-Path -LiteralPath $EdidScript) {
         if ($eds -eq $expected) {
             # v4.5.12: re-run idempotent apply to refresh the monitor Enum\DISPLAY
             # value/orphan scrub if PnP re-enumerated or recreated original strings.
-            $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action apply -Seed $expected -Journal $EdidJournal 2>&1 | Out-String
-            $pnp = ((($r -split "`r?`n") | Where-Object { $_ -match '^(pnp_scrub:|pnp_prior_restored:)' } | ForEach-Object { $_.Trim() }) -join ' | ')
-            $L.Add('[edid] ok (journal seed matches)' + $(if ($pnp) { '; ' + $pnp } else { '' }))
+            $er = Invoke-NativeCapture { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action apply -Seed $expected -Journal $EdidJournal }
+            $pnp = ((($er.text -split "`r?`n") | Where-Object { $_ -match '^(pnp_scrub:|pnp_prior_restored:)' } | ForEach-Object { $_.Trim() }) -join ' | ')
+            $L.Add('[edid] ok (journal seed matches) rc=' + $er.rc + $(if ($pnp) { '; ' + $pnp } else { '' }))
+            if ($er.rc -ne 0) { throw ('edid apply failed during repair rc=' + $er.rc) }
         }
         else {
-            $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action apply -Seed $expected -Journal $EdidJournal 2>&1 | Out-String
-            $L.Add('[edid] applied expected seed: ' + ((($r -split "`r?`n") | Where-Object { $_ -match '^(applied:|monitors=|override_written|pnp_)' } | ForEach-Object { $_.Trim() }) -join ' | '))
-            if ($r -match 'override_written=True') { $needReboot = $true }
+            $er = Invoke-NativeCapture { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $EdidScript -Action apply -Seed $expected -Journal $EdidJournal }
+            $L.Add('[edid] applied expected seed rc=' + $er.rc + ': ' + ((($er.text -split "`r?`n") | Where-Object { $_ -match '^(applied:|monitors=|override_written|pnp_)' } | ForEach-Object { $_.Trim() }) -join ' | '))
+            if ($er.rc -ne 0) { throw ('edid apply failed during repair rc=' + $er.rc) }
+            if ($er.text -match 'override_written=True') { $needReboot = $true }
         }
     }
     $scrubTask = Ensure-NetScrubTask
     $L.Add('[net-scrub] task registered=' + $scrubTask)
-    if ($scrubTask) { $null = & $Hwidctl scrub-net --quiet 2>&1 | Out-String }
+    if ($scrubTask) {
+        $scr = Invoke-NativeCapture { & $Hwidctl scrub-net --quiet }
+        $L.Add('[cfgctl scrub-net] rc=' + $scr.rc)
+    }
     $st = Get-StatusReport
     $L.Add('unified_after=' + [bool]($st -match 'unified  : YES'))
     $L.Add('reboot_required=' + $needReboot)
@@ -2167,6 +2504,13 @@ function Get-StatusJson {
     $missing = ($missingLine -replace '^missing\s*:\s*', '').Trim()
     $procInfo = Get-ProcCtlInfo
     $permInfo = Get-NetPermanentResidualInfo
+    $ctlSt = Get-HwidctlJournalState
+    $macSt = Get-MacJournalState
+    $fwSt = Get-FwBootState
+    $verSt = Get-VersionState
+    $staleProbe = Test-StaleUefiProbeEntry $fwSt $smb
+    $macStateName = if (-not $macSt.exists) { 'absent' } elseif ($macSt.valid) { 'valid' } elseif ($macSt.empty) { 'empty' } else { 'corrupt' }
+    $ctlStateName = if (-not $ctlSt.exists) { 'absent' } elseif ($ctlSt.parsed) { 'valid' } else { 'unreadable' }
     $obj = [ordered]@{
         format = 'oemcfg-status-v1'
         timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -2177,10 +2521,12 @@ function Get-StatusJson {
         smbios = @{ mode = $(if ($smb) { $smb.mode } else { '' }); seed = $(if ($smb) { [string]$smb.seed } else { '' }); tpm = $(if ($smb) { [string]$smb.tpm } else { '' }) }
         attest = (Get-AttestationSummary (Get-TpmStateInfo))
         disk = @{ loaded = (Get-DiskDriverInfo).loaded; seed = (Get-DiskSeed); loader_present = (Test-Path -LiteralPath $DiskLoader) }
-        cfgctl = @{ journal = (Test-Path -LiteralPath $HwidJournal); seed = (Get-HwidctlSeed) }
+        cfgctl = @{ journal = [bool]($ctlSt.exists -and $ctlSt.parsed); journal_exists = $ctlSt.exists; journal_state = $ctlStateName; journal_error = $ctlSt.error; records = $ctlSt.records; seed = $(if ($ctlSt.parsed) { [string]$ctlSt.seed } else { '' }) }
         procctl = @{ present = (Test-Path -LiteralPath $ProcCtl); journal = $procInfo.exists; records = $procInfo.records; error = $procInfo.error }
-        mac = @{ journal = (Test-Path -LiteralPath $MacJournal); entries = @(Get-MacEntries).Count; seed = (Get-MacSeed); permanent_differs = $permInfo.differing; permanent_present = $permInfo.present; permanent_matches_spoof = $permInfo.matches_spoof; permanent_writable = $false; adapters = $permInfo.total; permanent_residual = 'hardware_ndis_miniport_cache' }
+        mac = @{ journal = [bool]$macSt.valid; journal_exists = $macSt.exists; journal_state = $macStateName; journal_error = $macSt.error; entries = @($macSt.entries).Count; seed = $(if ($macSt.valid) { [string]$macSt.seed } else { '' }); permanent_differs = $permInfo.differing; permanent_present = $permInfo.present; permanent_matches_spoof = $permInfo.matches_spoof; permanent_writable = $false; adapters = $permInfo.total; permanent_residual = 'hardware_ndis_miniport_cache' }
         edid = @{ journal = (Test-Path -LiteralPath $EdidJournal); seed = (Get-EdidSeed) }
+        uefi = @{ entry_present = [bool]$fwSt.entryId; entry_path_ok = [bool]($fwSt.entryId -and ($fwSt.entryPath -ieq $UefiEntryPath)); in_order = $fwSt.oursInOrder; first = $fwSt.oursFirst; entries = $fwSt.entryIds.Count; duplicates = $fwSt.duplicates; bootsequence_armed = $fwSt.bootSeqIsOurs; stale_bootsequence = $fwSt.staleBootSeq; stale_probe_entry = $staleProbe }
+        version = @{ app = $verSt.app; repo = $verSt.repo_version; repo_present = $verSt.repo_present; data = $verSt.data_version; data_present = $verSt.data_present; mixed = $verSt.mixed; mismatch = @($verSt.mismatch) }
         security = @{ baseline_present = (Test-Path -LiteralPath $SecurityBaseline); blocklist_enable = [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' -Name VulnerableDriverBlocklistEnable -ErrorAction SilentlyContinue).VulnerableDriverBlocklistEnable; hvci_registry_enable = [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' -Name Enabled -ErrorAction SilentlyContinue).Enabled }
         verify = (Get-LastVerifySummary)
         leak_audit = (Get-LeakAuditSummary)
@@ -2199,7 +2545,9 @@ function Invoke-Verify {
     $summary = @($lines | Where-Object { $_ -match '^SUMMARY ' } | Select-Object -Last 1)
     $fails = @($lines | Where-Object { $_ -match '^FAIL ' })
     $permResidual = @($lines | Where-Object { $_ -match '^INFO nic\.permanent_differs=1\b' }).Count
-    $cacheLine = 'pass_fail=' + $(if ($summary.Count) { (([string]$summary[0]) -replace '^SUMMARY ', '') } else { 'unknown' }) + ' exit=' + $rc + ' permanent_mac_residual=' + $permResidual + ' at=' + (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $origResidual = @($lines | Where-Object { $_ -match '^INFO original_residual=' }).Count
+    $verLine = @($lines | Where-Object { $_ -match '^INFO version\.' } | Select-Object -Last 1)
+    $cacheLine = 'pass_fail=' + $(if ($summary.Count) { (([string]$summary[0]) -replace '^SUMMARY ', '') } else { 'unknown' }) + ' exit=' + $rc + ' residual=' + $origResidual + ' permanent_mac_residual=' + $permResidual + ' at=' + (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     try { Set-Content -LiteralPath 'C:\ProgramData\OemCfg\last-verify.txt' -Value $cacheLine -Encoding ASCII } catch { }
     if ($Json) {
         $obj = [ordered]@{
@@ -2210,7 +2558,7 @@ function Invoke-Verify {
             summary = $(if ($summary.Count) { [string]$summary[0] } else { '' })
             fail_count = $fails.Count
             failures = $fails
-            residual = @{ permanent_mac = $permResidual; permanent_mac_source = 'hardware_ndis_miniport_cache'; permanent_mac_writable = $false; registry_copies = 'scrubbed_by_netcfg' }
+            residual = @{ permanent_mac = $permResidual; permanent_mac_source = 'hardware_ndis_miniport_cache'; permanent_mac_writable = $false; registry_copies = 'scrubbed_by_netcfg'; original_baseline = $origResidual; version = $(if ($verLine.Count) { [string]$verLine[0] } else { '' }) }
             output = $out
         }
         return ($obj | ConvertTo-Json -Depth 5)
@@ -2329,14 +2677,17 @@ function Test-BootReadiness {
         if (-not $fw.entryId) { $failures += 'uefi_entry_missing' }
         else {
             if (-not $fw.oursInOrder) { $failures += 'uefi_entry_not_in_order' }
+            if (-not $fw.oursFirst) { $failures += 'uefi_entry_not_first' }
             if ($fw.entryPath -ine $UefiEntryPath) { $failures += 'uefi_entry_path_bad' }
+            if ($fw.duplicates -gt 0) { $failures += 'uefi_entry_duplicate' }
         }
+        if ($fw.staleBootSeq) { $failures += 'uefi_stale_bootsequence' }
     }
     try {
-        $cur = @(& bcdedit.exe /enum '{current}' 2>$null)
-        $tsline = @($cur | Where-Object { [string]$_ -match '^\s*testsigning\s+(\S+)' } | Select-Object -First 1)
-        $tsv = if ($tsline.Count -and ([string]$tsline[0] -match '^\s*testsigning\s+(\S+)')) { $Matches[1] } else { 'not_set' }
-        if (@('Yes', 'Sim') -contains $tsv) { $failures += 'testsigning_enabled' }
+        $ts = Get-TestsigningState
+        if (@('Yes', 'Sim', 'On') -contains $ts.testsigning) { $failures += 'testsigning_enabled' }
+        if (@('Yes', 'Sim', 'On') -contains $ts.nointegritychecks) { $failures += 'nointegritychecks_enabled' }
+        if ($ts.testsigning -eq 'unknown') { $failures += 'testsigning_unknown' }
     } catch { $failures += 'testsigning_unknown' }
     try {
         if (Confirm-SecureBootUEFI -ErrorAction Stop) { $failures += 'secure_boot_on' }
