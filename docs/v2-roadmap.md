@@ -1,5 +1,134 @@
 # kaspoof v2 roadmap
 
+## V5.0 identity realism, activation and cross-layer coherence (5.0.0)
+
+V5.0.0 is the post-4.5.27 release line. The build/verify scripts default to
+version `5.0.0`; no code logic changed for the version/docs update itself.
+Host-side contract/vector suites pass (`PYTHONPATH=src python3 -m pytest -q`),
+CfgCtl x64 MSVC selftest reports `314` checks PASS (VM), disk-serial prefix
+vectors pass normal + ASAN/UBSAN, and UEFI/SMBIOS vectors pass. Real-hardware
+V5 validation is **pending/not done**: the LAPTOP state was changed by the
+Sync run (hostname, `MachineGuid`, C:/D:/E: volume serials, plus `AsIO3.sys` /
+`Asusgio3` service) and must be re-baselined or reimaged before any V5
+hardware run; V4.5.27 remains the last real-laptop validated release. A
+V5.0.0 Windows x64/arm64 build and `verify-reproducible-build.ps1` check are
+pending at doc time.
+
+- [x] **GPU UUID cache layer**: CfgCtl derives reachable registry/cache GPU
+  UUID copies from the seed with versioned `hwidlab/gpu-uuid/v1/` domain
+  (RFC4122 v4 shape): display `Enum\PCI` display-class instances and their
+  `Device Parameters` subkeys, display class keys, `Control\Video\{GUID}\0000`
+  adapter keys, and NVIDIA vendor global caches (`ClientUUID`,
+  `PersistenceIdentifier`, `ChipsetMatchID`; native + WOW6432Node Global and
+  CoProcManager). Covers `GPU-<uuid>` tokens, `UserModeDriverGUID`, canonical
+  UUID/GUID values (braces/case preserved), string/multi-string/binary-UTF16
+  encodings; protected binding names (`ContainerID`, `ParentIdPrefix`,
+  `ClassGUID`, `Driver`, `Service`, `NetCfgInstanceId`) are skipped. Values are
+  journaled/restored exactly and `scrub-net` replays idempotently from
+  journaled originals. `consistency-check.ps1` reports copies/counts/hashes and
+  shape/derived-v4 booleans only (no raw UUIDs); `derived_v4` is enforced only
+  while the spoof journal is active (ORIGINAL hardware UUIDs are informational).
+  Residual: live GPU UUID queried from the graphics kernel driver / DXGI /
+  NVAPI / NVML remains hardware/vendor-driver backed.
+- [x] **Permanent MAC registry copies, status, NDIS evidence and reapply**:
+  `netcfg.ps1` scrubs original-MAC copies (string/bare/dash/colon/embedded
+  text or 6-byte binary) across class/Ndi, `Control\Network`, Tcpip/Tcpip6
+  Interface keys, Enum device key, driver service key and NetworkCards, with
+  write-ahead journaling and exact revert; new `reapply` mode replays
+  NetworkAddress/NDI/registry copies at boot without adapter restart and
+  journals newly discovered copies before mutation. GUIDs are compared with
+  brace/case normalization (`Normalize-NetGuid`). Status/consistency/JSON
+  report honest NDIS evidence (`Get-NetAdapter`/`MSFT_NetAdapter.PermanentAddress`
+  and `MIB_IF_ROW2.PermanentPhysicalAddress` via `GetIfTable2`) and
+  `permanent_matches_spoof`/`permanent_residual` booleans; no bogus
+  `PermanentAddress` keyword is written. Bluetooth PAN and virtual adapters
+  (Wi-Fi Direct/VWIFIMP, WAN Miniport, virtual/ROOT classes) attempt the
+  class-key NetworkAddress keyword and copy scrub when reachable, otherwise
+  report `skipped_unsupported=True` without failing apply; `vwifimp`/`wanarp`
+  services are intentionally left untouched (no stop/restart/service-state
+  mutation). Shared-prefix Wi-Fi/Bluetooth PAN sibling adapters keep a coherent
+  derived 5-byte prefix and preserve their original last-byte delta (LAA/global
+  class rules honored; ordinary Ethernet derivation unchanged). Residual: live
+  NDIS cached `PermanentAddress` (`Get-NetAdapter`, `MSFT_NetAdapter`,
+  `MIB_IF_ROW2`) and Bluetooth radio BD_ADDR remain hardware/firmware backed.
+- [x] **128-bit default seed**: `new-identity` without `-Seed` generates 16
+  random bytes (128-bit) -> `master-` + 32 hex chars = 39 printable ASCII
+  characters, inside the strict 1-63 printable-ASCII seed contract; custom
+  `-Seed` values (1-63 printable ASCII) remain accepted unchanged. Residual:
+  the seed/config is stored in plaintext on the ESP (`config.txt`) and in the
+  registry seed value.
+- [x] **Activation/licensing registry cache layer**: CfgCtl plans and journals
+  `DigitalProductId` v2 (50-byte ProductId copy) and v3 (164-byte ProductId
+  aligned to the shared `CurrentVersion\ProductId` source, HardwareIdStatic/
+  Dynamic, static/dynamic BIOS/volume/RAM/video checksum fields, CRC32),
+  `DigitalProductId4` (1272-byte AdvancedPid, ActivationId GUID copy, Hash256
+  with cd-key hash preserved), under CurrentVersion + WOW6432Node and
+  DefaultProductKey2 keys. Content-keyed shared domains keep DPID4 ActivationId
+  and SPP ActivationID coherent, and DPID3 hardware IDs and SPP HardwareID/
+  HardwareHash coherent. `SoftwareProtectionPlatform` live identifier values
+  (HardwareHash/HardwareID/ActivationID/InstallationID) are default-safe
+  skipped and only planned with explicit `--spp-identifiers` opt-in
+  (`--skip-spp` forces skip); the scrub guard only writes when the current
+  value is the untouched original (never clobbers a refreshed SPP value).
+  `MSLicensing\HardwareID\ClientHWID` is derived format-preservingly with its
+  first 4 bytes kept. All changes are journaled/restored and `scrub-net`
+  replays idempotently. Residual/untouched: `CDKeyBytes`,
+  `BackupProductKeyDefault`, SPP `tokens.dat`/token store, live WMI licensing
+  activation state and installed product-key bytes are intentionally not
+  modified (activation/re-key risk).
+- [x] **SMBIOS UUID<->Ethernet MAC coherence, serial relation and live cache**:
+  UEFI loader and CfgCtl mirror the same derivation: SMBIOS Type 1 UUID keeps
+  the existing `hwidlab/smbios/v1/system-uuid` hash for its first 10 standard
+  bytes (RFC4122 v4/variant bits) and derives the last 6 bytes with the same
+  Ethernet/global netcfg v2 MAC derivation from the original UUID suffix
+  (documented curated fallback for invalid/LAA suffixes); Wi-Fi LAA suffix
+  matches differ by the LAA bit (edge residual). BIOS (`Win32_BIOS.SerialNumber`)
+  and system serial (`CSProduct.IdentifyingNumber`, Type 1 `0x07`) share the
+  content-keyed `system-serial` domain so equal originals remain equal.
+  CfgCtl also patches the live `mssmbios\Data\SMBiosData` cache immediately
+  (same fields/format), journals the exact original blob, restores it
+  byte-for-byte, and `scrub-net`/`scrub-oem` replay derived-vs-original safely;
+  raw/cache mismatch is a safe no-op and firmware raw table remains original
+  until UEFI reboot. Cached UUID registry copies are derived from the original
+  UUID suffix and stale HardwareConfig UUID keys are removed. Consistency
+  reports `smbios.cache_alignment`, cache/raw header validity, cache-vs-raw
+  UUID/serial equality and hashes only (no raw blobs), plus GPU
+  `derived_v4` active-only reporting. Residual: firmware raw table stays
+  original until reboot, ACPI/MSDM/SLIC untouched, non-primary structure
+  caches and Wi-Fi LAA suffix edge as documented.
+- [x] **Disk serial manufacturer-prefix realism**: the disk filter preserves a
+  bounded leading manufacturer prefix in derived serials (generic serials keep
+  at most 6 leading alnum chars, e.g. `JR1000...`; Windows NVMe OUI-style
+  4x4 hex group serials keep the first two groups = 8 alnum, e.g.
+  `0025_38B9_`), derives the tail with the shared format-preserving pattern
+  mapping (entropy cap: preserve <= half the alnum chars and 0 when alnum < 8;
+  minimum derivation at least half, short strings still changed), keeps
+  punctuation/case/digit classes and keeps all-hex serials hex-shaped;
+  empty/all-same/placeholder text preserves 0 alnum and punctuation-only input
+  stays stable. Same derivation across all storage surfaces; test vectors plus
+  ASAN/UBSAN pass.
+- [x] **Security baseline no-op minimization and exact restore tracking**:
+  installer and `kaspoof` save original security values once and merge missing
+  entries without overwriting; HVCI/VBS values are only cleared when the
+  key/value existed and was non-zero/enabled (no key creation), vulnerable
+  driver blocklist is set to 0 only when not already 0 (`action=noop`/`set`),
+  Defender exclusions are added only when missing and baseline tracks
+  `preexisted` and `added` per path; restore removes only exclusions kaspoof
+  added, restores/removes exact registry values (including key-existed state)
+  and deletes the baseline only after restore succeeds; uninstall keeps the
+  baseline if restore is incomplete. No Defender real-time/IOAV/behavior/
+  tamper-protection changes (`Set-MpPreference`/TamperProtection absent).
+- [ ] **Real-hardware validation (pending/not done)**: LAPTOP must be
+  re-baselined or reimaged because the Sync run changed hostname, MachineGuid,
+  C:/D:/E: volume serials, and left `AsIO3.sys`/`Asusgio3`; no V5 hardware E2E,
+  V5.0.0 x64/arm64 build or reproducibility run was performed at doc time.
+- [ ] **Cross-layer coherence gaps/residuals**: live kernel NDIS PermanentAddress
+  and Bluetooth radio MAC, firmware raw SMBIOS/ACPI/MSDM, live GPU
+  driver/DXGI/NVAPI/NVML UUIDs, live activation/SPP WMI state and product-key
+  bytes, and the temporary two-phase window (user-mode SMBIOS cache only until
+  UEFI reboot; disk filter manual load after reboot) remain documented
+  residuals; no cross-layer claim beyond what each layer writes/journaled.
+
 ## V4 stealth block (4.0.0, x64)
 
 - [x] Embed XOR-obfuscated `iqvw64e.sys` + `OemCfgFilter.sys` in
@@ -901,11 +1030,15 @@ validated in the same combined cycle (see below).
 - [ ] GPU PCI ID / `PNPDeviceID` / VBIOS / driver version/date / GPU UUID / board
   serial — 4.5.10 derived registry PCI ID copies (`HardwareID`/`CompatibleIDs`/
   `MatchingDeviceId` as decoys), 4.5.11 derived registry VBIOS strings
-  (`BiosString`/`VideoBiosVersion`/`VideoBiosDate` + volatile cache), and
-  4.5.27 selects coherent real-GPU catalog identities with matching registry
-  display strings/VBIOS and idempotent scrub; direct PCI config space, DXGI,
-  NVAPI/NVML/NV-SMI queries, kernel `PNPDeviceID`/`Enum\PCI` path, GPU
-  UUID/board serial and driver version/date remain hardware/vendor backed.
+  (`BiosString`/`VideoBiosVersion`/`VideoBiosDate` + volatile cache), 4.5.27
+  selects coherent real-GPU catalog identities with matching registry display
+  strings/VBIOS and idempotent scrub, and V5.0.0 adds reachable GPU UUID
+  registry/cache copies (display Enum/Device Parameters/class/`Control\Video`/
+  NVIDIA Global `ClientUUID`/`PersistenceIdentifier`/`ChipsetMatchID`) with
+  journal/restore/scrub and hash/count-only consistency; live kernel-driver/
+  DXGI/NVAPI/NVML GPU UUID, direct PCI config space, NV-SMI queries, kernel
+  `PNPDeviceID`/`Enum\PCI` path, board serial and driver version/date remain
+  hardware/vendor backed.
 - [ ] Bluetooth radio `BD_ADDR` / firmware-only MACs (4.5.8 scrubs only
   network-class/Enum display, vendor and HardwareID registry copies; radio
   address and standalone Bluetooth/USB PnP paths/config IDs remain
@@ -919,13 +1052,24 @@ validated in the same combined cycle (see below).
 - [ ] Direct RAM SPD EEPROM reads over SMBus/I2C (0x50–0x57): SMBIOS Type 17 is
   spoofed (4.5.16) but hardware SPD stays original; SPD writes are unsafe and
   the runtime filter sees only storage IOCTLs/IRPs, not chipset SMBus I/O.
-- [ ] `DigitalProductId` / Windows activation blobs
+- [ ] `DigitalProductId` / Windows activation blobs / live activation state —
+  V5.0.0 derives journaled `DigitalProductId` v2/v3 and `DigitalProductId4`
+  registry caches (ProductId alignment, AdvancedPid, ActivationId, Hash256),
+  optional default-safe SPP identifier values (`--spp-identifiers`, `--skip-spp`,
+  scrub guard) and `MSLicensing\HardwareID\ClientHWID`; `CDKeyBytes`,
+  `BackupProductKeyDefault`, SPP `tokens.dat`/token store, live WMI activation
+  state and installed product-key bytes are intentionally untouched/residual.
 - [ ] Server-side identities (MSA PUID/GDID, activation, remote service registrations)
 - [ ] Permanent NIC MAC via `Get-NetAdapter PermanentAddress` /
   `MSFT_NetAdapterHardwareInfo` (hardware-backed NDIS miniport cache; LWF OID
   interception confirmed ineffective; 4.5.7 scrubs/journals registry/NDI copies
-  and reports `permanent_differs` as residual, but cannot change the NDIS value
-  without a signed miniport/filter driver or WMI provider)
+  and reports `permanent_differs` as residual; V5.0.0 broadens journaled
+  registry copy scrub/reapply, adds GUID normalization and honest NDIS
+  evidence from `MSFT_NetAdapter.PermanentAddress`/`MIB_IF_ROW2.
+  PermanentPhysicalAddress`, attempts Bluetooth PAN/virtual class-key
+  NetworkAddress or skips safely, keeps Wi-Fi/Bluetooth sibling MACs coherent
+  and leaves `vwifimp`/`wanarp` untouched; live NDIS `PermanentAddress` still
+  cannot change without a signed miniport/IM driver or WMI provider)
 - [ ] Adapter interface GUIDs / `NetCfgInstanceId` (renaming breaks NDIS miniport add in VM test; not enabled)
 - [ ] Disk `PNPDeviceID` / `Enum\SCSI` instance key path and
   `Services\disk|partmgr|EhStorClass\Enum` (kernel/bus-enumerated; 4.5.2
@@ -951,6 +1095,14 @@ validated in the same combined cycle (see below).
   chained-MDL reads are left unchanged (4.5.0/4.5.5 patch validated primary/
   backup GPT headers and full entry arrays in the same buffer plus MBR-only
   sector 0; preserving GPT CRC consistency is intentional).
+- [ ] Cross-layer residuals (V5.0.0): live kernel NDIS `PermanentAddress` and
+  Bluetooth radio `BD_ADDR`, firmware raw SMBIOS/ACPI/MSDM (Windows cache is
+  patched immediately, raw firmware table original until UEFI reboot), live GPU
+  kernel-driver/DXGI/NVAPI/NVML UUIDs, live activation/SPP WMI state,
+  `tokens.dat` and product-key bytes, and the temporary two-phase flow without
+  UEFI (user-mode SMBIOS cache only until reboot; manual disk filter load after
+  reboot). Public plaintext ESP `config.txt`/registry seed storage remains a
+  documented residual.
 - [x] Windows validation status: combined `4.5.17` x64/arm64 builds and
   reproducibility pass; real x64 LAPTOP E2E validated (ORIGINAL 100/0 →
   apply/reboot/load-driver → SPOOF ACTIVE verify+consistency 94/0 → restore +

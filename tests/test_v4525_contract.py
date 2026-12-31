@@ -12,8 +12,8 @@ def _read(rel: str) -> str:
 def test_v4525_version_defaults_and_docs() -> None:
     build = _read("lab/final/build-release.ps1")
     verify = _read("lab/final/verify-reproducible-build.ps1")
-    assert "[string]$Version = '4.5.27'" in build
-    assert "[string]$Version = '4.5.27'" in verify
+    assert "[string]$Version = '5.0.0'" in build
+    assert "[string]$Version = '5.0.0'" in verify
     assert "V4.5.25:" in build
     roadmap = _read("docs/v2-roadmap.md")
     release = _read("docs/release-steps.md")

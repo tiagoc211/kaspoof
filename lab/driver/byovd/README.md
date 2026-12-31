@@ -316,3 +316,127 @@ placeholder; cached copies were absent on this unit). ACPI/AML tables (including
 are not rewritten. Residual: the ESP path `\EFI\OemCfg\oemcfg.efi` stays
 visible in firmware NVRAM/`bcdedit /enum firmware` and `config.txt` holds
 mode/seed — unavoidable for an unsigned UEFI boot application.
+
+## V5.0.0 identity realism, activation and cross-layer coherence
+
+Version defaults in `lab/final/build-release.ps1` and
+`lab/final/verify-reproducible-build.ps1` are `5.0.0`. V5 adds registry/cache
+layers on top of the validated 4.5.27 surfaces; host contract/vector tests pass
+(full `PYTHONPATH=src python3 -m pytest -q`, CfgCtl x64 MSVC selftest 314 checks
+PASS on the VM, driver normal + ASAN/UBSAN vectors, UEFI/SMBIOS vectors). V5
+real-hardware validation is pending/not done: the LAPTOP was left changed by the
+Sync run (hostname, `MachineGuid`, C:/D:/E: volume serials, `AsIO3.sys` /
+`Asusgio3` service) and must be re-baselined or reimaged; V5.0.0 build and
+reproducibility check are pending at doc time. Last validated hardware release
+remains 4.5.27.
+
+**GPU UUID cache layer.** CfgCtl derives reachable GPU UUID registry/cache copies
+from the seed (`hwidlab/gpu-uuid/v1/`, RFC4122 v4 shape): display
+`Enum\PCI` display-class instances and their `Device Parameters`, display class
+keys, `Control\Video\{GUID}\0000` adapter keys, and NVIDIA vendor Global caches
+(`ClientUUID`, `PersistenceIdentifier`, `ChipsetMatchID`, native + WOW6432Node
+Global/CoProcManager). It handles `GPU-<uuid>` tokens, `UserModeDriverGUID`,
+canonical UUID/GUID text with braces/case preserved, and string/multi-string/
+binary-UTF16 values while skipping protected binding names (`ContainerID`,
+`ParentIdPrefix`, `ClassGUID`, `Driver`, `Service`, `NetCfgInstanceId`). Exact
+originals are journaled/restored and `scrub-net` replays idempotently from
+journal originals. `consistency-check.ps1` reports counts, hashes and
+shape/derived-v4 booleans only (no raw UUIDs); `derived_v4` is enforced only
+while the spoof journal is active, so ORIGINAL hardware UUIDs are informational.
+Residual: the live GPU UUID returned by the graphics kernel driver, DXGI,
+NVAPI/NVML/NV-SMI and board serial remain hardware/vendor-driver backed.
+
+**Permanent MAC copies, NDIS evidence, reapply and adapter coverage.**
+`netcfg.ps1` rewrites original-MAC copies across class/Ndi, `Control\Network`,
+Tcpip/Tcpip6 interface keys, Enum device key, driver service key and
+NetworkCards (string bare/dash/colon/embedded tokens or 6-byte binary), with
+write-ahead journaling and exact revert. New `reapply` mode replays
+NetworkAddress/NDI/copies without adapter restart, journals newly found copies
+before mutating and never flips `createdParamKey`/`origDefault` metadata;
+GUID comparisons normalize braces/case (`Normalize-NetGuid`). Status, verify
+JSON and consistency report honest NDIS evidence (`Get-NetAdapter` /
+`MSFT_NetAdapter.PermanentAddress`, `MIB_IF_ROW2.PermanentPhysicalAddress` via
+`GetIfTable2`) plus `permanent_matches_spoof`/`permanent_residual` bools; no
+bogus registry `PermanentAddress` keyword is written and live NDIS miniport
+cached `PermanentAddress` remains a documented residual (hardware-backed;
+requires signed miniport/IM or WMI provider, not done). Bluetooth PAN and
+virtual adapters (Wi-Fi Direct/VWIFIMP, WAN Miniport, virtual/ROOT) classify
+separately, attempt class-key NetworkAddress + copy scrub where reachable, and
+report `skipped_unsupported=True` without failing apply when no class key is
+available; a driver that ignores the keyword is reported honestly
+(`driver_honors_keyword=False`/`mac_equals_spoof=False`). `vwifimp`/`wanarp`
+shared services are intentionally left untouched (no stop/restart/service-state
+mutation). Wi-Fi/Bluetooth PAN sibling adapters sharing the original first 5
+bytes derive a coherent shared prefix with preserved last-byte delta and
+LAA/global class rules (ordinary Ethernet derivation unchanged; CfgCtl UUID-MAC
+alignment preserved). Bluetooth radio `BD_ADDR` stays hardware/firmware backed.
+
+**Seed default.** `new-identity` without `-Seed` now uses 128-bit entropy: 16
+random bytes -> `master-` + 32 hex chars (39 printable ASCII chars), inside the
+strict 1-63 printable-ASCII seed contract; custom 1-63 printable seeds remain
+accepted unchanged. Residual: seed/config is still stored in plaintext on the
+ESP (`config.txt`) and in the registry seed value.
+
+**Activation/licensing caches.** CfgCtl adds `DigitalProductId` v2 (50-byte
+ProductId copy) and v3 (164-byte ProductId aligned to the shared
+`CurrentVersion\ProductId` source, HardwareIdStatic/Dynamic, static/dynamic
+BIOS/volume/RAM/video checksum fields, CRC32), `DigitalProductId4` (1272-byte
+AdvancedPid, ActivationId GUID copy, Hash256 with cd-key hash preserved) under
+CurrentVersion/WOW6432Node and DefaultProductKey2 keys, and MSLicensing
+`HardwareID\ClientHWID` (first 4 bytes preserved). Shared content-keyed domains
+keep DPID4 ActivationId aligned with SPP ActivationID and DPID3 hardware IDs
+aligned with SPP HardwareID/HardwareHash. SoftwareProtectionPlatform live
+identifier values (HardwareHash/HardwareID/ActivationID/InstallationID) are
+default-safe skipped and only planned with explicit `--spp-identifiers` opt-in
+(`--skip-spp` forces skip); the scrub guard rewrites only when the current
+value is the untouched original, never clobbering a refreshed SPP value. All
+changes are journaled/restored and replay idempotently. Residual/untouched:
+`CDKeyBytes`, `BackupProductKeyDefault`, SPP `tokens.dat`/token store, live WMI
+activation/licensing state and installed product-key bytes are intentionally
+preserved to avoid activation damage.
+
+**SMBIOS UUID<->Ethernet MAC coherence and live cache.** UEFI loader and CfgCtl
+mirror the same vectors: system UUID first 10 standard bytes use the existing
+`hwidlab/smbios/v1/system-uuid` hash with RFC4122 v4/variant bits and the last
+6 bytes use the Ethernet/global netcfg v2 MAC derivation from the original UUID
+suffix (curated fallback for invalid/LAA suffixes); a Wi-Fi LAA sibling suffix
+differs by the LAA bit and stays a documented edge residual. Type 1 system
+serial/BIOS serial share the `system-serial` content-keyed domain. CfgCtl
+patches the live `mssmbios\Data\SMBiosData` cache immediately with the same
+field derivation, journals/restores the exact original blob and `scrub-net`/
+`scrub-oem` replay derived-vs-original safely; raw/cache mismatch is a safe
+no-op and the firmware raw table remains original until UEFI reboot.
+Consistency reports `smbios.cache_alignment`, header validity, cache-vs-raw
+UUID/serial booleans and hashes only (no raw blobs), and GPU `derived_v4`
+enforcement is active-only. Residual: firmware raw SMBIOS/ACPI/MSDM/SLIC,
+non-primary structure caches, and the pre-reboot window where only the Windows
+cache is patched.
+
+**Disk serial manufacturer-prefix realism.** The disk filter preserves a
+bounded manufacturer prefix in derived serials: generic serials keep at most 6
+leading alnum chars (e.g. `JR1000` from `JR1000BNKPDMVE`), Windows NVMe OUI-style
+4x4 hex serials keep the first two groups = 8 alnum (e.g.
+`0025_38B9_`), entropy cap preserves <= half the alnum chars (0 when alnum < 8;
+minimum derivation ensures short strings change), punctuation/case/digit
+classes are kept and all-hex tails stay hex; empty/all-same/placeholder text
+preserves 0 alnum and punctuation-only input is unchanged. The same derivation
+is used across descriptor/ATA/NVMe/VPD/spaceport surfaces; normal + ASAN/UBSAN
+vectors cover it.
+
+**Security baseline no-op minimization and exact restore tracking.** Installer
+and `kaspoof` save original security values once and merge missing entries
+without overwriting; HVCI/VBS values are only cleared when the key/value existed
+and was enabled (no key creation), blocklist is set to 0 only when not already 0
+(`action=noop`/`set`), Defender exclusions are added only when missing and the
+baseline tracks `preexisted`/`added` per path. Restore removes only exclusions
+kaspoof added, restores/removes exact registry values including key-existed
+state, deletes the baseline only once restore succeeds and uninstall keeps the
+baseline if restore is incomplete. Defender real-time/IOAV/behavior/tamper
+protection is never changed (no `Set-MpPreference`/TamperProtection changes).
+
+**Cross-layer gaps/residuals.** Still original/hardware-backed: live kernel
+NDIS PermanentAddress and Bluetooth radio BD_ADDR, firmware raw SMBIOS/ACPI/
+MSDM, live GPU kernel-driver/DXGI/NVAPI/NVML UUIDs, live SPP/WMI activation
+state/tokens.dat/product-key bytes, and the temporary two-phase flow before UEFI
+reboot (user-mode SMBIOS cache only until reboot; disk filter manual load after
+reboot). No layer claims to change these live values.
