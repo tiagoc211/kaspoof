@@ -17,7 +17,7 @@
 #                  DSE stays ON; Secure Boot stays OFF (unsigned UEFI loader).
 #                  Two-phase: apply -> restart -> Load disk driver (Phase 2).
 #
-# Modes: -Mode gui (default) | status | verify | audit | new-identity | restore |
+# Modes: -Mode gui (default) | status | verify | audit | full-audit | new-identity | restore |
 #        uninstall | deep-clean | preflight | posture | repair | load-driver | unload-driver |
 #        backup-seed | restore-seed |
 #        profile-save | profile-list | profile-apply | profile-delete
@@ -33,7 +33,7 @@
 #        -HideTpm (with new-identity: opt-in UEFI ACPI TPM2/TCPA + SMBIOS Type 43 hiding;
 #        refused while BitLocker protection is On; restore/probe boot restores TPM visibility)
 param(
-    [ValidateSet('gui', 'status', 'verify', 'audit', 'new-identity', 'restore', 'uninstall', 'deep-clean', 'preflight', 'posture', 'repair', 'load-driver', 'unload-driver', 'backup-seed', 'restore-seed', 'profile-save', 'profile-list', 'profile-apply', 'profile-delete')]
+    [ValidateSet('gui', 'status', 'verify', 'audit', 'full-audit', 'new-identity', 'restore', 'uninstall', 'deep-clean', 'preflight', 'posture', 'repair', 'load-driver', 'unload-driver', 'backup-seed', 'restore-seed', 'profile-save', 'profile-list', 'profile-apply', 'profile-delete')]
     [string]$Mode = 'gui',
     [string]$Seed = '',
     [string]$Path = '',
@@ -3075,6 +3075,26 @@ function Invoke-Verify {
     return $out
 }
 
+function Invoke-FullAudit {
+    # Read-only comprehensive audit (lab\full-audit.ps1): PASS/FAIL/INFO with
+    # hashes/counts only, mapped in docs\audit-coverage-matrix.md.
+    $auditScript = Join-Path $Repo 'lab\full-audit.ps1'
+    if (-not (Test-Path -LiteralPath $auditScript)) {
+        $auditScript = Join-Path $PSScriptRoot '..\..\lab\full-audit.ps1'
+    }
+    if (-not (Test-Path -LiteralPath $auditScript)) { throw ('full-audit.ps1 not found: ' + $auditScript) }
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $auditScript 2>&1 | Out-String
+        $rc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    $script:FullAuditExitCode = $rc
+    return $out
+}
+
 function Invoke-Audit {
     $lines = New-Object System.Collections.Generic.List[string]
     # Footprint audit runs first and needs no identifier needles; no raw values printed.
@@ -3270,6 +3290,11 @@ if ($Mode -eq 'verify') {
 if ($Mode -eq 'audit') {
     try { Write-Output (Invoke-Audit) } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
     exit 0
+}
+if ($Mode -eq 'full-audit') {
+    $script:FullAuditExitCode = 1
+    try { Write-Output (Invoke-FullAudit) } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+    exit $(if ($script:FullAuditExitCode -eq 0) { 0 } else { 1 })
 }
 if ($Mode -eq 'uninstall') {
     try { $txt = Invoke-Uninstall -NoRebootFlag:$NoReboot; Write-Output $txt }

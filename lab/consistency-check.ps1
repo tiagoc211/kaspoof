@@ -3,6 +3,8 @@
 #   raw SMBIOS (RSMB) vs WMI vs registry vs raw StorageDeviceProperty IOCTL vs
 #   Get-Disk / Get-PhysicalDisk / NetAdapter. Prints PASS/FAIL per check; on a
 #   mismatch only short hashes/lengths are printed (never raw values).
+# Companion: lab/full-audit.ps1 (all documented surfaces/residuals; coverage
+# matrix in docs/audit-coverage-matrix.md; read-only, hashes/counts only).
 param([switch]$Verbose2)
 $ErrorActionPreference = 'Stop'
 $src = @'
@@ -3967,4 +3969,11 @@ try {
     Write-Output ('INFO footprint.audit_error=' + $_.Exception.Message)
 }
 
+# Full audit extension (read-only PASS/FAIL/INFO over every documented surface
+# and residual; hashes/counts only). Coverage matrix: docs/audit-coverage-matrix.md.
+$fullAuditPath = Join-Path $PSScriptRoot 'full-audit.ps1'
+Write-Output ("INFO audit.full_audit_available=" + (Test-Path -LiteralPath $fullAuditPath) +
+    " coverage_matrix=docs/audit-coverage-matrix.md no_raw_identifiers=True")
+
+Write-Output ("SUMMARY pass=" + $script:pass + " fail=" + $script:fail)
 exit $(if ($script:fail -gt 0) { 1 } else { 0 })

@@ -166,6 +166,18 @@ hardware must report `fail=0`.
 - [x] Real x64 hardware lifecycle (DESKTOP, 2.0.7 + 2.1.0): in-place upgrade preserved seed/journals; restore → reboot verified `STATE: ORIGINAL` (78 pass / 0 fail on 2.1.0 with netprof, original name/MACs/profiles); reapply same seed → reboot verified 70 pass / 0 fail, `preflight boot_ready=True`; no Automatic Repair.
 - [x] `consistency-check.ps1` reports 0 failures on the validated V4.5.17 LAPTOP lifecycle (active `pass=94 fail=0`, restored ORIGINAL `pass=100 fail=0`).
 - [ ] `leak-audit.ps1` / `fs-leak-audit.ps1` run with local needles; review residuals.
+- [x] Full audit/measurement layer (V5.0.1): `lab/full-audit.ps1` (and
+  `kaspoof.ps1 -Mode full-audit`) is a read-only PASS/FAIL/INFO audit over all
+  documented identifier surfaces/residuals: network PermanentAddress/BD_ADDR,
+  GPU live/UUID/PCI/PNP/EDID, CPUID/ProcessorId/SPD, TPM, ACPI/MSDM/SLIC/firmware/ESP,
+  disk PNP/Volumes/USB/MountedDevices/raw, activation/SPP/tokens/MSA local
+  caches, ARP/interface GUID/cache races, and footprints/seed/tasks/files/event
+  logs. Output is hashes/counts/booleans only (never raw IDs/seeds/MACs/serials/
+  UUIDs/GPU IDs/keys); `docs/audit-coverage-matrix.md` maps every check ID to
+  layer/status/test; `consistency-check.ps1` reports `audit.full_audit_available`;
+  `build-release.ps1` packages `full-audit.ps1` and the matrix and records their
+  source hashes. Contract tests: `tests/test_full_audit_contract.py`. Host-side
+  only; full V5 real-hardware E2E validation remains pending/not done.
 - [x] `ioctl-fuzz.ps1` / Driver Verifier: VM ARM64 V3 Free has no kernel driver; x64 BYOVD runtime filter still needs driver-verifier/fuzz pass.
 - [x] x64 BYOVD real hardware E2E (LAPTOP, 3.2.0 final; V4.0.0 stealth + V4.1.0 trace cleanup/randomized device + V4.2.0 loader obfuscation/random pool tag/rolling XOR + V4.4.0 disk/partition GUIDs + V4.5.0 raw GPT/MBR read patching re-verified: all 4 kernel trace cleanups=cleaned, no .sys/loader.log/service, seed in existing SystemProfile registry value, SPOOF ACTIVE 82/2): original 88/0 → apply + reboot → PHASE 2 PENDING with 8 disk verify diffs → load-driver (storage cache refresh) → SPOOF ACTIVE, 82/2 (UniqueId residual) → restore + reboot → ORIGINAL 88/0, service/task/journal gone. ARM64 release build also passes (no BYOVD payload).
 - [x] Host-side validation of combined V4.5.17: `python3 -m pytest -q tests/test_driver_vectors.py tests/test_uefi_vectors.py tests/test_uefi_smbios.py` and full `PYTHONPATH=src python3 -m pytest -q` pass (SMBIOS/UEFI vectors incl. Type 2/3/4/11/17/22, placeholder and Type 17 empty-slot cases; driver derivation/volume/journal vectors).
@@ -706,6 +718,33 @@ new hardware validation:
   key paths, USB bus instance serials, MountedDevices binary blobs without
   boot-time support, ARM64 raw disk identity, NDIS/firmware/controller/Opal/
   Storage Spaces internal/server identities.
+
+**V5.0.1 full audit / coverage matrix (measurement layer only):**
+- `lab/full-audit.ps1` enumerates every documented identifier surface/residual
+  and emits `PASS`/`FAIL`/`INFO <id>` with only hashes/counts/booleans (never
+  raw IDs, MACs, serials, UUIDs/GUIDs, GPU IDs, seeds, product keys, EK material
+  or file contents), ending in `SUMMARY pass=N fail=N info=N` (exit 1 on any
+  FAIL). `-SkipConsistency` skips the nested consistency-check aggregate.
+- `lab/final/kaspoof.ps1 -Mode full-audit` exposes the same script; the existing
+  `-Mode audit` leak-audit behavior is unchanged. `lab/consistency-check.ps1`
+  reports `INFO audit.full_audit_available=...` without weakening any existing
+  check. `lab/final/build-release.ps1` packages `full-audit.ps1`, copies
+  `docs/audit-coverage-matrix.md`, and hashes both in `SOURCE-HASHES.txt`.
+- `docs/audit-coverage-matrix.md` maps every check ID to domain, surface,
+  mitigation layer / residual status, verdict semantics, and host contract
+  tests (125 check IDs across SMBIOS/UEFI, ACPI/firmware/ESP, TPM, CPU/SPD,
+  GPU/EDID, network, disk/volume/USB, activation/SPP/MSA, seed/task/footprint,
+  and audit meta). Hardware/firmware/bus/server-only residuals are listed with
+  exact reasons (live NDIS PermanentAddress, Bluetooth BD_ADDR, live GPU
+  UUID/PCI/DXGI/NVAPI/NVML, monitor EDID extensions/active path, CPUID/SPD,
+  TPM hardware EK, ACPI/MSDM/SLIC, raw partial reads, PnP instance paths,
+  MountedDevices binary IDs, SPP token store/product key, MSA local caches,
+  logs/footprints, two-phase window).
+- Host tests: `tests/test_full_audit_contract.py` locks matrix<->script ID
+  coverage, required domains, hash/count-only reporting and read-only behavior,
+  required native probes (SMBIOS/ACPI/disk/volume/firmware), kaspoof/consistency/
+  build integration, and docs. Full host pytest suite passes; no real-hardware
+  validation is claimed for this measurement layer.
 
 ## V5.0.0 release notes and validation status
 

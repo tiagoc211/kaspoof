@@ -390,6 +390,18 @@ hardening layer, and is the current build/verify default.
   clears VBS/HVCI/blocklist, so these are not met/spoofed by design.
   Real-hardware validation of `tpm=hide`/Admin/measured-log paths pending;
   host pytest + UEFI vectors cover them.
+
+- Full audit/measurement layer: `lab/full-audit.ps1` (+ `kaspoof -Mode
+  full-audit`) is a read-only PASS/FAIL/INFO audit over every documented
+  identifier surface/residual (network PermanentAddress/BD_ADDR, GPU live/UUID/
+  PCI/PNP/EDID, CPUID/ProcessorId/SPD, TPM, ACPI/MSDM/SLIC/firmware/ESP, disk
+  PNP/Volumes/USB/MountedDevices/raw, activation/SPP/tokens/MSA local caches,
+  ARP/interface GUID/cache races, footprints/seed/tasks/files/event logs) with
+  hashes/counts/booleans only and no raw IDs. `docs/audit-coverage-matrix.md`
+  maps each check ID (125) to layer/status/test and lists hardware/firmware/
+  bus/server-only residuals with exact reasons; `consistency-check.ps1` reports
+  `audit.full_audit_available`; `build-release.ps1` packages the script+matrix;
+  `tests/test_full_audit_contract.py` locks matrix/script/test contracts.
 - Host tests/contracts updated for `5.0.1`; artifacts and hashes are in
   `runs/release-5.0.1/SHA256SUMS.txt` (not pushed). Full V5 hardware E2E
   remains pending until the laptop is re-baselined/reimaged.
