@@ -106,6 +106,7 @@ def test_gpu_uuid_derivation_contract_and_vectors() -> None:
         "gpu uuid vendor numeric id format preserved",
         "gpu uuid unrelated value unchanged",
         "gpu uuid placeholder/empty/malformed no-op",
+        "gpu uuid canonical shape validation",
         "gpu uuid value name and protected binding policy",
         "gpu uuid scrub key scope",
         "gpu uuid plan/scrub parity sz",
@@ -123,13 +124,46 @@ def test_gpu_uuid_consistency_check_hashes_only_and_residual() -> None:
         "gpu.userModeDriverGuid.shapeValid",
         "gpu.user_mode_driver_guid_sha8=",
         "gpu.uuidCopiesCanonical",
+        "gpu.uuidCopiesDerivedV4",
         "gpu.uuid_copies=",
         "uuid_distinct=",
         "uuid_sha8=",
+        "gpu.uuid_surface=",
         "gpu.vendor_cache_values=",
         "vendor_cache_sha8=",
         "residual=live_kernel_driver_uuid",
         "direct_pci_dxgi_nvapi_nvml_driver_version",
+    ):
+        assert token in cons, token
+    # Non-tautological shape validation: canonical UUID/GUID parser and v4
+    # derivation check (not a regex-extract-then-same-regex check).
+    for token in (
+        "public static bool IsCanonicalUuidText(string s, bool allowBraces)",
+        "public static bool IsDerivedV4UuidText(string s)",
+        "IsCanonicalUuidText($cand, $false)",
+        "IsCanonicalUuidText($trim, $true)",
+        "IsDerivedV4UuidText($candidate)",
+        "IsDerivedV4UuidText($umdg)",
+        "canonical=\" + [bool]$st.Canonical",
+        "derived_v4=\" + [bool]$st.V4",
+    ):
+        assert token in cons, token
+    assert "GPU-([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})" not in cons
+    # Scan the same roots as CfgCtl BuildPlan: all display Enum instances +
+    # Device Parameters, all display class keys, Control\Video\{GUID}\0000,
+    # and NVIDIA Global/CoProcManager native + WOW6432Node.
+    for token in (
+        "SYSTEM\\CurrentControlSet\\Enum\\PCI",
+        "Class\\' + $gpuClassGuid",
+        "Get-ChildItem -LiteralPath $classRoot",
+        "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Video",
+        "HKLM:\\SOFTWARE\\NVIDIA Corporation\\Global",
+        "HKLM:\\SOFTWARE\\NVIDIA Corporation\\Global\\CoProcManager",
+        "HKLM:\\SOFTWARE\\WOW6432Node\\NVIDIA Corporation\\Global",
+        "HKLM:\\SOFTWARE\\WOW6432Node\\NVIDIA Corporation\\Global\\CoProcManager",
+        "'enum_instances','enum_device_params','display_class'",
+        "'nvidia_global','nvidia_coproc','nvidia_wow_global','nvidia_wow_coproc'",
+        "Device Parameters",
     ):
         assert token in cons, token
     # Never echo raw GPU UUID / vendor cache values: only hash/count output.
@@ -138,6 +172,55 @@ def test_gpu_uuid_consistency_check_hashes_only_and_residual() -> None:
     assert '" vendor_cache_sha8=" + $(if ($nvCacheHashes.Count' in cons
     assert "Write-Output (\"INFO gpu.uuid_copies=\" + $gpuUuidCopies)" not in cons
     assert "Write-Output (\"INFO gpu.vendor_cache_values=\" + [string]$nvObj" not in cons
+    for line in cons.splitlines():
+        if "Write-Output" in line and ("gpu.uuid_surface" in line or "gpu.uuid_copies" in line or "gpu.vendor_cache_values" in line):
+            for raw in ("$prop.Value", "$uv", "$joined", "$nvObj"):
+                assert raw not in line, (raw, line)
+
+
+def _canonical_uuid(text: str, allow_braces: bool = False) -> bool:
+    core = text
+    if len(core) == 38 and core[0] == "{" and core[-1] == "}":
+        if not allow_braces:
+            return False
+        core = core[1:-1]
+    elif len(core) != 36:
+        return False
+    for i, c in enumerate(core):
+        if i in (8, 13, 18, 23):
+            if c != "-":
+                return False
+        elif c not in "0123456789abcdefABCDEF":
+            return False
+    return True
+
+
+def _derived_v4_uuid(text: str) -> bool:
+    core = text[1:-1] if len(text) == 38 and text[0] == "{" and text[-1] == "}" else text
+    if not _canonical_uuid(core):
+        return False
+    return core[14] in "4" and core[19] in "89abAB"
+
+
+def test_gpu_uuid_shape_validation_fixture_and_derived_v4() -> None:
+    derived = "GPU-" + _derive_gpu_uuid("seed-a", "4f91f58f-f3ea-d414-d4ce-faf587c5c4d4")
+    token_uuid = derived[4:]
+    assert _canonical_uuid(token_uuid)
+    assert _derived_v4_uuid(token_uuid)
+    assert _canonical_uuid("{9A516B97-E7C1-451B-9165-C5035994A3F5}", allow_braces=True)
+    assert not _canonical_uuid("{9A516B97-E7C1-451B-9165-C5035994A3F5}", allow_braces=False)
+    assert not _canonical_uuid("4f91f58f-f3ea-d414-d4ce-faf587c5c4d")
+    assert not _canonical_uuid("zz91f58f-f3ea-d414-d4ce-faf587c5c4d4")
+    assert not _canonical_uuid("4f91f58ff3ead414d4cefaf587c5c4d4")
+    assert not _derived_v4_uuid("4f91f58f-f3ea-1414-d4ce-faf587c5c4d4")
+    assert not _derived_v4_uuid("4f91f58f-f3ea-4414-04ce-faf587c5c4d4")
+    # C# helper source structurally checks hyphens/hex rather than a regex.
+    cons = _read("lab/consistency-check.ps1")
+    helper = cons[cons.index("public static bool IsCanonicalUuidText"):]
+    helper = helper[: helper.index("public static bool IsDerivedV4UuidText")]
+    assert "core.Substring(1, 36)" in helper
+    assert "i == 8 || i == 13 || i == 18 || i == 23" in helper
+    assert "Regex" not in helper and "regex" not in helper
 
 
 def test_gpu_uuid_residual_is_explicit_in_source() -> None:

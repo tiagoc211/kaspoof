@@ -244,6 +244,56 @@ public static class HwCheck
         }
         return true;
     }
+
+    // Real canonical 8-4-4-4-12 UUID/GUID string validation (not a regex
+    // round-trip): checks exact hyphens, exactly 32 hex digits and optional
+    // surrounding braces. Used for non-tautological GPU UUID shape checks.
+    public static bool IsCanonicalUuidText(string s, bool allowBraces)
+    {
+        if (s == null) return false;
+        string core = s;
+        if (core.Length == 38 && core[0] == '{' && core[37] == '}')
+        {
+            if (!allowBraces) return false;
+            core = core.Substring(1, 36);
+        }
+        else if (core.Length != 36)
+        {
+            return false;
+        }
+        for (int i = 0; i < 36; i++)
+        {
+            char c = core[i];
+            if (i == 8 || i == 13 || i == 18 || i == 23)
+            {
+                if (c != '-') return false;
+            }
+            else
+            {
+                bool hex = (c >= '0' && c <= '9') ||
+                           (c >= 'a' && c <= 'f') ||
+                           (c >= 'A' && c <= 'F');
+                if (!hex) return false;
+            }
+        }
+        return true;
+    }
+
+    // CfgCtl derives GPU UUIDs as RFC 4122 v4 (version nibble 4, variant 8..b).
+    public static bool IsDerivedV4UuidText(string s)
+    {
+        if (s == null) return false;
+        string core = s;
+        if (core.Length == 38 && core[0] == '{' && core[37] == '}')
+            core = core.Substring(1, 36);
+        if (!IsCanonicalUuidText(core, false)) return false;
+        char ver = core[14];
+        char var = core[19];
+        bool verOk = (ver == '4');
+        bool varOk = (var == '8' || var == '9' || var == 'a' || var == 'b' ||
+                      var == 'A' || var == 'B');
+        return verOk && varOk;
+    }
 }
 '@
 Add-Type -TypeDefinition $src -Language CSharp
@@ -440,12 +490,20 @@ try {
     try { $dpid4 = (Get-ItemProperty -LiteralPath $actCvKey -Name 'DigitalProductId4' -ErrorAction Stop).DigitalProductId4 } catch { }
     if ($dpid4 -is [byte[]] -and $dpid4.Length -ge 1272 -and [BitConverter]::ToUInt32($dpid4, 0) -eq 1272) {
         $act = [HwCheck]::Utf16Z($dpid4, 136, 128)
-        $actShape = ($act -match '^\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}?$')
+        $adv = [HwCheck]::Utf16Z($dpid4, 8, 128)
+        $actShape = [HwCheck]::IsCanonicalUuidText($act, $true)
         if ($act.Length -gt 0) { Check 'dpid4.activationId_shape' ([string]$actShape) 'True' } else { Write-Output 'INFO dpid4.activationId_present=False' }
+        $advPresent = ($adv.Length -gt 0)
+        $advShape = ($adv.Length -gt 0 -and $adv -match '^[\x20-\x7E]+$')
+        if ($advPresent) { Check 'dpid4.advancedPid_shape' ([string]$advShape) 'True' } else { Write-Output 'INFO dpid4.advancedPid_present=False' }
+        $advMatchesReg = ($advPresent -and ($adv -eq [string]$cv.ProductId))
         $hashOk = [HwCheck]::Sha256SelfZeroMatches($dpid4, 1272, 856)
         Check 'dpid4.hash256_valid' ([string]$hashOk) 'True'
         $cdOk = [HwCheck]::Sha256DataMatches($dpid4, 808, 16, 824)
-        Write-Output ('INFO dpid4.activationId_sha8=' + (Sha8 $act) + ' hash256_valid=' + $hashOk + ' cdkey256hash_valid=' + $cdOk)
+        Write-Output ('INFO dpid4.activationId_sha8=' + (Sha8 $act) +
+            ' advancedPid_present=' + $advPresent + ' advancedPid_shape=' + $advShape +
+            ' advancedPid_sha8=' + (Sha8 $adv) + ' advancedPid_matches_productId=' + $advMatchesReg +
+            ' hash256_valid=' + $hashOk + ' cdkey256hash_valid=' + $cdOk)
     } else { Write-Output 'INFO dpid4.present=False' }
     try {
         $slp = Get-CimInstance SoftwareLicensingProduct -ErrorAction Stop | Where-Object { $_.PartialProductKey -and $_.Name -like 'Windows*' } | Select-Object -First 1
@@ -582,60 +640,195 @@ if ($gpu) {
         $umdg = $null
         try { $umdg = (Get-ItemProperty -LiteralPath $gpuClassKey.PSPath -Name 'UserModeDriverGUID' -ErrorAction Stop).UserModeDriverGUID } catch { }
         if ($umdg -is [string] -and $umdg) {
-            $umdgOk = ($umdg -match '^\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}?$')
+            $umdgOk = [HwCheck]::IsCanonicalUuidText($umdg, $true)
             Check 'gpu.userModeDriverGuid.shapeValid' ([bool]$umdgOk) $true
-            Write-Output ("INFO gpu.user_mode_driver_guid_sha8=" + (Sha8 $umdg))
+            Write-Output ("INFO gpu.user_mode_driver_guid_sha8=" + (Sha8 $umdg) +
+                " shape_valid=" + [bool]$umdgOk + " derived_v4=" + [HwCheck]::IsDerivedV4UuidText($umdg))
         }
     }
-    # Reachable GPU UUID cache copies (display class/device/Enum copies and
-    # NVIDIA Global vendor caches). Report hashes/counts only; the live UUID
-    # returned by the kernel graphics driver and vendor APIs stays residual.
-    $gpuUuidCopies = @()
-    $gpuUuidCanonical = $true
-    $uuidScanKeys = @()
-    if ($gpuClassKey) { $uuidScanKeys += $gpuClassKey.PSPath }
-    if ($null -ne $gpuInst -and $gpuInst.Count -gt 0) { $uuidScanKeys += $gpuInst[0].PSPath }
-    foreach ($uk in $uuidScanKeys) {
-        try {
-            $up = Get-ItemProperty -LiteralPath $uk -ErrorAction Stop
-            foreach ($prop in $up.PSObject.Properties) {
-                if ($prop.Name -in @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider')) { continue }
-                $vals = @($prop.Value)
-                foreach ($uv in $vals) {
-                    if ($uv -is [string] -and $uv -match 'GPU-([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})') {
-                        $gpuUuidCopies += ($Matches[1].ToLower())
-                    }
+    # Reachable GPU UUID cache copies across the same roots as CfgCtl BuildPlan:
+    # all display Enum instances + Device Parameters, all display class keys,
+    # Control\Video\{GUID}\0000 keys, and all four NVIDIA Global/CoProcManager
+    # native+WOW6432Node keys. Report per-surface counts/hashes only; the live
+    # UUID returned by the kernel graphics driver and vendor APIs stays residual.
+    function Test-GpuUuidValueName([string]$name) {
+        if ($null -eq $name) { return $false }
+        $norm = ([string]$name).ToLowerInvariant() -replace '[ _\-\.]', ''
+        return $norm -in @('uuid','gpuuuid','gpuguid','adapteruuid','adapterguid',
+            'deviceuuid','deviceguid','usermodedriverguid','clientuuid',
+            'persistenceidentifier','chipsetmatchid','hardwareinformationgpuuid',
+            'hardwareinformationadapteruuid','hardwareinformationdeviceuuid')
+    }
+    function Test-GpuUuidProtectedValueName([string]$name) {
+        if ($null -eq $name) { return $false }
+        return ([string]$name).ToLowerInvariant() -in @('containerid','parentidprefix',
+            'classguid','driver','service','netcfginstanceid')
+    }
+    function Convert-GpuRegValueTexts($val) {
+        $texts = New-Object System.Collections.ArrayList
+        if ($null -eq $val) { return @() }
+        if ($val -is [byte[]]) {
+            $t = [HwCheck]::Utf16Z($val, 0, $val.Length)
+            if ($t) { [void]$texts.Add($t) }
+        } elseif ($val -is [string]) {
+            if ($val) { [void]$texts.Add($val) }
+        } elseif ($val -is [System.Array]) {
+            foreach ($item in $val) {
+                if ($item -is [string] -and $item) { [void]$texts.Add($item) }
+            }
+        } else {
+            [void]$texts.Add([string]$val)
+        }
+        return $texts.ToArray()
+    }
+    $script:gpuSurfaceStats = @{}
+    function Get-GpuSurfaceStats([string]$name) {
+        if (-not $script:gpuSurfaceStats.ContainsKey($name)) {
+            $script:gpuSurfaceStats[$name] = [pscustomobject]@{
+                Keys = 0; Values = 0; Uuids = 0; Canonical = $true; V4 = $true
+                Hashes = (New-Object System.Collections.ArrayList)
+            }
+        }
+        return $script:gpuSurfaceStats[$name]
+    }
+    function Add-GpuUuidObservation([string]$surface, [string]$candidate) {
+        $stats = Get-GpuSurfaceStats $surface
+        $stats.Uuids++
+        if (-not [HwCheck]::IsCanonicalUuidText($candidate, $true)) {
+            $stats.Canonical = $false
+            $script:gpuUuidCanonical = $false
+            return
+        }
+        if (-not [HwCheck]::IsDerivedV4UuidText($candidate)) {
+            $stats.V4 = $false
+            $script:gpuUuidV4 = $false
+        }
+        $norm = $candidate.ToLowerInvariant()
+        if ($norm.Length -eq 38 -and $norm[0] -eq '{' -and $norm[37] -eq '}') {
+            $norm = $norm.Substring(1, 36)
+        }
+        [void]$stats.Hashes.Add($norm)
+        [void]$script:gpuAllCopies.Add($norm)
+    }
+    function Scan-GpuValueText([string]$surface, [string]$valueName, [string]$text) {
+        $stats = Get-GpuSurfaceStats $surface
+        $foundToken = $false
+        foreach ($m in [regex]::Matches($text, '(?i)(?<![A-Za-z0-9])GPU-')) {
+            $foundToken = $true
+            $start = $m.Index + 4
+            if ($start + 36 -le $text.Length) {
+                $cand = $text.Substring($start, 36)
+                $boundaryOk = (($start + 36) -ge $text.Length) -or (-not [char]::IsLetterOrDigit($text[$start + 36]))
+                if ($boundaryOk -and [HwCheck]::IsCanonicalUuidText($cand, $false)) {
+                    Add-GpuUuidObservation $surface $cand
+                } else {
+                    $stats.Uuids++
+                    $stats.Canonical = $false
+                    $script:gpuUuidCanonical = $false
+                }
+            } else {
+                $stats.Uuids++
+                $stats.Canonical = $false
+                $script:gpuUuidCanonical = $false
+            }
+        }
+        if ($foundToken) { return }
+        if (-not (Test-GpuUuidValueName $valueName)) { return }
+        $trim = $text.Trim()
+        if (-not $trim) { return }
+        if ([HwCheck]::IsCanonicalUuidText($trim, $true)) {
+            Add-GpuUuidObservation $surface $trim
+        } elseif (($valueName -ieq 'UserModeDriverGUID') -or
+                  (($trim.Length -eq 36 -or $trim.Length -eq 38) -and $trim.Contains('-'))) {
+            $stats.Uuids++
+            $stats.Canonical = $false
+            $script:gpuUuidCanonical = $false
+        }
+    }
+    function Scan-GpuSurfaceKey([string]$surface, [string]$path) {
+        $stats = Get-GpuSurfaceStats $surface
+        $stats.Keys++
+        $up = $null
+        try { $up = Get-ItemProperty -LiteralPath $path -ErrorAction Stop } catch { return }
+        if ($null -eq $up) { return }
+        foreach ($prop in $up.PSObject.Properties) {
+            if ($prop.Name -in @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider')) { continue }
+            $stats.Values++
+            if (Test-GpuUuidProtectedValueName $prop.Name) { continue }
+            $texts = @(Convert-GpuRegValueTexts $prop.Value)
+            $joined = ($texts | Where-Object { $_ }) -join "`n"
+            if (($surface -like 'nvidia_*') -and $joined) {
+                $isCacheName = $prop.Name -in @('ClientUUID','PersistenceIdentifier','ChipsetMatchID')
+                $hasGpuToken = ($joined -match '(?i)(?<![A-Za-z0-9])GPU-')
+                if ($isCacheName -or $hasGpuToken) {
+                    $script:nvCachePresent++
+                    [void]$script:nvCacheHashes.Add((Sha8 $joined))
                 }
             }
-        } catch { }
+            foreach ($text in $texts) {
+                if ($text) { Scan-GpuValueText $surface $prop.Name $text }
+            }
+        }
     }
-    foreach ($uv in $gpuUuidCopies) {
-        if ($uv -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $gpuUuidCanonical = $false }
+    $script:gpuAllCopies = New-Object System.Collections.ArrayList
+    $script:gpuUuidCanonical = $true
+    $script:gpuUuidV4 = $true
+    $script:nvCachePresent = 0
+    $script:nvCacheHashes = New-Object System.Collections.ArrayList
+    $gpuSurfaceNames = @('enum_instances','enum_device_params','display_class',
+        'control_video','nvidia_global','nvidia_coproc','nvidia_wow_global','nvidia_wow_coproc')
+    foreach ($sn in $gpuSurfaceNames) { [void](Get-GpuSurfaceStats $sn) }
+    $enumPciRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum\PCI'
+    foreach ($dk in @(Get-ChildItem -LiteralPath $enumPciRoot -ErrorAction SilentlyContinue)) {
+        foreach ($ik in @(Get-ChildItem -LiteralPath $dk.PSPath -ErrorAction SilentlyContinue)) {
+            $ig = $null
+            try { $ig = [string](Get-ItemProperty -LiteralPath $ik.PSPath -Name 'ClassGUID' -ErrorAction Stop).ClassGUID } catch { }
+            if ($ig -ine $gpuClassGuid) { continue }
+            Scan-GpuSurfaceKey 'enum_instances' $ik.PSPath
+            $dpPath = Join-Path $ik.PSPath 'Device Parameters'
+            if (Test-Path -LiteralPath $dpPath) { Scan-GpuSurfaceKey 'enum_device_params' $dpPath }
+        }
     }
+    foreach ($ckk in @(Get-ChildItem -LiteralPath $classRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d+$' })) {
+        Scan-GpuSurfaceKey 'display_class' $ckk.PSPath
+    }
+    $allVideoRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\Video'
+    foreach ($vk in @(Get-ChildItem -LiteralPath $allVideoRoot -ErrorAction SilentlyContinue)) {
+        foreach ($sk in @(Get-ChildItem -LiteralPath $vk.PSPath -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d' })) {
+            Scan-GpuSurfaceKey 'control_video' $sk.PSPath
+        }
+    }
+    foreach ($ns in @(
+        [pscustomobject]@{ Surface = 'nvidia_global'; Path = 'HKLM:\SOFTWARE\NVIDIA Corporation\Global' },
+        [pscustomobject]@{ Surface = 'nvidia_coproc'; Path = 'HKLM:\SOFTWARE\NVIDIA Corporation\Global\CoProcManager' },
+        [pscustomobject]@{ Surface = 'nvidia_wow_global'; Path = 'HKLM:\SOFTWARE\WOW6432Node\NVIDIA Corporation\Global' },
+        [pscustomobject]@{ Surface = 'nvidia_wow_coproc'; Path = 'HKLM:\SOFTWARE\WOW6432Node\NVIDIA Corporation\Global\CoProcManager' })) {
+        if (Test-Path -LiteralPath $ns.Path) { Scan-GpuSurfaceKey $ns.Surface $ns.Path }
+    }
+    foreach ($sn in $gpuSurfaceNames) {
+        $st = Get-GpuSurfaceStats $sn
+        $sortedHashes = @($st.Hashes | Sort-Object -Unique)
+        $stHash = if ($sortedHashes.Count -gt 0) { Sha8 ($sortedHashes -join '|') } else { '-' }
+        Write-Output ("INFO gpu.uuid_surface=" + $sn + " keys=" + $st.Keys + " values=" + $st.Values +
+            " uuid_copies=" + $st.Uuids + " canonical=" + [bool]$st.Canonical +
+            " derived_v4=" + [bool]$st.V4 + " sha8=" + $stHash)
+    }
+    $gpuUuidCopies = @($script:gpuAllCopies)
+    $gpuUuidCanonical = [bool]$script:gpuUuidCanonical
+    $gpuUuidV4 = [bool]$script:gpuUuidV4
     if ($gpuUuidCopies.Count -gt 0) {
         Check 'gpu.uuidCopiesCanonical' $gpuUuidCanonical $true
+        Check 'gpu.uuidCopiesDerivedV4' $gpuUuidV4 $true
         $gpuUuidDistinct = @($gpuUuidCopies | Sort-Object -Unique)
         Write-Output ("INFO gpu.uuid_copies=" + $gpuUuidCopies.Count +
             " uuid_distinct=" + $gpuUuidDistinct.Count +
-            " uuid_sha8=" + (Sha8 (($gpuUuidDistinct | Sort-Object) -join '|')))
+            " uuid_sha8=" + (Sha8 (($gpuUuidDistinct | Sort-Object) -join '|')) +
+            " canonical=" + $gpuUuidCanonical + " derived_v4=" + $gpuUuidV4)
     } else {
         Write-Output "INFO gpu.uuid_copies=0"
     }
-    $nvCachePresent = 0
-    $nvCacheHashes = @()
-    foreach ($nvPair in @(
-        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\NVIDIA Corporation\Global'; Name = 'ClientUUID' },
-        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\NVIDIA Corporation\Global'; Name = 'PersistenceIdentifier' },
-        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\NVIDIA Corporation\Global\CoProcManager'; Name = 'ChipsetMatchID' })) {
-        try {
-            $nvObj = Get-ItemProperty -LiteralPath $nvPair.Path -ErrorAction Stop
-            $nvProp = $nvObj.PSObject.Properties[$nvPair.Name]
-            if ($null -ne $nvProp -and $null -ne $nvProp.Value -and [string]$nvProp.Value) {
-                $nvCachePresent++
-                $nvCacheHashes += (Sha8 ([string]$nvProp.Value))
-            }
-        } catch { }
-    }
+    $nvCachePresent = [int]$script:nvCachePresent
+    $nvCacheHashes = @($script:nvCacheHashes)
     Write-Output ("INFO gpu.vendor_cache_values=" + $nvCachePresent +
         " vendor_cache_sha8=" + $(if ($nvCacheHashes.Count -gt 0) { ($nvCacheHashes | Sort-Object) -join ',' } else { '-' }) +
         " residual=live_kernel_driver_uuid")
