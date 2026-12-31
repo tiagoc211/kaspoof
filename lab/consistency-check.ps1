@@ -202,6 +202,11 @@ function Sha8([string]$s) {
     $h = [System.Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($s))
     return ([BitConverter]::ToString($h) -replace '-', '').Substring(0, 8).ToLower() + '/len' + $s.Length
 }
+function Sha8Bytes([byte[]]$b) {
+    if ($null -eq $b) { $b = [byte[]]@() }
+    $h = [System.Security.Cryptography.SHA256]::Create().ComputeHash([byte[]]$b)
+    return ([BitConverter]::ToString($h) -replace '-', '').Substring(0, 8).ToLower() + '/len' + $b.Length
+}
 function Check([string]$name, [string]$a, [string]$b) {
     $x = if ($null -eq $a) { '' } else { ([string]$a).Trim().Trim([char]0) }
     $y = if ($null -eq $b) { '' } else { ([string]$b).Trim().Trim([char]0) }
@@ -361,23 +366,88 @@ for ($n = 0; $n -lt $wmiDisks.Count; $n++) {
 }
 
 # ---------- GPU ----------
+# v4.5.27: report GPU derived values as hashes/counts/booleans only (never raw
+# PCI IDs/names). Persisted registry surfaces (Enum HardwareID/CompatibleIDs,
+# class MatchingDeviceId/display strings) should agree with each other; the
+# hardware PNPDeviceID/direct PCI/DXGI/NVAPI/driver-version paths stay residual.
 $gpu = Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -like 'PCI\*' } | Select-Object -First 1
 if ($gpu) {
-    $classKey = Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' } | Select-Object -First 1
-    if ($classKey) {
-        $cp = Get-ItemProperty $classKey.PSPath
+    $gpuClassGuid = '{4d36e968-e325-11ce-bfc1-08002be10318}'
+    $gpuPnp = [string]$gpu.PNPDeviceID
+    $pnpDisp = ''
+    if ($gpuPnp -match '^(PCI\\[^\\]+)') { $pnpDisp = $Matches[1] }
+    $gpuHwIds = @()
+    if ($pnpDisp) {
+        try {
+            $devKey = Join-Path 'HKLM:\SYSTEM\CurrentControlSet\Enum\PCI' ($pnpDisp -replace '^PCI\\', '')
+            $gpuInst = @(Get-ChildItem -LiteralPath $devKey -ErrorAction SilentlyContinue | Select-Object -First 1)
+            if ($gpuInst.Count -gt 0) {
+                foreach ($vn in @('HardwareID', 'CompatibleIDs')) {
+                    try {
+                        $rv = (Get-ItemProperty -LiteralPath $gpuInst[0].PSPath -Name $vn -ErrorAction Stop).$vn
+                        foreach ($x in @($rv)) { if ($null -ne $x) { $gpuHwIds += [string]$x } }
+                    } catch { }
+                }
+            }
+        } catch { }
+    }
+    $gpuPnpPci = ''
+    if ($gpuPnp -match '(?i)VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})') { $gpuPnpPci = ($Matches[1] + ':' + $Matches[2]).ToUpper() }
+    $gpuRegPci = ''
+    foreach ($id in $gpuHwIds) {
+        if ($id -match '(?i)VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})') { $gpuRegPci = ($Matches[1] + ':' + $Matches[2]).ToUpper(); break }
+    }
+    $classRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\' + $gpuClassGuid
+    $classCandidates = @(Get-ChildItem $classRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' })
+    $gpuClassKey = $null
+    if ($gpuRegPci) {
+        foreach ($ck in $classCandidates) {
+            try {
+                $md = [string](Get-ItemProperty -LiteralPath $ck.PSPath -Name MatchingDeviceId -ErrorAction Stop).MatchingDeviceId
+                if ($md -match '(?i)VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})' -and (($Matches[1] + ':' + $Matches[2]).ToUpper() -eq $gpuRegPci)) {
+                    $gpuClassKey = $ck
+                    break
+                }
+            } catch { }
+        }
+    }
+    if ($null -eq $gpuClassKey -and $classCandidates.Count -gt 0) { $gpuClassKey = $classCandidates[0] }
+    if ($gpuClassKey) {
+        $cp = Get-ItemProperty $gpuClassKey.PSPath
         Check 'gpu.name==class.DriverDesc' ([string]$gpu.Name) ([string]$cp.DriverDesc)
         Check 'gpu.videoProcessor==class.ChipType' ([string]$gpu.VideoProcessor) ([string]$cp.'HardwareInformation.ChipType')
         Check 'gpu.name==class.AdapterString' ([string]$gpu.Name) ([string]$cp.'HardwareInformation.AdapterString')
+        if ($gpuRegPci) {
+            try {
+                $md = [string]$cp.MatchingDeviceId
+                $mdOk = ($md -match '(?i)VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})' -and (($Matches[1] + ':' + $Matches[2]).ToUpper() -eq $gpuRegPci))
+                Check 'gpu.classMatchingIdMatchesHwid' $mdOk $true
+            } catch { }
+        }
+        if ($cp.'HardwareInformation.BiosString') {
+            Write-Output ("INFO gpu.bios_sha8=" + (Sha8 ([string]$cp.'HardwareInformation.BiosString')))
+        }
+        if ($null -ne $cp.VideoBiosVersion) {
+            Write-Output ("INFO gpu.vbios_version_sha8=" + (Sha8 (@($cp.VideoBiosVersion) -join '|')))
+        }
+        if ($null -ne $cp.VideoBiosDate) {
+            Write-Output ("INFO gpu.vbios_date_sha8=" + (Sha8 ([string]$cp.VideoBiosDate)))
+        }
     }
-    $pci = if ([string]$gpu.PNPDeviceID -match 'VEN_([0-9A-Fa-f]{4})&DEV_([0-9A-Fa-f]{4})') { ($Matches[1] + ':' + $Matches[2]).ToUpper() } else { '' }
-    Write-Output ("INFO gpu.pci=" + $pci + " name=" + $gpu.Name + " compat=" + $gpu.AdapterCompatibility)
+    $derivedDiff = ($gpuPnpPci -and $gpuRegPci -and ($gpuPnpPci -ne $gpuRegPci))
+    Write-Output ("INFO gpu.pnp_pci_sha8=" + (Sha8 $gpuPnpPci) + " reg_pci_sha8=" + (Sha8 $gpuRegPci) +
+        " reg_pci_differs_from_pnp=" + [bool]$derivedDiff + " hwid_count=" + $gpuHwIds.Count +
+        " name_sha8=" + (Sha8 ([string]$gpu.Name)) + " name_len=" + ([string]$gpu.Name).Length +
+        " compat_sha8=" + (Sha8 ([string]$gpu.AdapterCompatibility)) +
+        " residual=direct_pci_dxgi_nvapi_nvml_driver_version active_pnp_keypath")
 }
 
 # ---------- monitors / EDID identity ----------
 try {
     $hasEdidJournal = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\edid-journal.dat'
     $monIndex = 0
+    $monHwidMatch = 0
+    $monOverrideMatched = 0
     $dispRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum\DISPLAY'
     foreach ($dk in @(Get-ChildItem -LiteralPath $dispRoot -ErrorAction SilentlyContinue | Sort-Object PSChildName)) {
         foreach ($ik in @(Get-ChildItem -LiteralPath $dk.PSPath -ErrorAction SilentlyContinue | Sort-Object PSChildName)) {
@@ -411,10 +481,11 @@ try {
                     if ($null -ne $pv) { foreach ($x in @($pv)) { if ($null -ne $x) { $pnpIds += [string]$x } } }
                 } catch { }
             }
+            $hwidOk = $false
             if ($pnpIds.Count -gt 0) {
-                $hwidOk = $false
                 $hwidRx = '(?i)^(MONITOR|DISPLAY)\\' + [regex]::Escape($expHwid) + '$'
                 foreach ($pnpIdStr in $pnpIds) { if ($pnpIdStr -match $hwidRx) { $hwidOk = $true } }
+                if ($hwidOk) { $monHwidMatch++ }
                 Check ("monitor[" + $monIndex + "].pnp.hwidMatchesEdid") $hwidOk $true
             }
             $ov = $null
@@ -440,14 +511,22 @@ try {
             if ($ov) {
                 $ovSum = 0; for ($i = 0; $i -lt 128; $i++) { $ovSum += [int]$ov[$i] }
                 $same = ([Convert]::ToBase64String($ov) -eq [Convert]::ToBase64String([byte[]]$edid[0..127]))
+                if ($same) { $monOverrideMatched++ }
                 Check ("monitor[" + $monIndex + "].overrideChecksum") (($ovSum % 256) -eq 0) $true
                 Check ("monitor[" + $monIndex + "].overrideMatchesEdid") $same $true
             } elseif ($hasEdidJournal) {
                 Check ("monitor[" + $monIndex + "].overridePresentWithJournal") $false $true
             }
+            Write-Output ("INFO monitor[" + $monIndex + "].derived=edid_sha8:" + (Sha8Bytes ([byte[]]$edid[0..127])) +
+                " hwid_sha8:" + (Sha8 $expHwid) + " pnp_hwid_match:" + [bool]$hwidOk +
+                " override_present:" + [bool]($null -ne $ov) + " ext_blocks:" + [int]$edid[126])
         }
     }
-    if ($monIndex -gt 0) { Write-Output ("INFO monitor.pnp.residual=kernel-enumerated-keypath active-keypath-not-rewritten") }
+    if ($monIndex -gt 0) {
+        Write-Output ("INFO monitor.count=" + $monIndex + " pnp_hwid_match=" + $monHwidMatch +
+            " override_matched=" + $monOverrideMatched +
+            " residual=kernel-enumerated-keypath active-keypath-not-rewritten extension-descriptors-untouched")
+    }
 } catch {
     Write-Output ("monitor.check.error=" + $_.Exception.Message)
 }

@@ -26,7 +26,7 @@
 # V3 Free requires Secure Boot OFF only for the unsigned UEFI SMBIOS loader;
 # DSE can stay ON and testsigning is not required.
 param(
-    [string]$Version = '4.5.23',
+    [string]$Version = '4.5.27',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
@@ -256,6 +256,7 @@ $notes = @(
     '  V4.5.21: storage filter architecture v2: PnP GUID_DEVINTERFACE_DISK notifications attach hot-plugged/new disks (including disk numbers above the bounded initial scan) with dedupe tracking, a coalesced KTIMER/KDPC retry worker attaches later spaceport, NVMe admin Identify via IOCTL_STORAGE_PROTOCOL_COMMAND, SAT ATA PASS-THROUGH 0x85/0xA1 IDENTIFY, VPD 0x89 ATA Information, and new stats counters.',
     '  V4.5.22: OemCfgPhase2Load scheduled task (SYSTEM boot/logon trigger with bounded retries) runs an idempotent auto-load-driver mode after reboot to load the x64 BYOVD disk filter and refresh storage provider cache/spaceport; manual load-driver detects already-loaded matching seed and refreshes/no-ops; task registered on apply/repair/upgrade and removed on restore/uninstall/rollback; sanitized booleans/counts/rc logged to phase2-autoload.log; status/preflight/JSON report task state; early pre-task user-mode/EDR still sees original disk (two-phase residual).',
     '  V4.5.23: removed automatic Phase 2 auto-load task/mode/status; two-phase is manual again (Apply -> Restart -> load-driver), keeping idempotent manual load-driver + storage cache sync and cleaning legacy OemCfgPhase2Load task/log on upgrade/apply/restore.',
+    '  V4.5.27: GPU registry PCI/display decoys now select deterministic real-GPU catalog identities (known vendor VEN preserved, matching model/vendor/type display strings per display class key, journaled/restored/scrubbed idempotently); monitor Enum\DISPLAY EDID scrub audit replaces all block-0 0xFC/0xFF descriptors and consistency reports GPU/monitor values as hashes/counts only; direct PCI/DXGI/NVAPI/NVML/driver-version and active PnP key paths remain residual.',
     '',
     'REQUIREMENTS: UEFI, Secure Boot OFF (unsigned UEFI SMBIOS loader), BitLocker OFF/suspended.',
     'DSE / Driver Signature Enforcement stays ON (testsigning OFF).',
