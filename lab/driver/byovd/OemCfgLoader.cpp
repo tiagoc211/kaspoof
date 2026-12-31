@@ -194,6 +194,14 @@ typedef struct _OEMCFG_STATS {
     uint32_t spd_patched;
     uint32_t proc_features_active;
     uint32_t proc_features_restored;
+    uint32_t spaceport_id_entries;
+    uint32_t raw_reads_patched;
+    uint32_t raw_reads_buffered;
+    uint32_t raw_reads_chained;
+    uint32_t raw_reads_skipped;
+    uint32_t gpt_cache_hits;
+    uint32_t ata_wwwn_patched;
+    uint32_t nvme_ieee_patched;
 } OEMCFG_STATS;
 
 typedef struct _COPY_MEMORY_BUFFER_INFO {
@@ -1581,6 +1589,10 @@ int wmain(int argc, wchar_t** argv) {
                 st.spd_cache_slots, st.spd_reads_served, st.spd_patched);
         wprintf(L" proc_features_active=%u proc_features_restored=%u\n",
                 st.proc_features_active, st.proc_features_restored);
+        wprintf(L" spaceport_id_entries=%u raw_reads_patched=%u raw_reads_buffered=%u raw_reads_chained=%u raw_reads_skipped=%u gpt_cache_hits=%u ata_wwwn_patched=%u nvme_ieee_patched=%u\n",
+                st.spaceport_id_entries, st.raw_reads_patched, st.raw_reads_buffered,
+                st.raw_reads_chained, st.raw_reads_skipped, st.gpt_cache_hits,
+                st.ata_wwwn_patched, st.nvme_ieee_patched);
         return st.attached_count > 0 ? 0 : 1;
     }
     if (cmd == L"unload" || cmd == L"remove") {

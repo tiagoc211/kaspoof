@@ -598,6 +598,31 @@ new hardware validation:
   new `tests/test_network_monitor_residual_contract.py` and CfgCtl selftest
   source vectors). Real-hardware validation of this follow-up is pending/not
   done; no raw identifiers are printed in output/logs/tests.
+## V5.0.1 disk/volume runtime coverage notes (host-validated; hardware E2E pending)
+
+- **Driver (`OemCfgFilter.c`)**: raw read patching handles buffered and
+  chained-MDL non-paging reads and cached partial/entry-array-only GPT views
+  with valid header/array CRCs; Spaceport identifier CodeSet 2/3/4 + GUID
+  tokens; ATA WWN and ProtocolSpecific ATA Identify; NVMe IEEE OUI; new stats
+  counters mirrored in `OemCfgLoader stats` (`spaceport_id_entries`,
+  `raw_reads_patched/buffered/chained/skipped`, `gpt_cache_hits`,
+  `ata_wwwn_patched`, `nvme_ieee_patched`). Paging I/O stays untouched.
+- **User-mode (`CfgCtl.cpp`)**: `Services\disk|partmgr|EhStorClass|volsnap|
+  volmgr|...\Enum` path scrubs, `Enum\STORAGE\Volume(+Snapshot)` /
+  `DeviceClasses` / volume-class value copies, ContainerID derivation +
+  `DeviceContainers` key moves, per-user `MountPoints2` key/value renames,
+  USBSTOR serial derivation, MountedDevices alias replay; all journaled/
+  restored and replayed idempotently by `scrub-net` (`disk_volume_updated`).
+  MountedDevices binary volume IDs stay original for boot safety (helper and
+  residual documented; requires boot-start filter/on-disk rewrite).
+- **ARM64/scripts/consistency/tests**: `kaspoof.ps1` no longer auto-adds
+  `--skip-diskpnp` when the x64 loader is absent; `consistency-check.ps1`
+  reports new disk/volume counts/shapes/hashes and residuals; host contract
+  tests added; driver vectors pass normal and ASAN/UBSAN; full pytest passes.
+  Documented cannot-fix/bus-kernel residuals: kernel PNPDeviceID/Enum instance
+  key paths, USB bus instance serials, MountedDevices binary blobs without
+  boot-time support, ARM64 raw disk identity, NDIS/firmware/controller/Opal/
+  Storage Spaces internal/server identities.
 
 ## V5.0.0 release notes and validation status
 

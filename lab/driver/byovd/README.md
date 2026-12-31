@@ -31,9 +31,19 @@ filter: GPT DiskGUID, partition GUIDs when the complete entry array is in the
 same buffer, the MBR signature, and both GPT CRCs. V4.5.5 extends this to a
 validated backup GPT header (`MyLBA != 1`, `AlternateLBA = 1`, valid header CRC
 and sector-size relation) and full primary/backup entry arrays in the same
-buffer as their header, plus a validated MBR-only sector-0 signature; partial
-or entry-array-only reads, buffered (non-MDL) and chained-MDL reads are left
-unchanged so GPT CRCs stay consistent. V4.5.6 also derives printable ASCII
+buffer as their header, plus a validated MBR-only sector-0 signature. V5.0.1
+adds buffered (non-MDL) reads, chained-MDL reads (bounded non-paged scatter
+gather) and a bounded per-disk GPT layout/cache so partial array and full
+entry-array-only reads are patched consistently with the derived array/header
+CRC after the layout has been observed; a standalone array read before any
+header is still left untouched (no self-describing CRC/layout), and a header
+served before the derived array CRC is known marks the cache stale so a later
+standalone array read is never made inconsistent with it. Paging I/O is left
+unchanged so the file-system cache never sees mixed sectors. V5.0.1 also
+cover spaceport `STORAGE_IDENTIFIER` CodeSet 2/3/4 payloads (ASCII/UTF-8/
+UTF-16) plus canonical GUID tokens, ATA IDENTIFY WWN (words 108..111),
+ProtocolSpecific ATA Identify, and NVMe Identify Controller IEEE OUI bytes;
+non-NAA/EUI binary payloads use the same canonical uid-id bytes. V4.5.6 also derives printable ASCII
 storage-adapter serial (wide), ASCII FRU IDs, NVMe namespace NGUID/EUI64
 (`CNS=0`) and Ex protocol-specific replies; topology/health properties and
 binary/checksummed FRUs are preserved. In v4.5.1 the filter
@@ -96,6 +106,27 @@ GUID copies, NIC descriptive/current MAC surfaces, DUID, OneSettings and live
 EDID plausibility/Name/Serial; live NDIS OID/permanent MAC, interface GUID
 rotation, Bluetooth radio BD_ADDR and display-miniport/kernel PnP IDs remain
 hardware/firmware/bus-backed residuals.
+V5.0.1 disk/volume full coverage (host-validated; hardware E2E pending):
+- Driver raw reads: buffered (non-MDL), chained-MDL (bounded non-paged scatter
+  gather), cached partial/entry-array-only GPT views with recomputed header
+  and array CRCs; paging I/O untouched; stale-header guard keeps previously
+  delivered headers consistent. Spaceport STORAGE_IDENTIFIER CodeSet 2/3/4
+  payloads + canonical GUID tokens, ATA WWN, ProtocolSpecific ATA Identify
+  and NVMe IEEE OUI derived. New loader stats counters: `spaceport_id_entries`,
+  `raw_reads_patched`, `raw_reads_buffered`, `raw_reads_chained`,
+  `raw_reads_skipped`, `gpt_cache_hits`, `ata_wwwn_patched`,
+  `nvme_ieee_patched`.
+- User-mode CfgCtl disk/volume layer (same on x64 and ARM64; no loader needed):
+  `Services\disk|partmgr|EhStorClass|volsnap|volmgr|...\Enum` path copies,
+  `Enum\STORAGE\Volume(+Snapshot)` / DeviceClasses / volume-class value
+  copies, ContainerID values + `Control\DeviceContainers` key moves, per-user
+  `MountPoints2` volume-GUID keys/values, USBSTOR serial path parts and
+  MountedDevices alias replay are journaled/restored and replayed idempotently
+  by `scrub-net` (`disk_volume_updated`). MountedDevices binary volume-ID blobs
+  remain original for boot safety (boot-time mount manager matches them before
+  the manual Phase 2 filter loads; a boot-start block filter or on-disk GPT/MBR
+  rewrite would be required). Kernel PNPDeviceID/Enum instance key paths, USB
+  bus instance serials and ARM64 raw disk identity remain kernel/bus residuals.
 
 Requirements:
 - x64 Windows, administrator, Secure Boot OFF (unsigned UEFI SMBIOS loader),
@@ -115,7 +146,10 @@ Requirements:
   and restarts `smphost` on a UniqueId mismatch so `Get-PhysicalDisk.UniqueId`
   picks up the spaceport reply patch. Residual: non-EUI/NAA/provider-native
   identifier formats and hosts where `\Device\spaceport` cannot be attached
-  (`OemCfgLoader stats` reports `spaceport_attached` / `spaceport_patched`).
+  (`OemCfgLoader stats` reports `spaceport_attached` / `spaceport_patched` and
+V5.0.1 adds `spaceport_id_entries`, `raw_reads_patched`, `raw_reads_buffered`,
+`raw_reads_chained`, `raw_reads_skipped`, `gpt_cache_hits`, `ata_wwwn_patched`
+and `nvme_ieee_patched`).
 
 The filter is two-phase: apply + reboot stages SMBIOS/user-mode layers and the
 disk filter is loaded on demand after each boot (`kaspoof -Mode load-driver`).

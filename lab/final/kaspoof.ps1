@@ -1512,6 +1512,9 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag, [switch]$Hi
         if ($SppTokens) { $applyArgs += '--spp-tokens' }
         if ($SkipMsa) { $applyArgs += '--skip-msa' }
         if ($MachineSid) { $applyArgs += '--machine-sid' }
+        # Disk/volume PnP, service Enum, DeviceClasses, DeviceContainers and
+        # MountPoints2 registry layers are user-mode and run on x64 and ARM64
+        # (only kernel raw IOCTL/raw-read patching needs the x64 BYOVD loader).
         if (-not (Test-Path -LiteralPath $DiskLoader)) { $applyArgs += '--skip-diskpnp' }
         $r = & $Hwidctl @applyArgs 2>&1 | Out-String
         $rc = $LASTEXITCODE

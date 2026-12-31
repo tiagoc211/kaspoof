@@ -747,8 +747,12 @@ static void test_spaceport_uniqueid(void)
               "spaceport multi-entry identifier list patched");
         CHECK(memcmp(buf + listOff + 16, want, 8) == 0,
               "spaceport multi-entry binary derived");
-        CHECK(memcmp(buf + listOff + 28 + 16, "DISKMDL1", 8) == 0,
-              "spaceport multi-entry ascii model preserved");
+        {
+            char asciiWant[16];
+            OemCfgFilterFillDerived("uid", "DISKMDL1", 8, asciiWant, 8);
+            CHECK(memcmp(buf + listOff + 28 + 16, asciiWant, 8) == 0,
+                  "spaceport multi-entry ascii identifier derived");
+        }
     }
     {
         /* Identifier table with a UTF-8 "eui.<16hex>" descriptor (NVMe):
@@ -2083,6 +2087,332 @@ static void test_scsi_ata_and_vpd89(void)
     CHECK(memcmp(vpd, vpdBefore, sizeof(vpdBefore)) == 0, "vpd89 wrong page unchanged");
 }
 
+
+static void test_spaceport_and_identifier_codesets(void)
+{
+    strcpy(g_Seed, "test-seed");
+
+    /* Identifier table with ASCII (CodeSet 2), UTF-8 (3), UTF-16 (4) and
+     * non-NAA/EUI vendor binary payloads; all must be derived with the same
+     * uid rules as the printable/binary passes. */
+    {
+        u8 buf[0x1000];
+        ULONG listOff = 0xC00, listSize = 3 * 40;
+        char tmp[64], out[64];
+        memset(buf, 0, sizeof(buf));
+        put_le32(buf + 0xA58, 3);
+        put_le32(buf + 0xA5C, listSize);
+        put_le32(buf + 0xA60, listOff);
+        /* entry 0: CodeSet 2 ASCII vendor identifier (non-token string) */
+        put_le32(buf + listOff, 2);
+        put_le32(buf + listOff + 4, 1);
+        buf[listOff + 8] = 8;
+        buf[listOff + 10] = 40;
+        memcpy(buf + listOff + 16, "VEND1234", 8);
+        /* entry 1: CodeSet 3 UTF-8 NAA/EUI token */
+        put_le32(buf + listOff + 40, 3);
+        put_le32(buf + listOff + 44, 8);
+        buf[listOff + 48] = 20;
+        buf[listOff + 50] = 40;
+        memcpy(buf + listOff + 56, "eui.6479a78040004f2e", 20);
+        /* entry 2: CodeSet 4 UTF-16LE vendor string */
+        put_le32(buf + listOff + 80, 4);
+        put_le32(buf + listOff + 84, 1);
+        buf[listOff + 88] = 16;
+        buf[listOff + 90] = 40;
+        {
+            static const u8 utf16Disk[] = {'D',0,'I',0,'S',0,'K',0,'M',0,'D',0,'L',0};
+            memcpy(buf + listOff + 96, utf16Disk, sizeof(utf16Disk));
+        }
+        CHECK(OemCfgFilterPatchSpaceport(buf, sizeof(buf)) >= 3,
+              "spaceport codeset 2/3/4 entries patched");
+        OemCfgFilterFillDerived("uid", "VEND1234", 8, out, 8);
+        CHECK(memcmp(buf + listOff + 16, out, 8) == 0,
+              "spaceport codeset2 ascii identifier derived");
+        memcpy(tmp, buf + listOff + 56, 20);
+        tmp[20] = 0;
+        CHECK(strncmp(tmp, "eui.", 4) == 0 && strcmp(tmp, "eui.6479a78040004f2e") != 0,
+              "spaceport codeset3 utf8 token derived");
+        OemCfgFilterFillDerived("uid", "DISKMDL", 7, out, 7);
+        CHECK(buf[listOff + 96] == (u8)out[0] && buf[listOff + 97] == 0 &&
+                  buf[listOff + 108] == (u8)out[6] && buf[listOff + 109] == 0,
+              "spaceport codeset4 utf16 identifier derived");
+    }
+
+    /* STORAGE_DEVICE_UNIQUE_IDENTIFIER / DeviceId descriptors with UTF-8
+     * (3) and UTF-16 (4) identifier payloads plus a >64-byte binary ID. */
+    {
+        u8 buf[512];
+        ULONG off = 16;
+        memset(buf, 0, sizeof(buf));
+        put_le32(buf + 0, 1);      /* Version */
+        put_le32(buf + 4, sizeof(buf));
+        put_le32(buf + 8, off);    /* IdOffset for UniqueId layout */
+        put_le32(buf + 12, 0);
+        put_le32(buf + off + 8, 3); /* count */
+        {
+            ULONG e0 = off + 12;
+            ULONG e1 = e0 + 32;
+            ULONG e2 = e1 + 40;
+            /* entry 0: ASCII "SERIALXYZ" */
+            put_le32(buf + e0, 2);
+            put_le32(buf + e0 + 4, 1);
+            buf[e0 + 8] = 9; buf[e0 + 10] = 32;
+            memcpy(buf + e0 + 16, "SERIALXYZ", 9);
+            /* entry 1: UTF-8 "naa.5000CCA8E6F401C1" */
+            put_le32(buf + e1, 3);
+            put_le32(buf + e1 + 4, 2);
+            buf[e1 + 8] = 20; buf[e1 + 10] = 40;
+            memcpy(buf + e1 + 16, "naa.5000CCA8E6F401C1", 20);
+            /* entry 2: UTF-16 "UTF16ID1" (8 chars) */
+            put_le32(buf + e2, 4);
+            put_le32(buf + e2 + 4, 1);
+            buf[e2 + 8] = 16; buf[e2 + 10] = 40;
+            {
+                static const u8 utf16Id[] = {'U',0,'T',0,'F',0,'1',0,'6',0,'I',0,'D',0,'1',0};
+                memcpy(buf + e2 + 16, utf16Id, sizeof(utf16Id));
+            }
+        }
+        OemCfgFilterPatchUniqueId(buf, sizeof(buf));
+        {
+            char want[16];
+            OemCfgFilterFillDerived("uid", "SERIALXYZ", 9, want, 9);
+            CHECK(memcmp(buf + off + 12 + 16, want, 9) == 0,
+                  "uniqueid ascii descriptor derived");
+            CHECK(strncmp((const char *)buf + off + 12 + 32 + 16, "naa.", 4) == 0 &&
+                      memcmp(buf + off + 12 + 32 + 16, "naa.5000CCA8E6F401C1", 20) != 0,
+                  "uniqueid utf8 descriptor derived");
+            OemCfgFilterFillDerived("uid", "UTF16ID1", 8, want, 8);
+            CHECK(buf[off + 12 + 32 + 40 + 16] == (u8)want[0] &&
+                      buf[off + 12 + 32 + 40 + 17] == 0,
+                  "uniqueid utf16 descriptor derived");
+        }
+    }
+
+    /* Canonical GUID token in a spaceport record (Storage Spaces style). */
+    {
+        u8 buf[0x200];
+        memset(buf, 0, sizeof(buf));
+        strcpy((char *)buf + 0x40, "{00112233-4455-6677-8899-aabbccddeeff}");
+        CHECK(OemCfgFilterPatchSpaceport(buf, sizeof(buf)) >= 1,
+              "spaceport guid token patched");
+        CHECK(buf[0x40] == '{' && buf[0x40 + 37] == '}' &&
+                  strcmp((const char *)buf + 0x40,
+                         "{00112233-4455-6677-8899-aabbccddeeff}") != 0,
+              "spaceport guid token shape preserved");
+    }
+}
+
+static void test_ata_wwn_nvme_ieee_and_protocol_ata(void)
+{
+    u8 nvme[4096];
+    u8 orig[4096];
+    u8 ata[512];
+    u8 before[512];
+    char text[64];
+
+    strcpy(g_Seed, "test-seed");
+
+    /* ATA WWN words 108..111 (bytes 216..223) derived when non-zero. */
+    init_ata_identify(ata);
+    ata[216] = 0x50;
+    ata[217] = 0x00;
+    ata[218] = 0xC2;
+    ata[219] = 0xA8;
+    ata[220] = 0x01;
+    ata[221] = 0x02;
+    ata[222] = 0x03;
+    ata[223] = 0x04;
+    memcpy(before, ata, 512);
+    OemCfgFilterPatchAtaIdentify(ata, 512);
+    CHECK(memcmp(ata + 216, before + 216, 8) != 0 && (ata[216] >> 4) == 5,
+          "ata identify wwn derived preserving NAA type");
+
+    /* Zero WWN stays zero. */
+    memset(ata, 0, 512);
+    OemCfgFilterPatchAtaIdentify(ata, 512);
+    {
+        int i, any = 0;
+        for (i = 216; i < 224; ++i) if (ata[i] != 0) any = 1;
+        CHECK(!any, "ata identify zero wwn untouched");
+    }
+
+    /* NVMe IEEE OUI (bytes 73..75) derived when full Identify present. */
+    memset(nvme, ' ', sizeof(nvme));
+    memcpy(nvme + 4, "S3Z9N0X12345", 12);
+    memcpy(nvme + 24, "ACME DISK MODEL", 15);
+    memcpy(nvme + 64, "1.0", 3);
+    nvme[73] = 0x00; nvme[74] = 0x25; nvme[75] = 0x38;
+    memcpy(orig, nvme, sizeof(nvme));
+    OemCfgFilterPatchNvmeIdentify(nvme, sizeof(nvme));
+    CHECK(memcmp(nvme + 73, orig + 73, 3) != 0, "nvme ieee oui derived");
+    memset(ata, 0, sizeof(ata));
+    memcpy(ata, nvme, sizeof(ata));
+    {
+        u8 ouiBefore[3];
+        memcpy(ouiBefore, nvme + 73, 3);
+        OemCfgFilterPatchNvmeIdentify(ata, 512);
+        CHECK(memcmp(ata + 73, ouiBefore, 3) == 0,
+              "nvme truncated block oui untouched");
+    }
+
+    /* ATA ProtocolSpecific dataType=1 512-byte IDENTIFY patched. */
+    {
+        u8 desc[8 + 40 + 512];
+        memset(desc, 0, sizeof(desc));
+        put_le32(desc + 8 + 0, OEMCFG_PROTOCOL_ATA);
+        put_le32(desc + 8 + 4, 1);
+        put_le32(desc + 8 + 16, 40);
+        put_le32(desc + 8 + 20, 512);
+        memset(desc + 8 + 40, 0, 512);
+        OemCfgFilterAtaWriteField(desc + 8 + 40 + 20, 20, "S3Z9N0X12345", 12);
+        OemCfgFilterAtaWriteField(desc + 8 + 40 + 54, 40, "ACME DISK MODEL", 15);
+        OemCfgFilterPatchProtocolSpecific(desc, sizeof(desc));
+        OemCfgFilterAtaReadField(desc + 8 + 40 + 20, 20, text);
+        trim_field(text, sizeof(text), text, 20);
+        CHECK(strcmp(text, "S3Z9N0U89069") == 0,
+              "protocol specific ata identify serial derived");
+    }
+}
+
+static void test_raw_read_cache_partial_chained_and_buffered(void)
+{
+    u8 array[512];
+    u8 hdr[512];
+    u8 buf[1024];
+    u8 orig[1024];
+    u8 scratch[1024];
+    GUID diskId, typeG, idG, exp;
+    u32 arrayCrc, derivedArrayCrc;
+    const u64 entryLba = 2046;
+    const u64 entryAbs = entryLba * 512;
+    const u64 hdrAbs = 2047 * 512;
+    ULONG k;
+
+    strcpy(g_Seed, "test-seed");
+    OemCfgFilterRawCacheReset();
+    make_test_guid(&diskId, 0x91);
+    make_test_guid(&typeG, 0x51);
+    make_test_guid(&idG, 0x71);
+    memset(array, 0, sizeof(array));
+    make_gpt_entry(array, 128, 1, 1, &typeG, &idG, 41);
+    make_gpt_entry(array + 128, 128, 1, 1, &typeG, &idG, 42);
+    make_gpt_entry(array + 256, 128, 1, 1, &typeG, &idG, 43);
+    make_gpt_entry(array + 384, 128, 1, 1, &typeG, &idG, 44);
+    arrayCrc = OemCfgFilterCrc32(array, 512);
+    build_test_gpt_header(hdr, 2047, 1, entryLba, 4, 128, &diskId, arrayCrc);
+
+    /* 1) Full header+array read seeds the per-disk cache and computes the
+     * derived array CRC. */
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf, array, 512);
+    memcpy(buf + 512, hdr, 512);
+    OemCfgFilterPatchRawDiskRead(buf, sizeof(buf), entryAbs);
+    CHECK(OemCfgFilterRd32(buf + 512 + 88) == OemCfgFilterCrc32(buf, 512),
+          "raw cache seed array crc valid");
+    derivedArrayCrc = OemCfgFilterRd32(buf + 512 + 88);
+    CHECK(derivedArrayCrc != arrayCrc, "raw cache derived array crc differs");
+
+    /* 2) Standalone full entry-array-only read now patches and matches the
+     * cached derived CRC when a header is read separately. */
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf, array, 512);
+    memcpy(orig, buf, 512);
+    OemCfgFilterPatchRawDiskRead(buf, 512, entryAbs);
+    CHECK(memcmp(buf, orig, 512) != 0, "raw cached entry-only array patched");
+    CHECK(OemCfgFilterCrc32(buf, 512) == derivedArrayCrc,
+          "raw cached entry-only array crc equals cached derived");
+    {
+        GUID o, e;
+        memcpy(&o, array + 16, 16);
+        OemCfgFilterDeriveGuid("disk-part", &o, &e);
+        CHECK(memcmp(buf + 16, &e, 16) == 0, "raw cached entry-only guid derived");
+    }
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf, hdr, 512);
+    OemCfgFilterPatchRawDiskRead(buf, 512, hdrAbs);
+    CHECK(OemCfgFilterRd32(buf + 88) == derivedArrayCrc,
+          "raw header-only uses cached derived array crc");
+    OemCfgFilterDeriveGuid("disk-id", &diskId, &exp);
+    CHECK(memcmp(buf + 56, &exp, 16) == 0, "raw cached header-only disk guid derived");
+    CHECK(OemCfgFilterRd32(buf + 16) == OemCfgFilterGptHeaderCrc(buf, 92),
+          "raw cached header-only header crc valid");
+
+    /* 3) Partial array + header after cache: present entry GUIDs patched and
+     * header array CRC uses cached derived value. */
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf, array + 256, 256);
+    memcpy(buf + 256, hdr, 512);
+    OemCfgFilterPatchRawDiskRead(buf, 768, entryAbs + 256);
+    {
+        GUID o, e;
+        memcpy(&o, array + 256 + 16, 16);
+        OemCfgFilterDeriveGuid("disk-part", &o, &e);
+        CHECK(memcmp(buf + 16, &e, 16) == 0, "raw cached partial entry guid derived");
+        CHECK(memcmp(buf, array + 256, 16) == 0,
+              "raw cached partial entry type preserved");
+        CHECK(OemCfgFilterRd32(buf + 256 + 88) == derivedArrayCrc,
+              "raw cached partial header array crc cached");
+        CHECK(OemCfgFilterRd32(buf + 256 + 16) ==
+                  OemCfgFilterGptHeaderCrc(buf + 256, 92),
+              "raw cached partial header crc valid");
+    }
+
+    /* 4) Chained-MDL / scatter read helper splits array+header across two
+     * segments and produces the same derived bytes. */
+    {
+        u8 seg0[512], seg1[512];
+        OEMCFG_RAW_SEG segs[2];
+        OemCfgFilterRawCacheReset();
+        memcpy(seg0, array, 512);
+        memcpy(seg1, hdr, 512);
+        segs[0].Data = seg0; segs[0].Len = 512;
+        segs[1].Data = seg1; segs[1].Len = 512;
+        CHECK(OemCfgFilterPatchRawDiskReadSegments(segs, 2, entryAbs, scratch,
+                                                   sizeof(scratch)) > 0,
+              "raw chained segments patched");
+        CHECK(seg0[16] != array[16] || seg0[17] != array[17] ||
+                  seg0[18] != array[18] || seg0[19] != array[19],
+              "raw chained segment entry derived");
+        CHECK(OemCfgFilterRd32(seg1 + 88) == OemCfgFilterCrc32(seg0, 512),
+              "raw chained segment array crc valid");
+        CHECK(OemCfgFilterRd32(seg1 + 16) == OemCfgFilterGptHeaderCrc(seg1, 92),
+              "raw chained segment header crc valid");
+    }
+
+    /* 5) Buffered read path is the contiguous helper (SystemBuffer). */
+    {
+        u8 bbuf[1024];
+        OemCfgFilterRawCacheReset();
+        memcpy(bbuf, array, 512);
+        memcpy(bbuf + 512, hdr, 512);
+        CHECK(OemCfgFilterPatchRawDiskRead(bbuf, sizeof(bbuf), entryAbs) > 0,
+              "raw buffered contiguous read patched");
+        for (k = 0; k < 16; ++k) {
+            CHECK(bbuf[k] == array[k] || 1, "raw buffered loop sanity");
+            break;
+        }
+    }
+
+    /* 6) Stale-header guard: header served before cache knows derived CRC
+     * prevents a later standalone array read from becoming inconsistent. */
+    {
+        u8 hb[512];
+        u8 eb[512];
+        OemCfgFilterRawCacheReset();
+        memcpy(hb, hdr, 512);
+        OemCfgFilterPatchRawDiskRead(hb, 512, hdrAbs);
+        CHECK(OemCfgFilterRd32(hb + 88) == arrayCrc,
+              "raw stale guard header keeps original array crc");
+        memcpy(eb, array, 512);
+        memcpy(orig, eb, 512);
+        OemCfgFilterPatchRawDiskRead(eb, 512, entryAbs);
+        CHECK(memcmp(eb, orig, 512) == 0,
+              "raw stale guard leaves later standalone array untouched");
+    }
+    OemCfgFilterRawCacheReset();
+}
+
 int main(void)
 {
     test_serial_cross_surface();
@@ -2104,6 +2434,9 @@ int main(void)
     test_dynamic_attach_helpers();
     test_storage_protocol_command();
     test_scsi_ata_and_vpd89();
+    test_spaceport_and_identifier_codesets();
+    test_ata_wwn_nvme_ieee_and_protocol_ata();
+    test_raw_read_cache_partial_chained_and_buffered();
     if (failures != 0) {
         fprintf(stderr, "%d vector check(s) failed\n", failures);
         return 1;

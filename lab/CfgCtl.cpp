@@ -58,9 +58,17 @@
 //             class strings are derived from the same mirror model token (and
 //             canonical derived revision); generic IDs such as SCSI\GenDisk are
 //             preserved. The kernel-enumerated PnP instance ID / Enum\SCSI key
-//             path and Services\disk|partmgr|EhStorClass\Enum remain original
-//             (renaming the instance breaks device binding), so
-//             Win32_DiskDrive.PNPDeviceID stays residual.
+//             path cannot be renamed safely (breaks device binding; recreated
+//             at reboot), so Win32_DiskDrive.PNPDeviceID stays residual; the
+//             cached value surfaces in Services\disk|partmgr|EhStorClass|
+//             volsnap|...\Enum, Enum\STORAGE\Volume(+Snapshot),
+//             DeviceClasses/volume-class value copies, ContainerID values +
+//             DeviceContainers keys, per-user MountPoints2 volume-GUID keys
+//             and USBSTOR serial path strings are derived/journaled/restored
+//             and replayed by scrub-net. MountedDevices binary volume-ID blobs
+//             remain original for boot matching (DeriveMountedVolumeBlob is a
+//             pure helper; rewriting requires a boot-start filter or on-disk
+//             GPT/MBR rewrite).
 //   storagectrl  Storage-controller PCI PnP instances (SCSIAdapter/HDC class):
 //             identifier-named string values (SerialNumber/UniqueId/FRU/etc.)
 //             -> format-preserving derived tokens. PCI VEN/DEV/SUBSYS hardware
@@ -955,6 +963,10 @@ void SplitRegistryRoot(const std::wstring& subkey, HKEY& root, std::wstring& pat
         root = HKEY_CURRENT_USER;
         path = subkey.substr(5);
         view = 0;
+    } else if (subkey == L"HKU" || subkey == L"HKEY_USERS") {
+        root = HKEY_USERS;
+        path.clear();
+        view = 0;
     } else if (subkey.rfind(L"HKU\\", 0) == 0) {
         root = HKEY_USERS;
         path = subkey.substr(4);
@@ -1093,7 +1105,12 @@ void CollectRegSubkeysRecursive(const std::wstring& root, std::vector<std::wstri
 std::vector<std::wstring> RegEnumSubkeys(const std::wstring& subkey) {
     std::vector<std::wstring> names;
     HKEY key = nullptr;
-    LONG rc = OpenHklm(&key, subkey, KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE);
+    LONG rc;
+    if (subkey == L"HKU" || subkey == L"HKEY_USERS") {
+        rc = RegOpenKeyExW(HKEY_USERS, L"", 0, KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE, &key);
+    } else {
+        rc = OpenHklm(&key, subkey, KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE);
+    }
     if (rc == ERROR_FILE_NOT_FOUND) return names;
     if (rc != ERROR_SUCCESS) {
         throw AppError(WideToUtf8(Win32ErrorText(L"open HKLM\\" + subkey, static_cast<DWORD>(rc))));
@@ -1287,11 +1304,11 @@ void DeleteRegKeyTree(const std::wstring& subkey) {
         LONG open = RegOpenKeyExW(root, path.c_str(), 0, KEY_READ | view, &probe);
         if (open == ERROR_FILE_NOT_FOUND) return;
         if (probe != nullptr) RegCloseKey(probe);
-        throw AppError(WideToUtf8(Win32ErrorText(L"delete tree HKLM\\" + subkey, static_cast<DWORD>(rc))));
+        throw AppError(WideToUtf8(Win32ErrorText(L"delete tree " + subkey, static_cast<DWORD>(rc))));
     }
     rc = RegDeleteKeyExW(root, path.c_str(), view, 0);
     if (rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND) {
-        throw AppError(WideToUtf8(Win32ErrorText(L"delete key HKLM\\" + subkey, static_cast<DWORD>(rc))));
+        throw AppError(WideToUtf8(Win32ErrorText(L"delete key " + subkey, static_cast<DWORD>(rc))));
     }
 }
 
@@ -3112,9 +3129,10 @@ std::string RewriteDiskHardwareId(const std::string& id, const DiskPnpIdentity& 
         EqualsFoldAscii(id, "SCSI\\Disk") || EqualsFoldAscii(id, "Disk")) {
         return id;
     }
-    if (StartsWithFoldAscii(id, "SCSI\\Disk&")) {
-        std::string out = id.substr(0, 9);
-        size_t pos = 9;
+    if (StartsWithFoldAscii(id, "SCSI\\Disk&") || StartsWithFoldAscii(id, "USBSTOR\\Disk&")) {
+        const bool usb = StartsWithFoldAscii(id, "USBSTOR\\");
+        std::string out = usb ? id.substr(0, 13) : id.substr(0, 9);
+        size_t pos = usb ? 13 : 9;
         bool recognized = false;
         bool valid = true;
         while (pos < id.size()) {
@@ -3341,11 +3359,12 @@ void AddDeviceMapScsiPlan(Plan& plan, const std::string& seedUtf8) {
 }
 
 std::string RewriteDiskIdentityText(const std::string& text, const DiskPnpIdentity& idn) {
-    size_t pos = FindFoldAscii(text, "SCSI\\Disk");
-    if (pos == std::string::npos) {
-        pos = FindFoldAscii(text, "SCSI\\");
-        if (pos == std::string::npos) return text;
+    size_t pos = std::string::npos;
+    for (const char* needle : {"SCSI\\Disk", "SCSI\\", "USBSTOR\\Disk", "USBSTOR\\"}) {
+        const size_t p = FindFoldAscii(text, needle);
+        if (p != std::string::npos && (pos == std::string::npos || p < pos)) pos = p;
     }
+    if (pos == std::string::npos) return text;
     const std::string tail = text.substr(pos);
     const std::string rewritten = RewriteDiskHardwareId(tail, idn);
     if (rewritten == tail) return text;
@@ -3420,6 +3439,233 @@ bool IsStorageControllerIdentifierValue(const std::wstring& name) {
 
 std::string DerivedStorageControllerValue(const std::string& seed, const std::string& orig) {
     return DerivedStoragePattern(seed, "adapter-serial", orig);
+}
+
+std::wstring LowerAscii(std::wstring s);
+
+// ---------------------------------------------------------------------------
+// Disk/volume identity helpers (v5 disk/volume full coverage layer)
+// ---------------------------------------------------------------------------
+// Serial derivation mirrors OemCfgFilter.c OemCfgFilterDeriveSerial() exactly
+// (same "serial" pattern domain, bounded manufacturer prefix, NVMe OUI-style
+// prefix, all-hex shape preservation) so registry/service/USB serial copies
+// agree with the runtime disk filter and USBSTOR/SCSI serial values.
+bool StorageSerialIsAlnum(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+bool StorageSerialIsHexAlnum(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+}
+
+bool StorageSerialIsNvmeOuiStyle(const std::string& s) {
+    if (s.size() < 19) return false;
+    for (size_t i = 0; i < 19; ++i) {
+        const size_t groupPos = i % 5;
+        if (groupPos == 4) {
+            if (s[i] != '_') return false;
+        } else if (!StorageSerialIsHexAlnum(s[i])) {
+            return false;
+        }
+    }
+    for (size_t i = 19; i < s.size(); ++i) {
+        if (StorageSerialIsAlnum(s[i])) return false;
+    }
+    return true;
+}
+
+bool StorageSerialIsPlaceholder(const std::string& s) {
+    static const char* const kPlaceholders[] = {
+        "to be filled", "not applicable", "not specified", "unknown",
+        "none", "default", "placeholder", "n/a", "tbd", "o.e.m",
+        "serial number", "system serial", "chassis serial", "baseboard serial"};
+    size_t alnum = 0;
+    char first = 0;
+    bool same = true;
+    for (char c : s) {
+        if (!StorageSerialIsAlnum(c)) continue;
+        if (alnum == 0) first = c;
+        else if (c != first) same = false;
+        ++alnum;
+    }
+    if (alnum == 0 || same) return true;
+    for (const char* ph : kPlaceholders) {
+        if (ContainsFold(s, ph)) return true;
+    }
+    return false;
+}
+
+size_t StorageSerialPrefixAlnum(const std::string& s) {
+    size_t alnum = 0;
+    for (char c : s) if (StorageSerialIsAlnum(c)) alnum++;
+    if (alnum == 0 || alnum < 8) return 0;
+    if (StorageSerialIsPlaceholder(s)) return 0;
+    size_t maxPrefix = StorageSerialIsNvmeOuiStyle(s) ? 8 : 6;
+    if (maxPrefix > alnum / 2) maxPrefix = alnum / 2;
+    return maxPrefix;
+}
+
+char StorageSerialNextChar(char c, bool hexOnly) {
+    if (c >= '0' && c <= '9') return c == '9' ? '0' : static_cast<char>(c + 1);
+    if (c >= 'A' && c <= 'Z') {
+        if (hexOnly) return c >= 'F' ? 'A' : static_cast<char>(c + 1);
+        return c == 'Z' ? 'A' : static_cast<char>(c + 1);
+    }
+    if (c >= 'a' && c <= 'z') {
+        if (hexOnly) return c >= 'f' ? 'a' : static_cast<char>(c + 1);
+        return c == 'z' ? 'a' : static_cast<char>(c + 1);
+    }
+    return c;
+}
+
+std::string DerivedStorageSerial(const std::string& seed, const std::string& orig) {
+    if (orig.empty()) return orig;
+    std::string out = DerivedStoragePattern(seed, "serial", orig);
+    bool hexOnly = true;
+    bool anyAlnum = false;
+    for (char c : orig) {
+        if (!StorageSerialIsAlnum(c)) continue;
+        anyAlnum = true;
+        if (!StorageSerialIsHexAlnum(c)) hexOnly = false;
+    }
+    if (!anyAlnum) return out;
+    const size_t preserve = StorageSerialPrefixAlnum(orig);
+    size_t seen = 0;
+    for (size_t i = 0; i < orig.size(); ++i) {
+        if (!StorageSerialIsAlnum(orig[i])) continue;
+        if (seen < preserve) {
+            out[i] = orig[i];
+        } else if (hexOnly) {
+            if (orig[i] >= 'A' && orig[i] <= 'F') out[i] = static_cast<char>('A' + ((out[i] - 'A') % 6));
+            else if (orig[i] >= 'a' && orig[i] <= 'f') out[i] = static_cast<char>('a' + ((out[i] - 'a') % 6));
+        }
+        seen++;
+    }
+    if (out == orig && seen > preserve) {
+        size_t idx = 0;
+        for (size_t i = 0; i < orig.size(); ++i) {
+            if (!StorageSerialIsAlnum(orig[i])) continue;
+            if (idx == preserve) {
+                out[i] = StorageSerialNextChar(orig[i], hexOnly);
+                break;
+            }
+            idx++;
+        }
+    }
+    return out;
+}
+
+// Derived 4-byte MBR disk signature mirroring driver OemCfgFilterFillBytes
+// ("disk-sig") exactly: SHA-256("hwidlab/disk-bytes/v1/disk-sig:" + seed +
+// ":" + 4 signature bytes), first 4 bytes.
+Bytes DerivedDiskSignatureBytes(const std::string& seed, const Bytes& sig4) {
+    std::string input = "hwidlab/disk-bytes/v1/disk-sig:" + seed + ":";
+    input.append(reinterpret_cast<const char*>(sig4.data()), sig4.size());
+    const Hash32 h = Sha256(input);
+    return Bytes(h.begin(), h.begin() + 4);
+}
+
+// Derive a volume-GUID alias replacement for a core GUID string (36 chars,
+// no braces). Uses the shared MountedDevices map when available (GPT alias ->
+// filter disk-part derivation, or MBR/path alias -> volume-guid domain), and
+// falls back to the same volume-guid domain for unmapped aliases.
+std::wstring DerivedVolumeGuidCore(const std::string& seed,
+                                   const std::map<std::wstring, std::wstring>& volumeMap,
+                                   const std::wstring& oldCore) {
+    const std::wstring oldLower = LowerAscii(oldCore);
+    auto it = volumeMap.find(oldLower);
+    if (it != volumeMap.end() && !it->second.empty()) return it->second;
+    Uuid16 orig{};
+    if (!ParseGuidCanonicalW(oldCore, orig)) return oldCore;
+    Uuid16 derived = DeriveUuidStruct(seed, "volume-guid:" + WideToUtf8(oldLower));
+    return FormatGuidStructW(derived, false, false);
+}
+
+// Rewrite every braced canonical GUID token in text that is either in
+// volumeMap or (when allowFallback) a Volume-style GUID alias.
+std::wstring RewriteVolumeGuidsInText(const std::wstring& text, const std::string& seed,
+                                      const std::map<std::wstring, std::wstring>& volumeMap,
+                                      bool allowFallback, bool allBracedGuids = false) {
+    std::wstring out = text;
+    size_t pos = 0;
+    while ((pos = out.find(L'{', pos)) != std::wstring::npos) {
+        if (pos + 37 >= out.size() || out[pos + 37] != L'}') { pos++; continue; }
+        const std::wstring core = out.substr(pos + 1, 36);
+        Uuid16 parsed{};
+        if (!ParseGuidCanonicalW(core, parsed)) { pos++; continue; }
+        const std::wstring lower = LowerAscii(core);
+        bool mapped = volumeMap.find(lower) != volumeMap.end();
+        bool volumeContext = false;
+        if (!mapped && allowFallback) {
+            // Accept explicit Volume{...} / Volume_ / Volume# prefixes and
+            // standalone GUIDs in known MountPoints2/key contexts.
+            const size_t checkStart = pos >= 16 ? pos - 16 : 0;
+            const std::wstring pre = LowerAscii(out.substr(checkStart, pos - checkStart));
+            volumeContext = (pos >= 6 && _wcsnicmp(out.c_str() + pos - 6, L"Volume", 6) == 0) ||
+                            pre.find(L"volume") != std::wstring::npos ||
+                            pre.find(L"volume_") != std::wstring::npos ||
+                            pre.find(L"volume#") != std::wstring::npos;
+        }
+        if (mapped || volumeContext || (allowFallback && allBracedGuids)) {
+            const std::wstring derivedCore = DerivedVolumeGuidCore(seed, volumeMap, core);
+            bool upper = false;
+            for (wchar_t c : core) if (c >= L'A' && c <= L'F') { upper = true; break; }
+            Uuid16 derived{};
+            if (ParseGuidCanonicalW(derivedCore, derived)) {
+                const std::wstring formatted = FormatGuidStructW(derived, false, upper);
+                out.replace(pos + 1, 36, formatted);
+            }
+        }
+        pos += 38;
+    }
+    return out;
+}
+
+// Derive a MountedDevices binary volume-ID blob (shared helper for tests,
+// consistency and future boot-time/on-disk-coordinated modes). GPT blobs are
+// DMIO:ID: + derived disk-part GUID; MBR blobs derive the 4-byte disk
+// signature and keep the 8-byte partition offset; UTF-16 device-path blobs
+// rewrite embedded Volume{GUID} tokens. NOTE: CfgCtl intentionally does not
+// write these derived blobs into MountedDevices while the on-disk GPT/MBR
+// still holds original IDs: the boot-time mount manager matches them before
+// the manual Phase 2 disk filter loads, so rewriting them persistently would
+// break volume mounting (boot safety). This helper is exercised by selftests
+// and documented as the safe pure mapping.
+bool DeriveMountedVolumeBlob(const std::string& seed,
+                             const std::map<std::wstring, std::wstring>* volumeMap,
+                             const Bytes& blob, Bytes& out) {
+    static const std::map<std::wstring, std::wstring> kEmpty;
+    const auto& map = volumeMap ? *volumeMap : kEmpty;
+    if (MountedVolumeBlobIsGpt(blob)) {
+        Uuid16 orig{};
+        std::memcpy(orig.data(), blob.data() + 8, 16);
+        if (GuidIsZero(orig)) return false;
+        const Uuid16 derived = DeriveFilterDiskPartGuid(seed, orig);
+        out = blob;
+        std::memcpy(out.data() + 8, derived.data(), 16);
+        return out != blob;
+    }
+    if (MountedVolumeBlobIsMbr(blob)) {
+        Bytes sig(blob.begin(), blob.begin() + 4);
+        Bytes dsig = DerivedDiskSignatureBytes(seed, sig);
+        out = blob;
+        std::memcpy(out.data(), dsig.data(), 4);
+        return out != blob;
+    }
+    if (MountedVolumeBlobIsPath(blob)) {
+        std::wstring text;
+        try {
+            text = BytesToWString(blob);
+        } catch (const std::exception&) {
+            return false;
+        }
+        if (text.find(L'{') == std::wstring::npos) return false;
+        const std::wstring rewritten = RewriteVolumeGuidsInText(text, seed, map, true);
+        if (rewritten == text) return false;
+        out = WStringToBytes(rewritten);
+        return out.size() == blob.size() && out != blob;
+    }
+    return false;
 }
 
 // Display identity is kept consistent with the decoy PCI identity selected
@@ -7270,6 +7516,12 @@ std::wstring RegValueLogName(const std::wstring& subkey, const std::wstring& nam
     if (_wcsicmp(subkey.c_str(), kMountedDevicesKey) == 0 && IsMountedVolumeAliasValueName(name)) {
         return L"<volume-guid-alias>";
     }
+    if ((_wcsicmp(subkey.c_str(), L"SYSTEM\\CurrentControlSet\\Enum\\STORAGE") == 0 ||
+         subkey.find(L"\\Enum\\STORAGE\\") != std::wstring::npos) &&
+        _wcsicmp(name.c_str(), L"FriendlyName") == 0) {
+        return L"<volume-friendly-name>";
+    }
+    if (_wcsicmp(name.c_str(), L"ContainerID") == 0) return L"ContainerID";
     return name;
 }
 
@@ -7284,6 +7536,50 @@ bool IsCpuIdentityLogValue(const std::wstring& subkey, const std::wstring& name)
     }
     if (_wcsicmp(subkey.c_str(), kSessionManagerEnvKey) == 0 && IsCpuEnvValueName(name)) return true;
     return false;
+}
+
+// Sanitize registry paths before printing/logging: never echo raw UUIDs,
+// volume GUIDs, device instance paths, serials or model-bearing key names.
+std::wstring RegLogSubkey(const std::wstring& subkey) {
+    std::wstring s = subkey;
+    // Replace braced canonical GUID segments with a placeholder.
+    size_t pos = 0;
+    while ((pos = s.find(L'{', pos)) != std::wstring::npos) {
+        if (pos + 37 < s.size() && s[pos + 37] == L'}') {
+            std::wstring core = s.substr(pos + 1, 36);
+            Uuid16 parsed{};
+            if (ParseGuidCanonicalW(core, parsed)) {
+                s.replace(pos, 38, L"{guid}");
+                pos += 6;
+                continue;
+            }
+        }
+        pos++;
+    }
+    const std::wstring lower = LowerAscii(s);
+    struct RootPrefix { const wchar_t* prefix; };
+    static const RootPrefix kRoots[] = {
+        {L"system\\currentcontrolset\\enum\\scsi"},
+        {L"system\\currentcontrolset\\enum\\storage"},
+        {L"system\\currentcontrolset\\enum\\usb"},
+        {L"system\\currentcontrolset\\enum\\usbstor"},
+        {L"system\\currentcontrolset\\control\\deviceclasses"},
+        {L"system\\currentcontrolset\\control\\devicecontainers"},
+        {L"system\\currentcontrolset\\control\\class"},
+        {L"software\\microsoft\\windows nt\\currentversion\\networkcards"}};
+    for (const RootPrefix& r : kRoots) {
+        const size_t n = std::wcslen(r.prefix);
+        if (lower.size() >= n && lower.compare(0, n, r.prefix) == 0) {
+            if (lower.size() == n) return s;
+            return s.substr(0, n) + L"\\<redacted>";
+        }
+    }
+    size_t mp = lower.find(L"\\mountpoints2");
+    if (mp != std::wstring::npos) {
+        mp += std::wcslen(L"\\mountpoints2");
+        if (mp < s.size()) return s.substr(0, mp) + L"\\<redacted>";
+    }
+    return s;
 }
 
 void AddStorageControllerIdentifierPlan(Plan& plan, const std::wstring& keyPath,
@@ -8334,7 +8630,8 @@ void AddOneSettingsPlan(Plan& plan, const std::string& telemetryValue) {
 // still matches the on-disk ID before the runtime filter loads, and \DosDevices
 // drive-letter entries are never touched. Each move is two ordinary reg journal
 // records (delete old, add new) so restore reverses them cleanly.
-void AddMountedVolumeAliasPlan(Plan& plan, const std::string& seedUtf8) {
+void AddMountedVolumeAliasPlan(Plan& plan, const std::string& seedUtf8,
+                               std::map<std::wstring, std::wstring>* guidMap) {
     std::vector<RegEnumEntry> values = RegEnumValues(kMountedDevicesKey);
     if (values.empty()) return;
     std::sort(values.begin(), values.end(), [](const RegEnumEntry& a, const RegEnumEntry& b) {
@@ -8389,6 +8686,11 @@ void AddMountedVolumeAliasPlan(Plan& plan, const std::string& seedUtf8) {
             }
         }
         if (newName.empty()) continue;
+        if (guidMap != nullptr) {
+            MountedVolumeAlias newAlias;
+            if (ParseMountedVolumeAliasName(newName, newAlias))
+                (*guidMap)[LowerAscii(alias.guidText)] = newAlias.guidText;
+        }
         RegValue oldVal = RegQueryValue(kMountedDevicesKey, v.name);
         if (!oldVal.exists || oldVal.type != REG_BINARY) continue;
         if (RegQueryValue(kMountedDevicesKey, newName).exists) continue;
@@ -8408,6 +8710,551 @@ void AddMountedVolumeAliasPlan(Plan& plan, const std::string& seedUtf8) {
         add.newData = oldVal.data;
         plan.regs.push_back(std::move(add));
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Disk/volume registry scrub layers (v5 disk/volume full coverage)
+// ---------------------------------------------------------------------------
+
+const wchar_t* const kEnumStorageKey = L"SYSTEM\\CurrentControlSet\\Enum\\STORAGE";
+const wchar_t* const kDeviceContainersKey =
+    L"SYSTEM\\CurrentControlSet\\Control\\DeviceContainers";
+const wchar_t* const kDeviceClassesKey =
+    L"SYSTEM\\CurrentControlSet\\Control\\DeviceClasses";
+const wchar_t* const kVolumeClassGuid = L"{71a27cdd-812a-11d0-bec7-08002be2092f}";
+const wchar_t* const kDiskInterfaceClassGuid = L"{53f56307-b6bf-11d0-94f2-00a0c91efb8b}";
+const wchar_t* const kVolumeInterfaceClassGuid = L"{53f5630d-b6bf-11d0-94f2-00a0c91efb8b}";
+const wchar_t* const kMountPoints2Suffix =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2";
+const wchar_t* const kStorageServiceEnumNames[] = {
+    L"disk", L"partmgr", L"EhStorClass", L"volsnap", L"volmgr", L"volmgrx",
+    L"storport", L"stornvme", L"storahci", L"USBSTOR", L"UASPStor"};
+
+bool HasPlannedRegValue(const Plan& plan, const std::wstring& subkey, const std::wstring& name) {
+    for (const RegChange& c : plan.regs) {
+        if (_wcsicmp(c.subkey.c_str(), subkey.c_str()) == 0 &&
+            _wcsicmp(c.name.c_str(), name.c_str()) == 0) return true;
+    }
+    return false;
+}
+
+bool AddRegChangeFromOld(Plan& plan, const std::wstring& subkey, const std::wstring& name,
+                         const RegValue& old, DWORD type, const Bytes& newData) {
+    if (!old.exists || old.type != type || old.data == newData) return false;
+    if (HasPlannedRegValue(plan, subkey, name)) return false;
+    RegChange change;
+    change.subkey = subkey;
+    change.name = name;
+    change.old = old;
+    change.type = type;
+    change.newData = newData;
+    plan.regs.push_back(std::move(change));
+    return true;
+}
+
+// Build a disk PnP identity from a device path (SCSI\Disk&Ven_...&Prod_...&Rev_...
+// or USBSTOR\Disk&...) when no Enum\SCSI FriendlyName context is available.
+bool BuildDiskIdentityFromPathText(const std::string& seed, const std::string& text,
+                                   DiskPnpIdentity& idn, std::string& derivedModel) {
+    size_t diskPos = FindFoldAscii(text, "Disk&");
+    if (diskPos == std::string::npos) return false;
+    const std::string body = text.substr(diskPos);
+    std::string oldVendor, oldProduct, oldRev;
+    if (!ParseDiskScsiIdParts("SCSI\\" + body, oldVendor, oldProduct, oldRev)) return false;
+    if (oldProduct.empty()) return false;
+    std::string decoded = oldProduct;
+    for (char& c : decoded) if (c == '_') c = ' ';
+    derivedModel = DiskProductToken(seed, decoded);
+    if (derivedModel.empty()) return false;
+    idn.modelEnc = EncodeDiskHardwareToken(derivedModel);
+    idn.vendorEnc = DerivedDiskVendorId(derivedModel);
+    idn.vendorPad8 = FitDiskHardwareWidth(idn.vendorEnc, 8);
+    idn.oldFriendlyEnc = EncodeDiskHardwareToken(decoded);
+    idn.oldProductEnc = EncodeDiskHardwareToken(oldProduct);
+    idn.oldVendorPad8 = FitDiskHardwareWidth(EncodeDiskHardwareToken(oldVendor), 8);
+    idn.oldRev = oldRev;
+    idn.revision = DerivedDiskRevision(seed, oldRev, decoded, "");
+    return true;
+}
+
+std::string RewriteUsbStoragePath(const std::string& seed, const std::string& token,
+                                  const std::map<std::wstring, DiskPnpIdentity>* diskMap) {
+    if (!StartsWithFoldAscii(token, "USBSTOR\\")) return token;
+    const size_t slash = token.find('\\', 8);
+    const std::string devPart = token.substr(8, slash == std::string::npos ? std::string::npos
+                                                                            : slash - 8);
+    const std::string suffix = slash == std::string::npos ? std::string() : token.substr(slash);
+    std::string derivedModel;
+    DiskPnpIdentity idn;
+    bool haveIdn = false;
+    if (diskMap != nullptr) {
+        auto it = diskMap->find(LowerAscii(AsciiToWide(devPart)));
+        if (it != diskMap->end()) {
+            idn = it->second;
+            haveIdn = true;
+        }
+    }
+    if (!haveIdn) {
+        haveIdn = BuildDiskIdentityFromPathText(seed, "USBSTOR\\" + devPart, idn, derivedModel);
+    }
+    std::string newDev = haveIdn ? RewriteDiskHardwareId("USBSTOR\\" + devPart, idn)
+                                 : "USBSTOR\\" + devPart;
+    if (StartsWithFoldAscii(newDev, "USBSTOR\\")) newDev = newDev.substr(8);
+    else newDev = devPart;
+    std::string newSuffix = suffix;
+    if (suffix.size() > 1) {
+        const std::string inst = suffix.substr(1);
+        const size_t lastAmp = inst.rfind('&');
+        std::string serialPart = inst;
+        std::string tail;
+        if (lastAmp != std::string::npos && lastAmp + 1 < inst.size()) {
+            bool digits = true;
+            for (size_t i = lastAmp + 1; i < inst.size(); ++i) {
+                if (inst[i] < '0' || inst[i] > '9') { digits = false; break; }
+            }
+            if (digits) {
+                serialPart = inst.substr(0, lastAmp);
+                tail = inst.substr(lastAmp);
+            }
+        }
+        if (!serialPart.empty() && serialPart.find('&') == std::string::npos) {
+            size_t alnum = 0;
+            for (char c : serialPart) if (StorageSerialIsAlnum(c)) alnum++;
+            if (alnum >= 4) {
+                const std::string newSerial = DerivedStorageSerial(seed, serialPart);
+                if (newSerial != serialPart) newSuffix = "\\" + newSerial + tail;
+            }
+        }
+    }
+    return "USBSTOR\\" + newDev + newSuffix;
+}
+
+// Rewrite embedded SCSI/USBSTOR device paths and volume-GUID tokens in a
+// string using the disk identity map + volume alias map. Works on UTF-8 text
+// (service Enum values, registry string values).
+std::string RewriteStorageIdentityString(
+    const std::string& seed, const std::string& input,
+    const std::map<std::wstring, DiskPnpIdentity>& diskMap,
+    const std::map<std::wstring, std::wstring>& volumeMap, bool rewriteVolumes = true) {
+    std::wstring text = AsciiToWide(input);
+    // Values may contain non-ASCII UTF-8; do volume rewrite in wide space only
+    // when the string is pure ASCII (storage paths are ASCII); otherwise fall
+    // back to UTF-8 round-trip via WideToUtf8/Utf8ToWide.
+    if (!input.empty()) {
+        bool ascii = true;
+        for (unsigned char c : input) if (c >= 0x80) { ascii = false; break; }
+        if (!ascii) {
+            try { text = Utf8ToWide(input); } catch (const std::exception&) { text = AsciiToWide(input); }
+        }
+    }
+    if (rewriteVolumes) text = RewriteVolumeGuidsInText(text, seed, volumeMap, true, false);
+    std::string work;
+    try { work = WideToUtf8(text); } catch (const std::exception&) { work = input; }
+    size_t pos = 0;
+    while (pos < work.size()) {
+        size_t hit = std::string::npos;
+        const bool usb = StartsWithFoldAscii(work.substr(pos), "USBSTOR\\");
+        if (usb) hit = pos;
+        else {
+            size_t s1 = FindFoldAscii(work.substr(pos), "USBSTOR\\");
+            size_t s2 = FindFoldAscii(work.substr(pos), "SCSI\\");
+            size_t rel = std::min(s1, s2);
+            if (rel != std::string::npos) hit = pos + rel;
+        }
+        if (hit == std::string::npos) break;
+        size_t end = hit;
+        while (end < work.size() && work[end] != ' ' && work[end] != '\t' &&
+               work[end] != '\r' && work[end] != '\n') end++;
+        const std::string token = work.substr(hit, end - hit);
+        std::string repl;
+        if (StartsWithFoldAscii(token, "USBSTOR\\")) {
+            repl = RewriteUsbStoragePath(seed, token, &diskMap);
+        } else {
+            const size_t slash = token.find('\\', 5);
+            const std::string devKey = token.substr(5, slash == std::string::npos
+                                                          ? std::string::npos : slash - 5);
+            const std::string suffix = slash == std::string::npos ? std::string()
+                                                                  : token.substr(slash);
+            std::string derivedModel;
+            DiskPnpIdentity idn;
+            bool haveIdn = false;
+            auto it = diskMap.find(LowerAscii(AsciiToWide(devKey)));
+            if (it != diskMap.end()) { idn = it->second; haveIdn = true; }
+            if (!haveIdn)
+                haveIdn = BuildDiskIdentityFromPathText(seed, "SCSI\\" + devKey, idn, derivedModel);
+            if (haveIdn) {
+                std::string newDev = RewriteDiskHardwareId("SCSI\\" + devKey, idn);
+                if (StartsWithFoldAscii(newDev, "SCSI\\")) newDev = newDev.substr(5);
+                repl = "SCSI\\" + newDev + suffix;
+            } else {
+                repl = token;
+            }
+        }
+        if (repl != token) work.replace(hit, end - hit, repl);
+        pos = hit + (repl.empty() ? 1 : repl.size());
+    }
+    try { return WideToUtf8(Utf8ToWide(work)); } catch (const std::exception&) {
+        return WideToUtf8(Utf8ToWide(AsciiToWide(work)));
+    }
+}
+
+bool RewriteRegValueDataForDiskVolume(const std::string& seed, DWORD type, const Bytes& oldData,
+                                      const std::map<std::wstring, DiskPnpIdentity>& diskMap,
+                                      const std::map<std::wstring, std::wstring>& volumeMap,
+                                      bool allowFallbackVolume, bool allBracedGuids,
+                                      Bytes& newData) {
+    auto rewriteOne = [&](const std::wstring& text, std::wstring& out) {
+        std::wstring work = RewriteVolumeGuidsInText(text, seed, volumeMap, allowFallbackVolume,
+                                                     allBracedGuids);
+        std::string u;
+        try { u = WideToUtf8(work); } catch (const std::exception&) { return false; }
+        if (u.find("SCSI\\") == std::string::npos && u.find("scsi\\") == std::string::npos &&
+            u.find("USBSTOR\\") == std::string::npos && u.find("usbstor\\") == std::string::npos) {
+            out = work;
+            return out != text;
+        }
+        const std::string rw = RewriteStorageIdentityString(seed, u, diskMap, volumeMap, false);
+        if (rw == u) { out = work; return out != text; }
+        try { out = Utf8ToWide(rw); } catch (const std::exception&) { out = work; return false; }
+        return out != text;
+    };
+    if (type == REG_SZ || type == REG_EXPAND_SZ) {
+        const std::wstring text = RegStringFromBytes(oldData);
+        std::wstring out;
+        if (!rewriteOne(text, out)) return false;
+        newData = RegStringBytes(out);
+        return newData != oldData;
+    }
+    if (type == REG_MULTI_SZ) {
+        std::vector<std::wstring> items;
+        try { items = ParseMultiSzList(oldData); } catch (const std::exception&) { return false; }
+        bool changed = false;
+        for (std::wstring& item : items) {
+            std::wstring out;
+            if (rewriteOne(item, out)) {
+                item = std::move(out);
+                changed = true;
+            }
+        }
+        if (!changed) return false;
+        newData = EncodeMultiSzList(items);
+        return newData != oldData;
+    }
+    return false;
+}
+
+// Recurse into a registry key's string/multi-string values and rewrite embedded
+// disk device paths / derived volume GUIDs. Binary values (Properties blobs)
+// and protected subkeys are left untouched; each change is journaled as a reg
+// record (old bytes + type) for exact restore.
+int ScrubStringValuesInKeyTree(Plan& plan, const std::string& seed,
+                               const std::map<std::wstring, DiskPnpIdentity>& diskMap,
+                               const std::map<std::wstring, std::wstring>& volumeMap,
+                               const std::wstring& keyPath, int depth,
+                               bool allowFallbackVolume) {
+    int changed = 0;
+    std::vector<RegEnumEntry> values;
+    const bool writable = RegKeyWritable(keyPath);
+    try { values = RegEnumValues(keyPath); } catch (const std::exception&) { return 0; }
+    for (const RegEnumEntry& e : values) {
+        if (!writable) break;
+        if (e.type != REG_SZ && e.type != REG_EXPAND_SZ && e.type != REG_MULTI_SZ) continue;
+        Bytes newData;
+        if (!RewriteRegValueDataForDiskVolume(seed, e.type, e.data, diskMap, volumeMap,
+                                              allowFallbackVolume, false, newData)) continue;
+        RegValue old;
+        old.exists = true;
+        old.type = e.type;
+        old.data = e.data;
+        if (AddRegChangeFromOld(plan, keyPath, e.name, old, e.type, newData)) changed++;
+    }
+    if (depth <= 0) return changed;
+    std::vector<std::wstring> subs;
+    try { subs = RegEnumSubkeys(keyPath); } catch (const std::exception&) { return changed; }
+    for (const std::wstring& sub : subs) {
+        if (_wcsicmp(sub.c_str(), L"Properties") == 0 ||
+            _wcsicmp(sub.c_str(), L"Configuration") == 0) continue;
+        changed += ScrubStringValuesInKeyTree(plan, seed, diskMap, volumeMap,
+                                              keyPath + L"\\" + sub, depth - 1,
+                                              allowFallbackVolume);
+    }
+    return changed;
+}
+
+// Services\disk|partmgr|EhStorClass|...\Enum values are persistent PnP device
+// instance path lists. The kernel-enumerated Enum instance key path itself is
+// not renamed (breaks live binding; recreated at reboot), but these cached
+// service Enum path strings are scrubbed with the same derived model/revision
+// and USB serial as every other surface. Journaled/restored exactly.
+int AddStorageServiceEnumPlan(Plan& plan, const std::string& seed,
+                              const std::map<std::wstring, DiskPnpIdentity>& diskMap,
+                              const std::map<std::wstring, std::wstring>& volumeMap) {
+    int changed = 0;
+    for (const wchar_t* svc : kStorageServiceEnumNames) {
+        const std::wstring keyPath = std::wstring(L"SYSTEM\\CurrentControlSet\\Services\\") +
+                                     svc + L"\\Enum";
+        std::vector<RegEnumEntry> values;
+        if (!RegKeyWritable(keyPath)) continue;
+        try { values = RegEnumValues(keyPath); } catch (const std::exception&) { continue; }
+        for (const RegEnumEntry& e : values) {
+            if (e.type != REG_SZ && e.type != REG_EXPAND_SZ) continue;
+            if (_wcsicmp(e.name.c_str(), L"Count") == 0 ||
+                _wcsicmp(e.name.c_str(), L"NextInstance") == 0) continue;
+            const std::wstring oldText = RegStringFromBytes(e.data);
+            const std::string oldUtf8 = WideToUtf8(oldText);
+            const std::string newUtf8 = RewriteStorageIdentityString(
+                seed, oldUtf8, diskMap, volumeMap);
+            if (newUtf8 == oldUtf8) continue;
+            Bytes newData = RegStringBytes(Utf8ToWide(newUtf8));
+            RegValue old;
+            old.exists = true;
+            old.type = e.type;
+            old.data = e.data;
+            if (AddRegChangeFromOld(plan, keyPath, e.name, old, e.type, newData)) changed++;
+        }
+    }
+    return changed;
+}
+
+// Enum\STORAGE\Volume(+VolumeSnapshot), DeviceClasses disk/volume interface
+// keys, volume class keys and volsnap/volmgr service trees contain cached
+// volume-GUID / disk-path strings. Interface/PnP key *names* remain
+// kernel/bus-enumerated (renaming breaks live interfaces and is recreated on
+// reboot); value data copies are scrubbed/journaled here.
+int AddStoragePnpKeyScrubPlan(Plan& plan, const std::string& seed,
+                              const std::map<std::wstring, DiskPnpIdentity>& diskMap,
+                              const std::map<std::wstring, std::wstring>& volumeMap) {
+    int changed = 0;
+    for (const wchar_t* root : {kEnumStorageKey}) {
+        for (const wchar_t* kind : {L"Volume", L"VolumeSnapshot"}) {
+            const std::wstring rootPath = std::wstring(root) + L"\\" + kind;
+            std::vector<std::wstring> insts;
+            try { insts = RegEnumSubkeys(rootPath); } catch (const std::exception&) { continue; }
+            for (const std::wstring& inst : insts) {
+                changed += ScrubStringValuesInKeyTree(plan, seed, diskMap, volumeMap,
+                                                      rootPath + L"\\" + inst, 2, true);
+            }
+        }
+    }
+    for (const wchar_t* iface : {kDiskInterfaceClassGuid, kVolumeInterfaceClassGuid}) {
+        const std::wstring rootPath = std::wstring(kDeviceClassesKey) + L"\\" + iface;
+        std::vector<std::wstring> subs;
+        try { subs = RegEnumSubkeys(rootPath); } catch (const std::exception&) { continue; }
+        for (const std::wstring& sub : subs) {
+            changed += ScrubStringValuesInKeyTree(plan, seed, diskMap, volumeMap,
+                                                  rootPath + L"\\" + sub, 2, true);
+        }
+    }
+    {
+        const std::wstring classRoot = std::wstring(L"SYSTEM\\CurrentControlSet\\Control\\Class\\") +
+                                       kVolumeClassGuid;
+        std::vector<std::wstring> subs;
+        try { subs = RegEnumSubkeys(classRoot); } catch (const std::exception&) {}
+        for (const std::wstring& sub : subs) {
+            changed += ScrubStringValuesInKeyTree(plan, seed, diskMap, volumeMap,
+                                                  classRoot + L"\\" + sub, 2, true);
+        }
+    }
+    for (const wchar_t* svc : {L"volsnap", L"volmgr", L"volmgrx"}) {
+        const std::wstring svcRoot = std::wstring(L"SYSTEM\\CurrentControlSet\\Services\\") + svc;
+        changed += ScrubStringValuesInKeyTree(plan, seed, diskMap, volumeMap, svcRoot, 3, true);
+    }
+    return changed;
+}
+
+// ContainerID values (USB/disk/volume/device containers) are derived per
+// original GUID and matching Control\DeviceContainers\<GUID> key trees are
+// moved to the same derived GUID (journaled keytree move). Values inside the
+// container tree are scrubbed for volume GUID/disk-path copies.
+int AddContainerIdPlan(Plan& plan, const std::string& seed,
+                       const std::map<std::wstring, DiskPnpIdentity>& diskMap,
+                       const std::map<std::wstring, std::wstring>& volumeMap) {
+    int changed = 0;
+    const std::wstring enumRoot = L"SYSTEM\\CurrentControlSet\\Enum";
+    std::map<std::wstring, std::wstring> containerMap;  // old core lower -> new core upper/lower
+    std::vector<std::wstring> buses;
+    try { buses = RegEnumSubkeys(enumRoot); } catch (const std::exception&) { return 0; }
+    for (const std::wstring& bus : buses) {
+        std::vector<std::wstring> devs;
+        try { devs = RegEnumSubkeys(enumRoot + L"\\" + bus); } catch (const std::exception&) { continue; }
+        for (const std::wstring& dev : devs) {
+            const std::wstring devPath = enumRoot + L"\\" + bus + L"\\" + dev;
+            std::vector<std::wstring> insts;
+            try { insts = RegEnumSubkeys(devPath); } catch (const std::exception&) { continue; }
+            for (const std::wstring& inst : insts) {
+                const std::wstring instPath = devPath + L"\\" + inst;
+                if (!RegKeyWritable(instPath)) continue;
+                RegValue cid;
+                try { cid = RegQueryValue(instPath, L"ContainerID"); } catch (const std::exception&) { continue; }
+                if (!cid.exists || cid.type != REG_SZ) continue;
+                std::wstring text = RegStringFromBytes(cid.data);
+                if (text.size() == 38 && text.front() == L'{' && text.back() == L'}')
+                    text = text.substr(1, 36);
+                Uuid16 orig{};
+                if (!ParseGuidCanonicalW(text, orig)) continue;
+                const std::wstring lower = LowerAscii(text);
+                std::wstring derivedCore;
+                auto it = containerMap.find(lower);
+                if (it != containerMap.end()) {
+                    derivedCore = it->second;
+                } else {
+                    const Uuid16 derived = DeriveUuidStruct(seed, "container-id:" + WideToUtf8(lower));
+                    derivedCore = FormatGuidStructW(derived, false, false);
+                    containerMap[lower] = derivedCore;
+                }
+                std::wstring newText = RegStringFromBytes(cid.data);
+                const bool braces = newText.size() == 38;
+                const bool upper = GuidTextHasUpper(text);
+                Uuid16 derivedStruct{};
+                if (!ParseGuidCanonicalW(derivedCore, derivedStruct)) continue;
+                newText = FormatGuidStructW(derivedStruct, braces, upper);
+                if (newText == RegStringFromBytes(cid.data)) continue;
+                AddRegPlan(plan, instPath, L"ContainerID", WideToUtf8(newText));
+                changed++;
+            }
+        }
+    }
+    // Move matching DeviceContainers keys.
+    std::vector<std::wstring> containers;
+    try { containers = RegEnumSubkeys(kDeviceContainersKey); } catch (const std::exception&) {}
+    for (const std::wstring& name : containers) {
+        std::wstring core = name;
+        bool braces = false;
+        if (core.size() == 38 && core.front() == L'{' && core.back() == L'}') {
+            core = core.substr(1, 36);
+            braces = true;
+        }
+        Uuid16 orig{};
+        if (!ParseGuidCanonicalW(core, orig)) continue;
+        const std::wstring lower = LowerAscii(core);
+        auto it = containerMap.find(lower);
+        if (it == containerMap.end()) continue;
+        Uuid16 derived{};
+        if (!ParseGuidCanonicalW(it->second, derived)) continue;
+        std::wstring newName = FormatGuidStructW(derived, braces, GuidTextHasUpper(core));
+        if (newName == name) continue;
+        const std::wstring oldPath = std::wstring(kDeviceContainersKey) + L"\\" + name;
+        const std::wstring newPath = std::wstring(kDeviceContainersKey) + L"\\" + newName;
+        if (RegKeyExists(newPath)) continue;
+        RegTree oldTree;
+        try { oldTree = ReadRegTree(oldPath); } catch (const std::exception&) { continue; }
+        RegTree newTree = oldTree;
+        std::function<void(RegTree&)> scrubTree = [&](RegTree& tree) {
+            for (RegTreeValue& v : tree.values) {
+                if (v.type != REG_SZ && v.type != REG_EXPAND_SZ && v.type != REG_MULTI_SZ) continue;
+                Bytes nd;
+                if (RewriteRegValueDataForDiskVolume(seed, v.type, v.data, diskMap, volumeMap,
+                                                     true, false, nd)) v.data = std::move(nd);
+            }
+            for (auto& child : tree.subkeys) scrubTree(child.second);
+        };
+        scrubTree(newTree);
+        KeyOp op;
+        op.oldPath = oldPath;
+        op.newPath = newPath;
+        op.oldExists = true;
+        op.oldTree = std::move(oldTree);
+        op.newTree = std::move(newTree);
+        plan.keyOps.push_back(std::move(op));
+        changed++;
+    }
+    return changed;
+}
+
+void RewriteMountPointsTree(RegTree& tree, const std::string& seed,
+                            const std::map<std::wstring, std::wstring>& volumeMap) {
+    for (RegTreeValue& v : tree.values) {
+        if (v.type != REG_SZ && v.type != REG_EXPAND_SZ && v.type != REG_MULTI_SZ) continue;
+        Bytes nd;
+        static const std::map<std::wstring, DiskPnpIdentity> kNoDisk;
+        if (RewriteRegValueDataForDiskVolume(seed, v.type, v.data, kNoDisk, volumeMap,
+                                             true, true, nd)) {
+            v.data = std::move(nd);
+        }
+    }
+    std::vector<std::pair<std::wstring, RegTree>> rebuilt;
+    rebuilt.reserve(tree.subkeys.size());
+    for (auto& child : tree.subkeys) {
+        std::wstring newName = RewriteVolumeGuidsInText(child.first, seed, volumeMap, true, true);
+        if (newName.empty()) newName = child.first;
+        bool collision = false;
+        for (const auto& existing : rebuilt) {
+            if (_wcsicmp(existing.first.c_str(), newName.c_str()) == 0) {
+                collision = true;
+                break;
+            }
+        }
+        if (collision) newName = child.first;
+        RewriteMountPointsTree(child.second, seed, volumeMap);
+        rebuilt.emplace_back(std::move(newName), std::move(child.second));
+    }
+    tree.subkeys = std::move(rebuilt);
+}
+
+void PlanMountPoints2Key(Plan& plan, const std::string& seed,
+                         const std::map<std::wstring, std::wstring>& volumeMap,
+                         const std::wstring& keyPath) {
+    std::vector<RegEnumEntry> values;
+    const bool writable = RegKeyWritable(keyPath);
+    try { values = RegEnumValues(keyPath); } catch (const std::exception&) {}
+    for (const RegEnumEntry& e : values) {
+        if (!writable) break;
+        if (e.type != REG_SZ && e.type != REG_EXPAND_SZ && e.type != REG_MULTI_SZ) continue;
+        Bytes nd;
+        static const std::map<std::wstring, DiskPnpIdentity> kNoDisk;
+        if (!RewriteRegValueDataForDiskVolume(seed, e.type, e.data, kNoDisk, volumeMap,
+                                              true, true, nd)) continue;
+        RegValue old;
+        old.exists = true;
+        old.type = e.type;
+        old.data = e.data;
+        AddRegChangeFromOld(plan, keyPath, e.name, old, e.type, nd);
+    }
+    std::vector<std::wstring> subs;
+    try { subs = RegEnumSubkeys(keyPath); } catch (const std::exception&) { return; }
+    for (const std::wstring& sub : subs) {
+        const std::wstring oldPath = keyPath + L"\\" + sub;
+        const std::wstring newName = RewriteVolumeGuidsInText(sub, seed, volumeMap, true, true);
+        if (!newName.empty() && _wcsicmp(newName.c_str(), sub.c_str()) != 0) {
+            const std::wstring newPath = keyPath + L"\\" + newName;
+            if (RegKeyExists(newPath)) { PlanMountPoints2Key(plan, seed, volumeMap, oldPath); continue; }
+            RegTree oldTree;
+            try { oldTree = ReadRegTree(oldPath); } catch (const std::exception&) { continue; }
+            RegTree newTree = oldTree;
+            RewriteMountPointsTree(newTree, seed, volumeMap);
+            KeyOp op;
+            op.oldPath = oldPath;
+            op.newPath = newPath;
+            op.oldExists = true;
+            op.oldTree = std::move(oldTree);
+            op.newTree = std::move(newTree);
+            plan.keyOps.push_back(std::move(op));
+        } else {
+            PlanMountPoints2Key(plan, seed, volumeMap, oldPath);
+        }
+    }
+}
+
+// Per-user Explorer MountPoints2 MRU keys (HKU\<SID>\...\MountPoints2): rename
+// volume-GUID key names to the same derived volume GUIDs as MountedDevices and
+// scrub GUID strings in values; journaled as keytree moves/reg records. Only
+// currently loaded user hives are covered (unloaded users' hives update at
+// next logon/apply; documented residual).
+int AddMountPoints2Plan(Plan& plan, const std::string& seed,
+                        const std::map<std::wstring, std::wstring>& volumeMap) {
+    int changed = 0;
+    std::vector<std::wstring> hives;
+    try { hives = RegEnumSubkeys(L"HKU"); } catch (const std::exception&) { return 0; }
+    for (const std::wstring& hive : hives) {
+        if (hive.rfind(L"S-1-", 0) != 0 && _wcsicmp(hive.c_str(), L".DEFAULT") != 0) continue;
+        const std::wstring root = L"HKU\\" + hive + L"\\" + kMountPoints2Suffix;
+        if (!RegKeyExists(root)) continue;
+        const size_t before = plan.regs.size() + plan.keyOps.size();
+        PlanMountPoints2Key(plan, seed, volumeMap, root);
+        changed += static_cast<int>(plan.regs.size() + plan.keyOps.size() - before);
+    }
+    return changed;
 }
 
 // ---------------------------------------------------------------------------
@@ -9014,8 +9861,7 @@ bool JournalTpmLayerActive(const JournalFile& journal) {
 
 bool RegTreeDeletable(const std::wstring& subkey) {
     HKEY key = nullptr;
-    LONG rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.c_str(), 0,
-                            KEY_READ | DELETE | KEY_WOW64_64KEY, &key);
+    LONG rc = OpenHklm(&key, subkey, KEY_READ | DELETE);
     if (rc != ERROR_SUCCESS) return false;
     RegCloseKey(key);
     return true;
@@ -9919,6 +10765,8 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
         AddNicPnpPlan(plan, seedUtf8);
     }
 
+    std::map<std::wstring, DiskPnpIdentity> diskMap;
+    std::map<std::wstring, std::wstring> volumeMap;
     if (!options.skipDiskPnp) {
         std::vector<std::wstring> processedDiskClassKeys;
         for (const std::wstring& dev : RegEnumSubkeys(kEnumScsiKey)) {
@@ -9966,6 +10814,7 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                     idn.oldVendorPad8 = FitDiskHardwareWidth(EncodeDiskHardwareToken(oldVendor), 8);
                 }
                 idn.oldRev = oldRev;
+                diskMap[LowerAscii(dev)] = idn;
 
                 auto addTextRewrite = [&](const std::wstring& name) {
                     RegValue v = RegQueryValue(instKey, name);
@@ -10036,7 +10885,19 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
     }
 
     if (!options.skipRegistry && !options.skipVolume) {
-        AddMountedVolumeAliasPlan(plan, seedUtf8);
+        AddMountedVolumeAliasPlan(plan, seedUtf8, &volumeMap);
+    }
+    if (!options.skipRegistry && !options.skipDiskPnp) {
+        AddStorageServiceEnumPlan(plan, seedUtf8, diskMap, volumeMap);
+    }
+    if (!options.skipRegistry && !options.skipVolume) {
+        AddStoragePnpKeyScrubPlan(plan, seedUtf8, diskMap, volumeMap);
+    }
+    if (!options.skipRegistry) {
+        AddContainerIdPlan(plan, seedUtf8, diskMap, volumeMap);
+    }
+    if (!options.skipRegistry && !options.skipVolume) {
+        AddMountPoints2Plan(plan, seedUtf8, volumeMap);
     }
 
     if (!options.skipVolume) {
@@ -10240,7 +11101,7 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                 const std::wstring shownName = RegValueLogName(rec.a, rec.b);
                 if (rec.c == L"ABSENT") {
                     bool deleted = RegDeleteValueIfExists(rec.a, rec.b);
-                    Print(L"restore registry: HKLM\\" + rec.a + L"\\" + shownName +
+                    Print(L"restore registry: HKLM\\" + RegLogSubkey(rec.a) + L"\\" + shownName +
                           (deleted ? L" deleted (value was absent before apply)"
                                    : L" already absent (was absent before apply)"));
                 } else {
@@ -10250,7 +11111,7 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                     RegSetValueData(rec.a, rec.b, static_cast<DWORD>(typeValue), rec.data,
                                     recreate);
                     // Original value is restored silently: never echo it to logs.
-                    Print(L"restore registry: HKLM\\" + rec.a + L"\\" + shownName +
+                    Print(L"restore registry: HKLM\\" + RegLogSubkey(rec.a) + L"\\" + shownName +
                           (recreate ? L" = ok (original restored; self-healing key ensured)"
                                     : L" = ok (original restored)"));
                 }
@@ -10259,13 +11120,13 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                 if (rec.c == L"ABSENT") {
                     DeleteRegKeyTree(rec.a);
                     if (opaque) Print(L"restore keytree: TPM EK cache entry deleted (opaque path)");
-                    else Print(L"restore keytree: HKLM\\" + rec.a + L" deleted (key was absent before apply)");
+                    else Print(L"restore keytree: HKLM\\" + RegLogSubkey(rec.a) + L" deleted (key was absent before apply)");
                 } else {
                     DeleteRegKeyTree(rec.a);
                     RegTree tree = DeserializeRegTree(rec.data);
                     WriteRegTreeRecursive(rec.a, tree);
                     if (opaque) Print(L"restore keytree: TPM EK cache entry restored (opaque path)");
-                    else Print(L"restore keytree: cache key restored (opaque)");
+                    else Print(L"restore keytree: HKLM\\" + RegLogSubkey(rec.a) + L" = ok (original tree restored)");
                 }
             } else if (rec.kind == RecKind::File) {
                 if (rec.b == L"BACKUP") {
@@ -10512,7 +11373,7 @@ int CmdApply(const ApplyOptions& options) {
                 shownNew = L"<derived hidden; sha256=" +
                            Utf8ToWide(Sha256HexBytes(change.newData).substr(0, 16)) + L"...>";
             }
-            Print(L"registry: HKLM\\" + change.subkey + L"\\" + RegValueLogName(change.subkey, change.name) +
+            Print(L"registry: HKLM\\" + RegLogSubkey(change.subkey) + L"\\" + RegValueLogName(change.subkey, change.name) +
                   L": <original hidden> -> " + shownNew);
             tick();
         }
@@ -11863,6 +12724,301 @@ int ScrubOemCaches(bool quiet) {
 
 int CmdScrubOem(bool quiet) { return ScrubOemCaches(quiet); }
 
+
+// Idempotent boot scrub for the v5 disk/volume registry layers: replays the
+// deterministic derivations from journaled originals when Windows/PnP
+// restores original values after reboot or creates refreshed copies. The
+// journal is never modified here; restore still uses the original records.
+int ScrubDiskVolumeRegistry(const std::string& seed, const std::vector<JournalRec>& recs) {
+    int updated = 0;
+    const std::wstring scsiPrefix = L"system\\currentcontrolset\\enum\\scsi\\";
+    const std::wstring mountedLower = LowerAscii(kMountedDevicesKey);
+
+    // Reconstruct disk PnP identities from journaled original Enum\SCSI values.
+    struct ScsiInstanceState {
+        std::wstring dev;
+        std::wstring instKey;
+        std::map<std::wstring, RegValue> orig;
+    };
+    std::map<std::wstring, ScsiInstanceState> scsiInst;
+    for (const JournalRec& rec : recs) {
+        if (rec.kind != RecKind::Reg || rec.c == L"ABSENT") continue;
+        const std::wstring lower = LowerAscii(rec.a);
+        if (lower.compare(0, scsiPrefix.size(), scsiPrefix) != 0) continue;
+        const std::wstring rest = rec.a.substr(scsiPrefix.size());
+        const size_t slash = rest.find(L'\\');
+        if (slash == std::wstring::npos || slash == 0 || slash + 1 >= rest.size()) continue;
+        const std::wstring devLower = LowerAscii(rest.substr(0, slash));
+        const std::wstring instLower = LowerAscii(rec.a);
+        ScsiInstanceState& st = scsiInst[instLower];
+        if (st.instKey.empty()) {
+            st.dev = rest.substr(0, slash);
+            st.instKey = rec.a;
+        }
+        uint64_t typeVal = 0;
+        try { typeVal = ParseUint64(rec.c); } catch (const std::exception&) { continue; }
+        if (typeVal > 0xFFFFFFFFULL) continue;
+        RegValue v;
+        v.exists = true;
+        v.type = static_cast<DWORD>(typeVal);
+        v.data = rec.data;
+        st.orig[LowerAscii(rec.b)] = std::move(v);
+        (void)devLower;
+    }
+    std::map<std::wstring, DiskPnpIdentity> diskMap;
+    std::map<std::wstring, std::wstring> devIdToModelLower;
+    for (auto& kv : scsiInst) {
+        ScsiInstanceState& st = kv.second;
+        if (st.dev.empty()) continue;
+        auto itFn = st.orig.find(L"friendlyname");
+        if (itFn == st.orig.end() || itFn->second.type != REG_SZ) continue;
+        const std::string orig = WideToUtf8(RegStringFromBytes(itFn->second.data));
+        if (orig.empty()) continue;
+        const std::string derivedModel = DiskProductToken(seed, orig);
+        DiskPnpIdentity idn;
+        idn.modelEnc = EncodeDiskHardwareToken(derivedModel);
+        idn.vendorEnc = DerivedDiskVendorId(derivedModel);
+        idn.vendorPad8 = FitDiskHardwareWidth(idn.vendorEnc, 8);
+        idn.oldFriendlyEnc = EncodeDiskHardwareToken(orig);
+        std::string oldVendor, oldProduct, oldRev;
+        ParseDiskScsiIdParts("SCSI\\" + WideToUtf8(st.dev), oldVendor, oldProduct, oldRev);
+        auto harvest = [&](const wchar_t* key) {
+            auto it = st.orig.find(key);
+            if (it == st.orig.end()) return;
+            const RegValue& v = it->second;
+            if (v.type == REG_SZ) {
+                ParseDiskScsiIdParts(WideToUtf8(RegStringFromBytes(v.data)), oldVendor,
+                                     oldProduct, oldRev);
+            } else if (v.type == REG_MULTI_SZ) {
+                try {
+                    for (const std::wstring& item : ParseMultiSzList(v.data))
+                        ParseDiskScsiIdParts(WideToUtf8(item), oldVendor, oldProduct, oldRev);
+                } catch (const std::exception&) {}
+            }
+        };
+        harvest(L"devicedesc");
+        harvest(L"hardwareid");
+        harvest(L"compatibleids");
+        if (oldProduct.empty()) oldProduct = orig;
+        idn.revision = DerivedDiskRevision(seed, oldRev, oldProduct, "");
+        idn.oldProductEnc = EncodeDiskHardwareToken(oldProduct);
+        if (!oldVendor.empty())
+            idn.oldVendorPad8 = FitDiskHardwareWidth(EncodeDiskHardwareToken(oldVendor), 8);
+        idn.oldRev = oldRev;
+        const std::wstring devLower = LowerAscii(st.dev);
+        diskMap[devLower] = idn;
+        devIdToModelLower[devLower] = derivedModel;
+    }
+
+    // Reconstruct volume alias mapping from journaled MountedDevices records.
+    std::map<std::wstring, std::wstring> volumeMap;
+    struct OldAlias { std::wstring guidLower; Bytes data; bool used = false; };
+    std::vector<OldAlias> oldAliases;
+    struct NewAlias { std::wstring guidText; Bytes data; };
+    std::vector<NewAlias> newAliases;
+    for (const JournalRec& rec : recs) {
+        if (rec.kind != RecKind::Reg) continue;
+        if (LowerAscii(rec.a) != mountedLower) continue;
+        MountedVolumeAlias alias;
+        if (!ParseMountedVolumeAliasName(rec.b, alias)) continue;
+        if (rec.c == L"ABSENT") {
+            newAliases.push_back({alias.guidText, rec.data});
+        } else {
+            oldAliases.push_back({LowerAscii(alias.guidText), rec.data, false});
+        }
+    }
+    for (const NewAlias& na : newAliases) {
+        for (OldAlias& oa : oldAliases) {
+            if (!oa.used && oa.data == na.data) {
+                volumeMap[oa.guidLower] = na.guidText;
+                oa.used = true;
+                break;
+            }
+        }
+    }
+
+    // Replay value records for this layer's registry surfaces.
+    for (const JournalRec& rec : recs) {
+        if (rec.kind != RecKind::Reg || rec.c == L"ABSENT") continue;
+        uint64_t typeVal = 0;
+        try { typeVal = ParseUint64(rec.c); } catch (const std::exception&) { continue; }
+        if (typeVal > 0xFFFFFFFFULL) continue;
+        const DWORD origType = static_cast<DWORD>(typeVal);
+        const std::wstring keyLower = LowerAscii(rec.a);
+        const std::wstring nameLower = LowerAscii(rec.b);
+        const bool scsiSurface = keyLower.compare(0, scsiPrefix.size(), scsiPrefix) == 0;
+        const bool serviceEnum = keyLower.find(L"\\services\\") != std::wstring::npos &&
+                                 keyLower.size() >= 5 &&
+                                 keyLower.compare(keyLower.size() - 5, 5, L"\\enum") == 0;
+        const bool storageSurface =
+            keyLower.find(L"\\enum\\storage\\") != std::wstring::npos ||
+            keyLower.find(L"\\control\\deviceclasses\\") != std::wstring::npos ||
+            keyLower.find(L"\\control\\class\\") != std::wstring::npos ||
+            keyLower.find(L"\\services\\volsnap") != std::wstring::npos ||
+            keyLower.find(L"\\services\\volmgr") != std::wstring::npos ||
+            keyLower.find(L"\\mountpoints2") != std::wstring::npos ||
+            (keyLower == mountedLower && IsMountedVolumeAliasValueName(rec.b));
+        const bool containerSurface = nameLower == L"containerid";
+        if (!scsiSurface && !serviceEnum && !storageSurface && !containerSurface) continue;
+
+        RegValue original;
+        original.exists = true;
+        original.type = origType;
+        original.data = rec.data;
+        Bytes want;
+        bool haveWant = false;
+
+        if (containerSurface && origType == REG_SZ) {
+            std::wstring text = RegStringFromBytes(rec.data);
+            const bool braces = text.size() == 38 && text.front() == L'{' && text.back() == L'}';
+            std::wstring core = braces ? text.substr(1, 36) : text;
+            Uuid16 orig{};
+            if (ParseGuidCanonicalW(core, orig)) {
+                const Uuid16 derived = DeriveUuidStruct(seed, "container-id:" +
+                                                              WideToUtf8(LowerAscii(core)));
+                const std::wstring newText = FormatGuidStructW(derived, braces,
+                                                               GuidTextHasUpper(core));
+                if (newText != text) {
+                    want = RegStringBytes(newText);
+                    haveWant = true;
+                }
+            }
+        } else if (keyLower == mountedLower) {
+            // MountedDevices alias records are handled below (name moves /
+            // boot-safe data preservation + journal replay).
+            continue;
+        } else if (scsiSurface) {
+            const std::wstring rest = rec.a.substr(scsiPrefix.size());
+            const size_t slash = rest.find(L'\\');
+            if (slash == std::wstring::npos) continue;
+            const std::wstring devLower = LowerAscii(rest.substr(0, slash));
+            auto it = diskMap.find(devLower);
+            if (nameLower == L"friendlyname" && origType == REG_SZ) {
+                auto mit = devIdToModelLower.find(devLower);
+                if (mit != devIdToModelLower.end()) {
+                    want = RegStringBytes(Utf8ToWide(mit->second));
+                    haveWant = true;
+                }
+            } else if (it != diskMap.end()) {
+                const DiskPnpIdentity& idn = it->second;
+                if (origType == REG_SZ) {
+                    const std::string cur = WideToUtf8(RegStringFromBytes(rec.data));
+                    const std::string next = RewriteDiskIdentityText(cur, idn);
+                    if (next != cur) {
+                        want = RegStringBytes(Utf8ToWide(next));
+                        haveWant = true;
+                    }
+                } else if (origType == REG_MULTI_SZ) {
+                    try {
+                        std::vector<std::wstring> items = ParseMultiSzList(rec.data);
+                        bool changed = false;
+                        for (std::wstring& item : items) {
+                            const std::string cur = WideToUtf8(item);
+                            const std::string next = RewriteDiskIdentityText(cur, idn);
+                            if (next != cur) { item = Utf8ToWide(next); changed = true; }
+                        }
+                        if (changed) {
+                            want = EncodeMultiSzList(items);
+                            haveWant = true;
+                        }
+                    } catch (const std::exception&) {}
+                }
+            }
+        }
+        if (!haveWant && (serviceEnum || storageSurface)) {
+            const bool allBraced = keyLower.find(L"\\mountpoints2") != std::wstring::npos;
+            if (RewriteRegValueDataForDiskVolume(seed, origType, rec.data, diskMap, volumeMap,
+                                                 true, allBraced, want)) {
+                haveWant = true;
+            }
+        }
+        if (!haveWant || want == original.data) continue;
+        try {
+            RegValue cur = RegQueryValue(rec.a, rec.b);
+            if (!cur.exists || cur.type != origType) continue;
+            if (cur.data == want) continue;
+            // Only touch untouched originals or already-derived copies; leave a
+            // refreshed/unrelated value from Windows untouched.
+            if (cur.data != original.data) continue;
+            RegSetValueData(rec.a, rec.b, origType, want);
+            updated++;
+        } catch (const std::exception&) {
+        }
+    }
+
+    // MountedDevices alias replay: ensure derived alias entries exist with the
+    // original (boot-safe) binary blobs and old aliases stay removed.
+    for (const JournalRec& rec : recs) {
+        if (rec.kind != RecKind::Reg) continue;
+        if (LowerAscii(rec.a) != mountedLower) continue;
+        MountedVolumeAlias alias;
+        if (!ParseMountedVolumeAliasName(rec.b, alias)) continue;
+        try {
+            if (rec.c == L"ABSENT") {
+                RegValue cur = RegQueryValue(kMountedDevicesKey, rec.b);
+                if (!cur.exists) {
+                    RegSetValueData(kMountedDevicesKey, rec.b, REG_BINARY, rec.data);
+                    updated++;
+                } else if (cur.exists && cur.type == REG_BINARY && cur.data != rec.data) {
+                    // Keep the derived alias's original immutable volume ID.
+                    RegSetValueData(kMountedDevicesKey, rec.b, REG_BINARY, rec.data);
+                    updated++;
+                }
+            } else {
+                if (RegDeleteValueIfExists(kMountedDevicesKey, rec.b)) updated++;
+            }
+        } catch (const std::exception&) {
+        }
+    }
+
+    // Replay journaled key moves (DeviceContainers / MountPoints2 recreated by
+    // PnP/Explorer after reboot). Old keys are removed once their derived
+    // counterpart exists; journal restore still recreates originals.
+    for (size_t i = 0; i + 1 < recs.size(); ++i) {
+        if (recs[i].kind != RecKind::KeyTree || recs[i + 1].kind != RecKind::KeyTree) continue;
+        if (recs[i].b != L"old" || recs[i + 1].b != L"new") continue;
+        const std::wstring oldPath = recs[i].a;
+        const std::wstring newPath = recs[i + 1].a;
+        if (oldPath == newPath) continue;
+        const std::wstring oldLower = LowerAscii(oldPath);
+        const bool mount = oldLower.find(L"\\mountpoints2") != std::wstring::npos;
+        const bool container = oldLower.find(L"\\devicecontainers") != std::wstring::npos;
+        if (!mount && !container) continue;
+        try {
+            const bool oldExists = RegKeyExists(oldPath);
+            const bool newExists = RegKeyExists(newPath);
+            if (newExists && oldExists) {
+                DeleteRegKeyTree(oldPath);
+                updated++;
+            } else if (oldExists && !newExists) {
+                RegTree tree = ReadRegTree(oldPath);
+                if (mount) {
+                    RewriteMountPointsTree(tree, seed, volumeMap);
+                } else {
+                    static const std::map<std::wstring, DiskPnpIdentity> kNoDisk;
+                    std::function<void(RegTree&)> scrub = [&](RegTree& t) {
+                        for (RegTreeValue& v : t.values) {
+                            if (v.type != REG_SZ && v.type != REG_EXPAND_SZ &&
+                                v.type != REG_MULTI_SZ) continue;
+                            Bytes nd;
+                            if (RewriteRegValueDataForDiskVolume(seed, v.type, v.data, kNoDisk,
+                                                                 volumeMap, true, false, nd))
+                                v.data = std::move(nd);
+                        }
+                        for (auto& c : t.subkeys) scrub(c.second);
+                    };
+                    scrub(tree);
+                }
+                WriteRegTreeRecursive(newPath, tree);
+                DeleteRegKeyTree(oldPath);
+                updated++;
+            }
+        } catch (const std::exception&) {
+        }
+    }
+    return updated;
+}
+
 int CmdScrubNet(bool quiet) {
     if (!FileExists(kJournalPath)) return 0;
     // The scheduled boot scrub also aligns cached OEM/SMBIOS copies; keep this
@@ -12372,6 +13528,13 @@ int CmdScrubNet(bool quiet) {
         } catch (const std::exception&) {
         }
     }
+    int diskVolumeUpdated = 0;
+    if (haveJournal) {
+        try {
+            diskVolumeUpdated = ScrubDiskVolumeRegistry(seedUtf8, journalRecs);
+        } catch (const std::exception&) {
+        }
+    }
     if (!quiet) {
         Print(L"scrub-net: interfaces=" + std::to_wstring(interfaces) +
               L" gateway_mac_updated=" + std::to_wstring(gwUpdated) +
@@ -12397,6 +13560,7 @@ int CmdScrubNet(bool quiet) {
               L" devicemap_scsi_updated=" + std::to_wstring(deviceMapUpdated) +
               L" activation_ext_updated=" + std::to_wstring(activationExtUpdated) +
               L" activation_tokens_updated=" + std::to_wstring(activationTokensUpdated) +
+              L" disk_volume_updated=" + std::to_wstring(diskVolumeUpdated) +
               L" tpm_layer_active=" + std::wstring(tpmLayerActive ? L"true" : L"false") +
               L" tpm_cert_cache_removed=" + std::to_wstring(tpmScrub.certEntriesRemoved) +
               L" tpm_identity_values_removed=" + std::to_wstring(tpmScrub.identityValuesRemoved) +
@@ -13222,6 +14386,112 @@ int CmdSelftest() {
                           0x5c, 0x00, 0x41, 0x00, 0x3a, 0x00};
         check(LooksLikeUtf16Ascii(utf16) && !MountedVolumeBlobIsMbr(utf16),
               "mounted device string is not mbr blob");
+    }
+
+
+    // Disk/volume layer helpers (v5 disk/volume full coverage): serial
+    // mirror, mounted binary blob derivation, volume GUID rewriting, USB
+    // storage path rewriting and log path sanitization.
+    {
+        check(DerivedStorageSerial("test-seed", "S3Z9N0X12345") == "S3Z9N0U89069",
+              "storage serial pattern mirrors driver golden vector");
+        check(DerivedStorageSerial("test-seed", "0025_38B9_81B0_39F8.") ==
+                  DerivedStorageSerial("test-seed", "0025_38B9_81B0_39F8.") &&
+                  DerivedStorageSerial("test-seed", "0025_38B9_81B0_39F8.") !=
+                      "0025_38B9_81B0_39F8." &&
+                  DerivedStorageSerial("test-seed", "0025_38B9_81B0_39F8.").rfind("0025_38B9_", 0) == 0,
+              "storage serial nvme oui prefix preserved and derived");
+        check(DerivedStorageSerial("test-seed", "UNKNOWN") != "UNKNOWN" &&
+                  DerivedStorageSerial("other-seed", "S3Z9N0X12345") !=
+                      DerivedStorageSerial("test-seed", "S3Z9N0X12345"),
+              "storage serial placeholder derived and seed separated");
+
+        const Bytes sig4{0x11, 0x22, 0x33, 0x44};
+        const Bytes dsig = DerivedDiskSignatureBytes("test-seed", sig4);
+        check(dsig.size() == 4 && dsig != sig4 &&
+                  dsig == DerivedDiskSignatureBytes("test-seed", sig4) &&
+                  dsig != DerivedDiskSignatureBytes("other-seed", sig4),
+              "disk signature bbytes deterministic seed separated");
+        const Uuid16 part{0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x43, 0x33,
+                          0x84, 0x44, 0x00, 0x1B, 0x21, 0xAA, 0xBB, 0xCC};
+        Bytes gptBlob(24, 0);
+        std::memcpy(gptBlob.data(), "DMIO:ID:", 8);
+        std::memcpy(gptBlob.data() + 8, part.data(), 16);
+        Bytes derivedBlob;
+        check(DeriveMountedVolumeBlob("test-seed", nullptr, gptBlob, derivedBlob) &&
+                  derivedBlob.size() == 24 &&
+                  std::memcmp(derivedBlob.data(), "DMIO:ID:", 8) == 0 &&
+                  std::memcmp(derivedBlob.data() + 8, DeriveFilterDiskPartGuid("test-seed", part).data(), 16) == 0 &&
+                  derivedBlob != gptBlob,
+              "mounted gpt binary volume id derived coherently");
+        const Bytes mbrBlob{0x6e, 0xed, 0x82, 0xd3, 0x00, 0x00, 0x10, 0x00,
+                            0x00, 0x00, 0x00, 0x00};
+        Bytes derivedMbr;
+        const Bytes mbrSig = DerivedDiskSignatureBytes(
+            "test-seed", Bytes(mbrBlob.begin(), mbrBlob.begin() + 4));
+        check(DeriveMountedVolumeBlob("test-seed", nullptr, mbrBlob, derivedMbr) &&
+                  derivedMbr.size() == 12 &&
+                  std::equal(derivedMbr.begin(), derivedMbr.begin() + 4, mbrSig.begin()) &&
+                  std::equal(mbrBlob.begin() + 4, mbrBlob.end(), derivedMbr.begin() + 4) &&
+                  derivedMbr != mbrBlob,
+              "mounted mbr binary volume id derives signature and keeps offset");
+    }
+
+    {
+        std::map<std::wstring, std::wstring> vmap;
+        vmap[L"00112233-4455-6677-8899-aabbccddeeff"] = L"4e90ce4c-89a6-47d4-ae00-d5e5b6d58462";
+        const std::wstring in = L"\\??\\Volume{00112233-4455-6677-8899-aabbccddeeff}\\";
+        const std::wstring out = RewriteVolumeGuidsInText(in, "test-seed", vmap, false);
+        check(out == L"\\??\\Volume{4e90ce4c-89a6-47d4-ae00-d5e5b6d58462}\\",
+              "volume guid rewrite uses mounted alias map");
+        const std::wstring lone = L"{00112233-4455-6677-8899-aabbccddeeff}";
+        check(RewriteVolumeGuidsInText(lone, "test-seed", vmap, false, true) ==
+                  L"{4e90ce4c-89a6-47d4-ae00-d5e5b6d58462}",
+              "volume guid mountpoints2 key rewrite");
+        const std::wstring iface = L"{53f56307-b6bf-11d0-94f2-00a0c91efb8b}";
+        check(RewriteVolumeGuidsInText(iface, "test-seed", vmap, false) == iface,
+              "non-volume interface guid untouched");
+        Bytes pathBlob = WStringToBytes(in);
+        Bytes pathDerived;
+        check(DeriveMountedVolumeBlob("test-seed", &vmap, pathBlob, pathDerived) &&
+                  pathDerived.size() == pathBlob.size() && pathDerived != pathBlob,
+              "mounted path blob guid rewritten");
+
+        DiskPnpIdentity usbIdn;
+        std::string usbModel;
+        check(BuildDiskIdentityFromPathText("test-seed",
+                  "USBSTOR\\Disk&Ven_Samsung&Prod_SSD_970&Rev_1.00", usbIdn, usbModel) &&
+                  !usbModel.empty() && usbIdn.revision.size() == 8,
+              "usb storage identity from path");
+        const std::string usbPath =
+            RewriteUsbStoragePath("test-seed",
+                "USBSTOR\\Disk&Ven_Samsung&Prod_SSD_970&Rev_1.00\\JR1000BNKPDMVE&0",
+                nullptr);
+        check(usbPath.find("JR1000BNKPDMVE") == std::string::npos &&
+                  usbPath.find("&0") != std::string::npos &&
+                  usbPath.find(DerivedStorageSerial("test-seed", "JR1000BNKPDMVE")) != std::string::npos,
+              "usb storage path model/revision/serial derived");
+        std::map<std::wstring, DiskPnpIdentity> dmap;
+        dmap[LowerAscii(L"Disk&Ven_Samsung&Prod_SSD_970&Rev_1.00")] = usbIdn;
+        const std::string svc = RewriteStorageIdentityString("test-seed",
+            "SCSI\\Disk&Ven_Samsung&Prod_SSD_970&Rev_1.00\\4&1234&0&000000",
+            dmap, vmap);
+        check(svc.find("Ven_Samsung") == std::string::npos &&
+                  svc.find("Prod_SSD_970") == std::string::npos &&
+                  svc.rfind("SCSI\\", 0) == 0,
+              "service enum scsi path identity rewritten");
+        Bytes val;
+        check(RewriteRegValueDataForDiskVolume("test-seed", REG_SZ,
+                  RegStringBytes(L"\\??\\Volume{00112233-4455-6677-8899-aabbccddeeff}"),
+                  dmap, vmap, false, false, val) &&
+                  RegStringFromBytes(val) ==
+                      L"\\??\\Volume{4e90ce4c-89a6-47d4-ae00-d5e5b6d58462}",
+              "registry value volume guid rewrite helper");
+        const std::wstring safeLog = RegLogSubkey(
+            L"SYSTEM\\CurrentControlSet\\Enum\\SCSI\\Disk&Ven_Samsung&Prod_SSD_970&Rev_1.00\\4&1234&0&000000");
+        check(safeLog.find(L"Samsung") == std::wstring::npos &&
+                  safeLog.find(L"1234") == std::wstring::npos,
+              "registry log path sanitized");
     }
 
     // Realistic globally administered unicast MAC (v4.5.24): OUI preservation,
@@ -14834,8 +16104,12 @@ void PrintHelp() {
     Print(L"      disk PnP FriendlyName/DeviceDesc/HardwareID/CompatibleIDs and model-bearing");
     Print(L"      disk class values (generic SCSI\\GenDisk preserved; PNPDeviceID/instance");
     Print(L"      key path stays original), storage-controller serial/FRU registry values,");
+    Print(L"      disk/volume service Enum paths (Services\\disk|partmgr|EhStorClass|volsnap|");
+    Print(L"      volmgr|USBSTOR...\\Enum), Enum\\STORAGE\\Volume(+Snapshot), DeviceClasses/");
+    Print(L"      volume-class value copies, ContainerID + DeviceContainers keys, per-user");
+    Print(L"      MountPoints2 keys/values, USBSTOR serial path copies and journaled");
     Print(L"      MountedDevices volume-GUID aliases for fixed");
-    Print(L"      volumes (binary volume IDs and drive letters stay intact), every fixed");
+    Print(L"      volumes (binary volume IDs and drive letters stay intact for boot safety), every fixed");
     Print(L"      NTFS volume's primary + backup boot-sector serial and the default");
     Print(L"      gateway's ARP neighbor to values derived from the seed. Without --seed");
     Print(L"      a random 16-byte hex seed is generated. Volume serial and GUID aliases show after reboot.");
@@ -14854,7 +16128,8 @@ void PrintHelp() {
     Print(L"      MAC/DNS cache, static DNS Domain/SearchList, OneSettings deviceid,");
     Print(L"      NDI NetworkAddress default, DHCPv6 DUID, NetworkList signature MAC/");
     Print(L"      DNS suffix, NIC PnP, GPU VBIOS/registry, CPU, activation/licensing");
-    Print(L"      registry caches and TPM EK/Admin registry caches plus measured-boot");
+    Print(L"      registry caches, disk/volume registry copies/MountedDevices aliases/");
+    Print(L"      MountPoints2 and TPM EK/Admin registry caches plus measured-boot");
     Print(L"      logs with the active seed/journal (persistent discovered values");
     Print(L"      write-ahead journaled before mutation; TPM re-scrub only when the");
     Print(L"      journal layer was active; no TPM commands).");

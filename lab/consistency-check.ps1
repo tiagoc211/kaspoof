@@ -1487,6 +1487,136 @@ for ($n = 0; $n -lt $wmiDisks.Count; $n++) {
     } else { Write-Output ("SKIP disk" + $w.Index + ".raw (" + $d[0] + ")") }
 }
 
+# ---------- disk/volume registry surfaces (v5 disk/volume layer) ----------
+# Report counts/shapes/hashes only (never raw GUIDs, serials, model strings or
+# device instance paths). Kernel-enumerated PNPDeviceID/Enum instance key paths,
+# MountedDevices binary volume blobs (kept original for boot matching) and
+# kernel container association remain documented residuals; value surfaces,
+# service Enum paths, DeviceClasses value copies, per-user MountPoints2 and
+# container registry keys are scrubbed by CfgCtl.
+try {
+    $mountedRoot = 'HKLM:\SYSTEM\MountedDevices'
+    $mountedAliasGuids = @{}
+    $mountedGpt = 0; $mountedMbr = 0; $mountedPath = 0; $mountedDos = 0; $mountedBad = 0
+    foreach ($mp in @(Get-ItemProperty -LiteralPath $mountedRoot -ErrorAction SilentlyContinue)) {
+        if ($null -eq $mp) { continue }
+        foreach ($prop in $mp.PSObject.Properties) {
+            if ($prop.Name -in @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider')) { continue }
+            $nm = [string]$prop.Name
+            $val = $prop.Value
+            if ($nm -match '^(\\\?\?|\\DosDevices)\\Volume\{(?<g>[0-9A-Fa-f-]{36})\}\\?$') {
+                $mountedAliasGuids[$Matches['g'].ToLowerInvariant()] = $true
+                if ($val -is [byte[]]) {
+                    if ($val.Length -eq 24 -and [Text.Encoding]::ASCII.GetString($val, 0, 8) -eq 'DMIO:ID:') { $mountedGpt++ }
+                    elseif ($val.Length -eq 12) { $mountedMbr++ }
+                    else { $mountedBad++ }
+                } elseif ($val -is [string]) { $mountedPath++ }
+                else { $mountedBad++ }
+            } elseif ($nm -match '^\\DosDevices\\[A-Za-z]:$') { $mountedDos++ }
+        }
+    }
+    Check 'mounted.alias_names_canonical' ($mountedBad -eq 0) $true
+    Write-Output ("INFO mounted.devices volume_alias_names=" + $mountedAliasGuids.Count +
+        " gpt_binary_ids=" + $mountedGpt + " mbr_binary_ids=" + $mountedMbr +
+        " path_blobs=" + $mountedPath + " drive_letters=" + $mountedDos +
+        " malformed=" + $mountedBad +
+        " binary_ids_boot_safe_preserved=True binary_id_derived=False residual=mounteddevices_binary_ids_require_boot_filter_or_on_disk_rewrite")
+
+    $storageVolFriendly = 0; $storageVolKnown = 0; $storageVolShapeBad = 0
+    foreach ($svk in @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\STORAGE\Volume' -ErrorAction SilentlyContinue)) {
+        try {
+            $fn = [string](Get-ItemProperty -LiteralPath $svk.PSPath -Name 'FriendlyName' -ErrorAction Stop).FriendlyName
+        } catch { continue }
+        if (-not $fn) { continue }
+        $storageVolFriendly++
+        if ($fn -match 'Volume\{(?<g>[0-9A-Fa-f-]{36})\}') {
+            $g = $Matches['g'].ToLowerInvariant()
+            if ($mountedAliasGuids.ContainsKey($g)) { $storageVolKnown++ }
+        } else { $storageVolShapeBad++ }
+    }
+    Check 'storageVolume.friendly_guid_shape' ($storageVolShapeBad -eq 0) $true
+    Write-Output ("INFO storageVolume.friendly_names=" + $storageVolFriendly +
+        " known_in_mounteddevices=" + $storageVolKnown +
+        " unmapped=" + ($storageVolFriendly - $storageVolKnown) +
+        " residual=enum_storage_volume_keypath_kernel")
+
+    $svcEnumInfo = @()
+    foreach ($svc in @('disk','partmgr','EhStorClass','volsnap','volmgr','USBSTOR')) {
+        $sk = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $svc + '\Enum'
+        if (-not (Test-Path -LiteralPath $sk)) { continue }
+        $vals = @()
+        $sp = Get-ItemProperty -LiteralPath $sk -ErrorAction SilentlyContinue
+        if ($sp) {
+            foreach ($v in $sp.PSObject.Properties) {
+                if ($v.Name -in @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider')) { continue }
+                if ($v.Value -is [string]) { $vals += [string]$v.Value }
+            }
+        }
+        $svcEnumInfo += ($svc + ':count=' + $vals.Count + ':sha8=' + $(if ($vals.Count -gt 0) { Sha8 (($vals | Sort-Object) -join '|') } else { '-' }))
+    }
+    Write-Output ("INFO services.disk_volume_enum " + ($svcEnumInfo -join ' ') +
+        " value_paths_scrubbed=True residual=kernel_device_instance_path_not_renamed")
+
+    $mp2Hives = 0; $mp2Keys = 0; $mp2GuidKeys = 0; $mp2Known = 0
+    try {
+        $hu = Get-ChildItem 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue
+        foreach ($h in @($hu)) {
+            if ($h.PSChildName -notmatch '^(S-1-|\.DEFAULT)') { continue }
+            $mp2 = Join-Path $h.PSPath 'Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2'
+            if (-not (Test-Path -LiteralPath $mp2)) { continue }
+            $mp2Hives++
+            foreach ($mk in @(Get-ChildItem -LiteralPath $mp2 -ErrorAction SilentlyContinue)) {
+                $mp2Keys++
+                if ($mk.PSChildName -match '^\{([0-9A-Fa-f-]{36})\}$') {
+                    $mp2GuidKeys++
+                    if ($mountedAliasGuids.ContainsKey($Matches[1].ToLowerInvariant())) { $mp2Known++ }
+                }
+            }
+        }
+    } catch { }
+    Write-Output ("INFO mountpoints2.loaded_hives=" + $mp2Hives + " subkeys=" + $mp2Keys +
+        " volume_guid_keys=" + $mp2GuidKeys + " known_in_mounteddevices=" + $mp2Known +
+        " residual=unloaded_user_hives_not_loaded_at_apply")
+
+    $dcDisk = 0; $dcVol = 0
+    foreach ($ifGuid in @('{53f56307-b6bf-11d0-94f2-00a0c91efb8b}', '{53f5630d-b6bf-11d0-94f2-00a0c91efb8b}')) {
+        $ick = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceClasses\' + $ifGuid
+        $cnt = @(Get-ChildItem -LiteralPath $ick -ErrorAction SilentlyContinue).Count
+        if ($ifGuid -eq '{53f56307-b6bf-11d0-94f2-00a0c91efb8b}') { $dcDisk = $cnt } else { $dcVol = $cnt }
+    }
+    $cidCount = 0; $cidBad = 0
+    try {
+        foreach ($bus in @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum' -ErrorAction SilentlyContinue)) {
+            foreach ($dev in @(Get-ChildItem -LiteralPath $bus.PSPath -ErrorAction SilentlyContinue)) {
+                foreach ($inst in @(Get-ChildItem -LiteralPath $dev.PSPath -ErrorAction SilentlyContinue)) {
+                    $cid = $null
+                    try { $cid = [string](Get-ItemProperty -LiteralPath $inst.PSPath -Name ContainerID -ErrorAction Stop).ContainerID } catch { }
+                    if (-not $cid) { continue }
+                    $cidCount++
+                    if ($cid -notmatch '^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$') { $cidBad++ }
+                }
+            }
+        }
+    } catch { }
+    $dcContainerKeys = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceContainers' -ErrorAction SilentlyContinue).Count
+    Check 'containers.containerid_guid_shape' ($cidBad -eq 0) $true
+    Write-Output ("INFO deviceClasses.disk_interface_keys=" + $dcDisk + " volume_interface_keys=" + $dcVol +
+        " value_copies_scrubbed=True residual=kernel_interface_keypath")
+    Write-Output ("INFO containers.enum_values=" + $cidCount + " device_containers_keys=" + $dcContainerKeys +
+        " malformed=" + $cidBad + " residual=kernel_container_association")
+
+    foreach ($w in $wmiDisks) {
+        $pnp = [string]$w.PNPDeviceID
+        if ($pnp -notmatch '^SCSI\\(?<dev>[^\\]+)\\(?<inst>.+)$') { continue }
+        $sk = 'HKLM:\SYSTEM\CurrentControlSet\Enum\SCSI\' + $Matches['dev'] + '\' + $Matches['inst']
+        try {
+            $fn = [string](Get-ItemProperty -LiteralPath $sk -Name 'FriendlyName' -ErrorAction Stop).FriendlyName
+            if ($fn) { Check ("disk" + $w.Index + ".enumScsi.friendly==wmi.model") $fn ([string]$w.Model) }
+        } catch { }
+        Write-Output ("INFO disk" + $w.Index + ".pnp_instance_path_residual=True model_path=Enum\\SCSI key_rename_safe=False")
+    }
+} catch { Write-Output ('INFO disk_volume.registry_check_error=' + $_.Exception.Message) }
+
 # ---------- GPU ----------
 # v4.5.27: report GPU derived values as hashes/counts/booleans only (never raw
 # PCI IDs/names). Persisted registry surfaces (Enum HardwareID/CompatibleIDs,

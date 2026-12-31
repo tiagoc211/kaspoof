@@ -484,6 +484,101 @@ validation claim yet):
   existing contract suites pass; no real-machine identifiers are printed in
   output/logs/tests. Hardware validation of this follow-up remains pending.
 
+## V5.0.1 disk/volume runtime coverage (node implementation branch)
+
+Implemented on the disk/volume full-runtime-coverage branch (host-validated;
+real-hardware E2E pending):
+
+- [x] **Raw GPT/MBR read coverage**: driver read completion now handles direct
+  single-MDL, chained-MDL (bounded non-paged scatter/gather) and buffered
+  non-MDL reads; paging I/O remains untouched. Per-disk bounded GPT cache
+  (keyed by filter device object, spinlocked) stores validated entry-array
+  layout and derived array CRC so full entry-array-only and partial array
+  reads are patched consistently with the header array/header CRC once the
+  layout was observed, while a standalone array read before any header stays
+  untouched and a header served before the derived CRC marks the cache stale
+  (prevents returning an array inconsistent with a previously delivered
+  header). GPT header/entry CRCs are recomputed for every patched view; MBR
+  disk signature remains offset-0 validated only. Host vectors + ASAN/UBSAN
+  cover cached entry-only/partial/header ordering, chained segments,
+  buffered path, 4Kn/backup GPT and stale-header safety.
+- [x] **NVMe/ATA/SCSI/Spaceport gaps**: Spaceport identifier table now derives
+  CodeSet 2 (ASCII), 3 (UTF-8) and 4 (UTF-16LE) payloads in addition to binary
+  CodeSet 1, handles >64-byte binary payloads, canonical GUID tokens and
+  `eui.`/`naa.`/bare tokens consistently with `StorageDeviceIdProperty` /
+  `UniqueId`; ATA IDENTIFY WWN words 108..111 derived preserving NAA nibble;
+  `StorageDeviceProtocolSpecificProperty` ATA Identify (proto=2, DataType=1,
+  512 bytes) patched through the ATA path; NVMe Identify Controller IEEE OUI
+  bytes 73..75 mapped to a deterministic real-vendor OUI on full 4096-byte
+  Identify blocks. Loader stats exposes new counters. Residuals: SAT/VPD 0x83
+  translation-layer vendor/product strings and non-Identify ATA/SCSI commands;
+  NVMe non-Identify/admin passthrough; spaceport reply layouts that do not
+  expose the +0xA58 identifier table still fall back to documented token/raw
+  scans; binary checksummed FRU blobs unchanged (checksum validity).
+- [x] **PnP/service/volume registry surfaces**: CfgCtl `diskpnp` still derives
+  `Enum\SCSI` value surfaces (`FriendlyName`/`DeviceDesc`/`HardwareID`/
+  `CompatibleIDs`/`Mfg` + disk class values), and now also rewrites
+  `Services\disk|partmgr|EhStorClass|volsnap|volmgr|volmgrx|storport|stornvme|
+  storahci|USBSTOR|UASPStor\Enum` cached device-instance path strings
+  (derived model/revision, USBSTOR shared serial derivation), scrubs
+  `Enum\STORAGE\Volume`/`VolumeSnapshot` and volume-class/DeviceClasses
+  disk+volume interface value copies (volume GUID aliases + disk paths),
+  scrubs volsnap/volmgr service tree string values containing volume/disk
+  identities, and derives ContainerID values across Enum buses with matching
+  `Control\DeviceContainers\{GUID}` key-tree moves. All changes are
+  journaled (reg/keytree) and replayed idempotently by `scrub-net` from the
+  journaled originals (`disk_volume_updated`). Logs print sanitized paths
+  (no raw GUIDs/device model instance paths).
+- [x] **MountedDevices + per-user MountPoints2**: MountedDevices
+  `\??\Volume{GUID}` alias names remain derived from the same
+  disk-part/volume-guid domains (journaled delete/add, replayed by scrub; old
+  aliases removed if recreated), and binary volume-ID blobs (GPT `DMIO:ID:`,
+  MBR 12-byte signature+offset, UTF-16 device-path) have a tested pure
+  derivation helper (`DeriveMountedVolumeBlob`) matching the filter's
+  disk-part/disk-sig derivations. Binary blobs are intentionally **not**
+  rewritten in MountedDevices while on-disk GPT/MBR remains original: the
+  boot-time mount manager matches them before the manual Phase 2 filter loads,
+  so rewriting would break volume mounting (boot safety). Per-user
+  `HKU\<SID>\...\Explorer\MountPoints2` volume-GUID keys are renamed and
+  GUID strings in values/tree rewritten via journaled keytree moves/reg
+  records; loaded hives are covered (unloaded users' hives are a documented
+  residual until their next logon/apply).
+- [x] **USB serials/ContainerIDs**: USBSTOR service/instance path strings
+  rewrite the serial segment using the same `DerivedStorageSerial` mirror as
+  the driver serial-pattern/prefix/NVMe-OUI rules, and ContainerIDs across
+  Enum (USB/disk/etc.) are derived with matching DeviceContainers keys. The
+  kernel CIM instance IDs (`USBSTOR\...\<serial>`) and live USB/SCSI/ATA
+  serial queries at the bus/miniport level remain kernel/bus-enumerated.
+- [x] **ARM64 + build/consistency**: user-mode disk/volume registry layers no
+  longer get skipped automatically when the x64 loader is absent
+  (`kaspoof.ps1` no longer adds `--skip-diskpnp`); ARM64 builds/tests run the
+  same user-mode layers. `consistency-check.ps1` reports counts/shapes/hashes
+  for MountedDevices blobs/aliases, STORAGE\Volume friendly names,
+  service Enums, MountPoints2, DeviceClasses and ContainerIDs (no raw values)
+  with explicit residual INFO lines; `OemCfgLoader stats` adds the new
+  counters. Host contract/vector/unit tests added (including driver ASAN/UBSAN
+  vectors; CfgCtl selftest helpers). Real-hardware E2E remains pending because
+  LAPTOP has not been re-baselined/reimaged.
+
+**Genuinely kernel/bus/firmware/server-only or unsafe-to-change residuals:**
+- Live `PNPDeviceID` and `Enum\*\<dev>\<instance>` key paths are kernel
+  Plug-and-Play device instance IDs; renaming registry keys breaks live
+  binding and PnP recreates the original path at reboot (port/miniport/bus
+  filter needed). Value surfaces are covered; key path is not.
+- `Win32_DiskDrive.PNPDeviceID` / `Get-Disk`/`Get-PhysicalDisk` PNP paths and
+  USB bus-enumerated serial instance IDs derive from hardware descriptors via
+  USBSTOR/USB stack; only copies/value surfaces are scrub-able in user mode.
+- MountedDevices binary volume IDs must match on-disk GPT/MBR at early boot
+  before the manual Phase 2 runtime filter; changing them requires a
+  boot-start block filter or coordinated pre-boot on-disk GPT/MBR rewrite with
+  full crash-safe backup/restore (not implemented; boot safety priority).
+- Live NDIS permanent MAC / Bluetooth BD_ADDR, raw block device IOCTL/SCSI/ATA
+  identity without the loaded x64 filter (all raw disk identity on ARM64),
+  disk firmware/health/SMART vendor logs, controller PCI config space, disk
+  encryption/Opal, Storage Spaces/RAID provider internal servers/daemon caches
+  beyond the filter/spaceport reply, and server/license-side identities are
+  outside user-mode registry reach.
+
 ## V5.0 identity realism, activation and cross-layer coherence (5.0.0)
 
 V5.0.0 is the post-4.5.27 release line. The build/verify scripts default to

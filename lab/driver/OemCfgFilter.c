@@ -42,6 +42,10 @@
 //       (read 0x50..0x57 via IOCTL 0x00222004; patch existing SPD 0x0022200C).
 //       Direct ring-3 CPUID and third-party SMBus port/MMIO reads remain
 //       documented hardware residuals (no hypervisor/firmware flash).
+//   * Spaceport STORAGE_IDENTIFIER table: binary (1), ASCII (2), UTF-8 (3)
+//     and UTF-16LE (4) payloads plus canonical GUID tokens; NVMe Identify
+//     Controller IEEE OUI, ATA IDENTIFY WWN and ATA ProtocolSpecific
+//     Identify; format-preserving serial derivation mirrored in CfgCtl.
 //   * Additional IOCTL_STORAGE_QUERY_PROPERTY ids (v4.5.6):
 //       StorageAdapterSerialNumberProperty (57): printable ASCII wide serial ->
 //         same-length format-preserving derived token
@@ -282,6 +286,14 @@ typedef struct _OEMCFG_STATS {
     ULONG spd_patched;
     ULONG proc_features_active;
     ULONG proc_features_restored;
+    ULONG spaceport_id_entries;
+    ULONG raw_reads_patched;
+    ULONG raw_reads_buffered;
+    ULONG raw_reads_chained;
+    ULONG raw_reads_skipped;
+    ULONG gpt_cache_hits;
+    ULONG ata_wwwn_patched;
+    ULONG nvme_ieee_patched;
 } OEMCFG_STATS, *POEMCFG_STATS;
 static OEMCFG_STATS g_Stats = { 0x4F454D53u, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0 };
 static OEMCFG_CPU_PROFILE g_CpuProfile;
@@ -322,6 +334,12 @@ DRIVER_ADD_DEVICE OemCfgFilterAddDevice;
 #endif
 
 static char g_Seed[OEMCFG_SEED_MAX] = { 0 };
+
+#ifndef OEMCFG_HOST_TEST
+#define OEMCFG_STAT_INC(field) InterlockedIncrement((LONG*)&g_Stats.field)
+#else
+#define OEMCFG_STAT_INC(field) ((void)0)
+#endif
 
 /* Seed contract (v4.5.20): a non-empty printable ASCII string (0x20..0x7E,
  * no controls/newlines/NUL) of at most 63 characters. The same contract is
@@ -1485,12 +1503,18 @@ static int OemCfgFilterSkipEnd(const OEMCFG_SKIP_RANGE *ranges, ULONG count, ULO
     return 0;
 }
 
+static void OemCfgFilterPatchPrintableRuns(u8 *b, ULONG Length,
+                                           const OEMCFG_SKIP_RANGE *ranges, ULONG rangeCount);
+static void OemCfgFilterPatchUtf16Runs(u8 *b, ULONG Length,
+                                       const OEMCFG_SKIP_RANGE *ranges, ULONG rangeCount);
+
 /* Parse a STORAGE_DEVICE_ID_DESCRIPTOR list (Version, Size, NumberOfIdentifiers,
  * then STORAGE_IDENTIFIER entries: CodeSet ULONG, Type ULONG, IdentifierSize
  * USHORT, NextOffset USHORT, Association ULONG, Identifier[idSize]) and derive
- * binary (NAA/EUI) identifier payloads in place. Binary payload ranges are
- * recorded so the printable-run pass never double-derives already-derived
- * binary bytes. */
+ * identifier payloads in place for every code set: binary (1 vendor/binary, 4
+ * vendor binary) via the canonical "uid-id" byte rule, ASCII (2) via printable
+ * runs, UTF-16 (3) via UTF-16 runs. Payload ranges are recorded so the outer
+ * printable pass never double-derives them. */
 static void OemCfgFilterPatchIdentifierList(u8 *b, ULONG Length, ULONG off,
                                             OEMCFG_SKIP_RANGE *ranges, ULONG *rangeCount)
 {
@@ -1505,7 +1529,6 @@ static void OemCfgFilterPatchIdentifierList(u8 *b, ULONG Length, ULONG off,
         ULONG codeSet, type;
         USHORT idSize, nextOff;
         u8 *payload;
-        u8 derived[64];
 
         if (cur + 16 > Length) return;
         codeSet = *(ULONG *)(b + cur);
@@ -1513,11 +1536,19 @@ static void OemCfgFilterPatchIdentifierList(u8 *b, ULONG Length, ULONG off,
         idSize = *(USHORT *)(b + cur + 8);
         nextOff = *(USHORT *)(b + cur + 10);
         payload = b + cur + 16;
-        if (idSize == 0 || cur + 16 + idSize > Length) return;
+        if (idSize == 0 || idSize > 512 || cur + 16 + idSize > Length) return;
         if (codeSet == 1 && idSize >= 4) {
-            ULONG n = idSize > sizeof(derived) ? sizeof(derived) : idSize;
-            OemCfgFilterDeriveStorageIdBytes(payload, idSize, derived, n);
-            RtlCopyMemory(payload, derived, n);
+            u8 derived[512];
+            OemCfgFilterDeriveStorageIdBytes(payload, idSize, derived, idSize);
+            RtlCopyMemory(payload, derived, idSize);
+        } else if (codeSet == 2 || codeSet == 3) {
+            /* SCSI/STORAGE code set 2 = ASCII, 3 = UTF-8: printable runs. */
+            OemCfgFilterPatchPrintableRuns(payload, idSize, NULL, 0);
+        } else if (codeSet == 4) {
+            /* Code set 4 = UTF-16LE identifier payload. */
+            OemCfgFilterPatchUtf16Runs(payload, idSize, NULL, 0);
+        }
+        if (codeSet >= 1 && codeSet <= 4) {
             OemCfgFilterAddSkip(ranges, rangeCount, cur + 16, idSize);
         }
         UNREFERENCED_PARAMETER(type);
@@ -1581,6 +1612,64 @@ static int OemCfgFilterSpaceportIsUidToken(const char *s, ULONG n, int allowBare
     return 1;
 }
 
+/* Canonical GUID text token derivation (Storage Spaces / volume-style IDs):
+ * parse 8-4-4-4-12 hex with optional braces, derive the 16 identifier bytes
+ * with the shared "uid-id" storage derivation and re-encode preserving braces,
+ * hyphens and upper/lower case. Malformed strings are not touched. */
+static int OemCfgFilterDeriveGuidToken(const char *tok, ULONG n, char *out)
+{
+    ULONG prefix = 0, coreLen, i, pos = 0, nib = 0;
+    u8 raw[16], derived[16];
+    int lower = 0;
+    static const char kUpper[] = "0123456789ABCDEF";
+    static const char kLower[] = "0123456789abcdef";
+    const char *hex;
+
+    if (n == 38) {
+        if (tok[0] != '{' || tok[37] != '}') return 0;
+        prefix = 1;
+        coreLen = 36;
+    } else if (n == 36) {
+        coreLen = 36;
+    } else {
+        return 0;
+    }
+    if (tok[prefix + 8] != '-' || tok[prefix + 13] != '-' ||
+        tok[prefix + 18] != '-' || tok[prefix + 23] != '-') return 0;
+    for (i = 0; i < coreLen; ++i) {
+        char c = tok[prefix + i];
+        int v;
+        if (i == 8 || i == 13 || i == 18 || i == 23) continue;
+        v = OemCfgFilterHexVal(c);
+        if (v < 0) return 0;
+        if (c >= 'a' && c <= 'f') lower = 1;
+        if ((nib & 1) == 0) {
+            raw[pos] = (u8)(v << 4);
+        } else {
+            raw[pos] = (u8)(raw[pos] | (u8)v);
+            pos++;
+        }
+        nib++;
+    }
+    if (pos != 16) return 0;
+    OemCfgFilterDeriveStorageIdBytes(raw, 16, derived, 16);
+    hex = lower ? kLower : kUpper;
+    if (prefix) out[0] = '{';
+    pos = 0;
+    nib = 0;
+    for (i = 0; i < coreLen; ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            out[prefix + i] = '-';
+            continue;
+        }
+        out[prefix + i] = hex[(derived[nib / 2] >> ((nib & 1) ? 0 : 4)) & 0x0F];
+        nib++;
+    }
+    if (prefix) out[37] = '}';
+    out[n] = 0;
+    return 1;
+}
+
 /* Canonical printable storage-id token derivation (v4.5.20): decode the
  * eui./naa./bare hex rendering to identifier bytes, apply the same
  * "uid-id" byte derivation (+ top-nibble preservation) as binary surfaces,
@@ -1593,6 +1682,7 @@ static int OemCfgFilterDeriveUidToken(const char *tok, ULONG n, char *out)
     u8 bytes[16];
     u8 derived[16];
 
+    if ((n == 36 || n == 38) && OemCfgFilterDeriveGuidToken(tok, n, out)) return 1;
     if (n == 20 || n == 36) {
         if (OemCfgFilterSpaceportPrefixCI(tok, "eui.") ||
             OemCfgFilterSpaceportPrefixCI(tok, "naa.")) prefix = 4;
@@ -1647,7 +1737,7 @@ static void OemCfgFilterPatchPrintableRuns(u8 *b, ULONG Length,
             if (i - start >= 4) {
                 ULONG run = i - start;
                 char tokenOut[64];
-                if (run <= 36 &&
+                if (run <= 38 &&
                     OemCfgFilterDeriveUidToken((const char *)b + start, run, tokenOut)) {
                     RtlCopyMemory(b + start, tokenOut, run);
                 } else {
@@ -1661,6 +1751,56 @@ static void OemCfgFilterPatchPrintableRuns(u8 *b, ULONG Length,
                     }
                 }
             }
+        } else {
+            i++;
+        }
+    }
+}
+
+/* UTF-16LE printable ASCII runs (>=4 chars) in storage identifier descriptor
+ * payloads: derive canonical UID/GUID tokens or format-preserving "uid" runs
+ * in place, preserving the UTF-16 encoding and NUL high bytes. */
+static void OemCfgFilterPatchUtf16Runs(u8 *b, ULONG Length,
+                                       const OEMCFG_SKIP_RANGE *ranges, ULONG rangeCount)
+{
+    ULONG i = 0;
+
+    if (b == NULL || Length < 8) return;
+    while (i + 1 < Length) {
+        ULONG skipEnd;
+        if (OemCfgFilterSkipEnd(ranges, rangeCount, i, &skipEnd)) {
+            i = skipEnd;
+            continue;
+        }
+        if (b[i] >= 0x20 && b[i] <= 0x7E && b[i + 1] == 0) {
+            ULONG runStart = i, n = 0, k;
+            char tmp[128], out[128];
+            while (i + 1 < Length && b[i] >= 0x20 && b[i] <= 0x7E && b[i + 1] == 0 &&
+                   !OemCfgFilterSkipEnd(ranges, rangeCount, i, &skipEnd) && n + 1 < sizeof(tmp)) {
+                tmp[n++] = (char)b[i];
+                i += 2;
+            }
+            tmp[n] = 0;
+            if (n >= 4) {
+                if (n <= 38 && OemCfgFilterDeriveUidToken(tmp, n, out)) {
+                    for (k = 0; k < n; ++k) {
+                        b[runStart + k * 2] = (u8)out[k];
+                        b[runStart + k * 2 + 1] = 0;
+                    }
+                } else {
+                    ULONG off;
+                    for (off = 0; off < n; off += 64) {
+                        ULONG chunk = n - off;
+                        if (chunk > 64) chunk = 64;
+                        OemCfgFilterFillDerived("uid", tmp + off, chunk, out, chunk);
+                        for (k = 0; k < chunk; ++k) {
+                            b[runStart + (off + k) * 2] = (u8)out[k];
+                            b[runStart + (off + k) * 2 + 1] = 0;
+                        }
+                    }
+                }
+            }
+            if (i == runStart) i += 2;
         } else {
             i++;
         }
@@ -1712,8 +1852,9 @@ static void OemCfgFilterPatchUniqueId(PVOID Buffer, ULONG Length)
  * IdentifierSize, NextOffset, Association, Identifier). SATA/RAID drives put
  * the identifier in a binary descriptor (CodeSet=1, Type=3, e.g. 8-byte NAA),
  * so the compact table offset moves with preceding variable-length strings.
- * Parse/validate the table and derive each binary identifier's payload bytes;
- * record those ranges so the printable passes never double-derive them.
+ * Parse/validate the table and derive each identifier payload (binary
+ * codeset 1, ASCII 2 / UTF-8 3 printable runs, UTF-16LE 4); record those
+ * ranges so the outer printable passes never double-derive them.
  * Printable eui./naa./bare tokens (NVMe / UTF-16 copies) are still derived by
  * the printable scans. Older/synthetic records without a valid table fall back
  * to the fixed raw NAA field at +0xCAA. The reply is a METHOD_BUFFERED
@@ -1761,18 +1902,27 @@ static int OemCfgFilterSpaceportPatchIdentifiers(u8 *buf, ULONG len,
         ULONG codeSet = *(ULONG *)(buf + cur);
         ULONG idSize = *(USHORT *)(buf + cur + 8);
         ULONG nextOff = *(USHORT *)(buf + cur + 10);
+        u8 *payload = buf + cur + 16;
+        u8 before[512];
+        int entryChanged = 0;
+        if (idSize > 512) { cur += nextOff; continue; }
+        RtlCopyMemory(before, payload, idSize);
         if (codeSet == 1 && idSize >= 4) {
-            u8 *payload = buf + cur + 16;
-            u8 derived[64];
-            ULONG n = idSize > sizeof(derived) ? sizeof(derived) : idSize;
-            OemCfgFilterDeriveStorageIdBytes(payload, idSize, derived, n);
-            if (memcmp(payload, derived, n) != 0) {
-                RtlCopyMemory(payload, derived, n);
-                if (changed != NULL) (*changed)++;
-            }
-            if (ranges != NULL && rangeCount != NULL) {
-                OemCfgFilterAddSkip(ranges, rangeCount, cur + 16, idSize);
-            }
+            u8 derived[512];
+            OemCfgFilterDeriveStorageIdBytes(payload, idSize, derived, idSize);
+            RtlCopyMemory(payload, derived, idSize);
+        } else if ((codeSet == 2 || codeSet == 3) && idSize >= 4) {
+            OemCfgFilterPatchPrintableRuns(payload, idSize, NULL, 0);
+        } else if (codeSet == 4 && idSize >= 4) {
+            OemCfgFilterPatchUtf16Runs(payload, idSize, NULL, 0);
+        }
+        if (memcmp(before, payload, idSize) != 0) entryChanged = 1;
+        if (entryChanged) {
+            if (changed != NULL) (*changed)++;
+            OEMCFG_STAT_INC(spaceport_id_entries);
+        }
+        if (ranges != NULL && rangeCount != NULL) {
+            OemCfgFilterAddSkip(ranges, rangeCount, cur + 16, idSize);
         }
         cur += nextOff;
     }
@@ -1797,7 +1947,7 @@ static ULONG OemCfgFilterSpaceportPatchAscii(u8 *buf, ULONG len, ULONG *tokens,
             while (i < len && buf[i] >= 0x20 && buf[i] <= 0x7E &&
                    !OemCfgFilterSkipEnd(ranges, rangeCount, i, &skipEnd)) i++;
             n = i - start;
-            if (n >= 16 && n <= 36 &&
+            if (n >= 16 && n <= 38 &&
                 OemCfgFilterDeriveUidToken((const char *)buf + start, n, out)) {
                 (*tokens)++;
                 if (memcmp(buf + start, out, n) != 0) {
@@ -1832,9 +1982,7 @@ static ULONG OemCfgFilterSpaceportPatchUtf16(u8 *buf, ULONG len, ULONG *tokens,
                 tmp[n++] = (char)buf[i];
                 i += 2;
             }
-            if (n >= 16 && n <= 36 &&
-                OemCfgFilterSpaceportIsUidToken(tmp, n, 1) &&
-                OemCfgFilterDeriveUidToken(tmp, n, out)) {
+            if (n >= 16 && n <= 38 && OemCfgFilterDeriveUidToken(tmp, n, out)) {
                 (*tokens)++;
                 for (k = 0; k < n; ++k) {
                     if (buf[runStart + k * 2] != (u8)out[k]) {
@@ -1914,7 +2062,30 @@ static ULONG OemCfgFilterTrimLen(const char *s, ULONG len)
     return len;
 }
 
-/* NVMe Identify Controller data (4096 bytes): SN 4..23, MN 24..63, FR 64..71. */
+/* NVMe IEEE OUI (Identify Controller bytes 73..75): replace a non-zero vendor
+ * OUI with a real-vendor OUI selected deterministically from the seed so the
+ * 3-byte IEEE company ID is not the physical controller vendor. */
+static void OemCfgFilterDeriveOui(const u8 orig[3], u8 out[3])
+{
+    static const u8 kOuis[][3] = {
+        {0x00, 0x25, 0x38}, {0x5C, 0xD2, 0xE4}, {0x00, 0x14, 0xEE},
+        {0x00, 0x1B, 0x44}, {0x50, 0x05, 0x10}, {0x14, 0x58, 0xD0},
+        {0x00, 0xA0, 0x75}, {0x3C, 0x52, 0x82}, {0x8C, 0xEC, 0x4B},
+        {0xE4, 0xA4, 0x71}
+    };
+    u8 pick = 0;
+    ULONG i;
+    OemCfgFilterFillBytes("nvme-ieee", (const char *)orig, 3, &pick, 1);
+    i = (ULONG)pick % (ULONG)(sizeof(kOuis) / sizeof(kOuis[0]));
+    RtlCopyMemory(out, kOuis[i], 3);
+    if (memcmp(orig, out, 3) == 0) {
+        i = (i + 1) % (ULONG)(sizeof(kOuis) / sizeof(kOuis[0]));
+        RtlCopyMemory(out, kOuis[i], 3);
+    }
+}
+
+/* NVMe Identify Controller data (4096 bytes): SN 4..23, MN 24..63, FR 64..71,
+ * IEEE OUI 73..75. */
 static void OemCfgFilterPatchNvmeIdentify(PVOID Data, ULONG Length)
 {
     u8 *d = (u8 *)Data;
@@ -1942,6 +2113,18 @@ static void OemCfgFilterPatchNvmeIdentify(PVOID Data, ULONG Length)
 
     /* Firmware revision (8 bytes) -> canonical per-disk 8-char token. */
     OemCfgFilterPatchRevisionField((char *)d + 64, 8, &revCtx);
+
+    /* IEEE OUI (bytes 73..75) when a full Identify Controller block is
+     * present and the field is non-zero (truncated synthetic buffers keep
+     * their trailing bytes untouched). */
+    if (Length >= 4096 && (d[73] | d[74] | d[75]) != 0) {
+        u8 origOui[3];
+        u8 newOui[3];
+        RtlCopyMemory(origOui, d + 73, 3);
+        OemCfgFilterDeriveOui(origOui, newOui);
+        if (memcmp(origOui, newOui, 3) != 0) OEMCFG_STAT_INC(nvme_ieee_patched);
+        RtlCopyMemory(d + 73, newOui, 3);
+    }
 }
 
 /* STORAGE_ADAPTER_SERIAL_NUMBER (StorageAdapterSerialNumberProperty):
@@ -2065,12 +2248,18 @@ static void OemCfgFilterPatchFirmwareInfo(PVOID Buffer, ULONG Length)
  * signature, revision, header size, valid header CRC, valid MyLBA/sector-size
  * relationship (MyLBA == header byte offset / sectorSize) and AlternateLBA
  * (backup header points back to LBA 1). DiskGUID and header CRC are patched;
- * partition GUIDs are patched only when the complete entry array is present in
- * the same buffer, and the array CRC is then recomputed. Partial or
- * entry-array-only reads are left untouched so GPT CRCs never disagree with
- * the on-disk array. The MBR/NT disk signature is patched only on a read that
- * starts at absolute offset 0 and looks like a real MBR (0x55AA + at least one
- * plausible partition entry, or a valid GPT header in the same buffer). */
+ * partition GUIDs are patched when the complete entry array is present in the
+ * same buffer (array CRC recomputed), OR when a per-disk cached array layout
+ * lets us patch complete entry slices / entry-array-only reads consistently
+ * with the cached derived array CRC. A standalone entry array seen before any
+ * header has been observed is left untouched (it has no self-describing header
+ * or CRC), and a header served before the array CRC is known records a stale
+ * marker so a later standalone array read is not made inconsistent with the
+ * header already returned. Buffered and chained-MDL reads use the same helper
+ * via OemCfgFilterPatchRawDiskReadSegments. The MBR/NT disk signature is
+ * patched only on a read starting at absolute offset 0 that looks like a real
+ * MBR (0x55AA + plausible partition entries, or a valid GPT header in the same
+ * buffer). */
 static int OemCfgFilterGuidIsZero(const GUID *g)
 {
     const u8 *p = (const u8 *)g;
@@ -2132,6 +2321,65 @@ static void OemCfgFilterWr32(u8 *p, u32 v)
     p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24);
 }
 
+/* Per-disk GPT read cache (bounded, keyed by filter device object). Holds the
+ * entry array layout so partial/entry-array-only reads can be patched with a
+ * consistent derived array CRC once a header/full-array observation exists. */
+#define OEMCFG_RAW_CACHE_MAX 16
+typedef struct _OEMCFG_RAW_CACHE {
+    PVOID Key;
+    int Used;
+    int HaveLayout;
+    u64 EntryLba;
+    u32 NumEnt;
+    u32 EntSize;
+    u64 SectorSize;
+    u64 TotalBytes;
+    u8 OrigDiskGuid[16];
+    u32 OrigArrayCrc;
+    int HaveDerivedCrc;
+    u32 DerivedArrayCrc;
+    int HeaderUncachedServed;
+} OEMCFG_RAW_CACHE;
+static OEMCFG_RAW_CACHE g_RawCache[OEMCFG_RAW_CACHE_MAX];
+
+#ifdef OEMCFG_HOST_TEST
+typedef unsigned long OEMCFG_KIRQL;
+static OEMCFG_KIRQL OemCfgFilterRawLock(void) { return 0; }
+static void OemCfgFilterRawUnlock(OEMCFG_KIRQL irql) { (void)irql; }
+#else
+static KSPIN_LOCK g_RawCacheLock;
+static KIRQL OemCfgFilterRawLock(void)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_RawCacheLock, &irql);
+    return irql;
+}
+static void OemCfgFilterRawUnlock(KIRQL irql)
+{
+    KeReleaseSpinLock(&g_RawCacheLock, irql);
+}
+#endif
+
+static void OemCfgFilterRawCacheReset(void)
+{
+    RtlZeroMemory(g_RawCache, sizeof(g_RawCache));
+}
+
+static OEMCFG_RAW_CACHE *OemCfgFilterRawCacheFind(PVOID key, int create)
+{
+    ULONG i;
+    OEMCFG_RAW_CACHE *freeSlot = NULL;
+    for (i = 0; i < OEMCFG_RAW_CACHE_MAX; ++i) {
+        if (g_RawCache[i].Used && g_RawCache[i].Key == key) return &g_RawCache[i];
+        if (!g_RawCache[i].Used && freeSlot == NULL) freeSlot = &g_RawCache[i];
+    }
+    if (!create || freeSlot == NULL) return NULL;
+    RtlZeroMemory(freeSlot, sizeof(*freeSlot));
+    freeSlot->Used = 1;
+    freeSlot->Key = key;
+    return freeSlot;
+}
+
 static int OemCfgFilterRawMbrValid(const u8 *buf, ULONG Length)
 {
     int i;
@@ -2153,15 +2401,77 @@ typedef struct _OEMCFG_RAW_ARRAY_MARK {
     ULONG Len;
 } OEMCFG_RAW_ARRAY_MARK;
 
+/* Patch partition unique GUIDs inside a GPT entry array view. fullArray=1
+ * requires the complete array to lie in the buffer; fullArray=0 patches only
+ * complete 16-byte partition-GUID fields that lie in the buffer (type GUID is
+ * checked when its 16 bytes are also present). Returns number of entries
+ * whose partition GUID was changed. */
+static ULONG OemCfgFilterPatchGptEntryRange(u8 *buf, ULONG Length, u64 AbsOffset,
+                                            u64 entAbs, u64 totalBytes,
+                                            u32 numEnt, u32 entSize, int fullArray)
+{
+    ULONG changed = 0;
+    u32 i;
+    u64 endAbs;
+
+    if (buf == NULL || numEnt == 0 || entSize < 128 || numEnt > 1024) return 0;
+    if (AbsOffset > (~(u64)0) - (u64)Length) return 0;
+    endAbs = AbsOffset + (u64)Length;
+    if (fullArray) {
+        u64 rel;
+        if (entAbs < AbsOffset) return 0;
+        rel = entAbs - AbsOffset;
+        if (rel > (u64)Length || totalBytes > (u64)Length - rel) return 0;
+        for (i = 0; i < numEnt; ++i) {
+            u8 *e = buf + (ULONG)rel + (ULONG)i * entSize;
+            GUID typeGuid, pOrig, pOut;
+            RtlCopyMemory(&typeGuid, e, 16);
+            if (OemCfgFilterGuidIsZero(&typeGuid)) continue;
+            RtlCopyMemory(&pOrig, e + 16, 16);
+            if (OemCfgFilterGuidIsZero(&pOrig)) continue;
+            OemCfgFilterDeriveGuid("disk-part", &pOrig, &pOut);
+            RtlCopyMemory(e + 16, &pOut, 16);
+            changed++;
+        }
+        return changed;
+    }
+    for (i = 0; i < numEnt; ++i) {
+        u64 entryAbs = entAbs + (u64)i * entSize;
+        u64 idAbs = entryAbs + 16;
+        u64 typeAbs = entryAbs;
+        if (idAbs < AbsOffset || idAbs > endAbs || (endAbs - idAbs) < 16) continue;
+        if (typeAbs >= AbsOffset && typeAbs <= endAbs && (endAbs - typeAbs) >= 16) {
+            GUID typeGuid;
+            RtlCopyMemory(&typeGuid, buf + (ULONG)(typeAbs - AbsOffset), 16);
+            if (OemCfgFilterGuidIsZero(&typeGuid)) continue;
+        }
+        {
+            u8 *p = buf + (ULONG)(idAbs - AbsOffset);
+            GUID pOrig, pOut;
+            RtlCopyMemory(&pOrig, p, 16);
+            if (OemCfgFilterGuidIsZero(&pOrig)) continue;
+            OemCfgFilterDeriveGuid("disk-part", &pOrig, &pOut);
+            RtlCopyMemory(p, &pOut, 16);
+            changed++;
+        }
+    }
+    return changed;
+}
+
 /* Returns 1 when the bytes at pos are a validated GPT header (patched in
  * place), 0 otherwise. */
 static int OemCfgFilterPatchGptHeaderAt(u8 *buf, ULONG Length, u64 AbsOffset, ULONG pos,
-                                        OEMCFG_RAW_ARRAY_MARK *marks, ULONG *markCount)
+                                        OEMCFG_RAW_ARRAY_MARK *marks, ULONG *markCount,
+                                        OEMCFG_RAW_CACHE *cache)
 {
-    u32 rev, hsz, numEnt, entSize;
-    u64 myLba, altLba, hdrAbs, sectorSize, entryLba, total;
+    u32 rev, hsz, numEnt, entSize, storedArrayCrc;
+    u64 myLba, altLba, hdrAbs, sectorSize, entryLba, total = 0;
+    u64 entAbs = 0;
+    int layoutOk = 0, fullArrayPresent = 0;
     GUID orig, out;
+    u8 origDiskGuid[16];
 
+    if (pos + 92 > Length) return 0;
     if (buf[pos] != 'E' || buf[pos + 1] != 'F' || buf[pos + 2] != 'I' ||
         buf[pos + 3] != ' ' || buf[pos + 4] != 'P' || buf[pos + 5] != 'A' ||
         buf[pos + 6] != 'R' || buf[pos + 7] != 'T') return 0;
@@ -2185,84 +2495,121 @@ static int OemCfgFilterPatchGptHeaderAt(u8 *buf, ULONG Length, u64 AbsOffset, UL
             storedCrc != OemCfgFilterGptHeaderCrc(buf + pos, hsz)) return 0;
     }
 
+    RtlCopyMemory(origDiskGuid, buf + pos + 56, 16);
+    entryLba = OemCfgFilterRd64(buf + pos + 72);
+    numEnt = OemCfgFilterRd32(buf + pos + 80);
+    entSize = OemCfgFilterRd32(buf + pos + 84);
+    storedArrayCrc = OemCfgFilterRd32(buf + pos + 88);
+    if (numEnt > 0 && numEnt <= 1024 && entSize >= 128 && entSize <= 512 &&
+        (entSize % 8) == 0 && entryLba > 0 && entryLba <= (~(u64)0) / sectorSize) {
+        total = (u64)numEnt * (u64)entSize;
+        if (total <= 1024u * 1024u) {
+            if (myLba == 1) {
+                if (entryLba >= 2 && entryLba <= 2048) layoutOk = 1;
+            } else {
+                u64 sectors = (total + sectorSize - 1) / sectorSize;
+                if (entryLba >= 2 && entryLba < myLba && entryLba + sectors <= myLba)
+                    layoutOk = 1;
+            }
+        }
+    }
+    if (layoutOk) {
+        entAbs = entryLba * sectorSize;
+        if (entAbs >= AbsOffset) {
+            u64 rel = entAbs - AbsOffset;
+            if (rel <= (u64)Length && total <= (u64)Length - rel)
+                fullArrayPresent = 1;
+        }
+    }
+
+    if (cache != NULL) {
+        if (cache->HaveLayout &&
+            (memcmp(cache->OrigDiskGuid, origDiskGuid, 16) != 0 ||
+             cache->OrigArrayCrc != storedArrayCrc ||
+             cache->NumEnt != numEnt || cache->EntSize != entSize ||
+             cache->EntryLba != entryLba || cache->SectorSize != sectorSize)) {
+            cache->HaveLayout = 0;
+            cache->HaveDerivedCrc = 0;
+            cache->HeaderUncachedServed = 0;
+        }
+        if (layoutOk) {
+            if (!cache->HaveLayout) {
+                cache->HaveLayout = 1;
+                cache->EntryLba = entryLba;
+                cache->NumEnt = numEnt;
+                cache->EntSize = entSize;
+                cache->SectorSize = sectorSize;
+                cache->TotalBytes = total;
+                cache->OrigArrayCrc = storedArrayCrc;
+                RtlCopyMemory(cache->OrigDiskGuid, origDiskGuid, 16);
+            }
+        }
+    }
+
     RtlCopyMemory(&orig, buf + pos + 56, 16);
     if (!OemCfgFilterGuidIsZero(&orig)) {
         OemCfgFilterDeriveGuid("disk-id", &orig, &out);
         RtlCopyMemory(buf + pos + 56, &out, 16);
     }
 
-    entryLba = OemCfgFilterRd64(buf + pos + 72);
-    numEnt = OemCfgFilterRd32(buf + pos + 80);
-    entSize = OemCfgFilterRd32(buf + pos + 84);
-    if (numEnt > 0 && numEnt <= 1024 && entSize >= 128 && entSize <= 512 &&
-        (entSize % 8) == 0 && entryLba > 0) {
-        total = (u64)numEnt * (u64)entSize;
-        if (total <= 1024u * 1024u) {
-            int entryLbaOk = 0;
-            if (myLba == 1) {
-                entryLbaOk = (entryLba >= 2 && entryLba <= 2048);
-            } else {
-                u64 sectors = (total + sectorSize - 1) / sectorSize;
-                entryLbaOk = (entryLba >= 2 && entryLba < myLba &&
-                              entryLba + sectors <= myLba);
-            }
-            if (entryLbaOk && entryLba <= (~(u64)0) / sectorSize) {
-                u64 entAbs = entryLba * sectorSize;
-                if (entAbs >= AbsOffset) {
-                    u64 rel = entAbs - AbsOffset;
-                    if (rel <= (u64)Length && total <= (u64)Length - rel) {
-                        ULONG entOff = (ULONG)rel;
-                        ULONG entLen = (ULONG)total;
-                        int already = 0;
-                        ULONG k;
-                        for (k = 0; k < *markCount; ++k) {
-                            if (marks[k].Abs == entAbs && marks[k].Len == entLen) {
-                                already = 1;
-                                break;
-                            }
-                        }
-                        if (!already) {
-                            u32 i;
-                            for (i = 0; i < numEnt; ++i) {
-                                u8 *e = buf + entOff + (ULONG)i * entSize;
-                                GUID typeGuid, pOrig, pOut;
-                                RtlCopyMemory(&typeGuid, e, 16);
-                                if (OemCfgFilterGuidIsZero(&typeGuid)) continue;
-                                RtlCopyMemory(&pOrig, e + 16, 16);
-                                if (OemCfgFilterGuidIsZero(&pOrig)) continue;
-                                OemCfgFilterDeriveGuid("disk-part", &pOrig, &pOut);
-                                RtlCopyMemory(e + 16, &pOut, 16);
-                            }
-                            if (*markCount < OEMCFG_RAW_MAX_PATCHED_ARRAYS) {
-                                marks[*markCount].Abs = entAbs;
-                                marks[*markCount].Len = entLen;
-                                (*markCount)++;
-                            }
-                        }
-                        OemCfgFilterWr32(buf + pos + 88,
-                                         OemCfgFilterCrc32(buf + entOff, entLen));
-                    }
-                }
+    if (layoutOk && fullArrayPresent) {
+        u64 rel = entAbs - AbsOffset;
+        ULONG entOff = (ULONG)rel;
+        ULONG entLen = (ULONG)total;
+        int already = 0;
+        ULONG k;
+        for (k = 0; k < *markCount; ++k) {
+            if (marks[k].Abs == entAbs && marks[k].Len == entLen) {
+                already = 1;
+                break;
             }
         }
+        if (!already) {
+            OemCfgFilterPatchGptEntryRange(buf, Length, AbsOffset, entAbs, total,
+                                           numEnt, entSize, 1);
+            if (*markCount < OEMCFG_RAW_MAX_PATCHED_ARRAYS) {
+                marks[*markCount].Abs = entAbs;
+                marks[*markCount].Len = entLen;
+                (*markCount)++;
+            }
+        }
+        {
+            u32 derivedCrc = OemCfgFilterCrc32(buf + entOff, entLen);
+            OemCfgFilterWr32(buf + pos + 88, derivedCrc);
+            if (cache != NULL && cache->HaveLayout) {
+                cache->HaveDerivedCrc = 1;
+                cache->DerivedArrayCrc = derivedCrc;
+                cache->HeaderUncachedServed = 0;
+            }
+        }
+    } else if (layoutOk && cache != NULL && cache->HaveLayout && cache->HaveDerivedCrc) {
+        OemCfgFilterWr32(buf + pos + 88, cache->DerivedArrayCrc);
+        cache->HeaderUncachedServed = 0;
+        if (!fullArrayPresent)
+            OemCfgFilterPatchGptEntryRange(buf, Length, AbsOffset, entAbs, total,
+                                           numEnt, entSize, 0);
+    } else if (layoutOk && cache != NULL) {
+        cache->HeaderUncachedServed = 1;
     }
 
     OemCfgFilterWr32(buf + pos + 16, OemCfgFilterGptHeaderCrc(buf + pos, hsz));
     return 1;
 }
 
-static void OemCfgFilterPatchRawDiskRead(PVOID Buffer, ULONG Length, u64 AbsOffset)
+static ULONG OemCfgFilterPatchRawDiskReadKeyed(PVOID key, PVOID Buffer, ULONG Length, u64 AbsOffset)
 {
     u8 *buf = (u8 *)Buffer;
-    ULONG start, pos;
+    ULONG start, pos, changed = 0;
     u64 misalign;
     int hasGpt = 0;
     OEMCFG_RAW_ARRAY_MARK marks[OEMCFG_RAW_MAX_PATCHED_ARRAYS];
     ULONG markCount = 0;
+    OEMCFG_RAW_CACHE *cache;
 
-    if (buf == NULL || Length < 92 || !OemCfgFilterSeedValid()) return;
-    if (AbsOffset > (~(u64)0) - (u64)Length) return;
+    if (buf == NULL || Length < 92 || !OemCfgFilterSeedValid()) return 0;
+    if (AbsOffset > (~(u64)0) - (u64)Length) return 0;
     RtlZeroMemory(marks, sizeof(marks));
+    cache = OemCfgFilterRawCacheFind(key, 1);
 
     /* GPT headers are sector-aligned: step 512-byte absolute boundaries so
      * stray "EFI PART" bytes in file data are not mistaken for headers. */
@@ -2270,11 +2617,52 @@ static void OemCfgFilterPatchRawDiskRead(PVOID Buffer, ULONG Length, u64 AbsOffs
     start = (misalign == 0) ? 0u : (ULONG)(512ULL - misalign);
     if (start <= Length && Length - start >= 92) {
         for (pos = start; pos <= Length - 92; ) {
-            if (OemCfgFilterPatchGptHeaderAt(buf, Length, AbsOffset, pos, marks, &markCount)) {
+            u8 before[92];
+            RtlCopyMemory(before, buf + pos, 92);
+            if (OemCfgFilterPatchGptHeaderAt(buf, Length, AbsOffset, pos, marks, &markCount,
+                                             cache)) {
                 hasGpt = 1;
+                if (memcmp(before, buf + pos, 92) != 0) changed++;
             }
             if (Length - pos < 512) break;
             pos += 512;
+        }
+    }
+
+    /* Cached entry-array-only / partial array read (no header in buffer). */
+    if (!hasGpt && cache != NULL && cache->HaveLayout && !cache->HeaderUncachedServed &&
+        cache->NumEnt > 0 && cache->EntSize >= 128) {
+        u64 entAbs = cache->EntryLba * cache->SectorSize;
+        u64 total = cache->TotalBytes;
+        u64 endAbs = AbsOffset + (u64)Length;
+        if (entAbs <= (~(u64)0) - total) {
+            u64 entEnd = entAbs + total;
+            if (entEnd > AbsOffset && entAbs < endAbs) {
+                int fullPresent = 0;
+                if (entAbs >= AbsOffset) {
+                    u64 rel = entAbs - AbsOffset;
+                    if (rel <= (u64)Length && total <= (u64)Length - rel) fullPresent = 1;
+                }
+                if (fullPresent) {
+                    u64 rel = entAbs - AbsOffset;
+                    ULONG c = OemCfgFilterPatchGptEntryRange(buf, Length, AbsOffset, entAbs,
+                                                              total, cache->NumEnt,
+                                                              cache->EntSize, 1);
+                    changed += c;
+                    if (c > 0 || !cache->HaveDerivedCrc) {
+                        cache->DerivedArrayCrc =
+                            OemCfgFilterCrc32(buf + (ULONG)rel, (ULONG)total);
+                        cache->HaveDerivedCrc = 1;
+                    }
+                    if (c > 0) OEMCFG_STAT_INC(gpt_cache_hits);
+                } else if (cache->HaveDerivedCrc) {
+                    ULONG c = OemCfgFilterPatchGptEntryRange(buf, Length, AbsOffset, entAbs,
+                                                              total, cache->NumEnt,
+                                                              cache->EntSize, 0);
+                    changed += c;
+                    if (c > 0) OEMCFG_STAT_INC(gpt_cache_hits);
+                }
+            }
         }
     }
 
@@ -2283,9 +2671,76 @@ static void OemCfgFilterPatchRawDiskRead(PVOID Buffer, ULONG Length, u64 AbsOffs
         u8 sig[4], out[4];
         RtlCopyMemory(sig, buf + 0x1B8, 4);
         OemCfgFilterFillBytes("disk-sig", (const char *)sig, 4, out, 4);
-        RtlCopyMemory(buf + 0x1B8, out, 4);
+        if (memcmp(sig, out, 4) != 0) {
+            RtlCopyMemory(buf + 0x1B8, out, 4);
+            changed++;
+        }
     }
+    return changed;
 }
+
+#ifdef OEMCFG_HOST_TEST
+static ULONG OemCfgFilterPatchRawDiskRead(PVOID Buffer, ULONG Length, u64 AbsOffset)
+{
+    OEMCFG_KIRQL irql;
+    ULONG changed;
+    if (Buffer == NULL || Length < 92 || !OemCfgFilterSeedValid()) return 0;
+    if (AbsOffset > (~(u64)0) - (u64)Length) return 0;
+    irql = OemCfgFilterRawLock();
+    changed = OemCfgFilterPatchRawDiskReadKeyed(NULL, Buffer, Length, AbsOffset);
+    OemCfgFilterRawUnlock(irql);
+    return changed;
+}
+#endif
+
+/* Host-testable scatter/chained-MDL read helper: gathers segment bytes into a
+ * caller-provided scratch buffer, patches the logical read at AbsOffset and
+ * copies only changed bytes back to the original segments. */
+typedef struct _OEMCFG_RAW_SEG {
+    u8 *Data;
+    ULONG Len;
+} OEMCFG_RAW_SEG;
+
+static ULONG OemCfgFilterPatchRawDiskReadSegmentsKeyed(PVOID key, const OEMCFG_RAW_SEG *segs,
+                                                       ULONG segCount, u64 AbsOffset,
+                                                       u8 *scratch, ULONG scratchCap)
+{
+    ULONG total = 0, i, off = 0, changed;
+    OEMCFG_KIRQL irql;
+    if (segs == NULL || segCount == 0 || segCount > 64 || scratch == NULL) return 0;
+    if (AbsOffset > (~(u64)0) - 0x40000u) return 0;
+    for (i = 0; i < segCount; ++i) {
+        if (segs[i].Data == NULL || segs[i].Len == 0) return 0;
+        if (segs[i].Len > 0x40000u - total) return 0;
+        total += segs[i].Len;
+    }
+    if (total == 0 || total > scratchCap) return 0;
+    for (i = 0; i < segCount; ++i) {
+        RtlCopyMemory(scratch + off, segs[i].Data, segs[i].Len);
+        off += segs[i].Len;
+    }
+    irql = OemCfgFilterRawLock();
+    changed = OemCfgFilterPatchRawDiskReadKeyed(key, scratch, total, AbsOffset);
+    OemCfgFilterRawUnlock(irql);
+    if (changed > 0) {
+        off = 0;
+        for (i = 0; i < segCount; ++i) {
+            if (memcmp(segs[i].Data, scratch + off, segs[i].Len) != 0)
+                RtlCopyMemory(segs[i].Data, scratch + off, segs[i].Len);
+            off += segs[i].Len;
+        }
+    }
+    return changed;
+}
+
+#ifdef OEMCFG_HOST_TEST
+static ULONG OemCfgFilterPatchRawDiskReadSegments(const OEMCFG_RAW_SEG *segs, ULONG segCount,
+                                                  u64 AbsOffset, u8 *scratch, ULONG scratchCap)
+{
+    return OemCfgFilterPatchRawDiskReadSegmentsKeyed(NULL, segs, segCount, AbsOffset,
+                                                     scratch, scratchCap);
+}
+#endif
 
 #ifndef OEMCFG_HOST_TEST
 /* Disk layout / partition GUIDs: deterministic per-slot-derived GUIDs and
@@ -2350,6 +2805,8 @@ static void OemCfgFilterPatchPartitionInfo(PVOID Buffer, ULONG Length)
 
 #endif /* OEMCFG_HOST_TEST */
 
+static void OemCfgFilterPatchAtaIdentify(PVOID Data, ULONG Length);
+
 /* STORAGE_PROTOCOL_DATA_DESCRIPTOR reply to StorageDeviceProtocolSpecificProperty /
  * StorageAdapterProtocolSpecificProperty. */
 static void OemCfgFilterPatchProtocolSpecific(PVOID Buffer, ULONG Length)
@@ -2364,19 +2821,24 @@ static void OemCfgFilterPatchProtocolSpecific(PVOID Buffer, ULONG Length)
     dataOff = *(ULONG *)(b + 8 + 16);
     dataLen = *(ULONG *)(b + 8 + 20);
     /* WDK ntddstor.h: ProtocolTypeScsi=1, ProtocolTypeAta=2, ProtocolTypeNvme=3.
-     * NVMeDataTypeIdentify = 1; CNS namespace=0 / controller=1. ATA (proto=2)
-     * identify-like buffers must be left untouched (no NVMe corruption). */
-    if (proto != OEMCFG_PROTOCOL_NVME || dataType != 1) return;
-    if (reqValue != 0 && reqValue != 1) return;
+     * NVMeDataTypeIdentify = 1; CNS namespace=0 / controller=1. ATA
+     * Identify Device/Packet (DataType 1) carries the 512-byte ATA IDENTIFY
+     * block and is patched through the same ATA path as pass-through; other
+     * ATA data types / short buffers remain untouched. */
+    if (proto != OEMCFG_PROTOCOL_NVME && proto != OEMCFG_PROTOCOL_ATA) return;
+    if (dataType != 1) return;
+    if (proto == OEMCFG_PROTOCOL_NVME && reqValue != 0 && reqValue != 1) return;
     if (dataOff < 40 || dataOff > Length - 8) return;
     start = 8 + dataOff;
     if (start >= Length) return;
     if (dataLen > Length - start) dataLen = Length - start;
+    if (proto == OEMCFG_PROTOCOL_ATA) {
+        if (dataLen >= 512) OemCfgFilterPatchAtaIdentify(b + start, 512);
+        return;
+    }
     if (reqValue == 1) OemCfgFilterPatchNvmeIdentify(b + start, dataLen);
     else OemCfgFilterPatchNvmeIdentifyNamespace(b + start, dataLen);
 }
-
-static void OemCfgFilterPatchAtaIdentify(PVOID Data, ULONG Length);
 
 static BOOLEAN OemCfgFilterIsScsiInquiry(PUCHAR cdb, UCHAR cdbLen)
 {
@@ -2463,10 +2925,11 @@ static ULONG OemCfgFilterPatchScsiInquiry(PVOID Data, ULONG Length, PUCHAR Cdb, 
                 UCHAR len = d[4 + off + 3];
                 if (len == 0 || off + 4 + len > pageLen) break;
                 if (codeSet == 1 && len >= 4) {
-                    u8 derived[64];
-                    ULONG n = len > sizeof(derived) ? sizeof(derived) : len;
-                    OemCfgFilterDeriveStorageIdBytes(d + 4 + off + 4, len, derived, n);
-                    RtlCopyMemory(d + 4 + off + 4, derived, n);
+                    u8 derived[256];
+                    OemCfgFilterDeriveStorageIdBytes(d + 4 + off + 4, len, derived, len);
+                    RtlCopyMemory(d + 4 + off + 4, derived, len);
+                } else if (codeSet == 4 && len >= 4) {
+                    OemCfgFilterPatchUtf16Runs(d + 4 + off + 4, len, NULL, 0);
                 } else {
                     OemCfgFilterPatchPrintableRuns(d + 4 + off + 4, len, NULL, 0);
                 }
@@ -2544,6 +3007,21 @@ static void OemCfgFilterPatchAtaIdentify(PVOID Data, ULONG Length)
     OemCfgFilterAtaReadField(d + 54, 40, orig);
     OemCfgFilterDeriveModel(orig, 40, field, 40);
     OemCfgFilterAtaWriteField(d + 54, 40, field, 40);
+
+    /* World Wide Name words 108..111 -> bytes 216..223 (8-byte NAA WWN):
+     * derive the WWN bytes with the canonical uid-id rule (preserving the
+     * NAA type nibble) when non-zero. */
+    {
+        u8 origWwn[8], newWwn[8];
+        int nz = 0, k;
+        RtlCopyMemory(origWwn, d + 216, 8);
+        for (k = 0; k < 8; ++k) if (origWwn[k] != 0) nz = 1;
+        if (nz) {
+            OemCfgFilterDeriveStorageIdBytes(origWwn, 8, newWwn, 8);
+            if (memcmp(origWwn, newWwn, 8) != 0) OEMCFG_STAT_INC(ata_wwwn_patched);
+            RtlCopyMemory(d + 216, newWwn, 8);
+        }
+    }
 }
 
 #define OEMCFG_SCSI_PATCH_INQUIRY 1u
@@ -3452,27 +3930,92 @@ static NTSTATUS OemCfgFilterPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 
 static NTSTATUS OemCfgFilterReadComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
     if (Irp->PendingReturned) IoMarkIrpPending(Irp);
-    if (!NT_SUCCESS(Irp->IoStatus.Status) || Irp->MdlAddress == NULL ||
-        Irp->IoStatus.Information == 0 || Irp->MdlAddress->ByteCount == 0) {
+    if (!NT_SUCCESS(Irp->IoStatus.Status) || Irp->IoStatus.Information == 0) {
         return STATUS_SUCCESS;
     }
-    if (Irp->MdlAddress->Next != NULL) return STATUS_SUCCESS;
     {
-        ULONG len;
-        u8 *buf;
-        if (Irp->IoStatus.Information > (ULONG_PTR)Irp->MdlAddress->ByteCount) {
-            len = Irp->MdlAddress->ByteCount;
-        } else {
-            len = (ULONG)Irp->IoStatus.Information;
-        }
-        if (len == 0) return STATUS_SUCCESS;
-        /* Single locked MDL from direct I/O; safe to map/scan at completion
-         * IRQL. If the mapping cannot be created, leave the read unchanged. */
-        buf = (u8 *)MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
-        if (buf != NULL) {
-            OemCfgFilterPatchRawDiskRead(buf, len, (u64)(ULONG_PTR)Context);
+        u64 absOff = (u64)(ULONG_PTR)Context;
+        ULONG infoLen = (Irp->IoStatus.Information > 0x100000)
+                            ? 0x100000u
+                            : (ULONG)Irp->IoStatus.Information;
+        if (infoLen == 0) return STATUS_SUCCESS;
+        if (Irp->MdlAddress != NULL) {
+            PMDL cur;
+            ULONG total = 0, segCount = 0;
+            for (cur = Irp->MdlAddress; cur != NULL; cur = cur->Next) {
+                if (segCount >= 64) {
+                    OEMCFG_STAT_INC(raw_reads_skipped);
+                    return STATUS_SUCCESS;
+                }
+                if (cur->ByteCount > 0x40000u || total > 0x40000u - cur->ByteCount) {
+                    OEMCFG_STAT_INC(raw_reads_skipped);
+                    return STATUS_SUCCESS;
+                }
+                total += cur->ByteCount;
+                segCount++;
+            }
+            if (total == 0 || segCount == 0) return STATUS_SUCCESS;
+            {
+                ULONG len = (infoLen < total) ? infoLen : total;
+                if (len == 0) return STATUS_SUCCESS;
+                if (Irp->MdlAddress->Next == NULL) {
+                    u8 *buf = (u8 *)MmGetSystemAddressForMdlSafe(Irp->MdlAddress,
+                                                                 NormalPagePriority);
+                    if (buf != NULL) {
+                        KIRQL irql = OemCfgFilterRawLock();
+                        ULONG changed = OemCfgFilterPatchRawDiskReadKeyed(
+                            DeviceObject, buf, len, absOff);
+                        OemCfgFilterRawUnlock(irql);
+                        if (changed > 0) OEMCFG_STAT_INC(raw_reads_patched);
+                    } else {
+                        OEMCFG_STAT_INC(raw_reads_skipped);
+                    }
+                } else {
+                    OEMCFG_RAW_SEG segs[64];
+                    ULONG count = 0, remaining = len;
+                    u8 *scratch;
+                    PMDL m;
+                    ULONG changed;
+                    for (m = Irp->MdlAddress; m != NULL && remaining > 0 && count < 64;
+                         m = m->Next) {
+                        ULONG segLen = m->ByteCount;
+                        u8 *addr;
+                        if (segLen == 0) continue;
+                        if (segLen > remaining) segLen = remaining;
+                        addr = (u8 *)MmGetSystemAddressForMdlSafe(m, NormalPagePriority);
+                        if (addr == NULL) {
+                            OEMCFG_STAT_INC(raw_reads_skipped);
+                            return STATUS_SUCCESS;
+                        }
+                        segs[count].Data = addr;
+                        segs[count].Len = segLen;
+                        count++;
+                        remaining -= segLen;
+                    }
+                    if (count == 0) return STATUS_SUCCESS;
+                    scratch = (u8 *)ExAllocatePool2(POOL_FLAG_NON_PAGED, len, 'rawH');
+                    if (scratch == NULL) {
+                        OEMCFG_STAT_INC(raw_reads_skipped);
+                        return STATUS_SUCCESS;
+                    }
+                    OEMCFG_STAT_INC(raw_reads_chained);
+                    changed = OemCfgFilterPatchRawDiskReadSegmentsKeyed(
+                        DeviceObject, segs, count, absOff, scratch, len);
+                    ExFreePoolWithTag(scratch, 'rawH');
+                    if (changed > 0) OEMCFG_STAT_INC(raw_reads_patched);
+                }
+            }
+        } else if (Irp->AssociatedIrp.SystemBuffer != NULL &&
+                   (DeviceObject->Flags & DO_BUFFERED_IO) != 0) {
+            KIRQL irql = OemCfgFilterRawLock();
+            ULONG changed;
+            OEMCFG_STAT_INC(raw_reads_buffered);
+            changed = OemCfgFilterPatchRawDiskReadKeyed(DeviceObject,
+                                                        Irp->AssociatedIrp.SystemBuffer,
+                                                        infoLen, absOff);
+            OemCfgFilterRawUnlock(irql);
+            if (changed > 0) OEMCFG_STAT_INC(raw_reads_patched);
         }
     }
     return STATUS_SUCCESS;
@@ -3484,6 +4027,7 @@ static NTSTATUS OemCfgFilterDispatchRead(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     PIO_STACK_LOCATION irpSp;
     LARGE_INTEGER off;
     ULONG len;
+    int canPatch;
 
     if (DeviceObject == g_ControlDevice) {
         Irp->IoStatus.Status = STATUS_SUCCESS;
@@ -3505,11 +4049,16 @@ static NTSTATUS OemCfgFilterDispatchRead(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     irpSp = IoGetCurrentIrpStackLocation(Irp);
     off = irpSp->Parameters.Read.ByteOffset;
     len = irpSp->Parameters.Read.Length;
-    /* Intercept at all disk offsets (backup GPT lives at disk end). Only
-     * single-MDL direct reads are patched; paging I/O is passed through. */
-    if (Irp->MdlAddress != NULL && Irp->MdlAddress->Next == NULL &&
-        Irp->MdlAddress->ByteCount > 0 && len > 0 && off.QuadPart >= 0 &&
-        (Irp->Flags & (IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO)) == 0) {
+    /* Intercept non-paging reads at all disk offsets (backup GPT lives at disk
+     * end): direct I/O with single or chained MDLs, and buffered reads when
+     * the target stack uses DO_BUFFERED_IO. Paging I/O is left untouched so
+     * the file-system cache/page path never sees inconsistent sectors. */
+    canPatch = (len > 0 && off.QuadPart >= 0 &&
+                (Irp->Flags & (IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO)) == 0);
+    if (canPatch &&
+        ((Irp->MdlAddress != NULL && Irp->MdlAddress->ByteCount > 0) ||
+         (Irp->MdlAddress == NULL && Irp->AssociatedIrp.SystemBuffer != NULL &&
+          (DeviceObject->Flags & DO_BUFFERED_IO) != 0))) {
         IoCopyCurrentIrpStackLocationToNext(Irp);
         IoSetCompletionRoutine(Irp, OemCfgFilterReadComplete,
                                (PVOID)(ULONG_PTR)off.QuadPart, TRUE, TRUE, TRUE);
@@ -4419,6 +4968,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     OemCfgFilterInitCpuSpd();
 
     g_DriverObject = DriverObject;
+    OemCfgFilterRawCacheReset();
+    KeInitializeSpinLock(&g_RawCacheLock);
     OemCfgFilterTrackerInit(&g_AttachTracker);
     KeInitializeSpinLock(&g_AttachTrackLock);
     KeInitializeMutex(&g_AttachMutex, 0);
