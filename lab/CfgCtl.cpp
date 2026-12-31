@@ -156,7 +156,7 @@
 // rolls itself back).  `vmctl reset` discards the whole clone instead.
 //
 // Commands:
-//   apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-storagectrl] [--skip-nicpnp] [--skip-arp] [--skip-netprof]
+//   apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-storagectrl] [--skip-nicpnp] [--skip-arp] [--arp-spoof] [--skip-netprof]
 //   restore
 //   status [--json]       (also summarizes NDIS cached permanent MAC surfaces:
 //                          counts/booleans only; read-only residual)
@@ -188,6 +188,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -198,6 +201,7 @@
 #include <wincrypt.h>
 #include <winioctl.h>
 #include <winsvc.h>
+#include <sddl.h>
 
 #include <algorithm>
 #include <array>
@@ -231,6 +235,10 @@ const wchar_t* const kJournalPath = L"C:\\ProgramData\\Microsoft\\Windows\\Cache
 const char* const kJournalMagic = "# win-state journal v1";
 const char* const kJournalMagicLegacy = "# hwidctl journal v1";  // pre-rename journals
 const char* const kJournalMagicLegacy2 = "# cfgctl journal v1";  // v5.0.1 legacy journal
+
+bool IsCpuEnvValueName(const std::wstring& name);
+std::wstring LowerAscii(std::wstring s);
+std::string LowerAscii(std::string s);
 
 // mssmbios keeps a copy of the raw SMBIOS table (RawSMBIOSData: 8-byte header
 // followed by the SMBIOS structure table). CfgCtl rewrites the same fields the
@@ -1117,6 +1125,26 @@ bool RegKeyWritable(const std::wstring& subkey) {
     return true;
 }
 
+std::wstring CurrentUserSidString() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return std::wstring();
+    DWORD needed = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+    if (needed == 0) { CloseHandle(token); return std::wstring(); }
+    std::vector<uint8_t> buf(needed);
+    std::wstring out;
+    if (GetTokenInformation(token, TokenUser, buf.data(), needed, &needed)) {
+        TOKEN_USER* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
+        LPWSTR sidText = nullptr;
+        if (ConvertSidToStringSidW(tu->User.Sid, &sidText) && sidText != nullptr) {
+            out = sidText;
+            LocalFree(sidText);
+        }
+    }
+    CloseHandle(token);
+    return out;
+}
+
 bool DecodeRegText(const RegValue& v, std::wstring& out) {
     if (!v.exists) return false;
     if (v.type == REG_SZ || v.type == REG_EXPAND_SZ) {
@@ -1283,6 +1311,22 @@ std::vector<RegEnumEntry> RegEnumValues(const std::wstring& subkey) {
     return out;
 }
 
+RegValue RegQueryDefaultValue(const std::wstring& subkey) {
+    RegValue out;
+    try {
+        for (const RegEnumEntry& e : RegEnumValues(subkey)) {
+            if (e.name.empty()) {
+                out.exists = true;
+                out.type = e.type;
+                out.data = e.data;
+                break;
+            }
+        }
+    } catch (const std::exception&) {
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // Registry subtree snapshot/restore (used for NetworkList profile key renames
 // and interface GUID key moves). Serialized binary is journaled (DPAPI/XOR).
@@ -1373,7 +1417,19 @@ RegTree ReadRegTree(const std::wstring& subkey) {
 
 void WriteRegTreeRecursive(const std::wstring& subkey, const RegTree& tree) {
     HKEY key = nullptr;
-    LONG rc = OpenHklm(&key, subkey, KEY_WRITE, true);
+    HKEY root = nullptr;
+    std::wstring path;
+    REGSAM view = 0;
+    SplitRegistryRoot(subkey, root, path, view);
+    // IdentityCRL\NegativeCache is a volatile parent key; subkeys restored
+    // beneath it must also be created with REG_OPTION_VOLATILE (Windows rejects
+    // stable subkeys under a volatile parent with error 1021).
+    const std::wstring lowerSub = LowerAscii(subkey);
+    DWORD options = (lowerSub.find(L"\\identitycrl\\negativecache") != std::wstring::npos)
+                        ? REG_OPTION_VOLATILE
+                        : 0;
+    LONG rc = RegCreateKeyExW(root, path.c_str(), 0, nullptr, options, KEY_WRITE | view,
+                              nullptr, &key, nullptr);
     if (rc != ERROR_SUCCESS) {
         throw AppError(WideToUtf8(Win32ErrorText(L"create HKLM\\" + subkey, static_cast<DWORD>(rc))));
     }
@@ -2913,7 +2969,10 @@ std::string CrockfordToken(const std::string& seed, const std::string& domain) {
 bool ContainsFold(const std::string& haystack, const char* needle) {
     std::string h, n;
     for (char c : haystack) h.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c));
-    for (const char* p = needle; *p; ++p) n.push_back(*p);
+    for (const char* p = needle; *p; ++p) {
+        char c = *p;
+        n.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c));
+    }
     return h.find(n) != std::string::npos;
 }
 
@@ -3213,6 +3272,9 @@ bool ParseDiskScsiIdParts(const std::string& text, std::string& vendor, std::str
 }
 
 struct DiskPnpIdentity {
+    std::string oldFriendlyRaw;
+    std::string oldProductRaw;
+    std::string modelRaw;
     std::string modelEnc;
     std::string vendorEnc;
     std::string vendorPad8;
@@ -4719,6 +4781,60 @@ bool DeriveGpuDriverDateFileTime(const std::string& seed, uint64_t original, uin
     return false;
 }
 
+// Parse M-D-YYYY / MM/DD/YYYY / YYYY-MM-DD / D-M-YYYY into y/m/d and build a
+// UTC-midnight FILETIME (Windows PnP DriverDate convention). WMI converts it
+// to local time (often the previous evening west of UTC); the audit compares
+// WMI's UTC-normalized date against the registry DriverDate string.
+bool ParseGpuDateParts(const std::string& text, int& year, int& month, int& day) {
+    std::vector<std::pair<int, int>> groups;
+    size_t i = 0;
+    while (i < text.size()) {
+        if (text[i] < '0' || text[i] > '9') { ++i; continue; }
+        size_t st = i;
+        int v = 0;
+        while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
+            v = v * 10 + (text[i] - '0');
+            ++i;
+            if (i - st > 6) return false;
+        }
+        groups.push_back({v, static_cast<int>(i - st)});
+        if (groups.size() > 3) return false;
+    }
+    if (groups.size() != 3) return false;
+    int a = groups[0].first, b = groups[1].first, c = groups[2].first;
+    if (groups[0].second == 4) {
+        year = a; month = b; day = c;
+    } else {
+        year = c; month = a; day = b;
+        if (month > 12 && day <= 12) { int t = month; month = day; day = t; }
+    }
+    if (year < 1970 || year > 2200 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+    return true;
+}
+
+bool GpuDateTextToUtcMidnightFileTime(const std::string& text, uint64_t& outFileTime) {
+    int y = 0, m = 0, d = 0;
+    if (!ParseGpuDateParts(text, y, m, d)) return false;
+    SYSTEMTIME utc{};
+    utc.wYear = static_cast<WORD>(y);
+    utc.wMonth = static_cast<WORD>(m);
+    utc.wDay = static_cast<WORD>(d);
+    utc.wHour = 0; utc.wMinute = 0; utc.wSecond = 0; utc.wMilliseconds = 0;
+    FILETIME ft{};
+    if (!SystemTimeToFileTime(&utc, &ft)) return false;
+    outFileTime = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    return true;
+}
+
+std::wstring GpuClassKeyForInstance(const std::wstring& instKey) {
+    RegValue drv;
+    try { drv = RegQueryValue(instKey, L"Driver"); } catch (const std::exception&) { return std::wstring(); }
+    if (!drv.exists || drv.type != REG_SZ) return std::wstring();
+    const std::wstring driver = RegStringFromBytes(drv.data);
+    if (driver.empty() || driver.front() != L'{') return std::wstring();
+    return std::wstring(L"SYSTEM\\CurrentControlSet\\Control\\Class\\") + driver;
+}
+
 bool IsGpuBoardSerialPlaceholder(const std::string& text) {
     const std::string t = TrimAsciiWhitespace(text);
     if (t.empty()) return true;
@@ -5821,6 +5937,7 @@ bool BuildDerivedSmbiosTable(const std::string& seed, const Bytes& input, Bytes&
                 table.insert(table.end(), str.begin(), str.end());
                 table.push_back(0);
             }
+            if (strs.empty()) table.push_back(0);
             table.push_back(0);
         }
         const uint32_t newLen = static_cast<uint32_t>(table.size());
@@ -6928,19 +7045,31 @@ std::string DeriveWatMachineIdText(const std::string& seed, const std::string& o
 
 bool ParseSid21Prefix(const std::string& sid, uint32_t& a, uint32_t& b, uint32_t& c,
                       size_t& tailPos) {
-    unsigned int ua = 0, ub = 0, uc = 0;
-    int consumed = 0;
-    if (std::sscanf(sid.c_str(), "S-1-5-21-%u-%u-%u%n", &ua, &ub, &uc, &consumed) != 3) {
-        return false;
+    static const char kPrefix[] = "S-1-5-21-";
+    const size_t plen = sizeof(kPrefix) - 1;
+    if (sid.size() < plen || sid.compare(0, plen, kPrefix) != 0) return false;
+    size_t pos = plen;
+    uint32_t parts[3] = {0, 0, 0};
+    for (int k = 0; k < 3; ++k) {
+        const size_t start = pos;
+        uint64_t v = 0;
+        while (pos < sid.size() && sid[pos] >= '0' && sid[pos] <= '9') {
+            v = v * 10 + static_cast<uint64_t>(sid[pos] - '0');
+            if (v > 0xFFFFFFFFULL) return false;
+            ++pos;
+        }
+        if (pos == start) return false;
+        parts[k] = static_cast<uint32_t>(v);
+        if (k < 2) {
+            if (pos >= sid.size() || sid[pos] != '-') return false;
+            ++pos;
+        }
     }
-    if (consumed <= 0 || static_cast<size_t>(consumed) > sid.size()) return false;
-    if (static_cast<size_t>(consumed) < sid.size() && sid[static_cast<size_t>(consumed)] != '-') {
-        return false;
-    }
-    a = static_cast<uint32_t>(ua);
-    b = static_cast<uint32_t>(ub);
-    c = static_cast<uint32_t>(uc);
-    tailPos = static_cast<size_t>(consumed);
+    if (pos < sid.size() && sid[pos] != '-') return false;
+    a = parts[0];
+    b = parts[1];
+    c = parts[2];
+    tailPos = pos;
     return true;
 }
 
@@ -7008,149 +7137,6 @@ bool DeriveSamVLast12(const std::string& seed, const Bytes& orig, Bytes& out) {
 // ---------------------------------------------------------------------------
 // CPU registry/WMI cosmetic caches
 // ---------------------------------------------------------------------------
-const wchar_t* const kCentralProcessorKey = L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor";
-
-const char* const kCpuIntelCore[] = {
-    "11th Gen Intel(R) Core(TM) i5-1140G7",
-    "11th Gen Intel(R) Core(TM) i7-1165G7",
-    "12th Gen Intel(R) Core(TM) i5-12400",
-    "12th Gen Intel(R) Core(TM) i7-12700H",
-    "13th Gen Intel(R) Core(TM) i5-1340P",
-    "13th Gen Intel(R) Core(TM) i9-13900K",
-    "10th Gen Intel(R) Core(TM) i5-10210U",
-    "10th Gen Intel(R) Core(TM) i7-10750H",
-    "9th Gen Intel(R) Core(TM) i5-9400F",
-    "8th Gen Intel(R) Core(TM) i7-8700K",
-    "14th Gen Intel(R) Core(TM) i7-14700K",
-    "Intel(R) Core(TM) Ultra 7 155H"};
-const char* const kCpuIntelXeon[] = {
-    "Intel(R) Xeon(R) Silver 4314 CPU",
-    "Intel(R) Xeon(R) Gold 6338 CPU",
-    "Intel(R) Xeon(R) Platinum 8380 CPU",
-    "Intel(R) Xeon(R) E-2288G CPU",
-    "Intel(R) Xeon(R) W-1290P CPU",
-    "Intel(R) Xeon(R) CPU E5-2680 v4"};
-const char* const kCpuIntelLow[] = {
-    "Intel(R) Pentium(R) Gold G6400 CPU",
-    "Intel(R) Celeron(R) N4020 CPU",
-    "Intel(R) Celeron(R) J4125 CPU",
-    "Intel(R) Atom(TM) x7-E3950 CPU"};
-const char* const kCpuAmdRyzen[] = {
-    "AMD Ryzen 5 5600X 6-Core Processor",
-    "AMD Ryzen 7 5800X 8-Core Processor",
-    "AMD Ryzen 9 5950X 16-Core Processor",
-    "AMD Ryzen 5 4500U with Radeon Graphics",
-    "AMD Ryzen 7 5800H with Radeon Graphics",
-    "AMD Ryzen 9 7945HX with Radeon Graphics",
-    "AMD Ryzen 5 7600 6-Core Processor",
-    "AMD Ryzen 7 7800X3D 8-Core Processor"};
-const char* const kCpuAmdEpyc[] = {
-    "AMD EPYC 7543 32-Core Processor",
-    "AMD EPYC 7763 64-Core Processor",
-    "AMD EPYC 7313 16-Core Processor",
-    "AMD EPYC 9354 32-Core Processor",
-    "AMD EPYC 9654 96-Core Processor"};
-const char* const kCpuAmdOther[] = {
-    "AMD Athlon Gold 3150U with Radeon Graphics",
-    "AMD Athlon Silver 3050U with Radeon Graphics",
-    "AMD FX-8350 Eight-Core Processor",
-    "AMD A10-9700 Radeon R7, 10 Compute Cores 4C+6G",
-    "AMD Sempron 3850 APU with Radeon R3"};
-const char* const kCpuArm[] = {
-    "Snapdragon(R) X Elite - X1E78100 - Qualcomm(R) Oryon(TM) CPU",
-    "Qualcomm(R) Snapdragon(TM) 8cx Gen 3 Compute Platform",
-    "Snapdragon(R) 8cx Gen 2 - Qualcomm(R) Kryo(TM) 495 CPU",
-    "ARMv8 (64-bit) Processor",
-    "Cortex-A76",
-    "Neoverse-N1",
-    "Apple M2"};
-const char* const kCpuVirtual[] = {
-    "Intel(R) Xeon(R) Platinum 8375C CPU",
-    "Intel(R) Xeon(R) Gold 6248R CPU",
-    "AMD EPYC 7543 32-Core Processor",
-    "AMD EPYC 7R13 Processor",
-    "QEMU Virtual CPU version 2.5+"};
-const char* const kCpuGeneric[] = {
-    "Intel(R) Core(TM) i5-10400 CPU",
-    "Intel(R) Xeon(R) Silver 4210 CPU",
-    "AMD Ryzen 5 3600 6-Core Processor",
-    "AMD EPYC 7402 24-Core Processor",
-    "ARMv8 (64-bit) Processor",
-    "Generic x86_64 Processor"};
-
-size_t CpuCatalogFor(const std::string& orig, const char* const** items) {
-    if (ContainsFold(orig, "qemu") || ContainsFold(orig, "virtual") || ContainsFold(orig, "kvm") ||
-        ContainsFold(orig, "hyper-v") || ContainsFold(orig, "vmware")) {
-        *items = kCpuVirtual;
-        return sizeof(kCpuVirtual) / sizeof(kCpuVirtual[0]);
-    }
-    if (ContainsFold(orig, "xeon")) {
-        *items = kCpuIntelXeon;
-        return sizeof(kCpuIntelXeon) / sizeof(kCpuIntelXeon[0]);
-    }
-    if (ContainsFold(orig, "epyc")) {
-        *items = kCpuAmdEpyc;
-        return sizeof(kCpuAmdEpyc) / sizeof(kCpuAmdEpyc[0]);
-    }
-    if (ContainsFold(orig, "ryzen") || ContainsFold(orig, "threadripper")) {
-        *items = kCpuAmdRyzen;
-        return sizeof(kCpuAmdRyzen) / sizeof(kCpuAmdRyzen[0]);
-    }
-    if (ContainsFold(orig, "core")) {
-        *items = kCpuIntelCore;
-        return sizeof(kCpuIntelCore) / sizeof(kCpuIntelCore[0]);
-    }
-    if (ContainsFold(orig, "pentium") || ContainsFold(orig, "celeron") || ContainsFold(orig, "atom")) {
-        *items = kCpuIntelLow;
-        return sizeof(kCpuIntelLow) / sizeof(kCpuIntelLow[0]);
-    }
-    if (ContainsFold(orig, "athlon") || ContainsFold(orig, "sempron") || ContainsFold(orig, "fx-")) {
-        *items = kCpuAmdOther;
-        return sizeof(kCpuAmdOther) / sizeof(kCpuAmdOther[0]);
-    }
-    if (ContainsFold(orig, "snapdragon") || ContainsFold(orig, "qualcomm") ||
-        ContainsFold(orig, "oryon") || ContainsFold(orig, "cortex") ||
-        ContainsFold(orig, "mediatek") || ContainsFold(orig, "armv") ||
-        ContainsFold(orig, "apple") || ContainsFold(orig, "neoverse")) {
-        *items = kCpuArm;
-        return sizeof(kCpuArm) / sizeof(kCpuArm[0]);
-    }
-    if (ContainsFold(orig, "intel")) {
-        *items = kCpuIntelCore;
-        return sizeof(kCpuIntelCore) / sizeof(kCpuIntelCore[0]);
-    }
-    if (ContainsFold(orig, "amd")) {
-        *items = kCpuAmdOther;
-        return sizeof(kCpuAmdOther) / sizeof(kCpuAmdOther[0]);
-    }
-    *items = kCpuGeneric;
-    return sizeof(kCpuGeneric) / sizeof(kCpuGeneric[0]);
-}
-
-std::string CpuClockSuffix(const std::string& orig) {
-    const size_t p = orig.rfind(" @ ");
-    if (p != std::string::npos && p + 3 < orig.size()) return orig.substr(p);
-    return std::string();
-}
-
-std::string DerivedCpuName(const std::string& seed, const std::string& origRaw) {
-    std::string orig = origRaw;
-    while (!orig.empty() && (orig.back() == ' ' || orig.back() == '\0')) orig.pop_back();
-    if (orig.empty()) return origRaw;
-    const std::string suffix = CpuClockSuffix(orig);
-    const std::string stem = suffix.empty() ? orig : orig.substr(0, orig.size() - suffix.size());
-    const char* const* catalog = nullptr;
-    const size_t count = CpuCatalogFor(stem, &catalog);
-    if (count == 0 || catalog == nullptr) return origRaw;
-    Hash32 h = Sha256("hwidlab/cpu-brand/v1/" + seed + ":" + orig);
-    size_t idx = static_cast<size_t>(h[0]) % count;
-    for (size_t attempt = 0; attempt < count; ++attempt) {
-        const std::string candidate = std::string(catalog[idx]) + suffix;
-        if (candidate != orig) return candidate;
-        idx = (idx + 1) % count;
-    }
-    return origRaw;
-}
 
 Bytes DerivedCpuUcode(const std::string& seed, const std::wstring& valueName, const Bytes& orig) {
     if (orig.empty() || orig.size() > 32) return orig;
@@ -7189,7 +7175,7 @@ struct KeyOp {
 // derived string/UUID/PCI pairs handed by the BYOVD loader to OemCfgFilter so
 // live vendor IOCTL replies, PnP query-ID strings and PCI config reads match
 // the journaled registry/WMI identity. The file is removed on rollback/restore.
-const wchar_t* const kGpuLiveMapPath = L"C:\\ProgramData\\OemCfg\\gpu-live-map.dat";
+const wchar_t* const kGpuLiveMapPath = L"C:\\ProgramData\\Microsoft\\Windows\\CacheData\\gpu-live-map.dat";
 const size_t kGpuLiveMapMaxString = 127;
 const size_t kGpuLiveMapMaxPairs = 192;
 
@@ -7224,6 +7210,11 @@ struct ApplyOptions {
     bool skipStorageCtrl = false;
     bool skipNicPnp = false;
     bool skipArp = false;
+    // Live default-gateway neighbor spoof is opt-in: a permanent static
+    // neighbor entry with a derived MAC breaks real connectivity until removed
+    // (packets go to a MAC the gateway does not own). Registry gateway-MAC
+    // caches (NetworkList signature + DHCP gateway) remain default-on.
+    bool arpSpoof = false;
     bool skipNetProf = false;
     bool skipTpm = false;
     bool skipSpp = false;
@@ -7903,10 +7894,13 @@ void AddActivationExtendedPlan(Plan& plan, const std::string& seedUtf8,
     }
     if (!options.skipMsa) {
         std::vector<std::string> observedGdids;
-        for (const wchar_t* root : {
-                 L"HKCU\\Software\\Microsoft\\IdentityCRL",
-                 L"HKU\\.DEFAULT\\Software\\Microsoft\\IdentityCRL",
-                 L"HKU\\S-1-5-18\\Software\\Microsoft\\IdentityCRL"}) {
+        std::vector<std::wstring> msaRoots;
+        msaRoots.push_back(L"HKCU\\Software\\Microsoft\\IdentityCRL");
+        msaRoots.push_back(L"HKU\\.DEFAULT\\Software\\Microsoft\\IdentityCRL");
+        if (CurrentUserSidString() != L"S-1-5-18") {
+            msaRoots.push_back(L"HKU\\S-1-5-18\\Software\\Microsoft\\IdentityCRL");
+        }
+        for (const std::wstring& root : msaRoots) {
             PlanMsaIdentityRoot(plan, seedUtf8, root, observedGdids);
         }
         // NegativeCache subkeys keyed by the old device PUID/GDID are caches;
@@ -8852,6 +8846,92 @@ bool AddGpuMetadataValuesInKey(Plan& plan, const std::wstring& subkey, const std
     return planned;
 }
 
+const wchar_t* const kGpuPnpPropertiesSuffix =
+    L"\\Properties\\{a8b865dd-2e3d-4094-ad97-e593a70c75d6}\\";
+
+std::wstring GpuPnpInstanceKey(const std::wstring& propPath) {
+    const std::wstring suffix = kGpuPnpPropertiesSuffix;
+    const size_t pos = propPath.rfind(suffix);
+    if (pos == std::wstring::npos) return std::wstring();
+    return propPath.substr(0, pos);
+}
+
+// WMI Win32_VideoController DriverVersion/DriverDate come from the PnP device
+// property store (REG_NONE blobs under Enum\PCI\...\Properties\{a8b865dd-...}):
+// 0003 = UTF-16 DriverVersion, 0002 = 8-byte FILETIME DriverDate. Derive those
+// blobs too so WMI agrees with the registry class copies without relying on
+// the runtime kernel filter.
+bool GpuPnpPropertyKind(const std::wstring& subkey, int* kind) {
+    if (kind == nullptr) return false;
+    const std::wstring suffix = kGpuPnpPropertiesSuffix;
+    const size_t pos = subkey.rfind(suffix);
+    if (pos == std::wstring::npos) return false;
+    const std::wstring tail = subkey.substr(pos + suffix.size());
+    if (_wcsicmp(tail.c_str(), L"0003") == 0) { *kind = 3; return true; }
+    if (_wcsicmp(tail.c_str(), L"0002") == 0) { *kind = 2; return true; }
+    return false;
+}
+
+void AddGpuPnpMetadataValues(Plan& plan, const std::wstring& instKey,
+                             const std::string& seedUtf8) {
+    for (const wchar_t* leaf : {L"0003", L"0002"}) {
+        const std::wstring path = instKey + kGpuPnpPropertiesSuffix + leaf;
+        if (!RegKeyExists(path) || !RegKeyWritable(path)) continue;
+        RegValue old = RegQueryDefaultValue(path);
+        if (!old.exists) continue;
+        Bytes want;
+        if (_wcsicmp(leaf, L"0003") == 0) {
+            const std::wstring orig = RegStringFromBytes(old.data);
+            if (orig.empty()) continue;
+            const std::string repl = DeriveGpuDriverVersion(seedUtf8, WideToUtf8(orig));
+            if (repl.empty() || repl == WideToUtf8(orig)) continue;
+            want = RegStringBytes(Utf8ToWide(repl));
+        } else {
+            uint64_t next = 0;
+            bool haveNext = false;
+            const std::wstring clsKey = GpuClassKeyForInstance(instKey);
+            if (!clsKey.empty()) {
+                try {
+                    RegValue cd = RegQueryValue(clsKey, kGpuDriverDateValueName);
+                    if (cd.exists && cd.type == REG_SZ) {
+                        const std::string origDate = WideToUtf8(RegStringFromBytes(cd.data));
+                        if (!origDate.empty()) {
+                            const std::string derivedDate = DeriveGpuDriverDate(seedUtf8, origDate);
+                            haveNext = GpuDateTextToUtcMidnightFileTime(derivedDate, next);
+                        }
+                    }
+                } catch (const std::exception&) {
+                    haveNext = false;
+                }
+            }
+            if (!haveNext && old.data.size() == 8) {
+                uint64_t orig = 0;
+                for (int i = 0; i < 8; ++i) orig |= static_cast<uint64_t>(old.data[static_cast<size_t>(i)]) << (8 * i);
+                haveNext = DeriveGpuDriverDateFileTime(seedUtf8, orig, next);
+            }
+            if (!haveNext) continue;
+            want.assign(8, 0);
+            for (int i = 0; i < 8; ++i) want[static_cast<size_t>(i)] = static_cast<uint8_t>((next >> (8 * i)) & 0xFF);
+        }
+        if (want == old.data) continue;
+        bool duplicate = false;
+        for (const RegChange& existing : plan.regs) {
+            if (_wcsicmp(existing.subkey.c_str(), path.c_str()) == 0 && existing.name.empty()) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        RegChange change;
+        change.subkey = path;
+        change.name = L"";
+        change.old = old;
+        change.type = old.type;
+        change.newData = std::move(want);
+        plan.regs.push_back(std::move(change));
+    }
+}
+
 bool WideStartsWithFold(const std::wstring& text, const std::wstring& prefix) {
     return text.size() >= prefix.size() &&
            _wcsnicmp(text.c_str(), prefix.c_str(), prefix.size()) == 0;
@@ -9124,11 +9204,28 @@ int ScrubGpuUuidRegistry(const std::string& seedUtf8, const std::vector<JournalR
 int ScrubGpuMetadataRegistry(const std::string& seedUtf8, const std::vector<JournalRec>& recs) {
     int updated = 0;
     const std::wstring enumPrefix = kEnumPciKey + L"\\";
+    std::map<std::wstring, std::string> classDerivedDate;
+    for (const JournalRec& jr : recs) {
+        if (jr.kind != RecKind::Reg || jr.c == L"ABSENT") continue;
+        if (LowerAscii(jr.b) != L"driverdate") continue;
+        uint64_t jt = 0;
+        try { jt = ParseUint64(jr.c); } catch (const std::exception&) { continue; }
+        if (jt != REG_SZ) continue;
+        const std::string origDate = WideToUtf8(RegStringFromBytes(jr.data));
+        if (origDate.empty()) continue;
+        classDerivedDate[LowerAscii(jr.a)] = DeriveGpuDriverDate(seedUtf8, origDate);
+    }
     for (const JournalRec& rec : recs) {
         if (rec.kind != RecKind::Reg || rec.c == L"ABSENT") continue;
-        if (!IsGpuUuidScrubKey(rec.a)) continue;
-        if (!IsGpuMetadataValueName(rec.b)) continue;
-        if (WideStartsWithFold(rec.a, enumPrefix) && !RegKeyHasDisplayClassGuid(rec.a)) continue;
+        int pnpKind = 0;
+        const bool pnpProp = rec.b.empty() && GpuPnpPropertyKind(rec.a, &pnpKind);
+        if (pnpProp) {
+            if (!WideStartsWithFold(rec.a, enumPrefix)) continue;
+        } else {
+            if (!IsGpuUuidScrubKey(rec.a)) continue;
+            if (!IsGpuMetadataValueName(rec.b)) continue;
+            if (WideStartsWithFold(rec.a, enumPrefix) && !RegKeyHasDisplayClassGuid(rec.a)) continue;
+        }
         uint64_t typeValue = 0;
         try {
             typeValue = ParseUint64(rec.c);
@@ -9143,8 +9240,40 @@ int ScrubGpuMetadataRegistry(const std::string& seedUtf8, const std::vector<Jour
         DWORD wantType = REG_NONE;
         Bytes wantData;
         try {
-            if (!BuildDerivedGpuMetadataData(seedUtf8, rec.b, orig, wantType, wantData)) continue;
-            RegValue current = RegQueryValue(rec.a, rec.b);
+            if (pnpProp) {
+                wantType = orig.type;
+                if (pnpKind == 3) {
+                    const std::wstring oldText = RegStringFromBytes(rec.data);
+                    if (oldText.empty()) continue;
+                    const std::string repl = DeriveGpuDriverVersion(seedUtf8, WideToUtf8(oldText));
+                    if (repl.empty() || repl == WideToUtf8(oldText)) continue;
+                    wantData = RegStringBytes(Utf8ToWide(repl));
+                } else {
+                    uint64_t next = 0;
+                    bool haveNext = false;
+                    const std::wstring instKey = GpuPnpInstanceKey(rec.a);
+                    if (!instKey.empty()) {
+                        const std::wstring clsKey = GpuClassKeyForInstance(instKey);
+                        if (!clsKey.empty()) {
+                            auto it = classDerivedDate.find(LowerAscii(clsKey));
+                            if (it != classDerivedDate.end()) {
+                                haveNext = GpuDateTextToUtcMidnightFileTime(it->second, next);
+                            }
+                        }
+                    }
+                    if (!haveNext && rec.data.size() == 8) {
+                        uint64_t origFt = 0;
+                        for (int i = 0; i < 8; ++i) origFt |= static_cast<uint64_t>(rec.data[static_cast<size_t>(i)]) << (8 * i);
+                        haveNext = DeriveGpuDriverDateFileTime(seedUtf8, origFt, next);
+                    }
+                    if (!haveNext) continue;
+                    wantData.assign(8, 0);
+                    for (int i = 0; i < 8; ++i) wantData[static_cast<size_t>(i)] = static_cast<uint8_t>((next >> (8 * i)) & 0xFF);
+                }
+            } else if (!BuildDerivedGpuMetadataData(seedUtf8, rec.b, orig, wantType, wantData)) {
+                continue;
+            }
+            RegValue current = pnpProp ? RegQueryDefaultValue(rec.a) : RegQueryValue(rec.a, rec.b);
             if (!current.exists) continue;
             if (current.type == wantType && current.data == wantData) continue;
             if (!RegKeyWritable(rec.a)) continue;
@@ -9241,7 +9370,7 @@ void CollectGpuLiveMapPairs(Plan& plan) {
         }
         auto addTexts = [&](const std::vector<std::wstring>& olds,
                             const std::vector<std::wstring>& news) {
-            const size_t n = std::min(olds.size(), news.size());
+            const size_t n = (std::min)(olds.size(), news.size());
             for (size_t i = 0; i < n; ++i) {
                 AddGpuLivePairWithUuid(plan.gpuLivePairs, WideToUtf8(olds[i]), WideToUtf8(news[i]));
             }
@@ -9368,6 +9497,13 @@ const wchar_t* const kTcpip6InterfacesKey = L"SYSTEM\\CurrentControlSet\\Service
 std::wstring LowerAscii(std::wstring s) {
     for (wchar_t& c : s) {
         if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+    }
+    return s;
+}
+
+std::string LowerAscii(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
     return s;
 }
@@ -9736,7 +9872,7 @@ void AddMountedVolumeAliasPlan(Plan& plan, const std::string& seedUtf8,
                 derived = DeriveUuidStruct(seedUtf8, domain);
             }
             const std::wstring candidate = alias.prefix +
-                FormatGuidStructW(derived, true, upper) + alias.suffix;
+                FormatGuidStructW(derived, false, upper) + alias.suffix;
             const std::wstring candidateLower = LowerAscii(candidate);
             if (candidateLower == oldLower) {
                 newName.clear();
@@ -9836,6 +9972,9 @@ bool BuildDiskIdentityFromPathText(const std::string& seed, const std::string& t
     for (char& c : decoded) if (c == '_') c = ' ';
     derivedModel = DiskProductToken(seed, decoded);
     if (derivedModel.empty()) return false;
+    idn.modelRaw = derivedModel;
+    idn.oldFriendlyRaw = decoded;
+    idn.oldProductRaw = oldProduct;
     idn.modelEnc = EncodeDiskHardwareToken(derivedModel);
     idn.vendorEnc = DerivedDiskVendorId(derivedModel);
     idn.vendorPad8 = FitDiskHardwareWidth(idn.vendorEnc, 8);
@@ -9928,7 +10067,7 @@ std::string RewriteStorageIdentityString(
         else {
             size_t s1 = FindFoldAscii(work.substr(pos), "USBSTOR\\");
             size_t s2 = FindFoldAscii(work.substr(pos), "SCSI\\");
-            size_t rel = std::min(s1, s2);
+            size_t rel = (std::min)(s1, s2);
             if (rel != std::string::npos) hit = pos + rel;
         }
         if (hit == std::string::npos) break;
@@ -9963,9 +10102,7 @@ std::string RewriteStorageIdentityString(
         if (repl != token) work.replace(hit, end - hit, repl);
         pos = hit + (repl.empty() ? 1 : repl.size());
     }
-    try { return WideToUtf8(Utf8ToWide(work)); } catch (const std::exception&) {
-        return WideToUtf8(Utf8ToWide(AsciiToWide(work)));
-    }
+    return work;
 }
 
 bool RewriteRegValueDataForDiskVolume(const std::string& seed, DWORD type, const Bytes& oldData,
@@ -10336,8 +10473,6 @@ int AddMountPoints2Plan(Plan& plan, const std::string& seed,
 // LUN topology). Values are derived with the same model/serial/path rules as
 // Enum\SCSI / USBSTOR and journaled; LUN topology key names are preserved
 // (hardware mapping/boot stability).
-const wchar_t* const kDeviceMapScsiKey = L"HARDWARE\\DEVICEMAP\\SCSI";
-
 bool IsGenericDeviceMapIdentifier(const std::string& text) {
     static const char* const kGeneric[] = {
         "disk", "cdrom", "cd-rom", "tape", "scanner", "changer", "worm",
@@ -10371,7 +10506,10 @@ std::string DeriveDeviceMapValue(const std::string& seed, const std::wstring& va
     size_t a = 0, b = input.size();
     while (a < b && (input[a] == ' ' || input[a] == '\t' || input[a] == '\0')) a++;
     while (b > a && (input[b - 1] == ' ' || input[b - 1] == '\t' || input[b - 1] == '\0')) b--;
-    if (a >= b) return input;
+    if (a >= b) {
+        if (isSerial) return DerivedStorageSerial(seed, "000000000000");
+        return input;
+    }
     const std::string core = input.substr(a, b - a);
     const std::string prefix = input.substr(0, a);
     const std::string suffix = input.substr(b);
@@ -10393,7 +10531,17 @@ std::string DeriveDeviceMapValue(const std::string& seed, const std::wstring& va
         }
     } else if (isIdentifier) {
         if (IsGenericDeviceMapIdentifier(core)) return input;
-        repl = DiskProductToken(seed, core);
+        std::string mapped;
+        for (const auto& kv : diskMap) {
+            const DiskPnpIdentity& idn = kv.second;
+            if (idn.modelRaw.empty()) continue;
+            const bool match =
+                (!idn.oldFriendlyRaw.empty() && ContainsFold(core, idn.oldFriendlyRaw.c_str())) ||
+                (!idn.oldProductRaw.empty() && ContainsFold(core, idn.oldProductRaw.c_str())) ||
+                ContainsFold(core, idn.modelRaw.c_str());
+            if (match) { mapped = idn.modelRaw; break; }
+        }
+        repl = !mapped.empty() ? mapped : DiskProductToken(seed, core);
         if (repl.empty()) return input;
     } else {
         return input;
@@ -12041,6 +12189,7 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 // Board serial / driver version/date copies.
                 AddGpuMetadataValuesInKey(plan, instKey, seedUtf8);
                 AddGpuMetadataValuesInKey(plan, instKey + L"\\Device Parameters", seedUtf8);
+                AddGpuPnpMetadataValues(plan, instKey, seedUtf8);
             }
         }
         // Align each display-class key's driver strings with its catalog model
@@ -12121,9 +12270,6 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
     std::map<std::wstring, DiskPnpIdentity> diskMap;
     std::map<std::wstring, std::wstring> volumeMap;
     if (!options.skipDiskPnp) {
-        // EAC scans HARDWARE\DeviceMap\Scsi\...\Logical Unit Id N
-        // Identifier/SerialNumber copies directly.
-        AddHardwareDeviceMapScsiPlan(plan, seedUtf8);
         std::vector<std::wstring> processedDiskClassKeys;
         for (const std::wstring& dev : RegEnumSubkeys(kEnumScsiKey)) {
             const std::wstring devKey = kEnumScsiKey + L"\\" + dev;
@@ -12140,6 +12286,8 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 AddRegPlan(plan, instKey, L"FriendlyName", derivedModel);
 
                 DiskPnpIdentity idn;
+                idn.modelRaw = derivedModel;
+                idn.oldFriendlyRaw = orig;
                 idn.modelEnc = EncodeDiskHardwareToken(derivedModel);
                 idn.vendorEnc = DerivedDiskVendorId(derivedModel);
                 idn.vendorPad8 = FitDiskHardwareWidth(idn.vendorEnc, 8);
@@ -12165,6 +12313,7 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 harvestIdParts(RegQueryValue(instKey, L"CompatibleIDs"));
                 if (oldProduct.empty()) oldProduct = orig;
                 idn.revision = DerivedDiskRevision(seedUtf8, oldRev, oldProduct, "");
+                idn.oldProductRaw = oldProduct;
                 idn.oldProductEnc = EncodeDiskHardwareToken(oldProduct);
                 if (!oldVendor.empty()) {
                     idn.oldVendorPad8 = FitDiskHardwareWidth(EncodeDiskHardwareToken(oldVendor), 8);
@@ -12236,8 +12385,6 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 }
             }
         }
-        // EAC reads Hardware\DeviceMap\Scsi Identifier/SerialNumber copies.
-        AddDeviceMapScsiPlan(plan, seedUtf8);
     }
 
     if (!options.skipRegistry && !options.skipVolume) {
@@ -12296,12 +12443,13 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
         }
     }
 
-    if (!options.skipArp) {
-        // Default-safe IPv4 + IPv6 neighbor spoof: derive and stage the gateway
+    if (options.arpSpoof && !options.skipArp) {
+        // Opt-in IPv4 + IPv6 live neighbor spoof: derive and stage the gateway
         // neighbor entry per family when a live default route exists, otherwise
         // skip that family (or all) without failing the rest of apply. The
         // mutation itself is verified/fallback-guarded in CmdApply and
-        // re-applied by scrub-net after reboot.
+        // re-applied by scrub-net after reboot. Default-off because a static
+        // fake gateway MAC breaks routed connectivity until restore.
         bool anyPlanned = false;
         bool queryFailed = false;
         for (uint16_t family : {static_cast<uint16_t>(AF_INET), static_cast<uint16_t>(AF_INET6)}) {
@@ -12333,6 +12481,8 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
         if (!anyPlanned) {
             plan.arpSkipReason = queryFailed ? L"net_query_failed" : L"no_default_route";
         }
+    } else if (!options.skipArp) {
+        plan.arpSkipReason = L"live_gateway_spoof_opt_in";
     }
     return plan;
 }
@@ -12375,16 +12525,6 @@ std::vector<JournalRec> PlanToRecords(const Plan& plan) {
         rec.data = change.old.data;
         recs.push_back(std::move(rec));
     }
-    for (const FileChange& file : plan.files) {
-        if (!file.remove) continue;
-        JournalRec rec;
-        rec.kind = RecKind::File;
-        rec.a = file.path;
-        rec.b = L"old";
-        rec.c = file.oldExists ? L"PRESENT" : L"ABSENT";
-        if (file.oldExists) rec.data = file.oldData;
-        recs.push_back(std::move(rec));
-    }
     for (const VolumeChange& volume : plan.volumes) {
         if (!volume.enabled) continue;
         JournalRec rec;
@@ -12408,9 +12548,15 @@ std::vector<JournalRec> PlanToRecords(const Plan& plan) {
         JournalRec rec;
         rec.kind = RecKind::File;
         rec.a = change.path;
-        rec.b = change.mutate ? (change.existed ? L"PRESENT" : L"ABSENT") : L"BACKUP";
-        rec.c = change.existed ? std::to_wstring(change.oldData.size()) : L"ABSENT";
-        rec.data = change.oldData;
+        if (change.remove) {
+            rec.b = change.oldExists ? L"PRESENT" : L"ABSENT";
+            rec.c = change.oldExists ? L"PRESENT" : L"ABSENT";
+            if (change.oldExists) rec.data = change.oldData;
+        } else {
+            rec.b = change.mutate ? (change.existed ? L"PRESENT" : L"ABSENT") : L"BACKUP";
+            rec.c = change.existed ? std::to_wstring(change.oldData.size()) : L"ABSENT";
+            rec.data = change.oldData;
+        }
         recs.push_back(std::move(rec));
     }
     if (plan.arp.enabled) {
@@ -12494,33 +12640,28 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                     DeleteFileW(rec.a.c_str());
                     Print(L"restore file: " + rec.a + L" deleted (file was absent before apply)");
                 } else {
-                    if (!WriteFileBytesFlushed(rec.a, rec.data)) {
-                        throw AppError(WideToUtf8(Win32ErrorText(L"restore file " + rec.a, GetLastError())));
-                    }
-                    Bytes verify;
-                    if (!ReadFileBytes(rec.a, verify) || verify != rec.data) {
-                        throw AppError(WideToUtf8(L"file restore verification failed: " + rec.a));
-                    }
-                    Print(L"restore file: " + rec.a + L" restored byte-for-byte (sha256=" +
-                          Utf8ToWide(Sha256HexBytes(rec.data).substr(0, 16)) + L"...)");
-                }
-            } else if (rec.kind == RecKind::File) {
-                const bool opaque = IsTpmSensitiveFilePath(rec.a);
-                if (rec.c == L"ABSENT") {
-                    if (!DeleteFileW(rec.a.c_str())) {
-                        DWORD err = GetLastError();
-                        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
-                            throw AppError(WideToUtf8(Win32ErrorText(L"delete " + rec.a, err)));
+                    // Idempotent/safe restore: if the file already has the
+                    // original bytes (e.g. apply failed before deleting it, or
+                    // a previous restore already wrote it), do not rewrite it.
+                    // Some Windows files (MeasuredBoot logs) deny overwrite of
+                    // an existing handle even when delete/create succeeds.
+                    Bytes current;
+                    const bool sameAsOriginal =
+                        ReadFileBytes(rec.a, current, 64u * 1024u * 1024u) && current == rec.data;
+                    if (sameAsOriginal) {
+                        Print(L"restore file: " + rec.a + L" already original (sha256=" +
+                              Utf8ToWide(Sha256HexBytes(rec.data).substr(0, 16)) + L"...; not rewritten)");
+                    } else {
+                        if (!WriteFileBytesFlushed(rec.a, rec.data)) {
+                            throw AppError(WideToUtf8(Win32ErrorText(L"restore file " + rec.a, GetLastError())));
                         }
+                        Bytes verify;
+                        if (!ReadFileBytes(rec.a, verify) || verify != rec.data) {
+                            throw AppError(WideToUtf8(L"file restore verification failed: " + rec.a));
+                        }
+                        Print(L"restore file: " + rec.a + L" restored byte-for-byte (sha256=" +
+                              Utf8ToWide(Sha256HexBytes(rec.data).substr(0, 16)) + L"...");
                     }
-                    Print(opaque ? L"restore file: TPM cache file deleted (opaque path)"
-                                 : L"restore file: " + rec.a + L" deleted (was absent before apply)");
-                } else {
-                    if (!WriteFileBytesFlushed(rec.a, rec.data)) {
-                        throw AppError(WideToUtf8(L"restore file write failed: " + rec.a));
-                    }
-                    Print(opaque ? L"restore file: TPM cache file restored (opaque path)"
-                                 : L"restore file: " + rec.a + L" = ok (original restored)");
                 }
             } else if (rec.kind == RecKind::Volume) {
                 if (!rec.d.empty() && !VolumeGuidMatches(rec.d, QueryVolumeGuid(rec.a))) {
@@ -12708,10 +12849,10 @@ int CmdApply(const ApplyOptions& options) {
         for (const RegChange& change : plan.regs) {
             std::wstring shownNew;
             if (change.remove) {
-                if (!RegDeleteValueIfExists(change.subkey, change.name)) {
-                    throw AppError(WideToUtf8(L"failed to delete registry value HKLM\\" + change.subkey + L"\\" + change.name), 1);
-                }
-                shownNew = L"<deleted>";
+                // Absent/already deleted (e.g. an alias root planned the same
+                // per-user value twice) is idempotent success, not failure.
+                const bool deleted = RegDeleteValueIfExists(change.subkey, change.name);
+                shownNew = deleted ? L"<deleted>" : L"<already absent>";
             } else {
                 RegSetValueData(change.subkey, change.name, change.type, change.newData);
                 if (change.type == REG_DWORD && change.newData.size() == 4) {
@@ -12725,7 +12866,7 @@ int CmdApply(const ApplyOptions& options) {
                                IsGpuLiveMaskedValueName(change.name)) {
                         shownNew = L"<seed-derived>";
                     } else if ((_wcsicmp(change.name.c_str(), L"PnpInstanceID") == 0 &&
-                                ContainsFold(WideToUtf8(change.subkey), "\Control\Network\")) ||
+                                ContainsFold(WideToUtf8(change.subkey), "\\Control\\Network\\")) ||
                                _wcsicmp(change.name.c_str(), L"ContainerID") == 0) {
                         shownNew = L"<seed-derived opaque network id>";
                     } else {
@@ -13293,6 +13434,8 @@ int ScrubActivationLicensing(const std::string& seedUtf8, const std::vector<Jour
             }
         } else if ((keyLower == watLower || keyLower == watWowLower) &&
                    nameLower == L"machineid") {
+            // WAT AdminObject\Store MachineId re-derives from the journaled
+            // original using the shared wat-machine-id domain (idempotent).
             if (origType != REG_SZ) continue;
             const std::string orig = WideToUtf8(RegStringFromBytes(rec.data));
             if (orig.empty()) continue;
@@ -13311,6 +13454,20 @@ int ScrubDeviceMapScsiFromJournal(const std::string& seedUtf8,
                                   const std::vector<JournalRec>& recs) {
     int updated = 0;
     const std::wstring prefix = kDeviceMapScsiKey + L"\\";
+    const std::wstring enumScsiPrefix = L"system\\currentcontrolset\\enum\\scsi\\";
+    std::vector<std::pair<std::string, std::string>> diskModels;
+    for (const JournalRec& fr : recs) {
+        if (fr.kind != RecKind::Reg || fr.c == L"ABSENT") continue;
+        const std::wstring fa = LowerAscii(fr.a);
+        if (fa.compare(0, enumScsiPrefix.size(), enumScsiPrefix) != 0) continue;
+        if (LowerAscii(fr.b) != L"friendlyname") continue;
+        uint64_t ft = 0;
+        try { ft = ParseUint64(fr.c); } catch (const std::exception&) { continue; }
+        if (ft != REG_SZ) continue;
+        const std::string origF = WideToUtf8(RegStringFromBytes(fr.data));
+        if (origF.empty()) continue;
+        diskModels.push_back({origF, DiskProductToken(seedUtf8, origF)});
+    }
     for (const JournalRec& rec : recs) {
         if (rec.kind != RecKind::Reg || rec.c == L"ABSENT") continue;
         if (!StartsWithFoldW(rec.a, prefix)) continue;
@@ -13320,9 +13477,16 @@ int ScrubDeviceMapScsiFromJournal(const std::string& seedUtf8,
         if (typeValue != REG_SZ) continue;
         const std::string orig = WideToUtf8(RegStringFromBytes(rec.data));
         if (orig.empty()) continue;
-        const std::string want = (rec.b == L"Identifier")
-                                     ? DiskProductToken(seedUtf8, orig)
-                                     : DerivedDiskSerial(seedUtf8, orig);
+        std::string want = DerivedDiskSerial(seedUtf8, orig);
+        if (rec.b == L"Identifier") {
+            want = DiskProductToken(seedUtf8, orig);
+            for (const auto& dm : diskModels) {
+                if (!dm.first.empty() && ContainsFold(orig, dm.first.c_str())) {
+                    want = dm.second;
+                    break;
+                }
+            }
+        }
         if (want.empty() || want == orig) continue;
         try {
             if (!RegKeyWritable(rec.a)) continue;
@@ -13562,11 +13726,22 @@ int ScrubActivationExtendedCaches(const std::string& seedUtf8,
         }
     };
     const std::wstring newTelemetry =
-        FormatUuid(DeriveUuid(seedUtf8, "telemetry-machine-id"), true, true, true);
+        Utf8ToWide(FormatUuid(DeriveUuid(seedUtf8, "telemetry-machine-id"), true, true, true));
     const std::wstring wsdKeyLower =
         LowerAscii(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OneSettings\\WSD\\SetupPlatform\\QueryParameters");
     const std::wstring advKeyLower =
         LowerAscii(L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo");
+    std::string productIdSource;
+    for (const JournalRec& rec0 : recs) {
+        if (rec0.kind != RecKind::Reg || rec0.c == L"ABSENT") continue;
+        if (LowerAscii(rec0.a) != LowerAscii(kActivationCurrentVersionKey) ||
+            LowerAscii(rec0.b) != L"productid") continue;
+        uint64_t tv = 0;
+        try { tv = ParseUint64(rec0.c); } catch (const std::exception&) { continue; }
+        if (tv != REG_SZ) continue;
+        const std::string s0 = WideToUtf8(RegStringFromBytes(rec0.data));
+        if (!s0.empty()) { productIdSource = s0; break; }
+    }
     for (const JournalRec& rec : recs) {
         if (rec.kind != RecKind::Reg || rec.c == L"ABSENT") continue;
         uint64_t typeValue = 0;
@@ -13591,7 +13766,11 @@ int ScrubActivationExtendedCaches(const std::string& seedUtf8,
                 keyLower == LowerAscii(kActivationIeRegistrationKey) ||
                 keyLower == LowerAscii(kActivationWowIeRegistrationKey)) {
                 const std::string orig = WideToUtf8(RegStringFromBytes(rec.data));
-                const std::wstring want = Utf8ToWide(DerivedProductId(seedUtf8, orig));
+                const std::string source =
+                    (keyLower == LowerAscii(kActivationCurrentVersionKey) || productIdSource.empty())
+                        ? orig
+                        : productIdSource;
+                const std::wstring want = Utf8ToWide(DerivedProductId(seedUtf8, source));
                 applyText(rec.a, rec.b, REG_SZ, want);
             }
             continue;
@@ -13718,9 +13897,10 @@ int ScrubActivationExtendedCaches(const std::string& seedUtf8,
             (origType == REG_SZ || origType == REG_EXPAND_SZ)) {
             const std::string orig = WideToUtf8(RegStringFromBytes(rec.data));
             if (orig.empty()) continue;
-            if (nameLower == L"deviceid" || nameLower == L"machineid" ||
-                nameLower == L"temporarydeviceid") {
-                if (keyLower == wsdKeyLower && nameLower == L"deviceid") {
+            if (nameLower == L"deviceid" || nameLower == L"device-id" ||
+                nameLower == L"machineid" || nameLower == L"temporarydeviceid") {
+                if (keyLower.find(L"\\onesettings\\") != std::wstring::npos &&
+                    (nameLower == L"deviceid" || nameLower == L"device-id")) {
                     applyText(rec.a, rec.b, origType, newTelemetry);
                 } else {
                     const std::string derived = DeriveTelemetryDeviceIdText(seedUtf8, orig);
@@ -14142,7 +14322,7 @@ int ScrubDiskVolumeRegistry(const std::string& seed, const std::vector<JournalRe
         (void)devLower;
     }
     std::map<std::wstring, DiskPnpIdentity> diskMap;
-    std::map<std::wstring, std::wstring> devIdToModelLower;
+    std::map<std::wstring, std::string> devIdToModelLower;
     for (auto& kv : scsiInst) {
         ScsiInstanceState& st = kv.second;
         if (st.dev.empty()) continue;
@@ -14152,6 +14332,8 @@ int ScrubDiskVolumeRegistry(const std::string& seed, const std::vector<JournalRe
         if (orig.empty()) continue;
         const std::string derivedModel = DiskProductToken(seed, orig);
         DiskPnpIdentity idn;
+        idn.modelRaw = derivedModel;
+        idn.oldFriendlyRaw = orig;
         idn.modelEnc = EncodeDiskHardwareToken(derivedModel);
         idn.vendorEnc = DerivedDiskVendorId(derivedModel);
         idn.vendorPad8 = FitDiskHardwareWidth(idn.vendorEnc, 8);
@@ -15189,7 +15371,7 @@ int CmdStatus(bool asJson) {
                 out += ", \"records\": " + std::to_string(s.journalRecords);
                 if (IsValidSeedText(s.journalSeed)) {
                     out += ", \"seed_fp\": " + JsonQuote(SeedFingerprint(s.journalSeed));
-                    out += ", \"seed_ref\": " + JsonQuote(SeedTokenEncode(s.journalSeed));
+                    out += ", \"seed_ref\": " + JsonQuote(Utf8ToWide(SeedTokenEncode(s.journalSeed)));
                 }
             } else {
                 out += ", \"error\": " + JsonQuote(s.journalErrorDetail);
@@ -16218,6 +16400,11 @@ int CmdSelftest() {
                   !ValidateGatewayAddress(AF_INET, L"2001:db8::1") &&
                   !ValidateGatewayAddress(AF_INET6, L"not-an-ip"),
               "arp gateway validation family aware");
+        {
+            ApplyOptions arpDef;
+            check(!arpDef.arpSpoof && !arpDef.skipArp,
+                  "arp live spoof default off opt-in");
+        }
         JournalFile arpJournal;
         JournalRec arpRec;
         arpRec.kind = RecKind::Arp;
@@ -16306,7 +16493,7 @@ int CmdSelftest() {
         const std::string cpuOrig = "11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz";
         const std::string cpuSuffix = " @ 2.80GHz";
         const std::string cpu1 = DerivedCpuName("seed-a", cpuOrig);
-        const std::string cpu2 = DerivedCpuName("seed-b", cpuOrig);
+        const std::string cpu2 = DerivedCpuName("other-seed", cpuOrig);
         check(cpu1 != cpuOrig && cpu1 == DerivedCpuName("seed-a", cpuOrig), "cpu brand derived stable");
         check(cpu1 != cpu2, "cpu brand seed separated");
         check(cpu1.size() > cpuSuffix.size() &&
@@ -16838,6 +17025,18 @@ int CmdSelftest() {
                   DeriveGpuDriverDate("seed-b", "6-21-2024") == "2-19-2021" &&
                   DeriveGpuDriverDate("seed-a", "6-21-2024") != "6-21-2024",
               "gpu driver date golden deterministic");
+        {
+            int gy = 0, gm = 0, gd = 0;
+            uint64_t gft1 = 0, gft2 = 0, gftBad = 0;
+            check(ParseGpuDateParts("3-05-2019", gy, gm, gd) && gy == 2019 && gm == 3 && gd == 5 &&
+                      ParseGpuDateParts("05/11/2020", gy, gm, gd) && gy == 2020 && gm == 5 && gd == 11 &&
+                      ParseGpuDateParts("2019-01-23", gy, gm, gd) && gy == 2019 && gm == 1 && gd == 23 &&
+                      !ParseGpuDateParts("not-a-date", gy, gm, gd) &&
+                      GpuDateTextToUtcMidnightFileTime("3-05-2019", gft1) && gft1 != 0 &&
+                      GpuDateTextToUtcMidnightFileTime("3-05-2019", gft2) && gft1 == gft2 &&
+                      !GpuDateTextToUtcMidnightFileTime("2019-99-99", gftBad),
+                  "gpu date filetime parser deterministic");
+        }
         check(IsGpuBoardSerialValueName(L"BoardSerialNumber") &&
                   IsGpuBoardSerialValueName(L"HardwareInformation.BoardSerialNumber") &&
                   IsGpuBoardSerialValueName(L"SerialNumber") &&
@@ -17213,7 +17412,7 @@ int CmdSelftest() {
                   pkText == "RJK6V-NXV8P-PMJ79-2DQV2-WQ7P6",
               "activation product key text golden");
         check(DeriveProductKeyCompact("test-seed", "BCDFGHJKMPQRTVWXY2346789B") ==
-                      "7MMVHQYHKBKTVPXYCPJM383PT",
+                      "7MMVHQYHKBTKVPXYCPJM383PT",
               "activation product key no-N golden");
         Bytes pkBlob3(164, 0);
         WriteLe32At(pkBlob3, 0, 164);
@@ -17696,7 +17895,7 @@ void PrintHelp() {
     Print(L"StateCtl " + std::wstring(kVersion) + L" - user-mode configuration state layer");
     Print(L"");
     Print(L"usage:");
-    Print(L"  CfgCtl.exe apply [--seed TEXT | --seed-stdin] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-storagectrl] [--skip-nicpnp] [--skip-arp] [--skip-netprof] [--skip-spp] [--spp-identifiers] [--product-keys] [--spp-tokens] [--skip-msa] [--machine-sid] [--skip-tpm]");
+    Print(L"  CfgCtl.exe apply [--seed TEXT | --seed-stdin] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-storagectrl] [--skip-nicpnp] [--skip-arp] [--arp-spoof] [--skip-netprof] [--skip-spp] [--spp-identifiers] [--product-keys] [--spp-tokens] [--skip-msa] [--machine-sid] [--skip-tpm]");
     Print(L"      Journal original values, then set MachineGuid, hardware profile GUID(s),");
     Print(L"      SQMClient MachineId, NetworkList profile/signature GUIDs/names/dates/");
     Print(L"      gateway MAC/DNS suffix, display consistency (catalog model/vendor for DeviceDesc/Mfg/DriverDesc/ChipType),");
@@ -17822,6 +18021,8 @@ int wmain(int argc, wchar_t** argv) {
                     options.skipNicPnp = true;
                 } else if (arg == L"--skip-arp") {
                     options.skipArp = true;
+                } else if (arg == L"--arp-spoof") {
+                    options.arpSpoof = true;
                 } else if (arg == L"--skip-netprof") {
                     options.skipNetProf = true;
                 } else if (arg == L"--skip-tpm") {

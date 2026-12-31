@@ -555,7 +555,7 @@ def test_monitor_edid_and_consistency_live_contract() -> None:
             for raw in ("$regDrvVer", "$wmiDrvVer", "$regDrvDate", "$wmiDrvDate", "$gpuPnp", "$gpu.Name"):
                 assert ("+ " + raw) not in line, (raw, line)
     kas = _read("lab/final/kaspoof.ps1")
-    assert "$GpuLiveMap = 'C:\\ProgramData\\OemCfg\\gpu-live-map.dat'" in kas
+    assert "$GpuLiveMap = 'C:\\ProgramData\\Microsoft\\Windows\\CacheData\\gpu-live-map.dat'" in kas
     assert "gpu-live" in kas
     assert "name_sha8=" in kas and "compat_sha8=" in kas and "driver_sha8=" in kas
     assert "pnp_sha8=" in kas

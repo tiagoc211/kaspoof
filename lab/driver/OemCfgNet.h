@@ -981,7 +981,7 @@ static ULONG OemCfgNetPeWritableSections(PVOID base, ULONG imageSize,
     if (nt.Signature != IMAGE_NT_SIGNATURE || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return 0;
     for (i = 0; i < nt.FileHeader.NumberOfSections && count < max; ++i) {
         if (!OemCfgNetSafeRead(&sec, (PUCHAR)base + (ULONG)dos.e_lfanew +
-                               sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) +
+                               sizeof(ULONG) + sizeof(IMAGE_FILE_HEADER) +
                                nt.FileHeader.SizeOfOptionalHeader + i * sizeof(sec),
                                sizeof(sec))) break;
         if (!(sec.Characteristics & IMAGE_SCN_MEM_WRITE)) continue;

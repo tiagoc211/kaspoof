@@ -286,23 +286,7 @@ typedef struct {
     EFI_STATUS (*StartImage)(EFI_HANDLE ImageHandle, UINTN *ExitDataSize, u16 **ExitData);
 } BOOT_SERVICES;
 
-// Minimal EFI_RUNTIME_SERVICES prefix through SetVariable (UEFI spec layout:
-// table header (24) + 6 function pointers before GetVariable at +0x48,
-// GetNextVariableName at +0x50, SetVariable at +0x58).
-typedef struct {
-    TABLE_HDR Hdr;
-    void *GetTime;
-    void *SetTime;
-    void *GetWakeupTime;
-    void *SetWakeupTime;
-    void *SetVirtualAddressMap;
-    void *ConvertPointer;
-    EFI_STATUS (*GetVariable)(u16 *Name, GUID *VendorGuid, u32 *Attributes,
-                              UINTN *DataSize, void *Data);
-    void *GetNextVariableName;
-    EFI_STATUS (*SetVariable)(u16 *Name, GUID *VendorGuid, u32 Attributes,
-                              UINTN DataSize, void *Data);
-} RUNTIME_SERVICES;
+
 
 // ---------------------------------------------------------------------------
 // GUIDs (16-byte layout matches the EFI_GUID binary form)
@@ -1813,26 +1797,17 @@ static EFI_STATUS delete_file(const u16 *name) {
 // config (XOR-masked key=value text). Legacy paths remain readable for
 // migration and are cleaned on the next staging/restore/diagnostic run.
 static const u16 kCfgPath[] = L"\\EFI\\System\\fwcfg.dat";
-static const u16 kLegacyCfgPath[] = L"\\EFI\\OemCfg\\config.txt";
 static const u16 kLegacyBootresCfgPath[] = L"\\EFI\\Microsoft\\Boot\\bootres.dat";
 static const u16 kReportPath[] = L"\\EFI\\System\\sys.rpt";
 static const u16 kRawBeforePath[] = L"\\EFI\\System\\p0.bin";
 static const u16 kRawAfterPath[] = L"\\EFI\\System\\p1.bin";
 static const u16 kChainFailPath[] = L"\\EFI\\System\\cl.txt";
-static const u16 kLegacyReportPath[] = L"\\EFI\\OemCfg\\report.txt";
-static const u16 kLegacyRawBeforePath[] = L"\\EFI\\OemCfg\\raw-before.bin";
-static const u16 kLegacyRawAfterPath[] = L"\\EFI\\OemCfg\\raw-after.bin";
-static const u16 kLegacyChainFailPath[] = L"\\EFI\\OemCfg\\chainload-failed.txt";
 
 static void remove_diag_files(void) {
     delete_file(kReportPath);
     delete_file(kRawBeforePath);
     delete_file(kRawAfterPath);
     delete_file(kChainFailPath);
-    delete_file(kLegacyReportPath);
-    delete_file(kLegacyRawBeforePath);
-    delete_file(kLegacyRawAfterPath);
-    delete_file(kLegacyChainFailPath);
 }
 
 // OCF1 config obfuscation key shared with lab/uefi/stage-uefi.ps1,
@@ -1848,7 +1823,6 @@ static u32 read_config_text(void) {
     g_cfg_len = 0;
     u32 n = read_file(kCfgPath, g_cfg_raw, sizeof(g_cfg_raw));
     if (n == 0xFFFFFFFFu || n == 0) n = read_file(kLegacyBootresCfgPath, g_cfg_raw, sizeof(g_cfg_raw));
-    if (n == 0xFFFFFFFFu || n == 0) n = read_file(kLegacyCfgPath, g_cfg_raw, sizeof(g_cfg_raw));
     if (n == 0xFFFFFFFFu || n == 0) return 0xFFFFFFFFu;
     if (n >= 4 && mem_cmp(g_cfg_raw, "OCF1", 4) == 0) {
         u32 m = n - 4;

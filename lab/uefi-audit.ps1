@@ -608,12 +608,14 @@ foreach ($v in @('BootOrder', 'BootCurrent', 'SecureBoot', 'PK')) {
 $sbVal = [UefiAudit]::FwVarFirstByte('SecureBoot', '{8be4df61-93ca-11d2-aa0d-00e098032b8c}')
 Write-Output ("uefivar SecureBoot.value=" + $(if ($sbVal -ge 0) { [string]$sbVal } else { 'absent' }))
 Write-Output ("secure_boot_off=" + $(if ($sbVal -eq 0) { 'True' } elseif ($sbVal -gt 0) { 'False' } else { 'unknown' }))
-$neutralEntryPath = '\EFI\Microsoft\Boot\bootres.efi'
+$neutralEntryPath = '\EFI\System\fwcfg.efi'
+# legacy v5.0.1 bootres.efi path is still recognised only for migration audit
+$legacyBootresEntryPath = '\EFI\Microsoft\Boot\bootres.efi'
 $legacyEntryPath = '\EFI\OemCfg\oemcfg.efi'
 try {
     $fwDump = (@(& bcdedit.exe /enum firmware 2>$null) -join "`n")
     Write-Output ("uefi.entry_neutral_path_present=" + $fwDump.Contains($neutralEntryPath))
-    Write-Output ("uefi.entry_legacy_path_present=" + $fwDump.Contains($legacyEntryPath))
+    Write-Output ("uefi.entry_legacy_path_present=" + ($fwDump.Contains($legacyEntryPath) -or $fwDump.Contains($legacyBootresEntryPath)))
     Write-Output ("uefi.entry_legacy_desc_present=" + $fwDump.Contains('OEM Configuration Table Loader'))
 } catch { Write-Output 'uefi.entry_audit=unavailable' }
 $attSb = if ($sbVal -eq 1) { 'True' } elseif ($sbVal -eq 0) { 'False' } else { 'unknown' }
@@ -667,17 +669,18 @@ foreach ($l in @('S','T','R','Q','P','O','N','M','L','K','J','I','H','G','F','E'
 if ($espLetter) {
     try {
         $espRoot = ($espLetter + ':\')
-        $neutralDir = Join-Path $espRoot 'EFI\Microsoft\Boot'
+        $neutralDir = Join-Path $espRoot 'EFI\System'
         $legacyDir = Join-Path $espRoot 'EFI\OemCfg'
-        $appP = Join-Path $neutralDir 'bootres.efi'
-        $cfgP = Join-Path $neutralDir 'bootres.dat'
+        $legacyBootDir = Join-Path $espRoot 'EFI\Microsoft\Boot'
+        $appP = Join-Path $neutralDir 'fwcfg.efi'
+        $cfgP = Join-Path $neutralDir 'fwcfg.dat'
         $cfgOcf1 = $false
         if (Test-Path -LiteralPath $cfgP) {
             $b = [IO.File]::ReadAllBytes($cfgP)
             $cfgOcf1 = ($b.Length -ge 4 -and $b[0] -eq 0x4F -and $b[1] -eq 0x43 -and $b[2] -eq 0x46 -and $b[3] -eq 0x31)
         }
         $winreBcd = Test-Path -LiteralPath (Join-Path $espRoot 'EFI\Microsoft\Recovery\BCD')
-        Write-Output ("esp.footprint neutral_app_present=" + (Test-Path -LiteralPath $appP) + " config_present=" + (Test-Path -LiteralPath $cfgP) + " config_ocf1=" + $cfgOcf1 + " legacy_dir_present=" + (Test-Path -LiteralPath $legacyDir) + " winre_bcd_present=" + $winreBcd)
+        Write-Output ("esp.footprint neutral_app_present=" + (Test-Path -LiteralPath $appP) + " config_present=" + (Test-Path -LiteralPath $cfgP) + " config_ocf1=" + $cfgOcf1 + " legacy_dir_present=" + ((Test-Path -LiteralPath $legacyDir) -or (Test-Path -LiteralPath (Join-Path $legacyBootDir 'bootres.efi')) -or (Test-Path -LiteralPath (Join-Path $legacyBootDir 'bootres.dat'))) + " winre_bcd_present=" + $winreBcd)
     } finally {
         & mountvol.exe ($espLetter + ':') /d *> $null
     }

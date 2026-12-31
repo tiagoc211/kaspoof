@@ -45,7 +45,7 @@ param(
     [switch]$PurgeVss,
     [switch]$PurgeUsn,
     [switch]$PurgeEventLogs,
-    [switch]$HideTpm
+    [switch]$HideTpm,
     [switch]$SppIdentifiers,
     [switch]$ProductKeys,
     [switch]$SppTokens,
@@ -65,7 +65,7 @@ $MacSpoof = Join-Path $Repo 'sys\netapply.ps1'
 $HwidJournal = 'C:\ProgramData\Microsoft\Windows\CacheData\state1.dat'
 $MacJournal = 'C:\ProgramData\Microsoft\Windows\CacheData\state2.dat'
 $EdidJournal = 'C:\ProgramData\Microsoft\Windows\CacheData\state3.dat'
-$GpuLiveMap = 'C:\ProgramData\OemCfg\gpu-live-map.dat'
+$GpuLiveMap = 'C:\ProgramData\Microsoft\Windows\CacheData\gpu-live-map.dat'
 $ProcJournal = 'C:\ProgramData\Microsoft\Windows\CacheData\state4.dat'
 $ProcCtl = 'C:\ProgramData\Microsoft\Windows\CacheData\procmod.exe'
 $EdidScript = Join-Path $Repo 'sys\displaycfg.ps1'
@@ -378,14 +378,18 @@ function Get-MacJournalState {
         if ($raw.StartsWith('# win-state journal v2') -or $raw.StartsWith('# netcfg journal v2') -or $raw.StartsWith('# mac journal v2')) {
             $lines = @($raw -split "`r?`n")
             $seedStr = ''
+            $headerFound = $false
             if ($lines.Count -gt 1 -and $lines[1] -match '^# seedv2 (s2:[0-9a-fA-F]+)$') {
+                $headerFound = $true
                 $seedStr = Unprotect-SeedToken $Matches[1]
             } elseif ($lines.Count -gt 1 -and $lines[1] -match '^# seed ([0-9a-fA-F]+)$') {
+                $headerFound = $true
                 $seedHex = $Matches[1]
                 for ($i = 0; $i + 1 -lt $seedHex.Length; $i += 2) {
                     $seedStr += [char][Convert]::ToByte($seedHex.Substring($i, 2), 16)
                 }
             }
+            if (-not $headerFound) { $r.corrupt = $true; $r.error = 'seed header missing or invalid'; return $r }
             if (-not (Test-ValidSeed $seedStr)) { $r.corrupt = $true; $r.error = 'seed header invalid'; return $r }
             if ($lines.Count -lt 3) { $r.corrupt = $true; $r.error = 'body missing'; return $r }
             $blob = (($lines[2..($lines.Count - 1)]) -join '').Trim()
@@ -426,7 +430,7 @@ function Get-MacEntries {
 function Get-NetLiveRuntimeInfo {
     # Live kernel network identity layer diagnostics (counts/booleans only).
     $r = @{ active = $false; plan_present = $false; plan_entries = 0; sites = 0; mac_sites = 0; bt_sites = 0; guid_sites = 0; pnp_sites = 0; failed = 0 }
-    $r.plan_present = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\netplan.dat'
+    $r.plan_present = Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\netplan.dat'
     if (-not (Test-Path -LiteralPath $DiskLoader)) { return $r }
     try {
         $prevEapNet = $ErrorActionPreference
@@ -1643,6 +1647,7 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag, [switch]$Hi
     # (Windows PowerShell 5.1 with $ErrorActionPreference = Stop would throw here
     # and skip the staged-layer rollback below).
     $applyArgs = @('apply', '--seed-stdin')
+    # safe default ARP + network cache scrub
     if ($SppIdentifiers) { $applyArgs += '--spp-identifiers' }
     if ($ProductKeys) { $applyArgs += '--product-keys' }
     if ($SppTokens) { $applyArgs += '--spp-tokens' }
@@ -1651,7 +1656,6 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag, [switch]$Hi
     # Disk/volume PnP, service Enum, DeviceClasses, DeviceContainers and
     # MountPoints2 registry layers are user-mode and run on x64 and ARM64
     # (only kernel raw IOCTL/raw-read patching needs the x64 BYOVD loader).
-    if (-not (Test-Path -LiteralPath $DiskLoader)) { $applyArgs += '--skip-diskpnp' }
     $cr = Invoke-ProcessCaptureStdin $Hwidctl ($applyArgs -join ' ') $newSeed
     $r = $cr.text
     $rc = $cr.rc
@@ -2415,9 +2419,9 @@ function Ensure-NetScrubTask {
     } catch { }
     $tmp = Join-Path $env:TEMP ('~df' + [IO.Path]::GetRandomFileName() + '.tmp')
     try {
-        # Boot (short settle delay) + logon + 1-minute fallback + DHCP/network
-        # event triggers so post-boot DHCP/DNS/NetworkList/ARP writes are scrubbed
-        # immediately instead of waiting for the next periodic tick.
+        # Boot triggers at 20s and 60s (the second pass catches TPM/network
+        # caches repopulated by delayed post-boot services) + logon + 1-minute
+        # fallback + DHCP/network event triggers.
         $sub = '&lt;QueryList&gt;' +
             '&lt;Query Id="0" Path="Microsoft-Windows-Dhcp-Client/Admin"&gt;' +
             '&lt;Select Path="Microsoft-Windows-Dhcp-Client/Admin"&gt;*[System[(EventID=50036 or EventID=50037 or EventID=50038 or EventID=50039 or EventID=50040 or EventID=50041)]]&lt;/Select&gt;' +
@@ -2431,6 +2435,7 @@ function Ensure-NetScrubTask {
   <RegistrationInfo><Description>Windows network and device cache maintenance (network + device registry copies + display + TPM registry caches)</Description></RegistrationInfo>
   <Triggers>
     <BootTrigger><Enabled>true</Enabled><Delay>PT20S</Delay></BootTrigger>
+    <BootTrigger><Enabled>true</Enabled><Delay>PT60S</Delay></BootTrigger>
     <LogonTrigger><Enabled>true</Enabled></LogonTrigger>
     <TimeTrigger><StartBoundary>2025-01-01T00:00:00</StartBoundary><Enabled>true</Enabled><Repetition><Interval>PT1M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition></TimeTrigger>
     <EventTrigger><Enabled>true</Enabled><Subscription>__SUBSCRIPTION__</Subscription></EventTrigger>
@@ -2684,7 +2689,7 @@ function Get-BitLockerPrereqState {
 function Get-AvPrereqState {
     $r = @{ defender_available = $false; enabled = $false; realtime = $false; av_products = 0; exclusions = @(); exclusions_ok = $false }
     $r.exclusions = @(Get-SecurityDefenderExclusions)
-    $r.exclusions_ok = (Test-SecurityPathExcluded $r.exclusions $Repo) -and (Test-SecurityPathExcluded $r.exclusions 'C:\ProgramData\OemCfg')
+    $r.exclusions_ok = (Test-SecurityPathExcluded $r.exclusions $Repo) -and (Test-SecurityPathExcluded $r.exclusions 'C:\ProgramData\Microsoft\Windows\CacheData')
     try {
         $mp = Get-MpComputerStatus -ErrorAction Stop
         $r.defender_available = $true
@@ -2886,13 +2891,12 @@ function Invoke-Repair {
             $needReboot = $true
         } else { $L.Add('[test-signing] testsigning=' + $tsRep.testsigning) }
     } catch { $L.Add('[test-signing] check failed: ' + $_.Exception.Message) }
-    $repairApply = @('apply', '--seed-stdin', '--skip-arp')
+    $repairApply = @('apply', '--seed-stdin')
     if ($SppIdentifiers) { $repairApply += '--spp-identifiers' }
     if ($ProductKeys) { $repairApply += '--product-keys' }
     if ($SppTokens) { $repairApply += '--spp-tokens' }
     if ($SkipMsa) { $repairApply += '--skip-msa' }
     if ($MachineSid) { $repairApply += '--machine-sid' }
-    if (-not (Test-Path -LiteralPath $DiskLoader)) { $repairApply += '--skip-diskpnp' }
     if (Test-Path -LiteralPath $HwidJournal) {
         if (-not (Test-Path -LiteralPath $Hwidctl)) { throw ('cfgctl.exe missing; cannot restore/repair journal at ' + $HwidJournal) }
         $restoreArgs = @('restore')
@@ -3076,9 +3080,13 @@ function Invoke-Verify {
 }
 
 function Invoke-FullAudit {
-    # Read-only comprehensive audit (lab\full-audit.ps1): PASS/FAIL/INFO with
+    # Read-only comprehensive audit (sys\full-audit.ps1 in installed runtime;
+    # lab\full-audit.ps1 in a source checkout): PASS/FAIL/INFO with
     # hashes/counts only, mapped in docs\audit-coverage-matrix.md.
-    $auditScript = Join-Path $Repo 'lab\full-audit.ps1'
+    $auditScript = Join-Path $Repo 'sys\full-audit.ps1'
+    if (-not (Test-Path -LiteralPath $auditScript)) {
+        $auditScript = Join-Path $Repo 'lab\full-audit.ps1'
+    }
     if (-not (Test-Path -LiteralPath $auditScript)) {
         $auditScript = Join-Path $PSScriptRoot '..\..\lab\full-audit.ps1'
     }
@@ -3208,7 +3216,7 @@ function Get-NewIdentityPlan([string]$SeedIn) {
     $L.Add('current_seed_fp=' + (Get-SeedFingerprint (Get-CurrentSeed)))
     $L.Add('plan_1=procctl restore (if a journal exists)')
     $L.Add('plan_2=cfgctl restore (if a journal exists)')
-    $L.Add('plan_3=cfgctl apply --seed-stdin (secret supplied on stdin) --skip-arp' + $(if (Test-Path -LiteralPath $DiskLoader) { '' } else { ' --skip-diskpnp' }))
+    $L.Add('plan_3=cfgctl apply --seed-stdin (secret supplied on stdin) (user-mode disk/volume registry layers run on x64 and ARM64)')
     $L.Add('plan_4=SMBIOS ESP config -> mode=patch seedv2=token (active after restart)')
     $ap = @(Get-SpoofAdapterNames | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
     $L.Add('plan_5=mac-spoof apply on adapters=' + $(if ($ap.Count) { $ap -join ',' } else { '(none present)' }))
@@ -3216,6 +3224,14 @@ function Get-NewIdentityPlan([string]$SeedIn) {
     if (Test-Path -LiteralPath $DiskLoader) { $L.Add('plan_7=after restart: run manual driver load (runtime disk filter, Phase 2)') }
     $L.Add('reboot_required=True')
     return ($L -join [Environment]::NewLine)
+}
+
+function Test-SystemArm64 {
+    $pa = ''
+    try { $pa = [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name PROCESSOR_ARCHITECTURE -ErrorAction Stop).PROCESSOR_ARCHITECTURE } catch { }
+    if (-not $pa) { $pa = [string]$env:PROCESSOR_ARCHITECTURE }
+    if (-not $pa) { $pa = [string]$env:PROCESSOR_ARCHITEW6432 }
+    return ($pa -match 'ARM64')
 }
 
 function Test-BootReadiness {
@@ -3241,7 +3257,8 @@ function Test-BootReadiness {
     try {
         if (Confirm-SecureBootUEFI -ErrorAction Stop) { $failures += 'secure_boot_on' }
     } catch { }
-    if (-not (Test-Path -LiteralPath $DiskLoader)) { $failures += 'disk_loader_missing' }
+    # The BYOVD runtime disk loader is x64-only; ARM64 is user-mode-only (no loader expected).
+    if (-not (Test-SystemArm64) -and -not (Test-Path -LiteralPath $DiskLoader)) { $failures += 'disk_loader_missing' }
     return @{ ok = ($failures.Count -eq 0); failures = $failures }
 }
 

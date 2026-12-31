@@ -150,6 +150,36 @@ typedef struct _GUID {
 #define OEMCFG_PATCH_MAX  0x10000
 #define OEMCFG_REVISION_LEN 8
 #define OEMCFG_SCSI_REVISION_LEN 4
+#define OEMCFG_PROC_FEATURES_LEN 64u
+#define OEMCFG_PROC_FEATURES_KEEP 56u
+#define OEMCFG_SPD_LEN 512u
+typedef unsigned char u8;
+typedef unsigned int u32;
+typedef unsigned long long u64;
+
+typedef struct _OEMCFG_CPU_PROFILE {
+    const char *brand;
+    const char *vendor;
+    const char *manufacturer;
+    u8 family;
+    u8 model;
+    u8 stepping;
+    u32 signature;
+    u32 feature_edx;
+    u8 family_enum;
+    USHORT family2_enum;
+    USHORT cores;
+    USHORT threads;
+    USHORT base_mhz;
+    USHORT max_mhz;
+    u32 microcode;
+    u32 l1_kb;
+    u32 l2_kb;
+    u32 l3_kb;
+} OEMCFG_CPU_PROFILE;
+
+static int OemCfgFilterApplyProcessorFeatures(void);
+static int OemCfgFilterRestoreProcessorFeatures(void);
 
 /* IOCTL_STORAGE_PROTOCOL_COMMAND (ntddstor.h):
  * CTL_CODE(IOCTL_STORAGE_BASE=0x2D, 0x04F0, METHOD_BUFFERED,
@@ -422,9 +452,6 @@ static int OemCfgFilterSeedValid(void)
 // ---------------------------------------------------------------------------
 // SHA-256 (compact, byte-oriented)
 // ---------------------------------------------------------------------------
-typedef unsigned char u8;
-typedef unsigned int u32;
-typedef unsigned long long u64;
 
 /* ---------------------------------------------------------------------------
  * Dynamic attachment helpers (v4.5.21, host-testable).
@@ -1673,14 +1700,6 @@ typedef struct _OEMCFG_GPU_MAP {
     ULONG NvidiaChipId;
     OEMCFG_GPU_MAP_ENTRY Entries[OEMCFG_GPU_MAP_MAX];
 } OEMCFG_GPU_MAP;
-
-static int OemCfgFilterHexNibble(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
 
 static OEMCFG_GPU_MAP g_GpuMap = { 0 };
 static ULONG g_NvidiaChipId = 0;
@@ -3742,6 +3761,7 @@ typedef unsigned long OEMCFG_KIRQL;
 static OEMCFG_KIRQL OemCfgFilterRawLock(void) { return 0; }
 static void OemCfgFilterRawUnlock(OEMCFG_KIRQL irql) { (void)irql; }
 #else
+typedef KIRQL OEMCFG_KIRQL;
 static KSPIN_LOCK g_RawCacheLock;
 static KIRQL OemCfgFilterRawLock(void)
 {
@@ -4534,26 +4554,7 @@ static ULONG OemCfgFilterClassifyStandardProperty(ULONG propertyId)
 // repaired. Direct hardware SMBus port/MMIO reads by third-party kernel
 // drivers remain a documented residual.
 // ---------------------------------------------------------------------------
-typedef struct _OEMCFG_CPU_PROFILE {
-    const char *brand;
-    const char *vendor;
-    const char *manufacturer;
-    u8 family;
-    u8 model;
-    u8 stepping;
-    u32 signature;
-    u32 feature_edx;
-    u8 family_enum;
-    USHORT family2_enum;
-    USHORT cores;
-    USHORT threads;
-    USHORT base_mhz;
-    USHORT max_mhz;
-    u32 microcode;
-    u32 l1_kb;
-    u32 l2_kb;
-    u32 l3_kb;
-} OEMCFG_CPU_PROFILE;
+
 
 static const OEMCFG_CPU_PROFILE kCpuIntelProfiles[] = {
     {"Intel(R) Core(TM) i7-1165G7", "GenuineIntel", "Intel(R) Corporation",
@@ -4817,8 +4818,6 @@ static int OemCfgFilterVirtualCpuid(const OEMCFG_CPU_PROFILE *prof, u32 leaf, u3
  * x64 PF_* feature semantics. The original 64 bytes are kept in the helper so
  * restore/unload can put them back byte-for-byte (runtime-only, reboot clears).
  */
-#define OEMCFG_PROC_FEATURES_LEN 64u
-#define OEMCFG_PROC_FEATURES_KEEP 56u
 #define OEMCFG_KUSER_SHARED_DATA_USER_ADDR 0x000000007FFE0000ULL
 #define OEMCFG_KUSER_SHARED_DATA_KERNEL_ADDR 0xFFFFF78000000000ULL
 #define OEMCFG_KUSER_PROCESSOR_FEATURES_OFFSET 0x274u
@@ -4846,7 +4845,6 @@ static void OemCfgFilterDeriveProcessorFeatures(const char *seed, const u8 *orig
 }
 
 /* ---------------- SPD virtual cache helpers ---------------- */
-#define OEMCFG_SPD_LEN 512u
 #define OEMCFG_SPD_BASE_ADDR 0x50u
 #define OEMCFG_SPD_DDR4_TYPE 0x0Cu
 
@@ -5378,7 +5376,7 @@ static NTSTATUS OemCfgFilterWmiComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, P
                 InterlockedIncrement((LONG *)&g_Stats.monitor_ioctl_patched);
             }
         }
-        ExFreePoolWithTag(ctx, 'kdiH');
+        ExFreePoolWithTag(ctx, OemCfgFilterPoolTag());
     }
     return STATUS_SUCCESS;
 }
@@ -5424,7 +5422,7 @@ static NTSTATUS OemCfgFilterPciReadComplete(PDEVICE_OBJECT DeviceObject, PIRP Ir
                 InterlockedIncrement((LONG *)&g_Stats.pci_config_patched);
             }
         }
-        ExFreePoolWithTag(ctx, 'kdiH');
+        ExFreePoolWithTag(ctx, OemCfgFilterPoolTag());
     }
     return STATUS_SUCCESS;
 }
@@ -5707,15 +5705,15 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
             return Irp->IoStatus.Status;
         }
         if (code == OEMCFG_IOCTL_GPU_MAP) {
-            ULONG inLen = irpSp->Parameters.DeviceIoControl.InputBufferLength;
+            ULONG mapInLen = irpSp->Parameters.DeviceIoControl.InputBufferLength;
             PVOID sys = Irp->AssociatedIrp.SystemBuffer;
             NTSTATUS mapStatus = STATUS_INVALID_PARAMETER;
-            if (sys != NULL && inLen >= 2 * sizeof(ULONG) && inLen <= sizeof(OEMCFG_GPU_MAP) &&
+            if (sys != NULL && mapInLen >= 2 * sizeof(ULONG) && mapInLen <= sizeof(OEMCFG_GPU_MAP) &&
                 OemCfgFilterSeedValid()) {
                 const OEMCFG_GPU_MAP *src = (const OEMCFG_GPU_MAP *)sys;
                 ULONG n = src->Count, i, kept = 0;
                 if (n > OEMCFG_GPU_MAP_MAX) n = OEMCFG_GPU_MAP_MAX;
-                if (2 * sizeof(ULONG) + n * sizeof(OEMCFG_GPU_MAP_ENTRY) <= inLen) {
+                if (2 * sizeof(ULONG) + n * sizeof(OEMCFG_GPU_MAP_ENTRY) <= mapInLen) {
                     for (i = 0; i < n; ++i) {
                         const OEMCFG_GPU_MAP_ENTRY *e = &src->Entries[i];
                         if (e->Kind != OEMCFG_GPU_MAP_KIND_TEXT &&
@@ -6000,7 +5998,7 @@ static NTSTATUS OemCfgFilterDispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         ULONG which = irpSp->Parameters.ReadWriteConfig.WhichSpace;
         if (len > 0 && len <= 4096 && buf != NULL && which == 0) {
             POEMCFG_PCI_READ_CTX ctx = (POEMCFG_PCI_READ_CTX)ExAllocatePool2(
-                POOL_FLAG_NON_PAGED, sizeof(*ctx), 'kdiH');
+                POOL_FLAG_NON_PAGED, sizeof(*ctx), OemCfgFilterPoolTag());
             if (ctx != NULL) {
                 ctx->Buffer = buf;
                 ctx->Length = len;
@@ -6038,7 +6036,7 @@ static NTSTATUS OemCfgFilterDispatchSystemControl(PDEVICE_OBJECT DeviceObject, P
         if (irpSp->Parameters.WMI.Buffer != NULL && irpSp->Parameters.WMI.BufferSize > 0 &&
             irpSp->Parameters.WMI.BufferSize <= 0x10000) {
             POEMCFG_WMI_CTX ctx = (POEMCFG_WMI_CTX)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                                                    sizeof(*ctx), 'kdiH');
+                                                                    sizeof(*ctx), OemCfgFilterPoolTag());
             if (ctx != NULL) {
                 ctx->Buffer = irpSp->Parameters.WMI.Buffer;
                 ctx->Size = irpSp->Parameters.WMI.BufferSize;
@@ -6663,7 +6661,7 @@ static void OemCfgFilterInitCpuSpd(void)
             OemCfgFilterSpdBuildVirtual(g_Seed, i, &dimms[i], g_SpdCache[i]);
             g_SpdCacheSlots++;
         }
-        ExFreePoolWithTag(smbios, 'kdiS');
+        ExFreePoolWithTag(smbios, OemCfgFilterPoolTag());
     }
     if (g_SpdCacheSlots == 0) {
         OemCfgFilterSpdBuildVirtual(g_Seed, 0, NULL, g_SpdCache[0]);

@@ -40,15 +40,22 @@ def _scrub_dns_list(seed: str, value: str) -> str:
 def test_arp_gateway_default_safe_apply_restore_and_scrub_contract() -> None:
     kas = _read("lab/final/kaspoof.ps1")
     assert "--skip-arp" not in kas
-    assert "$applyArgs = @('apply', '--seed', $newSeed)" in kas
-    assert "$repairApply = @('apply', '--seed', $expected)" in kas
-    assert "plan_3=cfgctl apply --seed " in kas
+    # Live gateway-neighbor spoofing is opt-in because a static fake gateway MAC
+    # breaks real routed connectivity; kaspoof does not enable it by default.
+    assert "--arp-spoof" not in kas
+    assert "$applyArgs = @('apply', '--seed-stdin')" in kas
+    assert "$repairApply = @('apply', '--seed-stdin')" in kas
+    assert "plan_3=cfgctl apply --seed-stdin (secret supplied on stdin)" in kas
     assert "safe default ARP + network cache scrub" in kas
 
     cfg = _read("lab/CfgCtl.cpp")
     assert "arpSkipReason" in cfg
     assert "no_default_route" in cfg
     assert "net_query_failed" in cfg
+    assert "live_gateway_spoof_opt_in" in cfg
+    assert "bool arpSpoof = false;" in cfg
+    assert "options.arpSpoof && !options.skipArp" in cfg
+    assert "--arp-spoof" in cfg
     assert "arp: skipped (safe fallback: " in cfg
     assert "no IPv4 default route found (ARP layer cannot be planned)" not in cfg
     assert "FlushIpNetTable2" not in cfg
@@ -95,6 +102,7 @@ def test_arp_gateway_default_safe_apply_restore_and_scrub_contract() -> None:
     ):
         assert label in cfg, label
     cons = _read("lab/consistency-check.ps1")
+    assert "live_gateway_neighbor_hardware_resolved_default_safe" in cons
     assert "foreach ($fam in @('IPv4', 'IPv6'))" in cons
     assert "'arp6.gateway_neighbor_static'" in cons or "($tag + '.gateway_neighbor_static')" in cons
     assert "Get-NetRoute -AddressFamily $fam" in cons
@@ -130,7 +138,7 @@ def test_dhcp_duid_networklist_dns_onesettings_race_contract() -> None:
     assert wp.index("JournalEnsureRegRecord") < wp.index("FlushJournalIfDirty") < wp.index("RegSetValueData")
     assert "new value is\n    // journaled (original or ABSENT) and flushed before the first mutation" in cfg
     # DNS list/OneSettings scrub covers new signatures/keys after apply.
-    sig = _block(cfg, "// NetworkList signatures: repair original values", "// Re-apply the volatile HARDWARE")
+    sig = _block(cfg, "// NetworkList signatures: repair original values", "// Re-apply volatile HARDWARE")
     assert "!IsDerivedDnsSuffix(cur)" in sig
     assert "writePersistent(sigPath, L\"DnsSuffix\"" in sig
     assert "writePersistent(sigPath, L\"DefaultGatewayMac\"" in sig
@@ -173,12 +181,13 @@ def test_net_scrub_task_boot_timing_and_restore_ordering() -> None:
     kas = _read("lab/final/kaspoof.ps1")
     task = _block(kas, "function Ensure-NetScrubTask", "function Remove-NetScrubTask")
     assert "<BootTrigger><Enabled>true</Enabled><Delay>PT20S</Delay></BootTrigger>" in task
+    assert "<BootTrigger><Enabled>true</Enabled><Delay>PT60S</Delay></BootTrigger>" in task
     assert "EventID=50036" in task and "EventID=50041" in task
     assert "EventID=10001" in task
     assert "<Interval>PT1M</Interval>" in task
     assert "scrub-net --quiet" in task
     assert "netcfg\\netcfg.ps1" in task or "-Action reapply -NoRestart" in task
-    assert "edid-override.ps1" in task and "-Action reapply" in task
+    assert "sys\\displaycfg.ps1" in task and "-Action reapply" in task
     # Keep the removed auto-load Phase 2 task tokens absent.
     for banned in (
         "BootTrigger><Enabled>true</Enabled><Delay>PT15S",

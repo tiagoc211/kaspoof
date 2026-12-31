@@ -32,8 +32,8 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.26 -Arch arm64
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 5.0.0 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 5.0.1 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 5.0.1 -Arch x64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -47,7 +47,9 @@ V3 BYOVD prerequisites (x64):
   (BYOVD loader); antivirus/EDR may need a local exclusion
 - BitLocker OFF or suspended
 - Administrator rights
-- x64 only: installer auto-sets VulnerableDriverBlocklistEnable=0, HVCI/VBS off (pending restart) and Defender exclusions; Secure Boot still must be disabled in BIOS
+- x64 only: installer auto-sets VulnerableDriverBlocklistEnable=0, HVCI/VBS off
+  (pending restart) and Defender exclusions for the neutral runtime root;
+  Secure Boot still must be disabled in BIOS
 - **TPM (recommended OFF, or opt-in `-HideTpm`)**: disable TPM in BIOS/UEFI
   firmware for the complete hardware-rooted mitigation (`Get-Tpm`/WMI reports
   absent/not ready; apply/scrub-net/restore still exit 0, no TPM service/device
@@ -60,12 +62,6 @@ V3 BYOVD prerequisites (x64):
   installs a relocated ACPI XSDT/RSDT copy without TPM2/TCPA entries and drops
   SMBIOS Type 43 on the patched copy; restore/probe boot restores TPM
   visibility. If TPM stays enabled and unhidden, registry/log caches are
-- x64 only: installer auto-sets VulnerableDriverBlocklistEnable=0, HVCI/VBS off (pending restart) and Defender exclusions for the neutral runtime root; Secure Boot still must be disabled in BIOS
-- **TPM (recommended OFF)**: disable TPM in BIOS/UEFI firmware for the
-  complete TPM identity mitigation (`Get-Tpm`/WMI reports absent/not ready;
-  apply/scrub-net/restore still exit 0, no TPM service/device required, and
-  stale `Endorsement\EKCertStore`/`EKCertStoreECC`/`EKPub` registry caches are
-  still scrubbed). If TPM stays enabled in firmware, registry EK caches are
   scrubbed and re-scrubbed after boot, but direct TPM/TBS/TPM2 quote/credential
   or EK challenges still answer from hardware (documented residual). Modern
   EAC/FACEIT/Ricochet/ACE require TPM 2.0 + Secure Boot (FACEIT sends EK
@@ -152,16 +148,30 @@ ORIGINAL → failed-apply rollback → reapply → reboot verify → upgrade ins
 preserving seed/journals → uninstall → reboot clean (runtime/ProgramData/cert/
 scheduled task removed).
 
-Last verified on ARM64 VM (3.2.0 V3 Free, reset with testsigning OFF / DSE
-normal): `[e2e] OK` for all seven phases. The E2E accepts the VM-only baseline
-disk-firmware diffs + VirtIO GPU AdapterString quirk on active verify; real
-hardware must report `fail=0`.
+Last verified on ARM64 VM (5.0.1 user-mode flow, reset with testsigning OFF /
+DSE normal): `[e2e] OK` for all seven phases.
+- Active verify (after apply + reboot + maintenance task settle): `pass=124
+  fail=10`; the 10 accepted failures are the documented ARM64 no-loader
+  residuals (disk0 model/firmware WMI-vs-kernel-storage diffs + raw product vs
+  WMI model, VirtIO NIC `NetworkAddress` ignored by driver + global/LAA class
+  checks, DeviceMap SCSI serial vs unpatched raw disk serial). Gateway ping and
+  `domain_eq=True`/`gw_eq=True` pass with the default-safe live ARP neighbor.
+- Restore + reboot ORIGINAL verify: `pass=108 fail=0` (baseline hardware/cache
+  variances reported as INFO `original_residual`, not FAIL).
+- Failed-apply rollback (`CFGCTL_FAIL_AFTER=5`): exit 1, rolled back to
+  originals, journal/task removed. Reapply same seed + reboot verify
+  `pass=124 fail=10` (same allowed residuals). Upgrade over active state
+  preserves seed fingerprint/task/journal; uninstall + reboot removes runtime/
+  ProgramData/certs/task and restores the original computer name.
+- The E2E waits after each reboot for the maintenance task to complete (boot
+  passes at 20s and 60s), so TPM/network cache repopulation races do not turn
+  into transient verify failures. Real x64 hardware must report `fail=0`.
 
 ## Release checklist
 
 - [ ] `build-release.ps1` succeeds with 0 build errors; record `MANIFEST.txt` and `SOURCE-HASHES.txt`.
 - [x] `verify-reproducible-build.ps1` reports `reproducible=True` (3.2.0 arm64 + x64 verified; repeated builds matched zip/setup SHA-256).
-- [x] `lab/final/e2e_vm.py` passes (`[e2e] OK` on ARM64 VM with testsigning off / V3 Free).
+- [x] `lab/final/e2e_vm.py` passes (`[e2e] OK` on ARM64 VM with testsigning off / 5.0.1 user-mode flow; active verify `124/10` allowed no-loader residuals, ORIGINAL verify `108/0`, rollback/reapply/upgrade/uninstall clean).
 - [x] VM lifecycle (ARM64, 2.1.0-arm64 with `netprof`): fresh install → apply → reboot → verify → restore → reboot → verify → reapply → upgrade install with seed/journals preserved. Post-reboot verify reports 48 pass / 1 fail (only the VM VirtIO GPU `HardwareInformation.AdapterString` reset); `-Mode repair` refreshes it live to 49/0. Restore returns the original NetworkList profile `Network` and NLA/internet work; failed-apply rollback restores profile keytree records too. Real x64 DESKTOP 2.1.0: apply/repair → reboot verify 70/0 (both profiles/signatures renamed, active connection profile `Network-*`, internet + gateway ping OK); restore → reboot verify 78/0 (`STATE: ORIGINAL`); reapply → reboot verify 70/0 with `preflight boot_ready=True`.
 - [x] Real x64 hardware lifecycle (DESKTOP, 2.0.7 + 2.1.0): in-place upgrade preserved seed/journals; restore → reboot verified `STATE: ORIGINAL` (78 pass / 0 fail on 2.1.0 with netprof, original name/MACs/profiles); reapply same seed → reboot verified 70 pass / 0 fail, `preflight boot_ready=True`; no Automatic Repair.
 - [x] `consistency-check.ps1` reports 0 failures on the validated V4.5.17 LAPTOP lifecycle (active `pass=94 fail=0`, restored ORIGINAL `pass=100 fail=0`).
@@ -616,23 +626,27 @@ licensing and local MSA/telemetry layer:
   references; renaming can leave Windows unbootable) and reported hash/count
   only in consistency, not rewritten; encrypted physical store WMI state and
   server-side MSA/activation identities impossible locally.
-## Post-5.0.1 network/monitor residual coverage (host-tested; hardware validation pending)
+## Post-5.0.1 network/monitor residual coverage (host-tested + ARM64 VM E2E; real x64 hardware validation pending)
 
 The post-5.0.1 follow-up covers remaining safe locally-spoofable network and
 monitor residuals without changing the version defaults (`5.0.1`) or claiming
 new hardware validation:
 
-- **ARP/gateway default (IPv4 + IPv6)**: kaspoof apply/repair no longer pass
-  `--skip-arp`. CfgCtl handles v4 and v6 default-gateway neighbors safely
-  (per-family route check, `ResolveIpNetEntry2` IPv6 fallback, journaled
-  restore, `scrub-net` reapply; consistency checks `arp.*`/`arp6.*`). It plans/skips when no default route exists, replaces only
-  the gateway neighbor row (no full interface cache flush), verifies the
-  static spoof, falls back to dynamic ARP on failure, and journals original
-  neighbor state/MAC so restore restores an original permanent row or removes
-  the spoof and re-resolves the real gateway. `scrub-net`/`OemCfgNetScrub`
-  re-applies the volatile static entry after reboot only when the current
-  default route ifIndex+gateway match the journal. Output is boolean/state
-  only (no raw gateway/MAC).
+- **ARP/gateway neighbor (IPv4 + IPv6)**: live default-gateway neighbor spoofing
+  is **opt-in** via `cfgctl apply --arp-spoof` (not passed by default from
+  kaspoof). A permanent static neighbor with a derived MAC makes routed traffic
+  go to a MAC the gateway does not own, breaking connectivity until restore
+  (verified on the ARM64 VM: ping=False with the static entry, ping=True after
+  removing it). When opted in, CfgCtl handles v4/v6 per-family route checks,
+  `ResolveIpNetEntry2` IPv6 fallback, gateway-row-only replace, verify/dynamic
+  fallback, journaled original state/MAC restore, and `scrub-net` reapply only
+  if the route still matches. Integrity/restore/selftest coverage remains for
+  the opt-in path; consistency enforces static/global checks only when a
+  permanent static gateway row is present. By default the live neighbor stays
+  hardware/network-resolved and is reported as an honest residual
+  (`live_gateway_neighbor_hardware_resolved_default_safe`), while the
+  NetworkList signature `DefaultGatewayMac` and DHCP gateway cache remain
+  derived by default. Output is boolean/state only (no raw gateway/MAC).
 - **Adapter InterfaceGuid/NetCfgInstanceId**: rotation remains intentionally
   disabled (renaming the binding GUID breaks NDIS miniport add after reboot);
   netcfg preserves the binding keys, reports
@@ -655,7 +669,7 @@ new hardware validation:
   persistent boot-scrub values
   are write-ahead journaled (original or ABSENT) before mutation; volatile
   DHCP caches keep idempotent alignment.
-- **OemCfgNetScrub timing**: 20s boot settle delay, logon trigger, 1-minute
+- **OemCfgNetScrub timing**: 20s + 60s boot settle delays (second pass catches delayed TPM/network cache repopulation), logon trigger, 1-minute
   fallback, DHCP-Client/Admin 50036–50041 and NetworkProfile event triggers,
   plus the existing `cfgctl scrub-net` / netcfg reapply / EDID reapply actions.
   Restore removes the task before `cfgctl restore` (and new-identity removes
@@ -690,8 +704,10 @@ new hardware validation:
   remain hardware/firmware/bus residuals with exact reasons documented.
 - **Host tests**: `PYTHONPATH=src python3 -m pytest -q` passes (including the
   new `tests/test_network_monitor_residual_contract.py` and CfgCtl selftest
-  source vectors). Real-hardware validation of this follow-up is pending/not
-  done; no raw identifiers are printed in output/logs/tests.
+  source vectors). ARM64 VM E2E passed for the combined 5.0.1 build (including
+  default-safe live ARP, gateway ping, TPM boot scrub settle, restore/reapply/
+  rollback/upgrade/uninstall); real x64 hardware validation of this follow-up
+  is still pending/not done; no raw identifiers are printed in output/logs/tests.
 ## V5.0.1 disk/volume runtime coverage notes (host-validated; hardware E2E pending)
 
 - **Driver (`OemCfgFilter.c`)**: raw read patching handles buffered and

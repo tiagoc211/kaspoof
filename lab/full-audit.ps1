@@ -842,6 +842,23 @@ function Sha8([string]$s) {
 function Sha8Bytes([byte[]]$b) {
     return ([FullAuditNative]::Sha8Bytes($b))
 }
+function Decode-SeedToken([string]$token) {
+    if (-not $token) { return '' }
+    $t = ([string]$token).Trim()
+    if ($t -notmatch '\As2:([0-9a-fA-F]+)\z') { return '' }
+    $hex = $Matches[1]
+    if ($hex.Length -lt 2 -or ($hex.Length % 2) -ne 0 -or ($hex.Length / 2) -gt 63) { return '' }
+    $key = [Text.Encoding]::ASCII.GetBytes('hwidlab/seed-store/v1')
+    $out = New-Object System.Text.StringBuilder
+    for ($i = 0; $i -lt ($hex.Length / 2); $i++) {
+        $b = [Convert]::ToByte($hex.Substring($i * 2, 2), 16)
+        $k = ([int]$key[$i % $key.Length] -bxor (($i * 0x3D + 0x5A) -band 0xFF))
+        $c = ([int]$b -bxor $k)
+        if ($c -lt 0x20 -or $c -gt 0x7E) { return '' }
+        [void]$out.Append([char]$c)
+    }
+    return $out.ToString()
+}
 function Out-Line([string]$line) { Write-Output $line }
 function Add-Pass([string]$id, [string]$detail) {
     $script:pass++
@@ -988,7 +1005,7 @@ function Get-HexBytes([string]$hex) {
 }
 
 function Get-EspInfo {
-    $r = @{ available = $false; mode = ''; seedPresent = $false; seedSha = ''; seedLen = 0; report = ''; chain = ''; fields = ''; fileCount = 0; hasEfi = $false; efiLen = 0; efiSha = 'absent'; hasConfig = $false; diagFiles = 0; extraFiles = 0 }
+    $r = @{ available = $false; mode = ''; seedPresent = $false; seedSha = ''; seedLen = 0; report = ''; chain = ''; fields = ''; fileCount = 0; hasEfi = $false; efiLen = 0; efiSha = 'absent'; hasConfig = $false; diagFiles = 0; extraFiles = 0; legacy = $false; neutral = $false }
     $letter = ''
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
@@ -999,20 +1016,54 @@ function Get-EspInfo {
             if ($LASTEXITCODE -eq 0) { $letter = $l; break }
         }
         if ($letter) {
-            $root = $letter + ':\EFI\OemCfg'
+            $root = $letter + ':\EFI\System'
+            $efiName = "fwcfg.efi"
+            $cfgName = "fwcfg.dat"
+            $r.neutral = (Test-Path -LiteralPath $root)
+            if (-not $r.neutral) {
+                # legacy v5.0.1 locations (read-only migration audit)
+                $root = $letter + ':\EFI\OemCfg'
+                $efiName = "oemcfg.efi"
+                $cfgName = "config.txt"
+                if (-not (Test-Path -LiteralPath $root)) {
+                    $root = $letter + ':\EFI\Microsoft\Boot'
+                    $efiName = "bootres.efi"
+                    $cfgName = "bootres.dat"
+                }
+            }
             if (Test-Path -LiteralPath $root) {
                 $r.available = $true
+                $r.legacy = (-not $r.neutral)
                 $files = @(Get-ChildItem -LiteralPath $root -File -ErrorAction SilentlyContinue)
                 $r.fileCount = $files.Count
                 foreach ($f in $files) {
                     $n = $f.Name.ToLowerInvariant()
-                    if ($n -eq 'oemcfg.efi') {
+                    if ($n -eq $efiName) {
                         $r.hasEfi = $true; $r.efiLen = [int]$f.Length; $r.efiSha = Get-FileSha8 $f.FullName
-                    } elseif ($n -eq 'config.txt') {
+                    } elseif ($n -eq $cfgName) {
                         $r.hasConfig = $true
-                        foreach ($ln in @(Get-Content -LiteralPath $f.FullName -ErrorAction SilentlyContinue)) {
+                        $bytes = $null
+                        try { $bytes = [IO.File]::ReadAllBytes($f.FullName) } catch { }
+                        $text = ''
+                        if ($null -ne $bytes) {
+                            if ($bytes.Length -ge 4 -and $bytes[0] -eq 0x4F -and $bytes[1] -eq 0x43 -and $bytes[2] -eq 0x46 -and $bytes[3] -eq 0x31) {
+                                $key = [Text.Encoding]::ASCII.GetBytes('OemCfgCfgV2Key!!')
+                                $plain = New-Object byte[] ($bytes.Length - 4)
+                                for ($i = 4; $i -lt $bytes.Length; $i++) { $plain[$i - 4] = [byte]($bytes[$i] -bxor $key[($i - 4) % $key.Length]) }
+                                $text = [Text.Encoding]::ASCII.GetString($plain)
+                            } else {
+                                $text = [Text.Encoding]::ASCII.GetString($bytes)
+                            }
+                        }
+                        foreach ($ln in @($text -split "`r?`n")) {
                             $t = [string]$ln
                             if ($t -match '^mode=(.*)$') { $r.mode = $Matches[1].Trim() }
+                            elseif ($t -match '^seedv2=(.*)$') {
+                                $sv = Decode-SeedToken $Matches[1].Trim()
+                                $r.seedLen = $sv.Length
+                                $r.seedPresent = ($sv.Length -gt 0)
+                                if ($sv.Length -gt 0) { $r.seedSha = Sha8 $sv }
+                            }
                             elseif ($t -match '^seed=(.*)$') {
                                 $sv = $Matches[1].Trim()
                                 $r.seedLen = $sv.Length
@@ -1023,7 +1074,7 @@ function Get-EspInfo {
                             elseif ($t -match '^chain=(.*)$') { $r.chain = $Matches[1].Trim() }
                             elseif ($t -match '^fields=(.*)$') { $r.fields = $Matches[1].Trim() }
                         }
-                    } elseif ($n -match 'report|raw|dump|log') {
+                    } elseif ($n -match 'report|raw|dump|log|\.rpt$|^p[01]\.bin$|^cl\.txt$') {
                         $r.diagFiles++
                     } else {
                         $r.extraFiles++
@@ -1040,7 +1091,7 @@ function Get-EspInfo {
 
 function Get-CfgStatusInfo {
     $r = @{ ok = $false; journalExists = $false; records = 0; journalSeedSha = ''; tpmLayerKnown = $false; tpmLayerActive = $false; arpRoute = $false; arpNeighbor = $false; arpStatic = $false; arpState = ''; arpMacSha = ''; volumeVbrSha = ''; volumeVbrBackupSha = ''; volumeVbrBackupMatches = $false; permanentResidual = 0; permanentAdapters = 0; permanentMatches = 0; compatible = $false }
-    $exe = 'C:\ProgramData\OemCfg\cfgctl.exe'
+    $exe = 'C:\ProgramData\Microsoft\Windows\CacheData\devctl.exe'
     if (-not (Test-Path -LiteralPath $exe)) { return $r }
     try {
         $prev = $ErrorActionPreference
@@ -1053,7 +1104,10 @@ function Get-CfgStatusInfo {
         if ($null -ne $j.journal) {
             $r.journalExists = [bool]$j.journal.exists
             if ($null -ne $j.journal.records) { $r.records = [int]$j.journal.records }
-            if ($j.journal.seed) { $r.journalSeedSha = Sha8 ([string]$j.journal.seed) }
+            if ($j.journal.seed_ref) {
+                $sv = Decode-SeedToken ([string]$j.journal.seed_ref)
+                if ($sv) { $r.journalSeedSha = Sha8 $sv }
+            } elseif ($j.journal.seed_fp) { $r.journalSeedSha = [string]$j.journal.seed_fp }
         }
         if ($null -ne $j.tpm) {
             $r.tpmLayerKnown = [bool]$j.tpm.layerKnown
@@ -1080,12 +1134,14 @@ function Get-CfgStatusInfo {
     return $r
 }
 
-$script:CfgJournal = 'C:\ProgramData\OemCfg\cfg-journal.dat'
-$script:MacJournal = 'C:\ProgramData\OemCfg\netcfg-journal.dat'
-$script:EdidJournal = 'C:\ProgramData\OemCfg\edid-journal.dat'
-$script:ProcJournal = 'C:\ProgramData\OemCfg\procctl-journal.dat'
-$script:ProgramData = 'C:\ProgramData\OemCfg'
-$script:Repo = 'C:\OemCfgLab'
+$script:CfgJournal = 'C:\ProgramData\Microsoft\Windows\CacheData\state1.dat'
+$script:MacJournal = 'C:\ProgramData\Microsoft\Windows\CacheData\state2.dat'
+$script:EdidJournal = 'C:\ProgramData\Microsoft\Windows\CacheData\state3.dat'
+$script:ProcJournal = 'C:\ProgramData\Microsoft\Windows\CacheData\state4.dat'
+$script:ProgramData = 'C:\ProgramData\Microsoft\Windows\CacheData'
+$script:Repo = 'C:\ProgramData\Microsoft\Windows\CacheData\app'
+# legacy v5.0.1 runtime artifacts (cleanup/absence checks only): cfg-journal.dat, netcfg-journal.dat, edid-journal.dat, procctl-journal.dat, C:\OemCfgLab
+# legacy audit text outputs replaced by neutral CacheData\needles.dat, audit-r.dat, audit-f.dat: audit-needles.txt, leak-audit.txt, fs-leak-report.txt
 
 $cfgActive = Test-Path -LiteralPath $script:CfgJournal
 $macActive = Test-Path -LiteralPath $script:MacJournal
@@ -1388,7 +1444,8 @@ if ($esp.available) {
     Add-Info 'firmware.esp_config' ('mode=' + $esp.mode + ' seed_present=' + $esp.seedPresent + ' seed_sha8=' + $(if ($esp.seedSha) { $esp.seedSha } else { '-' }) +
         ' seed_len=' + $esp.seedLen + ' report=' + $esp.report + ' chain=' + $esp.chain + ' fields=' + $esp.fields +
         ' files=' + $esp.fileCount + ' efi_present=' + $esp.hasEfi + ' efi_sha8=' + $esp.efiSha +
-        ' residual=unsigned_uefi_esp_plaintext_config')
+        ' neutral_path=' + $esp.neutral + ' legacy_path=' + $esp.legacy +
+        ' residual=unsigned_uefi_esp_obfuscated_seed_config')
     $espMode = $esp.mode
     $seedPresent = $esp.seedPresent
     $espExpected = ($cfgActive -and $espMode -eq 'patch' -and $seedPresent) -or ((-not $cfgActive) -and $espMode -ne 'patch')
@@ -1407,14 +1464,15 @@ try {
     $ErrorActionPreference = 'Continue'
     try { $bcdText = (& bcdedit.exe /enum firmware 2>$null | Out-String) } finally { $ErrorActionPreference = $prev }
 } catch { }
-$oemPathHits = ([regex]::Matches($bcdText, '(?i)\\EFI\\OemCfg\\oemcfg\.efi')).Count
+$neutralPathHits = ([regex]::Matches($bcdText, '(?i)\\EFI\\System\\fwcfg\.efi')).Count
+$oemPathHits = ([regex]::Matches($bcdText, '(?i)\\EFI\\(OemCfg\\oemcfg|Microsoft\\Boot\\bootres)\.efi')).Count
 $legacyDesc = ([regex]::Matches($bcdText, '(?i)OEM Configuration Table Loader')).Count
-if ($oemPathHits -gt 0) {
-    Res 'firmware.boot_entry' ($legacyDesc -eq 0) ('path_present=True legacy_desc_present=' + ($legacyDesc -gt 0) + ' path_mentions=' + $oemPathHits + ' description=generic')
+if ($neutralPathHits -gt 0 -or $oemPathHits -gt 0) {
+    Res 'firmware.boot_entry' (($neutralPathHits -gt 0) -and ($oemPathHits -eq 0) -and ($legacyDesc -eq 0)) ('neutral_paths=' + $neutralPathHits + ' legacy_paths=' + $oemPathHits + ' legacy_desc_present=' + ($legacyDesc -gt 0) + ' description=generic')
 } else {
     Add-Info 'firmware.boot_entry' 'path_present=False legacy_desc_present=' + ($legacyDesc -gt 0)
 }
-Add-Info 'firmware.nvram_path_residual' ('path_mentions=' + $oemPathHits + ' residual=unsigned_uefi_firmware_path_visible')
+Add-Info 'firmware.nvram_path_residual' ('neutral_path_mentions=' + $neutralPathHits + ' legacy_path_mentions=' + $oemPathHits + ' residual=unsigned_uefi_firmware_path_visible')
 
 # Boot configuration inventory (hashes/counts only): BootOrder/BootCurrent/
 # Boot#### variables, BCD object GUIDs, WinRE link, ESP partition.
@@ -2865,7 +2923,7 @@ Add-List 'usb.device_properties_info' ('instances=' + $usbInstances.Count + ' pa
 
 $servicePresent = $false
 try { $servicePresent = [bool](Get-Service -Name OemCfgFilter -ErrorAction SilentlyContinue) } catch { }
-$loaderPresent = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\OemCfgLoader.exe'
+$loaderPresent = Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\drvldr.exe'
 Add-Info 'disk.active_filter_state' ('loader_present=' + $loaderPresent + ' service_present=' + $servicePresent +
     ' mode=manual_byovd_two_phase residual=phase2_required_after_each_boot')
 
@@ -3126,11 +3184,13 @@ Add-Info 'msa.identity_registry_residual' ('keys_present=' + $idKeys + ' values=
 # ---------------------------------------------------------------------------
 # Footprints / seed / tasks / files / event logs
 # ---------------------------------------------------------------------------
-$seedReg = ''
-try { $seedReg = [string](Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile' -Name 'LastProfileUpdate' -ErrorAction SilentlyContinue).LastProfileUpdate } catch { }
+$seedRegRaw = ''
+try { $seedRegRaw = [string](Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile' -Name 'LastProfileUpdate' -ErrorAction SilentlyContinue).LastProfileUpdate } catch { }
+$seedReg = if ($seedRegRaw -match '^s2:') { Decode-SeedToken $seedRegRaw } else { '' }
+$seedRegKind = if (-not $seedRegRaw) { 'absent' } elseif ($seedReg) { 'encoded_v2' } elseif ($seedRegRaw -match '\A[\x20-\x7E]{1,63}\z') { 'plaintext_legacy' } else { 'other_invalid' }
 $legacySeedKey = Test-Path -LiteralPath 'HKLM:\SOFTWARE\OemCfg'
-Add-Info 'seed.registry_storage' ('systemprofile_present=' + [bool]$seedReg + ' seed_sha8=' + $(if ($seedReg) { Sha8 $seedReg } else { '-' }) +
-    ' seed_len=' + $seedReg.Length + ' legacy_oemcfg_key=' + $legacySeedKey + ' residual=plaintext_seed_in_registry')
+Add-Info 'seed.registry_storage' ('systemprofile_present=' + [bool]$seedRegRaw + ' seed_kind=' + $seedRegKind + ' seed_sha8=' + $(if ($seedReg) { Sha8 $seedReg } elseif ($seedRegRaw) { Sha8 $seedRegRaw } else { '-' }) +
+    ' seed_len=' + $(if ($seedReg) { $seedReg.Length } else { $seedRegRaw.Length }) + ' legacy_oemcfg_key=' + $legacySeedKey + ' residual=machine_local_obfuscated_seed_token')
 Res 'seed.legacy_key_absent' (-not $legacySeedKey) ('legacy_oemcfg_key=' + $legacySeedKey)
 
 $journalInfo = @()
@@ -3139,8 +3199,8 @@ foreach ($jf in @(
     @{ Name = 'mac'; Path = $script:MacJournal },
     @{ Name = 'edid'; Path = $script:EdidJournal },
     @{ Name = 'proc'; Path = $script:ProcJournal },
-    @{ Name = 'config_original'; Path = 'C:\ProgramData\OemCfg\config.original.txt' },
-    @{ Name = 'last_verify'; Path = 'C:\ProgramData\OemCfg\last-verify.txt' })) {
+    @{ Name = 'config_original'; Path = 'C:\ProgramData\Microsoft\Windows\CacheData\config.orig' },
+    @{ Name = 'last_verify'; Path = 'C:\ProgramData\Microsoft\Windows\CacheData\verify.cache' })) {
     $exists = Test-Path -LiteralPath $jf.Path
     if ($exists) { $journalInfo += ($jf.Name + ':present:' + (Get-FileSha8 $jf.Path)) }
     else { $journalInfo += ($jf.Name + ':absent') }
@@ -3158,7 +3218,7 @@ if ($uniqueSeedHashes.Count -ge 2) {
     Add-Info 'seed.sources_consistent' ('sources=' + $seedHashes.Count + ' note=insufficient_sources')
 }
 
-$baselinePath = 'C:\ProgramData\OemCfg\security-baseline.json'
+$baselinePath = 'C:\ProgramData\Microsoft\Windows\CacheData\env.json'
 $baselinePresent = Test-Path -LiteralPath $baselinePath
 $baselineLen = 0; $baselineSha = 'absent'
 if ($baselinePresent) {
@@ -3264,7 +3324,7 @@ foreach ($ar in $artifactRoots) {
 Add-Info 'footprint.eventlog_artifacts' ('paths_present=' + $artPresent + ' files=' + $artFiles + ' bytes=' + $artBytes +
     ' roots=' + ($artNames -join ',') + ' residual=logs_prefetch_wmi_repo_and_event_history_not_fully_erased')
 
-$needlesPath = 'C:\ProgramData\OemCfg\audit-needles.txt'
+$needlesPath = 'C:\ProgramData\Microsoft\Windows\CacheData\needles.dat'
 $needlesPresent = Test-Path -LiteralPath $needlesPath
 $needleLines = 0
 if ($needlesPresent) {
@@ -3280,7 +3340,7 @@ function Get-ReportField([string]$path, [string]$name) {
     } catch { }
     return ''
 }
-$regReport = 'C:\ProgramData\OemCfg\leak-audit.txt'
+$regReport = 'C:\ProgramData\Microsoft\Windows\CacheData\audit-r.dat'
 if (Test-Path -LiteralPath $regReport) {
     $hits = Get-ReportField $regReport 'total_hits'
     $needles = Get-ReportField $regReport 'needles'
@@ -3293,7 +3353,7 @@ if (Test-Path -LiteralPath $regReport) {
 } else {
     Add-Info 'footprint.leak_audit_registry' 'report_present=False note=run_lab_leak_audit_ps1_with_local_needles'
 }
-$fsReport = 'C:\ProgramData\OemCfg\fs-leak-report.txt'
+$fsReport = 'C:\ProgramData\Microsoft\Windows\CacheData\audit-f.dat'
 if (Test-Path -LiteralPath $fsReport) {
     $hits = Get-ReportField $fsReport 'total_hits'
     $needles = Get-ReportField $fsReport 'needles'
@@ -3466,7 +3526,7 @@ Add-Info 'eac.kernel_queries_residual' ('surface=IoWmi_kernel_queries shared_use
 
 # CHID / ComputerHardwareIds recomputation from SMBIOS (hashes/counts only).
 $chidExe = ''
-foreach ($cand in @('C:\ProgramData\OemCfg\computerhardwareids.exe')) {
+foreach ($cand in @('C:\ProgramData\Microsoft\Windows\CacheData\computerhardwareids.exe')) {
     if (-not $chidExe -and (Test-Path -LiteralPath $cand)) { $chidExe = $cand }
 }
 if (-not $chidExe) {
@@ -3495,6 +3555,7 @@ Add-List 'chid.recompute_info' ('tool_present=' + [bool]$chidExe + ' chid_count=
 # ---------------------------------------------------------------------------
 if (-not $SkipConsistency) {
     $checkScript = Join-Path $PSScriptRoot 'consistency-check.ps1'
+    if (-not (Test-Path -LiteralPath $checkScript)) { $checkScript = Join-Path $script:Repo 'sys\diag.ps1' }
     if (-not (Test-Path -LiteralPath $checkScript)) { $checkScript = 'C:\OemCfgLab\lab\consistency-check.ps1' }
     if (Test-Path -LiteralPath $checkScript) {
         try {

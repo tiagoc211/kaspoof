@@ -26,7 +26,15 @@
 
 #ifndef OEMCFG_HOST_TEST
 #include <ntddk.h>
+#include <ntimage.h>
 #include <wmistr.h>
+#ifndef WMIGUID_QUERY
+#define WMIGUID_QUERY 0x00000001u
+#endif
+NTKERNELAPI NTSTATUS NTAPI ZwQuerySystemInformation(ULONG SystemInformationClass,
+                                                    PVOID SystemInformation,
+                                                    ULONG SystemInformationLength,
+                                                    PULONG ReturnLength);
 #define OEMCFG_RT_RANGE_START 0xFFFF800000000000ULL
 #endif
 

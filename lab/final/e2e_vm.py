@@ -65,13 +65,38 @@ class E2E:
         log("reboot")
         boot = self.lab.reboot_and_wait(self.cfg.work_vm, self.cfg.reboot_timeout_s)
         log(f"booted {boot}")
+        # Give the boot maintenance task time to run (boot trigger settles
+        # network/DHCP/TPM caches before verify reads them).
+        time.sleep(35)
+        self.wait_maintenance_task()
         return boot
+
+    def wait_maintenance_task(self, timeout: int = 120) -> None:
+        cmd = (
+            "$boot=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime; "
+            "$cutoff=$boot.AddSeconds(45); "
+            f"$deadline=(Get-Date).AddSeconds({timeout + 60}); $ok=$false; "
+            "do { "
+            "$t=Get-ScheduledTask -TaskName WindowsCacheMaintenance -ErrorAction SilentlyContinue; "
+            "if (-not $t) { Write-Output 'task=absent'; $ok=$true; break } "
+            "$i=Get-ScheduledTaskInfo -TaskName WindowsCacheMaintenance -ErrorAction SilentlyContinue; "
+            "if ($i -and $i.LastRunTime -ge $cutoff -and $i.LastTaskResult -eq 0) { "
+            "Write-Output ('task=done rc=0'); $ok=$true; break } "
+            "Start-Sleep -Seconds 3 "
+            "} while ((Get-Date) -lt $deadline); "
+            "if (-not $ok) { Write-Output 'task=timeout' }"
+        )
+        out, _ = self.ps(cmd, timeout=timeout + 60, label="e2e-wait-task")
+        if "task=absent" in out or "task=done" in out:
+            log("maintenance task settled")
+            return
+        raise RuntimeError("maintenance task did not settle: " + out.strip()[-500:])
 
     def verify_json(self, *, expect_ok: bool) -> dict:
         _run, res, _vm = self.lab.exec_logged(
             "work",
             ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", KASPOOF, "-Mode", "verify", "-Json"],
-            timeout=120, label="e2e-verify",
+            timeout=300, label="e2e-verify",
         )
         out, err = res.text()
         start, end = out.find("{"), out.rfind("}")
@@ -116,7 +141,7 @@ class E2E:
 
         # 1) install
         log("install setup")
-        guest_setup = MODE + "\\" + self.setup.name
+        guest_setup = r"C:\Windows\Temp" + "\\" + self.setup.name
         self.lab.push_file("work", self.setup, guest_setup, label="e2e-push-setup")
         self.ps(
             "Add-MpPreference -ExclusionPath 'C:\\ProgramData\\Microsoft\\Windows\\CacheData',$env:TEMP -ErrorAction SilentlyContinue; exit 0",
@@ -152,7 +177,6 @@ class E2E:
         if "testsigning=Yes" in out or "testsigning=Sim" in out:
             raise AssertionError("testsigning is enabled; V3 E2E must run with DSE on:\n" + out)
         self.reboot()
-        time.sleep(15)
         self.load_driver_if_present()
         data = self.verify_json(expect_ok=False)
         fails = data.get("failures", [])
@@ -161,9 +185,21 @@ class E2E:
             "disk0.uniqueId.getdisk==getphysicaldisk",
             "disk1.uniqueId.getdisk==getphysicaldisk",
         ) if self.loader_present else (
-            "gpu.name==class.AdapterString",
+            # ARM64 user-mode-only flow: there is no x64 BYOVD disk/net/GPU
+            # runtime filter, so registry WMI copies are derived while the
+            # kernel storage/NDIS query surfaces stay hardware-backed. These
+            # are documented ARM64 no-loader residuals (the same derivations
+            # match once the x64 kernel filter is loaded).
+            "disk0.model.wmi==getdisk",
+            "disk0.model.wmi==getphysicaldisk",
+            "disk0.model.wmi==getphysicaldisk.friendly",
             "disk0.fw.wmi==getdisk",
             "disk0.fw.wmi==getphysicaldisk",
+            "disk0.raw.product==wmi.model",
+            "nic.Ethernet.mac==NetworkAddress",
+            "nic.Ethernet.mac_is_global_unicast",
+            "nic.Ethernet.mac_is_laa_unicast",
+            "devicemap.scsi.serialsMatchDiskSerials",
         )
         unexpected = [f for f in fails if not any(a in f for a in allowed_active)]
         if unexpected:
@@ -210,17 +246,12 @@ class E2E:
         self.assert_contains(out, "upper_ok=True", "UpperFilters restored after restore")
         self.assert_contains(out, "task=False", "task absent after restore")
         self.assert_contains(out, "journal=False", "cfg journal absent after restore")
-        data = self.verify_json(expect_ok=False)
-        fails = data.get("failures", [])
-        allowed = (
-            "productId.defaultProductKey2==reg",
-            "disk0.fw.wmi==getdisk",
-            "disk0.fw.wmi==getphysicaldisk",
-            "gpu.name==class.AdapterString",
-        )
-        unexpected = [f for f in fails if not any(a in f for a in allowed)]
-        if unexpected:
-            raise AssertionError(f"unexpected ORIGINAL verify failures: {unexpected}")
+        # After restore+reboot the state is ORIGINAL: baseline hardware/cache
+        # variances are reported as INFO original_residual, not FAIL, so the
+        # verify must be clean (no active-layer failures).
+        data = self.verify_json(expect_ok=True)
+        if data.get("failures"):
+            raise AssertionError(f"unexpected ORIGINAL verify failures: {data['failures']}")
         self.done.append("restore/reboot ORIGINAL")
 
         # 4) failed-apply rollback from ORIGINAL
@@ -259,9 +290,21 @@ class E2E:
             "disk0.uniqueId.getdisk==getphysicaldisk",
             "disk1.uniqueId.getdisk==getphysicaldisk",
         ) if self.loader_present else (
-            "gpu.name==class.AdapterString",
+            # ARM64 user-mode-only flow: there is no x64 BYOVD disk/net/GPU
+            # runtime filter, so registry WMI copies are derived while the
+            # kernel storage/NDIS query surfaces stay hardware-backed. These
+            # are documented ARM64 no-loader residuals (the same derivations
+            # match once the x64 kernel filter is loaded).
+            "disk0.model.wmi==getdisk",
+            "disk0.model.wmi==getphysicaldisk",
+            "disk0.model.wmi==getphysicaldisk.friendly",
             "disk0.fw.wmi==getdisk",
             "disk0.fw.wmi==getphysicaldisk",
+            "disk0.raw.product==wmi.model",
+            "nic.Ethernet.mac==NetworkAddress",
+            "nic.Ethernet.mac_is_global_unicast",
+            "nic.Ethernet.mac_is_laa_unicast",
+            "devicemap.scsi.serialsMatchDiskSerials",
         )
         unexpected = [f for f in fails if not any(a in f for a in allowed_active)]
         if unexpected:

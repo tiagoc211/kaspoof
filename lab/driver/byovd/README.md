@@ -60,16 +60,18 @@ storage provider cache and restarts `smphost` only on mismatch. Validated on
 LAPTOP (4.5.27): `physicaldisk_uniqueid=synced`, both disks match, verify
 113/0; restore returns originals and ORIGINAL 109/0.
 
-Post-5.0.1 network/monitor residual layer (host-tested; hardware validation
-pending): ARP/gateway neighbor spoofing (IPv4 + IPv6) is now enabled by default
-in kaspoof apply/repair (no `--skip-arp`), planned/skipped safely per family when
-no default route exists (IPv6 fallback via `ResolveIpNetEntry2`, same journaled
-restore/scrub treatment, consistency `arp`/`arp6` checks), replaces only the gateway neighbor row (no full cache flush),
-verifies and falls back to dynamic ARP on failure, journals original neighbor
-state/MAC, restores original permanent entries or re-resolves dynamic ARP, and
-is re-applied by `OemCfgNetScrub`/`scrub-net` after reboot only when the
-current default route ifIndex+gateway match the journal; output prints
-booleans/states only. InterfaceGuid/NetCfgInstanceId rotation remains
+Post-5.0.1 network/monitor residual layer (host-tested + ARM64 VM E2E; real
+x64 hardware validation pending): live ARP/gateway neighbor spoofing (IPv4 + IPv6) is opt-in via
+`cfgctl apply --arp-spoof` and disabled by default because a permanent static
+derived gateway MAC breaks routed connectivity (ARM64 E2E: ping=False with the
+spoof, ping=True after removing it). By default the live neighbor remains
+hardware/network-resolved and consistency reports the honest residual
+`live_gateway_neighbor_hardware_resolved_default_safe`; NetworkList signature
+`DefaultGatewayMac` and DHCP gateway cache are still derived by default. The
+opt-in path keeps per-family route checks, `ResolveIpNetEntry2` IPv6 fallback,
+gateway-row-only replace (no full cache flush), verify/dynamic fallback,
+journaled original state/MAC restore, scrub-net route-matched reapply and
+static-only `arp`/`arp6` consistency checks; output prints booleans/states only. InterfaceGuid/NetCfgInstanceId rotation remains
 intentionally disabled because renaming the binding GUID breaks NDIS miniport
 add after reboot (`interface_guid_rotation_safe=False
 reason=miniport_binding_preserved`). NIC PnP/PCI/USB class/Enum descriptive and
@@ -84,7 +86,7 @@ checks profile GUID v4/derived name and signature gateway/suffix; interface GUID
 remains binding residual);
 boot-discovered persistent values are write-ahead journaled
 (original/ABSENT) before mutation so restore remains exact. `OemCfgNetScrub`
-has a 20s boot settle delay, logon trigger, 1-minute fallback, DHCP-Client/Admin
+has 20s and 60s boot settle passes (second pass catches delayed TPM/network cache repopulation), logon trigger, 1-minute fallback, DHCP-Client/Admin
 50036–50041 and NetworkProfile event triggers, and the task is removed before
 `cfgctl restore` to avoid the scrub-vs-restore race. Bluetooth PAN/virtual
 adapters keep the journaled `NetworkAddress` keyword attempt and report
@@ -100,8 +102,8 @@ checksum), journal-derived EDID, numeric+text serial change, Name/Serial
 descriptors and absence of original tokens in active Enum\DISPLAY/class keys, while live
 display-miniport/kernel PnPDeviceID, active Enum\DISPLAY key paths, EDID
 extension blocks and other descriptor tags remain documented residuals. Host
-tests pass; real-hardware validation is pending and output/logs/tests never
-print raw identifiers. FACEIT/HWID-Privacy alignment covers IPv4+IPv6 neighbor
+tests pass; ARM64 VM E2E passed for the combined build; real x64 hardware
+validation is pending and output/logs/tests never print raw identifiers. FACEIT/HWID-Privacy alignment covers IPv4+IPv6 neighbor
 entries, saved-network profile GUID + gateway MAC, profile/interface-adjacent
 GUID copies, NIC descriptive/current MAC surfaces, DUID, OneSettings and live
 EDID plausibility/Name/Serial; live NDIS OID/permanent MAC, interface GUID

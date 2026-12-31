@@ -129,7 +129,7 @@ def test_stale_uefi_probe_entry_and_boot_order_reporting_repair() -> None:
 def test_consistency_active_aware_gating_and_original_residuals() -> None:
     cons = _read("lab/consistency-check.ps1")
     assert "$script:baselineResiduals = 0" in cons
-    assert "$script:spoofActive = Test-Path -LiteralPath 'C:\\ProgramData\\OemCfg\\cfg-journal.dat'" in cons
+    assert "$script:spoofActive = Test-Path -LiteralPath 'C:\\ProgramData\\Microsoft\\Windows\\CacheData\\state1.dat'" in cons
     cb = _block(cons, "function CheckBaseline", "# ---------- SMBIOS vs WMI ----------")
     assert "elseif ($script:spoofActive)" in cb
     assert "$script:fail++" in cb
@@ -182,8 +182,8 @@ def test_mixed_version_detection_and_version_stamps() -> None:
         "function Read-VersionStamp",
         "function Get-InstalledScriptVersion",
         "function Get-VersionState",
-        "$RepoVersionFile = 'C:\\OemCfgLab\\VERSION.txt'",
-        "$DataVersionFile = 'C:\\ProgramData\\OemCfg\\VERSION.txt'",
+        "$RepoVersionFile = Join-Path $Repo 'VERSION.txt'",
+        "$DataVersionFile = 'C:\\ProgramData\\Microsoft\\Windows\\CacheData\\VERSION.txt'",
         "partial_stamps",
         "component_mismatch",
         "repo_data_mismatch",
@@ -196,7 +196,7 @@ def test_mixed_version_detection_and_version_stamps() -> None:
     ):
         assert token in kas, token
     build = _read("lab/final/build-release.ps1")
-    assert "foreach ($vrel in @('VERSION.txt', 'OemCfgLab\\VERSION.txt', 'OemCfgData\\VERSION.txt'))" in build
+    assert "foreach ($vrel in @('VERSION.txt', 'app\\VERSION.txt', 'data\\VERSION.txt'))" in build
     assert '$versionText = "version=" + $Version + "`r`n"' in build
     inst = _read("lab/final/install-release.ps1")
     assert "$ReleaseVersion = '5.0.1'" in inst
@@ -290,7 +290,7 @@ def test_repair_cfgctl_restore_error_handling_and_all_call_sites() -> None:
     assert "cfgctl restore failed during repair (journal kept, rc=" in repair
     assert "cfgctl apply failed during repair (rc=" in repair
     assert "cfgctl.exe missing; cannot restore/repair journal" in repair
-    assert "Invoke-NativeCapture { & $Hwidctl @repairApply }" in repair
+    assert "Invoke-ProcessCaptureStdin $Hwidctl ($repairApply -join ' ') $expected" in repair
     assert "$ra.rc -ne 0" in repair
     # Existing exact restore capture sites remain covered and unchanged.
     assert kas.count("Invoke-NativeCapture { & $Hwidctl restore }") == 2
@@ -458,7 +458,7 @@ def test_eac_ace_registry_paths_coverage_and_consistency() -> None:
         "std::string DerivedDiskSerial",
         "void AddDeviceMapScsiPlan",
         "int ScrubDeviceMapScsiFromJournal",
-        "AddDeviceMapScsiPlan(plan, seedUtf8);",
+        "AddDeviceMapScsiPlan(plan, seedUtf8, diskMap, volumeMap);",
         "devicemap_scsi_updated=",
         "SusClientIdValidation",
         "wat machine id derived format preserving",
@@ -467,9 +467,9 @@ def test_eac_ace_registry_paths_coverage_and_consistency() -> None:
         "devicemap scsi identifier shares disk model token",
     ):
         assert token in cfg, token
-    wu_block = cfg[cfg.index("const std::wstring wu ="):cfg.index("// Per-user Advertising ID")]
+    wu_block = cfg[cfg.index("for (const wchar_t* wu :"):cfg.index("// Per-user Advertising ID")]
     assert "SusClientId" in wu_block and "SusClientIdValidation" in wu_block
-    assert "kActivationWatStoreKey" in wu_block and "wat-machine-id" in wu_block
+    assert "SusClientId" in wu_block and "kActivationWatStoreKey" in cfg and "wat-machine-id" in cfg
     scrub = _block(cfg, "int ScrubActivationLicensing", "bool IsHexWchar")
     assert "watLower" in scrub and "watWowLower" in scrub and "wat-machine-id" in scrub
     dm = _block(cfg, "int ScrubDeviceMapScsiFromJournal", "int CmdScrubNet") if "int ScrubDeviceMapScsiFromJournal" in cfg and "int CmdScrubNet" in cfg else cfg

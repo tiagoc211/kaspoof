@@ -164,7 +164,7 @@ def test_scripts_consistency_and_arm64_behavior() -> None:
     # User-mode disk/volume layers must run on both x64 and ARM64 (no auto skip).
     assert "$applyArgs += '--skip-diskpnp'" not in kas
     assert "$repairApply += '--skip-diskpnp'" not in kas
-    assert "plan_3=cfgctl apply --seed ' + $useSeed + ' --skip-arp (user-mode disk/volume registry layers run on x64 and ARM64)" in kas
+    assert "plan_3=cfgctl apply --seed-stdin (secret supplied on stdin) (user-mode disk/volume registry layers run on x64 and ARM64)" in kas
     cons = _read("lab/consistency-check.ps1")
     for token in (
         "mounted.alias_names_canonical",

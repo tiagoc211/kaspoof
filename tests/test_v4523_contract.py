@@ -31,12 +31,12 @@ def test_autoload_removed_and_manual_two_phase_preserved() -> None:
         assert removed not in kas, removed
     # Manual Phase 2 remains: load-driver idempotent + storage cache refresh.
     assert "function Invoke-LoadDiskDriver" in kas
-    assert "Invoke-DiskLoader @('load', $seedText)" in kas
+    assert "Invoke-DiskLoaderStdin $seedText" in kas
     assert "driver_loaded=True driver_already_loaded=True seed_match=" in kas
     assert "Invoke-RefreshStorageCache" in kas
     assert "STATE: PHASE 2 PENDING" in kas
     assert "STATE: SPOOF ACTIVE" in kas
-    assert "plan_7=after restart: run manual OemCfgLoader load (BYOVD runtime disk filter, Phase 2)" in kas
+    assert "plan_7=after restart: run manual driver load (runtime disk filter, Phase 2)" in kas
     # Legacy 4.5.22 auto-load task cleanup exists on upgrade/apply/restore.
     assert "function Remove-LegacyPhase2Task" in kas
     assert "'OemCfgPhase2Load'" in kas

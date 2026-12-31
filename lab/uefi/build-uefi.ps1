@@ -24,7 +24,7 @@ if (-not $vsPath) { throw "VS $Arch tools not found" }
 $devcmd = Join-Path $vsPath 'Common7\Tools\VsDevCmd.bat'
 $obj = [IO.Path]::ChangeExtension($Out, '.obj')
 if (Test-Path $Out) { Remove-Item -Force $Out }
-$cl = '/nologo /Brepro /c /GS- /Od /Oi- /W4 /WX /Zl "' + $Src + '" /Fo:"' + $obj + '"'
+$cl = '/nologo /Brepro /c /GS- /Gs9999999 /Od /Oi- /W4 /WX /Zl "' + $Src + '" /Fo:"' + $obj + '"'
 $cmdline = 'call "' + $devcmd + '" -arch=' + $vsArch + ' -host_arch=' + $vsArch + ' -no_logo && cl ' + $cl
 & cmd.exe /c $cmdline
 if ($LASTEXITCODE -ne 0) { throw "cl failed: $LASTEXITCODE" }

@@ -145,7 +145,7 @@ def test_gpu_vbios_plan_scrub_and_monitor_audit_contract() -> None:
         "direct_pci_dxgi_nvapi_nvml_driver_version",
         # v4.5.29: derived_v4 only enforced while the spoof journal is active;
         # ORIGINAL state reports INFO (hardware GPU UUIDs may be v1/other).
-        "$gpuSpoofActive = Test-Path -LiteralPath 'C:\\ProgramData\\OemCfg\\cfg-journal.dat'",
+        "$gpuSpoofActive = Test-Path -LiteralPath 'C:\\ProgramData\\Microsoft\\Windows\\CacheData\\state1.dat'",
         "INFO gpu.uuidCopiesDerivedV4=",
         "non_v4_or_unwritable_gpu_uuid_cache_not_enforced",
         "derived_v4_enforced=",

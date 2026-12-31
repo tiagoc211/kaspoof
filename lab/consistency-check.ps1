@@ -107,6 +107,7 @@ public static class HwCheck
         string sha = v.Length >= 16 ? Hash8(rawTxt) : "-";
         return "present=True len=" + v.Length + " matches_smbios=" + (matchRaw || matchStd) +
             " matches_wmi=" + matchWmi + " layout=" + layout + " sha8=" + sha;
+    }
     [DllImport("iphlpapi.dll")]
     static extern uint GetIfTable2(out IntPtr table);
     [DllImport("iphlpapi.dll")]
@@ -860,7 +861,7 @@ public static class HwCheck
 Add-Type -TypeDefinition $src -Language CSharp
 
 $script:fail = 0; $script:pass = 0; $script:baselineResiduals = 0
-$script:spoofActive = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
+$script:spoofActive = Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\state1.dat'
 function Read-VersionStamp([string]$Path) {
     $r = @{ present = $false; version = '' }
     if (-not (Test-Path -LiteralPath $Path)) { return $r }
@@ -887,7 +888,7 @@ function Sha8Bytes([byte[]]$b) {
 }
 function Get-MacBits([string]$mac) {
     $r = @{ valid = $false; global = $false; laa = $false }
-    $m = ([string]$mac).ToUpperInvariant()
+    $m = (([string]$mac) -replace '[^0-9A-Fa-f]', '').ToUpperInvariant()
     if ($m.Length -eq 12 -and $m -ne '000000000000' -and $m -ne 'FFFFFFFFFFFF' -and $m -match '^[0-9A-F]{12}$') {
         try {
             $b0 = [Convert]::ToByte($m.Substring(0, 2), 16)
@@ -994,7 +995,7 @@ function Test-KeyTreeContainsToken([string]$subkey, [string]$token) {
     return $false
 }
 function Read-EdidJournalForCheck {
-    $path = 'C:\ProgramData\OemCfg\edid-journal.dat'
+    $path = 'C:\ProgramData\Microsoft\Windows\CacheData\state3.dat'
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     try {
         Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
@@ -1243,16 +1244,16 @@ try {
     if ($espLetterCr) {
         try {
             $er = ($espLetterCr + ':\')
-            $nd = Join-Path $er 'EFI\Microsoft\Boot'
+            $nd = Join-Path $er 'EFI\System'
             $ld = Join-Path $er 'EFI\OemCfg'
-            $cfgP = Join-Path $nd 'bootres.dat'
+            $cfgP = Join-Path $nd 'fwcfg.dat'
             $cfgOcf = $false
             if (Test-Path -LiteralPath $cfgP) {
                 $cb = [IO.File]::ReadAllBytes($cfgP)
                 $cfgOcf = ($cb.Length -ge 4 -and $cb[0] -eq 0x4F -and $cb[1] -eq 0x43 -and $cb[2] -eq 0x46 -and $cb[3] -eq 0x31)
                 Check 'uefi.esp.config_ocf1' ([string]$cfgOcf) 'True'
             }
-            $neutralPresent = (Test-Path -LiteralPath (Join-Path $nd 'bootres.efi')) -or (Test-Path -LiteralPath $cfgP)
+            $neutralPresent = (Test-Path -LiteralPath (Join-Path $nd 'fwcfg.efi')) -or (Test-Path -LiteralPath $cfgP)
             Write-Output ('INFO esp.footprint neutral_present=' + $neutralPresent + ' legacy_dir_present=' + (Test-Path -LiteralPath $ld) + ' winre_bcd_present=' + (Test-Path -LiteralPath (Join-Path $er 'EFI\Microsoft\Recovery\BCD')))
             Check 'uefi.esp.legacy_dir_absent' ([string](-not (Test-Path -LiteralPath $ld))) 'True'
         } finally { & mountvol.exe ($espLetterCr + ':') /d *> $null }
@@ -1467,7 +1468,7 @@ try {
         }
         $sidText = ($parts -join '-')
     }
-    Write-Output ('INFO sid.machine_present=' + ($sidBytes -is [byte[]]) + ' len=' + $(if ($sidBytes -is [byte[]]) { $sidBytes.Length } else { 0 }) + ' shape_valid=' + ($sidText.Length -gt 0) + ' sha8=' + (if ($sidBytes -is [byte[]]) { Sha8Bytes $sidBytes } else { '' }))
+    Write-Output ('INFO sid.machine_present=' + ($sidBytes -is [byte[]]) + ' len=' + $(if ($sidBytes -is [byte[]]) { $sidBytes.Length } else { 0 }) + ' shape_valid=' + ($sidText.Length -gt 0) + ' sha8=' + $(if ($sidBytes -is [byte[]]) { Sha8Bytes $sidBytes } else { '' }))
     $plRoot = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
     $plSids = @()
     $plSidValMatch = 0
@@ -1643,8 +1644,16 @@ try {
             if ($nm -match '^(\\\?\?|\\DosDevices)\\Volume\{(?<g>[0-9A-Fa-f-]{36})\}\\?$') {
                 $mountedAliasGuids[$Matches['g'].ToLowerInvariant()] = $true
                 if ($val -is [byte[]]) {
+                    $isPathBlob = $false
+                    if ($val.Length -ge 8 -and ($val.Length % 2) -eq 0) {
+                        $isPathBlob = $true
+                        for ($bi = 0; $bi -lt $val.Length; $bi += 2) {
+                            if ($val[$bi + 1] -ne 0 -or $val[$bi] -lt 0x20 -or $val[$bi] -gt 0x7E) { $isPathBlob = $false; break }
+                        }
+                    }
                     if ($val.Length -eq 24 -and [Text.Encoding]::ASCII.GetString($val, 0, 8) -eq 'DMIO:ID:') { $mountedGpt++ }
-                    elseif ($val.Length -eq 12) { $mountedMbr++ }
+                    elseif ($val.Length -eq 12 -and -not $isPathBlob) { $mountedMbr++ }
+                    elseif ($isPathBlob) { $mountedPath++ }
                     else { $mountedBad++ }
                 } elseif ($val -is [string]) { $mountedPath++ }
                 else { $mountedBad++ }
@@ -1848,7 +1857,7 @@ $gpu = Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -li
         }
         return $texts.ToArray()
     }
-$gpuSpoofActive = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
+$gpuSpoofActive = Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\state1.dat'
 $script:NvidiaChipByDev = @{ '1C82'=0x0137; '1C03'=0x0136; '1B81'=0x0134; '1F08'=0x0166; '2504'=0x0176; '2786'=0x0194 }
 if ($gpu) {
     $gpuClassGuid = '{4d36e968-e325-11ce-bfc1-08002be10318}'
@@ -1928,14 +1937,30 @@ if ($gpu) {
             $verMatch = [bool]($regDrvVer -and $wmiDrvVer -and (($regDrvVer.Trim() -eq $wmiDrvVer.Trim())))
             Write-Output ("INFO gpu.driver_version reg_sha8=" + (Sha8 $regDrvVer) +
                 " wmi_sha8=" + (Sha8 $wmiDrvVer) + " wmi_matches_reg=" + $verMatch +
-                " state=" + $(if (Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat') { 'active' } else { 'original' }))
+                " state=" + $(if (Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\state1.dat') { 'active' } else { 'original' }))
             if ($regDrvVer -and $wmiDrvVer) { Check 'gpu.driverVersion.wmi==reg' $regDrvVer.Trim() $wmiDrvVer.Trim() }
         }
         $regDrvDate = [string]$cp.DriverDate
         $wmiDrvDate = ''
-        try { if ($null -ne $gpu.DriverDate) { $wmiDrvDate = ([datetime]$gpu.DriverDate).ToString('yyyy-MM-dd') } } catch { }
+        try {
+            if ($null -ne $gpu.DriverDate) {
+                # Win32_VideoController.DriverDate is a local DateTime built from
+                # the PnP UTC-midnight FILETIME; convert back to UTC before taking
+                # the date so timezones west of UTC don't shift it a day earlier.
+                $dt = [datetime]$gpu.DriverDate
+                if ($dt.Kind -eq [System.DateTimeKind]::Unspecified) {
+                    $wmiDrvDate = $dt.ToString('yyyy-MM-dd')
+                } else {
+                    $wmiDrvDate = $dt.ToUniversalTime().ToString('yyyy-MM-dd')
+                }
+            }
+        } catch { }
         $regDrvDateNorm = ''
-        try { if ($regDrvDate) { $regDrvDateNorm = ([datetime]::Parse($regDrvDate)).ToString('yyyy-MM-dd') } } catch { }
+        try {
+            if ($regDrvDate) {
+                $regDrvDateNorm = ([datetime]::Parse($regDrvDate, [System.Globalization.CultureInfo]::InvariantCulture)).ToString('yyyy-MM-dd')
+            }
+        } catch { }
         if ($regDrvDate -or $wmiDrvDate) {
             $dateMatch = [bool]($regDrvDateNorm -and $wmiDrvDate -and ($regDrvDateNorm -eq $wmiDrvDate))
             Write-Output ("INFO gpu.driver_date reg_sha8=" + (Sha8 $regDrvDate) +
@@ -1977,7 +2002,7 @@ if ($gpu) {
             " gpu.board_serial_sha8=" + $(if ($serialHashes.Count -gt 0) { (($serialHashes | Sort-Object -Unique) -join ',') } else { '-' }) +
             " placeholder_values=" + $boardPlaceholderCount +
             " placeholders_not_invented=True" +
-            " state=" + $(if (Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat') { 'active' } else { 'original' }))
+            " state=" + $(if (Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\state1.dat') { 'active' } else { 'original' }))
         # EAC scans Control\Class\{{display}}\0000 DriverDesc explicitly.
         $eacClass0000 = Join-Path $classRoot '0000'
         if (Test-Path -LiteralPath $eacClass0000) {
@@ -1997,7 +2022,7 @@ if ($gpu) {
         gpu_live_ioctls = 0; gpu_live_patched = 0; monitor_ioctls = 0; monitor_ioctl_patched = 0;
         gpu_pnp_ids_patched = 0; monitor_pnp_ids_patched = 0; pci_config_reads = 0; pci_config_patched = 0;
         monitor_edid_patched = 0; gpu_attach_retries = 0 }
-    $loaderExe = 'C:\ProgramData\OemCfg\OemCfgLoader.exe'
+    $loaderExe = 'C:\ProgramData\Microsoft\Windows\CacheData\drvldr.exe'
     if (Test-Path -LiteralPath $loaderExe) {
         try {
             $so = & $loaderExe stats 2>$null | Out-String
@@ -2026,7 +2051,7 @@ if ($gpu) {
         " monitor_edid_patched=" + $gpuLive.monitor_edid_patched +
         " gpu_attach_retries=" + $gpuLive.gpu_attach_retries +
         " active_keypath_residual=boot_devnode_enumerated_before_runtime_filter")
-    $gpuLiveMap = 'C:\ProgramData\OemCfg\gpu-live-map.dat'
+    $gpuLiveMap = 'C:\ProgramData\Microsoft\Windows\CacheData\gpu-live-map.dat'
     $gpuMapPresent = (Test-Path -LiteralPath $gpuLiveMap)
     if ($gpuSpoofActive -and $gpuLive.present -and $gpuLive.pci_attached -gt 0) {
         Check 'gpu.liveMap.presentWhenActive' $gpuMapPresent $true
@@ -2169,7 +2194,7 @@ if ($gpu) {
         }
     }
     $gpuSpoofActive = Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\state1.dat'
-# legacy v5.0.1 path: $gpuSpoofActive = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
+# legacy v5.0.1 path: $gpuSpoofActive = Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\state1.dat'
     $script:gpuAllCopies = New-Object System.Collections.ArrayList
     $script:gpuUuidCanonical = $true
     $script:gpuUuidV4 = $true
@@ -2635,7 +2660,7 @@ foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { 
 # only (never raw gateway IP/MAC). InterfaceGuid/NetCfgInstanceId rotation is
 # intentionally not attempted: renaming the binding GUID breaks miniport add.
 try {
-    $cfgJournalActive = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
+    $cfgJournalActive = Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\state1.dat'
     foreach ($fam in @('IPv4', 'IPv6')) {
         $tag = if ($fam -eq 'IPv6') { 'arp6' } else { 'arp' }
         $prefix = if ($fam -eq 'IPv6') { '::/0' } else { '0.0.0.0/0' }
@@ -2648,17 +2673,20 @@ try {
             if ($nb.Count -gt 0) {
                 $nbState = [string]$nb[0].State
                 $nbBits = Get-MacBits ([string]$nb[0].LinkLayerAddress)
+                $staticSpoof = ($cfgJournalActive -and ($nbState -eq 'Permanent'))
                 Write-Output ("INFO " + $tag + ".gateway_neighbor state=" + $nbState + " static=" + ($nbState -eq 'Permanent') +
                     " valid_unicast=" + [bool]($nbBits.global -or $nbBits.laa) + " global_unicast=" + $nbBits.global +
-                    " active_journal=" + $cfgJournalActive)
-                if ($cfgJournalActive) {
+                    " active_journal=" + $cfgJournalActive +
+                    " spoof=" + $staticSpoof +
+                    " residual=" + $(if ($staticSpoof) { 'opt_in_static_gateway_neighbor' } else { 'live_gateway_neighbor_hardware_resolved_default_safe' }))
+                if ($staticSpoof) {
                     Check ($tag + '.gateway_neighbor_static') ($nbState -eq 'Permanent') $true
                     Check ($tag + '.gateway_neighbor_unicast') ([bool]($nbBits.global -or $nbBits.laa)) $true
                     Check ($tag + '.gateway_neighbor_global_class') ([bool]$nbBits.global) $true
                 }
-            } elseif ($cfgJournalActive) {
-                Write-Output ("INFO " + $tag + ".gateway_neighbor state=absent active_journal=" + $cfgJournalActive)
-                Check ($tag + '.gateway_neighbor_present_when_active') $false $true
+            } else {
+                Write-Output ("INFO " + $tag + ".gateway_neighbor state=absent active_journal=" + $cfgJournalActive +
+                    " residual=live_gateway_neighbor_hardware_resolved_default_safe")
             }
         } else {
             Write-Output ("INFO " + $tag + ".gateway_neighbor route=False active_journal=" + $cfgJournalActive)
@@ -2705,7 +2733,7 @@ try {
 # ---------- NetworkList profiles / signatures ----------
 try {
     $nlBase = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList'
-    $nlActive = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
+    $nlActive = Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\state1.dat'
     $profiles = @{}
     $profileList = @()
     foreach ($pk in @(Get-ChildItem (Join-Path $nlBase 'Profiles') -ErrorAction SilentlyContinue | Sort-Object PSChildName)) {
@@ -3002,7 +3030,7 @@ try {
 # suffix values are volatile and aligned to NetworkList signatures. DUID copies
 # are derived from the active seed (global + per-interface must agree).
 try {
-    $cfgJournalActive = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
+    $cfgJournalActive = Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\state1.dat'
     $dnsTotal = 0; $dnsDerived = 0; $dnsInSigs = 0; $dnsBad = 0
     $dnsRoots = @(
         'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters',
@@ -3093,8 +3121,9 @@ try {
 
 # ---------- OemCfgNetScrub scheduled task timing/actions ----------
 try {
-    $cfgJournalActive = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
-    $nt = Get-ScheduledTask -TaskName 'OemCfgNetScrub' -ErrorAction SilentlyContinue
+    $cfgJournalActive = Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\state1.dat'
+    $nt = Get-ScheduledTask -TaskName 'WindowsCacheMaintenance' -ErrorAction SilentlyContinue
+    if (-not $nt) { $nt = Get-ScheduledTask -TaskName 'OemCfgNetScrub' -ErrorAction SilentlyContinue }
     $ntPresent = [bool]$nt
     $ntActions = 0; $ntHasCfg = $false; $ntHasNetcfg = $false; $ntHasEdid = $false; $ntTriggers = 0
     if ($nt) {
@@ -3102,11 +3131,11 @@ try {
         foreach ($act in @($nt.Actions)) {
             $argsText = [string]$act.Arguments
             if ($argsText -match 'scrub-net') { $ntHasCfg = $true }
-            if ($argsText -match 'netcfg\.ps1' -and $argsText -match 'reapply') { $ntHasNetcfg = $true }
-            if ($argsText -match 'edid-override\.ps1' -and $argsText -match 'reapply') { $ntHasEdid = $true }
+            if ($argsText -match '(netcfg|netapply)\.ps1' -and $argsText -match 'reapply') { $ntHasNetcfg = $true }
+            if ($argsText -match '(edid-override|displaycfg)\.ps1' -and $argsText -match 'reapply') { $ntHasEdid = $true }
         }
         $ntTriggers = @($nt.Triggers).Count
-        $ntInfo = Get-ScheduledTaskInfo -TaskName 'OemCfgNetScrub' -ErrorAction SilentlyContinue
+        $ntInfo = Get-ScheduledTaskInfo -TaskName $(if ($nt.TaskName) { $nt.TaskName } else { 'WindowsCacheMaintenance' }) -ErrorAction SilentlyContinue
         Write-Output ('INFO net.task_present=True actions=' + $ntActions + ' triggers=' + $ntTriggers +
             ' has_cfg_scrub=' + $ntHasCfg + ' has_netcfg_reapply=' + $ntHasNetcfg +
             ' has_edid_reapply=' + $ntHasEdid +
@@ -3399,7 +3428,7 @@ try {
 # ---------- Kernel runtime hook/patch prototype diagnostics (counts only) ----------
 # Reads the BYOVD loader stats control reply; never prints identifiers/seeds.
 try {
-    $rtLoader = 'C:\ProgramData\OemCfg\OemCfgLoader.exe'
+    $rtLoader = 'C:\ProgramData\Microsoft\Windows\CacheData\drvldr.exe'
     $rtLoaded = $false; $rtMagic = 0; $rtVer = 0; $rtArch = 0
     $rtSelf = 0; $rtHookSelf = 0; $rtPatchSelf = 0; $rtResolver = 0
     $rtHooks = 0; $rtPatches = 0; $rtGuards = 0; $rtRestoreAll = 0; $rtLast = 0
@@ -3445,7 +3474,7 @@ try {
     $netLiveActive = $false; $netPlanEntries = 0; $netSites = 0
     $netMacSites = 0; $netBtSites = 0; $netGuidSites = 0; $netPnpSites = 0
     $netFailed = 0; $netStatusOk = $false
-    $loaderPath = 'C:\ProgramData\OemCfg\OemCfgLoader.exe'
+    $loaderPath = 'C:\ProgramData\Microsoft\Windows\CacheData\drvldr.exe'
     if (Test-Path -LiteralPath $loaderPath) {
         try {
             $prevEapNet = $ErrorActionPreference
@@ -3463,7 +3492,7 @@ try {
             $netStatusOk = ($lstats -match 'driver_loaded=True')
         } catch { }
     }
-    $netPlanPresent = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\netplan.dat'
+    $netPlanPresent = Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\netplan.dat'
     Write-Output ("INFO net_live.loader active=" + $netLiveActive + " plan_present=" + $netPlanPresent +
         " plan_entries=" + $netPlanEntries + " sites=" + $netSites + " mac_sites=" + $netMacSites +
         " bt_sites=" + $netBtSites + " guid_sites=" + $netGuidSites + " pnp_sites=" + $netPnpSites +
@@ -3666,7 +3695,8 @@ try {
         " (CPUID-feature hash and direct firmware/PCI config reads require hypervisor/firmware)")
 } catch { }
 
-# ---------- CPU identity cache diagnostics (cosmetic; direct CPUID stays hardware) ----------
+# ---------- CPU identity cache diagnostics ----------
+# ---------- CPU identity consistency (cache diagnostics; direct CPUID stays hardware) ----------
 try {
     $rawSmCpu = [HwCheck]::RawSmbios()
     $t4 = if ($rawSmCpu) { [HwCheck]::SmbiosType4($rawSmCpu) } else { @('', '', '', '', '', '', '', '') }
@@ -3683,7 +3713,8 @@ try {
         $nameMatch = ($regName -ceq $wmiName)
         $smVerMatch = [bool]($t4[1] -and ($t4[1] -ceq $wmiName))
         $pidShape = [bool](-not [string]::IsNullOrWhiteSpace($wmiPid) -and ($wmiPid -match '^[0-9A-Fa-f]{16}$'))
-        $regPidShape = [bool](-not [string]::IsNullOrWhiteSpace($regPid) -and ($regPid -match '^[0-9A-Fa-f]{16}$'))
+        $hasRegPid = ($null -ne $cpuReg.PSObject.Properties['ProcessorId']) -and (-not [string]::IsNullOrWhiteSpace($regPid))
+        $regPidShape = [bool]((($regPid -match '^[0-9A-Fa-f]{16}$')) -or ((-not $script:spoofActive) -and (-not $hasRegPid)))
         $smPidMatch = [bool]($t4[4] -and $wmiPid -and ($t4[4] -ieq $wmiPid))
         $envIdent = [string]$envReg.PROCESSOR_IDENTIFIER
         $envExpected = if ($regId -and $regVendor) { $regId + ', ' + $regVendor } else { '' }
@@ -3724,8 +3755,8 @@ try {
 
 # ---------- installed version / mixed-version detection ----------
 try {
-    $vRepo = Read-VersionStamp 'C:\OemCfgLab\VERSION.txt'
-    $vData = Read-VersionStamp 'C:\ProgramData\OemCfg\VERSION.txt'
+    $vRepo = Read-VersionStamp 'C:\ProgramData\Microsoft\Windows\CacheData\app\VERSION.txt'
+    $vData = Read-VersionStamp 'C:\ProgramData\Microsoft\Windows\CacheData\VERSION.txt'
     $expectedApp = '5.0.1'
     if ($vRepo.present -or $vData.present) {
         $vMixed = $false

@@ -99,7 +99,7 @@ def test_tpm_hide_staging_and_kaspoof_opt_in_wiring() -> None:
         "HideTpm:$HideTpm",
         "if ($HideTpm)",
         "refusing -HideTpm: BitLocker protection is On",
-        "-Tpm', 'hide",
+        "-Tpm hide",
         "tpm=hide",
         "Get-SmbiosConfig",
         "if ($l -match '^tpm=(.*)$')",

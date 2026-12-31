@@ -649,7 +649,7 @@ def test_consistency_smbios_cache_hash_boolean_reporting_and_gpu_state() -> None
     assert re.search(r"Write-Output[^\n]*\$msCache\b", section) is None
     assert re.search(r"Write-Output[^\n]*\$rawT1\[\d\]\s*\)", section) is None
     # GPU derived_v4 false-FAIL fix in ORIGINAL state.
-    assert "$gpuSpoofActive = Test-Path -LiteralPath 'C:\\ProgramData\\OemCfg\\cfg-journal.dat'" in cons
+    assert "$gpuSpoofActive = Test-Path -LiteralPath 'C:\\ProgramData\\Microsoft\\Windows\\CacheData\\state1.dat'" in cons
     assert "derived_v4_enforced=" in cons
     assert "INFO gpu.uuidCopiesDerivedV4=" in cons
     assert "non_v4_or_unwritable_gpu_uuid_cache_not_enforced" in cons

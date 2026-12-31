@@ -122,7 +122,7 @@ def test_seed_validation_in_scripts() -> None:
     stage = _read("lab/uefi/stage-uefi.ps1")
     assert "Shared seed contract" in stage
     assert "if ($Mode -eq 'patch' -and -not $Seed)" in stage
-    assert "if ($Seed -ne '') { $cfg += \"seed=$Seed`r`n\" }" in stage
+    assert "if ($Seed -ne '') { $cfg += \"seedv2=\" + (Protect-SeedToken $Seed) + \"`r`n\" }" in stage
     assert "if ($Seed -ne '')" in stage
     kas = _read("lab/final/kaspoof.ps1")
     assert "function Test-ValidSeed" in kas
@@ -203,7 +203,7 @@ def test_kaspoof_apply_status_restore_hardening() -> None:
     assert "Set-SmbiosConfig -newMode 'probe' -newSeed ''" in restore
     assert "Restore-ByovdEnvironment $log" in restore
     # security baseline: save once, restore originals, remove added exclusions.
-    assert "$SecurityBaseline = 'C:\\ProgramData\\OemCfg\\security-baseline.json'" in src
+    assert "$SecurityBaseline = 'C:\\ProgramData\\Microsoft\\Windows\\CacheData\\env.json'" in src
     assert "function Save-SecurityBaseline" in src
     assert "if (Test-Path -LiteralPath $SecurityBaseline)" in src
     assert "preexisted = [bool]$pre" in src

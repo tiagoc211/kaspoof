@@ -122,7 +122,7 @@
 #     attempted: renaming the binding GUID breaks NDIS miniport add after boot.
 #     Binding keys are preserved; status reports
 #     interface_guid_rotation_safe=False reason=miniport_binding_preserved.
-#     Derived MAC output is printed as spoof_sha8 (hash only, never raw).
+#     Derived MAC output is printed as spoof_sha8= / spoof_fp= (hash only, never raw).
 #
 # Actions:
 #   apply   - derive + set NetworkAddress for each -Adapter, scrub registry
@@ -167,7 +167,7 @@ param(
     [switch]$NoKernelPlan,
     [switch]$SeedStdin,
     [string]$Journal = 'C:\ProgramData\Microsoft\Windows\CacheData\state2.dat',
-    [string]$NetPlan = 'C:\ProgramData\OemCfg\netplan.dat'
+    [string]$NetPlan = 'C:\ProgramData\Microsoft\Windows\CacheData\netplan.dat'
 )
 if ($SeedStdin) {
     $Seed = [Console]::In.ReadLine()
@@ -331,7 +331,7 @@ function Get-DerivedNetGuid([string]$seed, [string]$guid) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
         $norm = (([string]$guid).Trim().Trim([char[]]'{}').ToLowerInvariant())
-        $h = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes("hwidlab/net-guid/v1/net-interface:$norm:$seed"))
+        $h = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes("hwidlab/net-guid/v1/net-interface:${norm}:${seed}"))
         $b = New-Object byte[] 16
         [Array]::Copy($h, 0, $b, 0, 16)
         $b[6] = [byte](($b[6] -band 0x0F) -bor 0x40)
@@ -1369,7 +1369,6 @@ if ($Action -eq 'apply') {
         $keywordIgnored = ((-not $NoRestart) -and (-not $macEquals))
         $keywordLimit = ($keywordIgnored -and (@('bluetooth_pan', 'virtual_wifi_direct', 'virtual_wan', 'virtual') -contains $adapterClass))
         $spoofSha8 = (([BitConverter]::ToString((Get-Sha256Ascii $spoof))).Replace('-', '').ToLower()).Substring(0, 8)
-        Out ("adapter=$name spoof_sha8=$spoofSha8 wireless=$wifiOnly bluetooth=$bluetooth virtual=$virtual adapter_class=$adapterClass sibling=$isSibling" +
         Out ("adapter=$name spoof_fp=" + (Get-ThingFingerprint $spoof) + " wireless=$wifiOnly bluetooth=$bluetooth virtual=$virtual adapter_class=$adapterClass sibling=$isSibling" +
              " mac_class=" + $(if ($wireless) { 'laa_unicast' } else { 'global_unicast' }) +
              " registry_set=True param_key_created=$madeParam registry_copies_updated=" +

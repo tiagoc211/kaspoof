@@ -135,7 +135,7 @@ def test_netcfg_live_plan_bluetooth_and_guid_contract() -> None:
         "[switch]$LiveGuid",
         "[switch]$NoKernelPlan",
         "kernel_plan_enabled=",
-        "[string]$NetPlan = 'C:\\ProgramData\\OemCfg\\netplan.dat'",
+        "[string]$NetPlan = 'C:\\ProgramData\\Microsoft\\Windows\\CacheData\\netplan.dat'",
         "function Convert-NetPlanXor",
         "function Get-DerivedNetGuid",
         "function Get-DerivedNicToken",
@@ -271,7 +271,7 @@ def test_consistency_and_kaspoof_live_surface_contract() -> None:
         "pnp_sites=",
         "failed=",
         "Invoke-DiskLoader @('net-apply')",
-        "'C:\\ProgramData\\OemCfg\\netplan.dat'",
+        "'C:\\ProgramData\\Microsoft\\Windows\\CacheData\\netplan.dat'",
     ):
         assert token in kas, token
 
@@ -292,7 +292,7 @@ def test_eac_supplemental_registry_uefi_and_residual_contract() -> None:
         "LooksLikeGuidValueText",
         "wat machineid guid deterministic/v4",
         "devicemap scsi identifier/serial derived",
-        "cpu-identifier",
+        "DerivedCpuIdentifier",
         "L\"Identifier\"",
         "L\"VendorIdentifier\"",
     ):
@@ -301,10 +301,10 @@ def test_eac_supplemental_registry_uefi_and_residual_contract() -> None:
         assert token in cfg, token
     # DeviceMap + CPU Identifier + WAT MachineId are journaled via AddRegPlan
     # and replayed by scrub-net from the journal originals.
-    assert cfg.index("AddHardwareDeviceMapScsiPlan(plan, seedUtf8)") < cfg.index("for (const std::wstring& dev : RegEnumSubkeys(kEnumScsiKey))")
+    assert cfg.index("AddDeviceMapScsiPlan(plan, seedUtf8, diskMap, volumeMap)") > cfg.index("for (const std::wstring& dev : RegEnumSubkeys(kEnumScsiKey))")
     assert "rec.a.compare(0, cpuPrefix.size(), cpuPrefix)" in cfg
     assert "rec.b == L\"Identifier\"" in cfg
-    assert "keyLower == watLower && nameLower == L\"machineid\"" in cfg
+    assert "keyLower == LowerAscii(kActivationWatStoreKey) && nameLower == L\"machineid\"" in cfg
 
     uefi = _read("lab/uefi/OemCfgUefi.c")
     for token in (

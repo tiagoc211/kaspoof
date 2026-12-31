@@ -103,9 +103,9 @@ def test_uefi_acpi_implementation_contract() -> None:
 def test_stage_uefi_neutral_footprint_and_secure_boot_contract() -> None:
     stage = _read("lab/uefi/stage-uefi.ps1")
     for token in (
-        "$entryPath = '\\EFI\\Microsoft\\Boot\\bootres.efi'",
+        "$entryPath = '\\EFI\\System\\fwcfg.efi'",
         "$legacyEntryPath = '\\EFI\\OemCfg\\oemcfg.efi'",
-        "$cfgName = 'bootres.dat'",
+        "$cfgName = 'fwcfg.dat'",
         "OemCfgCfgV2Key!!",
         "OCF1",
         "Secure Boot is enabled: unsigned UEFI loader cannot run",
@@ -120,8 +120,9 @@ def test_stage_uefi_neutral_footprint_and_secure_boot_contract() -> None:
         "Never echo the raw seed/config",
         "Confirm-SecureBootUEFI",
         "Write-ObfConfig",
-        "bootres.efi",
-        "bootres.dat",
+        "fwcfg.efi",
+        "fwcfg.dat",
+        "seedv2=",
         "Read-ObfConfigLines",
         "orig_nvram=",
         "orig_nvram_layout=",
@@ -137,7 +138,7 @@ def test_stage_uefi_neutral_footprint_and_secure_boot_contract() -> None:
     assert "Write-Output (\"entry: \" + $id" not in stage
     assert "\n$fwMgr2\n" not in stage
     # Existing safety/idempotence contracts remain.
-    assert "if ($Seed -ne '') { $cfg += \"seed=$Seed`r`n\" }" in stage
+    assert "if ($Seed -ne '') { $cfg += \"seedv2=\" + (Protect-SeedToken $Seed) + \"`r`n\" }" in stage
     assert "if ($Mode -eq 'patch' -and -not $Seed)" in stage
     assert "mountvol.exe ($l + ':') /s" in stage
     assert "mountvol S:" not in stage
@@ -148,19 +149,19 @@ def test_stage_uefi_neutral_footprint_and_secure_boot_contract() -> None:
 def test_kaspoof_config_decoder_and_restore_contract() -> None:
     kas = _read("lab/final/kaspoof.ps1")
     for token in (
-        "$UefiEntryPath = '\\EFI\\Microsoft\\Boot\\bootres.efi'",
+        "$UefiEntryPath = '\\EFI\\System\\fwcfg.efi'",
         "$LegacyUefiEntryPath = '\\EFI\\OemCfg\\oemcfg.efi'",
-        "$UefiCfgDir = 'EFI\\Microsoft\\Boot'",
-        "$UefiCfgName = 'bootres.dat'",
+        "$UefiCfgDir = 'EFI\\System'",
+        "$UefiCfgName = 'fwcfg.dat'",
         "OemCfgCfgV2Key!!",
         "OCF1",
         "function Read-UefiConfigLines",
         "function Write-UefiConfigFile",
         "Read-UefiConfigLines $cfg",
-        "Write-UefiConfigFile (Join-Path $dir $UefiCfgName)",
+        "Write-UefiConfigFile (Join-Path $dir $EspCfgName)",
         "Set-SmbiosConfig -newMode 'probe' -newSeed ''",
-        "stage-uefi.ps1",
-        "bootres.efi",
+        "sys\\uefi\\stage.ps1",
+        "fwcfg.efi",
         "seed_present=",
         "orig_nvram=",
         "orig_nvram_layout=",
@@ -173,7 +174,7 @@ def test_kaspoof_config_decoder_and_restore_contract() -> None:
             assert "seed=' + $(if (" not in line, line
             assert "seed=' + $useSeed" not in line
     assert "$L.Add('smbios   : mode=' + $smbMode + ' seed_present=' + [bool]$smbSeed)" in kas
-    assert "$L.Add('plan_4=SMBIOS ESP config -> mode=patch seed_present=True" in kas
+    assert "$L.Add('plan_4=SMBIOS ESP config -> mode=patch seedv2=token" in kas
 
 
 def test_collect_audit_consistency_contract() -> None:

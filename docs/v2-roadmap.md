@@ -570,29 +570,29 @@ is flashed and no auto-load task is added (manual two-phase remains).
   only in consistency, not rewritten; encrypted physical store WMI state and
   server-side MSA/activation identities impossible locally.
 
-## Post-5.0.1 network/monitor residual layer (host-tested; hardware validation pending)
+## Post-5.0.1 network/monitor residual layer (host-tested + ARM64 VM E2E; real x64 hardware validation pending)
 
 This follow-up closes the remaining safe locally-spoofable network/user-mode
 and monitor residual surfaces while keeping the two-phase manual flow, journal/
 restore/idempotent scrub and host-side validation only (no hardware/V5
 validation claim yet):
 
-- **ARP/gateway neighbor by default (IPv4 + IPv6)**: kaspoof apply/repair/plan no longer pass
-  `--skip-arp`. CfgCtl plans IPv4 and IPv6 default-gateway neighbor entries when
-  a live default route exists per family; no-route/query failures become a safe
-  per-family fallback rather than failing the whole layer. IPv6 uses
-  `ResolveIpNetEntry2` fallback and the same journaled original-state/restore
-  path; consistency validates both families (`arp.*`, `arp6.*`). Apply replaces
-  only the gateway neighbor row (no whole-interface flush, no adapter reset),
-  rechecks the current route, verifies the permanent spoofed entry, and rolls
-  back to a dynamic ARP/neighbor probe on create/verify failure. The journal
-  records the original neighbor state/MAC (opaque `ARP` record data) so restore
-  either restores an original permanent entry exactly or deletes only our
-  spoofed permanent entry and re-resolves the real gateway. `scrub-net`/
-  `OemCfgNetScrub` re-applies each volatile static entry after reboot only when
-  the current default route for that family still matches the journaled
-  ifIndex+gateway (otherwise safe skip). Output prints booleans/states only,
-  never raw gateway/MAC values.
+- **ARP/gateway neighbor (IPv4 + IPv6, opt-in)**: live default-gateway neighbor
+  spoofing is opt-in via `cfgctl apply --arp-spoof` (kaspoof apply/repair do not
+  enable it). A permanent static neighbor with a derived MAC routes packets to
+  a MAC the gateway does not own and breaks connectivity until restore (ARM64
+  E2E: ping=False with static spoof, ping=True after removing it). Default-safe
+  behavior leaves the live neighbor hardware/network-resolved and reports the
+  honest residual `live_gateway_neighbor_hardware_resolved_default_safe`, while
+  NetworkList signature `DefaultGatewayMac` and DHCP gateway cache remain
+  derived. The opt-in path keeps the full safe machinery: per-family route
+  checks, `ResolveIpNetEntry2` IPv6 fallback, gateway-row-only replace (no
+  whole-interface flush/reset), recheck/verify/dynamic fallback, journaled
+  original state/MAC, restore of permanent entries or re-resolve of dynamic
+  ARP, and `scrub-net`/`OemCfgNetScrub` reapply only when the current default
+  route ifIndex+gateway still match. Consistency checks `arp.*`/`arp6.*` static
+  invariants only when a permanent static gateway row is present; output prints
+  booleans/states only, never raw gateway/MAC values.
 - **Adapter InterfaceGuid/NetCfgInstanceId**: safe rotation remains NOT
   attempted. Renaming the binding GUID/class `NetCfgInstanceId` requires a full
   PnP reference sweep and breaks NDIS miniport add after reboot (adapter
@@ -1784,7 +1784,7 @@ validated in the same combined cycle (see below).
     renames profile keys to derived UUIDv4s, rewrites signature `ProfileGuid`
     references, derives `ProfileName`/`Description`/`FirstNetwork`,
     `DateCreated`/`DateLastConnected`, signature `DefaultGatewayMac` (matching the
-    ARP spoof for the active gateway; deterministic globally administered
+    derived active-gateway cache MAC; deterministic globally administered
     OUI-preserving MACs for historical networks from 4.5.24, with curated
     real-OUI fallback for LAA/invalid originals; earlier builds used locally
     administered `02:` MACs) and `DnsSuffix`. Journaled as full registry-tree

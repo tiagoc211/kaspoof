@@ -2594,9 +2594,9 @@ static void test_seed_store_token(void)
               strcmp(dec, s63) == 0,
           "seed token 63 char roundtrip");
     /* Golden token shared with PowerShell/UEFI/CfgCtl/loader algorithms. */
-    CHECK(strcmp(tok, "") != 0 && OemCfgFilterEncodeSeedToken("test-seed", tok, sizeof(tok)) == 18 &&
+    CHECK(strcmp(tok, "") != 0 && OemCfgFilterEncodeSeedToken("test-seed", tok, sizeof(tok)) == 21 &&
               strcmp(tok, "s2:4685ce010f99cf4f55") == 0, "seed token golden vector");
-    CHECK(OemCfgFilterDecodeSeedToken("s2:4685ce010f99cf4f55", 23, dec, sizeof(dec)) &&
+    CHECK(OemCfgFilterDecodeSeedToken("s2:4685ce010f99cf4f55", 21, dec, sizeof(dec)) &&
               strcmp(dec, "test-seed") == 0, "seed token golden decode");
     CHECK(!OemCfgFilterDecodeSeedToken("test-seed", 9, dec, sizeof(dec)), "seed token rejects plaintext");
     CHECK(!OemCfgFilterDecodeSeedToken("s2:zz", 5, dec, sizeof(dec)), "seed token bad hex");

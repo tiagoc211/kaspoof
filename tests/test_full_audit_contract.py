@@ -406,7 +406,7 @@ def test_full_audit_wiring_and_docs() -> None:
     assert "$script:FullAuditExitCode" in kas
     # Existing leak-audit mode remains intact.
     assert "function Invoke-Audit" in kas
-    assert "leak-audit.ps1" in kas and "fs-leak-audit.ps1" in kas
+    assert "sys\\audit-r.ps1" in kas and "sys\\audit-f.ps1" in kas
 
     cons = _read("lab/consistency-check.ps1")
     assert "audit.full_audit_available" in cons
