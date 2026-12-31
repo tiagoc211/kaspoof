@@ -476,7 +476,66 @@ if ($gpu) {
         if ($null -ne $cp.VideoBiosDate) {
             Write-Output ("INFO gpu.vbios_date_sha8=" + (Sha8 ([string]$cp.VideoBiosDate)))
         }
+        $umdg = $null
+        try { $umdg = (Get-ItemProperty -LiteralPath $gpuClassKey.PSPath -Name 'UserModeDriverGUID' -ErrorAction Stop).UserModeDriverGUID } catch { }
+        if ($umdg -is [string] -and $umdg) {
+            $umdgOk = ($umdg -match '^\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}?$')
+            Check 'gpu.userModeDriverGuid.shapeValid' ([bool]$umdgOk) $true
+            Write-Output ("INFO gpu.user_mode_driver_guid_sha8=" + (Sha8 $umdg))
+        }
     }
+    # Reachable GPU UUID cache copies (display class/device/Enum copies and
+    # NVIDIA Global vendor caches). Report hashes/counts only; the live UUID
+    # returned by the kernel graphics driver and vendor APIs stays residual.
+    $gpuUuidCopies = @()
+    $gpuUuidCanonical = $true
+    $uuidScanKeys = @()
+    if ($gpuClassKey) { $uuidScanKeys += $gpuClassKey.PSPath }
+    if ($null -ne $gpuInst -and $gpuInst.Count -gt 0) { $uuidScanKeys += $gpuInst[0].PSPath }
+    foreach ($uk in $uuidScanKeys) {
+        try {
+            $up = Get-ItemProperty -LiteralPath $uk -ErrorAction Stop
+            foreach ($prop in $up.PSObject.Properties) {
+                if ($prop.Name -in @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider')) { continue }
+                $vals = @($prop.Value)
+                foreach ($uv in $vals) {
+                    if ($uv -is [string] -and $uv -match 'GPU-([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})') {
+                        $gpuUuidCopies += ($Matches[1].ToLower())
+                    }
+                }
+            }
+        } catch { }
+    }
+    foreach ($uv in $gpuUuidCopies) {
+        if ($uv -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $gpuUuidCanonical = $false }
+    }
+    if ($gpuUuidCopies.Count -gt 0) {
+        Check 'gpu.uuidCopiesCanonical' $gpuUuidCanonical $true
+        $gpuUuidDistinct = @($gpuUuidCopies | Sort-Object -Unique)
+        Write-Output ("INFO gpu.uuid_copies=" + $gpuUuidCopies.Count +
+            " uuid_distinct=" + $gpuUuidDistinct.Count +
+            " uuid_sha8=" + (Sha8 (($gpuUuidDistinct | Sort-Object) -join '|')))
+    } else {
+        Write-Output "INFO gpu.uuid_copies=0"
+    }
+    $nvCachePresent = 0
+    $nvCacheHashes = @()
+    foreach ($nvPair in @(
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\NVIDIA Corporation\Global'; Name = 'ClientUUID' },
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\NVIDIA Corporation\Global'; Name = 'PersistenceIdentifier' },
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\NVIDIA Corporation\Global\CoProcManager'; Name = 'ChipsetMatchID' })) {
+        try {
+            $nvObj = Get-ItemProperty -LiteralPath $nvPair.Path -ErrorAction Stop
+            $nvProp = $nvObj.PSObject.Properties[$nvPair.Name]
+            if ($null -ne $nvProp -and $null -ne $nvProp.Value -and [string]$nvProp.Value) {
+                $nvCachePresent++
+                $nvCacheHashes += (Sha8 ([string]$nvProp.Value))
+            }
+        } catch { }
+    }
+    Write-Output ("INFO gpu.vendor_cache_values=" + $nvCachePresent +
+        " vendor_cache_sha8=" + $(if ($nvCacheHashes.Count -gt 0) { ($nvCacheHashes | Sort-Object) -join ',' } else { '-' }) +
+        " residual=live_kernel_driver_uuid")
     $derivedDiff = ($gpuPnpPci -and $gpuRegPci -and ($gpuPnpPci -ne $gpuRegPci))
     Write-Output ("INFO gpu.pnp_pci_sha8=" + (Sha8 $gpuPnpPci) + " reg_pci_sha8=" + (Sha8 $gpuRegPci) +
         " reg_pci_differs_from_pnp=" + [bool]$derivedDiff + " hwid_count=" + $gpuHwIds.Count +
