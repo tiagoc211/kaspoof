@@ -109,6 +109,13 @@ Host-side implementation integrated into `lab/uefi/OemCfgUefi.c`,
   separate residuals. Real-hardware UEFI/ACPI validation has not been run in
   this worktree (host vectors only); validate on a disposable machine with
   known-good recovery media first.
+## V5.1 live GPU and monitor identities (in tree; seed/version defaults unchanged)
+
+- [x] **GPU registry/WMI metadata**: board serial, driver version/date (`DriverVersion`/`DriverDate`/`DriverDateData`) and display metadata copies derived format-preservingly, journaled/restored and idempotently re-scrubbed (`gpu_metadata_updated`); WMI `Win32_VideoController` driver fields and display strings agree with derived class/Enum registry copies. `gpu-live-map.dat` carries original->derived text, binary UUID and PCI pairs; removed on rollback/restore/deep-clean.
+- [x] **Runtime kernel filter live hooks** (`OemCfgFilter.c` + `OemCfgLoader.cpp`): map config IOCTL; best-effort attach to PCI/display/monitor/vendor GPU device objects; GPU vendor IOCTL reply patching (`GPU-<uuid>`, binary UUID, mapped strings); PnP query-ID DeviceID patching; PCI config read patching (VEN/DEV/SUBSYS/REV); monitor EDID block-0 patching (extension blocks preserved), monitor ID text and WMI buffer patching; idempotent per-boot caches; stats counters in loader/driver structs.
+- [x] **Monitor live/cache fields**: `edid-override.ps1` scrubs binary UTF-16 PnP/WMI cache copies alongside string values/orphan keys (exact journal/restore, idempotent reapply); live EDID and monitor PNP-ID/WMI queries handled by the kernel filter; consistency validates `WmiMonitorID` hashes/booleans against derived EDID and reports key-path match booleans.
+- [x] **Docs/consistency/diagnostics**: consistency reports hashes/counts/booleans only (driver version/date WMI-registry checks, board serial hashes, kernel map/attach/patch counters, optional `nvidia-smi` UUID/serial/driver hashes, monitor WMI matches); never raw GPU/monitor identifiers. `docs/release-steps.md` and BYOVD README updated.
+- [ ] **Real-hardware validation**: pending re-baselined LAPTOP; host pytest + C vectors (normal/ASAN/UBSAN) pass only. Residuals: active boot-enumerated PNP key paths (`PNPDeviceID`/Enum path) because the runtime BYOVD filter loads after boot enumeration (re-enumerated/hotplug devices and live PCI config/vendor IOCTL/monitor EDID queries covered), opaque vendor binary formats not represented by the derived map, firmware VBIOS ROM/attested firmware identifiers, and EDID extension descriptors (block 0 only).
 
 ## V5.0.1 hotfix (5.0.1)
 

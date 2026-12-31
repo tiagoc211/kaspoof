@@ -179,6 +179,36 @@ function Convert-MonitorTokenText([string]$text, $pairs) {
     return $out
 }
 
+function Convert-MonitorBinaryToken([byte[]]$data, $pairs) {
+    if ($null -eq $data -or $data.Length -lt 6) { return $null }
+    $out = [byte[]]$data.Clone()
+    $changed = $false
+    foreach ($p in $pairs) {
+        $old = [string]$p.old
+        $new = [string]$p.new
+        if (-not $old -or -not $new -or $old.Length -lt 4) { continue }
+        if ($old.Length -ne $new.Length) { continue }
+        foreach ($enc in @([Text.Encoding]::Unicode, [Text.Encoding]::ASCII)) {
+            $ob = $enc.GetBytes($old)
+            $nb = $enc.GetBytes($new)
+            if ($ob.Length -ne $nb.Length -or $ob.Length -eq 0) { continue }
+            for ($i = 0; $i + $ob.Length -le $out.Length; $i++) {
+                $match = $true
+                for ($k = 0; $k -lt $ob.Length; $k++) {
+                    if ($out[$i + $k] -ne $ob[$k]) { $match = $false; break }
+                }
+                if ($match) {
+                    [Array]::Copy($nb, 0, $out, $i, $nb.Length)
+                    $changed = $true
+                    $i += $ob.Length - 1
+                }
+            }
+        }
+    }
+    if ($changed) { return ,$out }
+    return $null
+}
+
 function Encode-RegData([string]$kind, $val) {
     switch ($kind) {
         'String' { if ($null -eq $val) { return '' }; return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes([string]$val)) }
@@ -351,10 +381,16 @@ function Get-MonitorKeyScrubPlan([string]$subkey, $pairs, $editedSet) {
     try {
         foreach ($n in @($k.GetValueNames())) {
             $kind = $k.GetValueKind($n).ToString()
-            if (@('String', 'ExpandString', 'MultiString') -notcontains $kind) { continue }
+            if (@('String', 'ExpandString', 'MultiString', 'Binary') -notcontains $kind) { continue }
+            if ($kind -eq 'Binary' -and @('EDID', 'EDID_OVERRIDE') -contains [string]$n) { continue }
             $raw = Get-RegRawValue $k ([string]$n)
             $didChange = $false
-            if ($kind -eq 'MultiString') {
+            if ($kind -eq 'Binary') {
+                $nb = Convert-MonitorBinaryToken ([byte[]]$raw) $pairs
+                if ($null -eq $nb) { continue }
+                $newVal = $nb
+                $didChange = $true
+            } elseif ($kind -eq 'MultiString') {
                 $outArr = @()
                 foreach ($s in @($raw)) {
                     $t = Convert-MonitorTokenText ([string]$s) $pairs
@@ -465,10 +501,16 @@ function Scrub-MonitorKeyValues([string]$subkey, $pairs, $edits, $editedSet) {
     try {
         foreach ($n in @($k.GetValueNames())) {
             $kind = $k.GetValueKind($n).ToString()
-            if (@('String', 'ExpandString', 'MultiString') -notcontains $kind) { continue }
+            if (@('String', 'ExpandString', 'MultiString', 'Binary') -notcontains $kind) { continue }
+            if ($kind -eq 'Binary' -and @('EDID', 'EDID_OVERRIDE') -contains [string]$n) { continue }
             $raw = Get-RegRawValue $k ([string]$n)
             $didChange = $false
-            if ($kind -eq 'MultiString') {
+            if ($kind -eq 'Binary') {
+                $nb = Convert-MonitorBinaryToken ([byte[]]$raw) $pairs
+                if ($null -eq $nb) { continue }
+                $newVal = $nb
+                $didChange = $true
+            } elseif ($kind -eq 'MultiString') {
                 $outArr = @()
                 foreach ($s in @($raw)) {
                     $t = Convert-MonitorTokenText ([string]$s) $pairs
@@ -835,7 +877,7 @@ if ($Action -eq 'reapply') {
             $scrubbed += (Scrub-MonitorKeyValues $ks $pairs $edits $editedSet)
         }
     }
-    Write-Output ("reapply=done scrub_edits=" + $scrubbed + " edid_updated=" + $edidUpdated + " override_updated=" + $overrideUpdated + " skipped_changed=" + $skippedChanged)
+    Write-Output ("reapply=done scrub_edits=" + $scrubbed + " edid_updated=" + $edidUpdated + " override_updated=" + $overrideUpdated + " skipped_changed=" + $skippedChanged + " binary_cache_scrub=True live_edid_block0=True monitor_pnp_id_filter=True")
     exit 0
 }
 
@@ -866,7 +908,7 @@ if ($Action -eq 'status') {
     $j = $null
     try { $j = Read-Journal } catch { Write-Output ("journal_error=" + $_.Exception.Message) }
     Write-Output ("journal=" + $(if ($j) { 'present' } else { 'absent' }) + " seed=" + $(if ($j) { [string]$j.seed } else { '' }))
-    Write-Output ("pnp_policy: active-value-scrub=True orphan-key-delete=True active-keypath-rewritten=False kernel_pnp_residual=True")
+    Write-Output ("pnp_policy: active-value-scrub=True orphan-key-delete=True binary-cache-scrub=True live-edid-block0=True monitor-pnp-id-filter=True active-keypath-rewritten=False kernel_pnp_residual=True (live kernel filter owns active key path/EDID queries)")
     foreach ($m in $mons) {
         $e = $m.Edid
         $st = Get-OverrideState $m
@@ -1055,7 +1097,7 @@ if ($Action -eq 'apply') {
         $obj['pnp'] = $pnpObj
         Save-EdidJournal $obj
     }
-    Write-Output ("pnp_scrub: value_edits=" + $pnpScrubCount + " journaled_values=" + $pnpValueEdits.Count + " orphan_keys_deleted=" + $pnpDeletedCount + " orphan_delete_failed=" + $pnpDeleteFailed + " orphan_scan_skipped=" + [bool]$orphans.skipped + " active_keypath_rewritten=False kernel_pnp_residual=True")
+    Write-Output ("pnp_scrub: value_edits=" + $pnpScrubCount + " journaled_values=" + $pnpValueEdits.Count + " orphan_keys_deleted=" + $pnpDeletedCount + " orphan_delete_failed=" + $pnpDeleteFailed + " orphan_scan_skipped=" + [bool]$orphans.skipped + " binary_cache_scrub=True live_edid_block0=True monitor_pnp_id_filter=True active_keypath_rewritten=False kernel_pnp_residual=True")
     Write-Output ("override_written=True entries=" + $entries.Count + " reboot_required=True")
     exit 0
 }

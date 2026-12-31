@@ -729,3 +729,29 @@ keys with journaled restore (high risk: local account/profile ACLs; default
 skipped). BCD object GUIDs are boot-critical and only reported hash/count by
 consistency (not rewritten); server-side MSA/activation identities remain
 impossible locally.
+## V5.1 live GPU/monitor hooks (in tree)
+
+`OemCfgFilter.sys` now also attaches best-effort to PCI/display/monitor and
+vendor GPU control device objects and applies a seed-derived live identity map
+loaded by `OemCfgLoader.exe` (`gpu-live-map.dat` -> `OEMCFG_IOCTL_GPU_MAP`,
+obfuscated and removed by cfgctl rollback/restore/deep-clean). Live coverage:
+GPU vendor/NVAPI/NVML/NV-SMI ASCII/UTF-16 `GPU-<uuid>` tokens + mapped binary
+UUIDs and board-serial/driver-version/date/PCI/display strings; PnP query-ID
+DeviceID replies (PNPDeviceID/Enum key path for re-enumerated or hotplugged
+GPUs/monitors); PCI config-space VEN/DEV/SUBSYS/REV reads (BARs/capabilities
+and non-GPU devices untouched); monitor EDID block-0 replies (extension blocks
+preserved), monitor ID text and WMI buffers; per-boot derived UUID/EDID/monitor
+ID caches keep rewrites idempotent. `OemCfgLoader stats` appends
+`gpu_map_entries`, `pci_attached`, `gpu_vendor_attached`, `monitor_attached`,
+`gpu_live_ioctls`, `gpu_live_patched`, `monitor_ioctls`,
+`monitor_ioctl_patched`, `gpu_pnp_ids_patched`, `monitor_pnp_ids_patched`,
+`pci_config_reads`, `pci_config_patched`, `monitor_edid_patched` and
+`gpu_attach_retries` (prefix fields unchanged). `CfgCtl` mirrors board serial,
+driver version/date (string + FILETIME) and WMI display metadata journaling/
+restore/scrub; `edid-override.ps1` additionally scrubs binary UTF-16 monitor
+PnP/WMI cache copies. Residual: the runtime BYOVD filter loads after boot
+enumeration, so existing boot-time `PNPDeviceID`/active Enum key paths stay
+kernel/bus-enumerated until re-enumeration (live config/EDID/vendor IOCTL
+queries and re-enumerated/hotplug devices are covered); opaque vendor-only
+binary reply formats not in the derived map, firmware VBIOS ROM contents and
+EDID extension descriptors remain vendor/firmware-backed.

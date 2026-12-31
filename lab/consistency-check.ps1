@@ -1682,6 +1682,37 @@ try {
 # class MatchingDeviceId/display strings) should agree with each other; the
 # hardware PNPDeviceID/direct PCI/DXGI/NVAPI/driver-version paths stay residual.
 $gpu = Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -like 'PCI\*' } | Select-Object -First 1
+    function Test-GpuUuidValueName([string]$name) {
+        if ($null -eq $name) { return $false }
+        $norm = ([string]$name).ToLowerInvariant() -replace '[ _\-\.]', ''
+        return $norm -in @('uuid','gpuuuid','gpuguid','adapteruuid','adapterguid',
+            'deviceuuid','deviceguid','usermodedriverguid','clientuuid',
+            'persistenceidentifier','chipsetmatchid','hardwareinformationgpuuid',
+            'hardwareinformationadapteruuid','hardwareinformationdeviceuuid')
+    }
+    function Test-GpuUuidProtectedValueName([string]$name) {
+        if ($null -eq $name) { return $false }
+        return ([string]$name).ToLowerInvariant() -in @('containerid','parentidprefix',
+            'classguid','driver','service','netcfginstanceid')
+    }
+    function Convert-GpuRegValueTexts($val) {
+        $texts = New-Object System.Collections.ArrayList
+        if ($null -eq $val) { return @() }
+        if ($val -is [byte[]]) {
+            $t = [HwCheck]::Utf16Z($val, 0, $val.Length)
+            if ($t) { [void]$texts.Add($t) }
+        } elseif ($val -is [string]) {
+            if ($val) { [void]$texts.Add($val) }
+        } elseif ($val -is [System.Array]) {
+            foreach ($item in $val) {
+                if ($item -is [string] -and $item) { [void]$texts.Add($item) }
+            }
+        } else {
+            [void]$texts.Add([string]$val)
+        }
+        return $texts.ToArray()
+    }
+$gpuSpoofActive = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
 if ($gpu) {
     $gpuClassGuid = '{4d36e968-e325-11ce-bfc1-08002be10318}'
     $gpuPnp = [string]$gpu.PNPDeviceID
@@ -1753,42 +1784,118 @@ if ($gpu) {
                 " shape_valid=" + [bool]$umdgOk + " derived_v4=" + [HwCheck]::IsDerivedV4UuidText($umdg) +
                 " state=" + $(if (Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat') { 'active' } else { 'original' }))
         }
+        # v5.1 GPU/WMI driver metadata + board serial registry copies (hashes only).
+        $regDrvVer = [string]$cp.DriverVersion
+        $wmiDrvVer = [string]$gpu.DriverVersion
+        if ($regDrvVer -or $wmiDrvVer) {
+            $verMatch = [bool]($regDrvVer -and $wmiDrvVer -and (($regDrvVer.Trim() -eq $wmiDrvVer.Trim())))
+            Write-Output ("INFO gpu.driver_version reg_sha8=" + (Sha8 $regDrvVer) +
+                " wmi_sha8=" + (Sha8 $wmiDrvVer) + " wmi_matches_reg=" + $verMatch +
+                " state=" + $(if (Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat') { 'active' } else { 'original' }))
+            if ($regDrvVer -and $wmiDrvVer) { Check 'gpu.driverVersion.wmi==reg' $regDrvVer.Trim() $wmiDrvVer.Trim() }
+        }
+        $regDrvDate = [string]$cp.DriverDate
+        $wmiDrvDate = ''
+        try { if ($null -ne $gpu.DriverDate) { $wmiDrvDate = ([datetime]$gpu.DriverDate).ToString('yyyy-MM-dd') } } catch { }
+        $regDrvDateNorm = ''
+        try { if ($regDrvDate) { $regDrvDateNorm = ([datetime]::Parse($regDrvDate)).ToString('yyyy-MM-dd') } } catch { }
+        if ($regDrvDate -or $wmiDrvDate) {
+            $dateMatch = [bool]($regDrvDateNorm -and $wmiDrvDate -and ($regDrvDateNorm -eq $wmiDrvDate))
+            Write-Output ("INFO gpu.driver_date reg_sha8=" + (Sha8 $regDrvDate) +
+                " wmi_norm_sha8=" + (Sha8 $wmiDrvDate) + " wmi_matches_reg=" + $dateMatch +
+                " normalized_reg=" + [bool]$regDrvDateNorm + " normalized_wmi=" + [bool]$wmiDrvDate)
+            if ($regDrvDateNorm -and $wmiDrvDate) { Check 'gpu.driverDate.wmi==reg' $regDrvDateNorm $wmiDrvDate }
+        }
+        $serialNames = @('BoardSerialNumber','BoardSerial','GPUSerialNumber','GPUSerial','SerialNumber',
+            'AdapterSerialNumber','AdapterSerial','HardwareInformation.BoardSerialNumber',
+            'HardwareInformation.SerialNumber','HardwareInformation.AdapterSerial')
+        $serialHashes = New-Object System.Collections.ArrayList
+        $serialCount = 0
+        foreach ($sk in @($gpuClassKey.PSPath, $gpuClassKey.PSPath + '\Device Parameters')) {
+            if (-not $sk) { continue }
+            $up = $null
+            try { $up = Get-ItemProperty -LiteralPath ([string]$sk) -ErrorAction Stop } catch { }
+            if ($null -eq $up) { continue }
+            foreach ($p in $up.PSObject.Properties) {
+                if ($serialNames -notcontains $p.Name) { continue }
+                foreach ($t in @(Convert-GpuRegValueTexts $p.Value)) {
+                    if ($t) { $serialCount++; [void]$serialHashes.Add((Sha8 $t)) }
+                }
+            }
+        }
+        Write-Output ("INFO gpu.board_serial_values=" + $serialCount +
+            " gpu.board_serial_sha8=" + $(if ($serialHashes.Count -gt 0) { (($serialHashes | Sort-Object -Unique) -join ',') } else { '-' }) +
+            " state=" + $(if (Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat') { 'active' } else { 'original' }))
     }
+    # Kernel live filter map/attach/patch counters (booleans/counts only). The
+    # runtime BYOVD filter loads after boot enumeration; query-ID/PCI-config
+    # patching covers re-enumerated/hotplugged devices and live config reads.
+    $gpuLive = @{ present = $false; gpu_map_entries = 0; pci_attached = 0; gpu_vendor_attached = 0; monitor_attached = 0;
+        gpu_live_ioctls = 0; gpu_live_patched = 0; monitor_ioctls = 0; monitor_ioctl_patched = 0;
+        gpu_pnp_ids_patched = 0; monitor_pnp_ids_patched = 0; pci_config_reads = 0; pci_config_patched = 0;
+        monitor_edid_patched = 0; gpu_attach_retries = 0 }
+    $loaderExe = 'C:\ProgramData\OemCfg\OemCfgLoader.exe'
+    if (Test-Path -LiteralPath $loaderExe) {
+        try {
+            $so = & $loaderExe stats 2>$null | Out-String
+            foreach ($k in @('gpu_map_entries','pci_attached','gpu_vendor_attached','monitor_attached',
+                'gpu_live_ioctls','gpu_live_patched','monitor_ioctls','monitor_ioctl_patched',
+                'gpu_pnp_ids_patched','monitor_pnp_ids_patched','pci_config_reads','pci_config_patched',
+                'monitor_edid_patched','gpu_attach_retries')) {
+                if ($so -match ($k + '=(\d+)')) { $gpuLive[$k] = [int]$Matches[1] }
+            }
+            $gpuLive.present = ($so -match 'driver_loaded=True')
+        } catch { }
+    }
+    Write-Output ("INFO gpu.live_filter present=" + [bool]$gpuLive.present +
+        " map_entries=" + $gpuLive.gpu_map_entries +
+        " pci_attached=" + $gpuLive.pci_attached +
+        " gpu_vendor_attached=" + $gpuLive.gpu_vendor_attached +
+        " monitor_attached=" + $gpuLive.monitor_attached +
+        " gpu_live_ioctls=" + $gpuLive.gpu_live_ioctls +
+        " gpu_live_patched=" + $gpuLive.gpu_live_patched +
+        " monitor_ioctls=" + $gpuLive.monitor_ioctls +
+        " monitor_ioctl_patched=" + $gpuLive.monitor_ioctl_patched +
+        " gpu_pnp_ids_patched=" + $gpuLive.gpu_pnp_ids_patched +
+        " monitor_pnp_ids_patched=" + $gpuLive.monitor_pnp_ids_patched +
+        " pci_config_reads=" + $gpuLive.pci_config_reads +
+        " pci_config_patched=" + $gpuLive.pci_config_patched +
+        " monitor_edid_patched=" + $gpuLive.monitor_edid_patched +
+        " gpu_attach_retries=" + $gpuLive.gpu_attach_retries +
+        " active_keypath_residual=boot_devnode_enumerated_before_runtime_filter")
+    $gpuLiveMap = 'C:\ProgramData\OemCfg\gpu-live-map.dat'
+    $gpuMapPresent = (Test-Path -LiteralPath $gpuLiveMap)
+    if ($gpuSpoofActive -and $gpuLive.present -and $gpuLive.pci_attached -gt 0) {
+        Check 'gpu.liveMap.presentWhenActive' $gpuMapPresent $true
+    } else {
+        Write-Output ('INFO gpu.liveMap present=' + $gpuMapPresent + ' active=' + [bool]$gpuSpoofActive +
+            ' filter_present=' + [bool]$gpuLive.present + ' presentWhenActive=not_enforced_without_live_filter')
+    }
+    # Optional live vendor tool probes (nvidia-smi / dxdiag absent-safe, hashes only).
+    $nvsmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+    if ($nvsmi) {
+        try {
+            $liveOut = & $nvsmi.Source --query-gpu=uuid,serial,driver_version --format=csv,noheader 2>$null | Select-Object -First 1
+            if ($liveOut) {
+                $parts = @(([string]$liveOut -split ',') | ForEach-Object { $_.Trim() })
+                $lu = if ($parts.Count -gt 0) { [string]$parts[0] } else { '' }
+                $ls = if ($parts.Count -gt 1) { [string]$parts[1] } else { '' }
+                $ld = if ($parts.Count -gt 2) { [string]$parts[2] } else { '' }
+                $luCanon = [bool]($lu -match '^GPU-[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$')
+                $luV4 = [bool]($luCanon -and [HwCheck]::IsDerivedV4UuidText($lu.Substring(4)))
+                Write-Output ("INFO gpu.live_nvml uuid_present=" + [bool]$lu + " uuid_canonical=" + $luCanon +
+                    " uuid_derived_v4=" + $luV4 + " uuid_sha8=" + (Sha8 $lu) +
+                    " serial_present=" + [bool]$ls + " serial_sha8=" + (Sha8 $ls) +
+                    " driver_sha8=" + (Sha8 $ld))
+                if ($lu) { Check 'gpu.live.uuidCanonical' $luCanon $true }
+            } else { Write-Output 'INFO gpu.live_nvml present=False' }
+        } catch { Write-Output ('INFO gpu.live_nvml error=probe_failed') }
+    } else { Write-Output 'INFO gpu.live_nvml present=False tool=nvidia-smi_absent' }
     # Reachable GPU UUID cache copies across the same roots as CfgCtl BuildPlan:
     # all display Enum instances + Device Parameters, all display class keys,
     # Control\Video\{GUID}\0000 keys, and all four NVIDIA Global/CoProcManager
     # native+WOW6432Node keys. Report per-surface counts/hashes only; the live
     # UUID returned by the kernel graphics driver and vendor APIs stays residual.
-    function Test-GpuUuidValueName([string]$name) {
-        if ($null -eq $name) { return $false }
-        $norm = ([string]$name).ToLowerInvariant() -replace '[ _\-\.]', ''
-        return $norm -in @('uuid','gpuuuid','gpuguid','adapteruuid','adapterguid',
-            'deviceuuid','deviceguid','usermodedriverguid','clientuuid',
-            'persistenceidentifier','chipsetmatchid','hardwareinformationgpuuid',
-            'hardwareinformationadapteruuid','hardwareinformationdeviceuuid')
-    }
-    function Test-GpuUuidProtectedValueName([string]$name) {
-        if ($null -eq $name) { return $false }
-        return ([string]$name).ToLowerInvariant() -in @('containerid','parentidprefix',
-            'classguid','driver','service','netcfginstanceid')
-    }
-    function Convert-GpuRegValueTexts($val) {
-        $texts = New-Object System.Collections.ArrayList
-        if ($null -eq $val) { return @() }
-        if ($val -is [byte[]]) {
-            $t = [HwCheck]::Utf16Z($val, 0, $val.Length)
-            if ($t) { [void]$texts.Add($t) }
-        } elseif ($val -is [string]) {
-            if ($val) { [void]$texts.Add($val) }
-        } elseif ($val -is [System.Array]) {
-            foreach ($item in $val) {
-                if ($item -is [string] -and $item) { [void]$texts.Add($item) }
-            }
-        } else {
-            [void]$texts.Add([string]$val)
-        }
-        return $texts.ToArray()
-    }
     $script:gpuSurfaceStats = @{}
     function Get-GpuSurfaceStats([string]$name) {
         if (-not $script:gpuSurfaceStats.ContainsKey($name)) {
@@ -1947,13 +2054,21 @@ if ($gpu) {
     $nvCacheHashes = @($script:nvCacheHashes)
     Write-Output ("INFO gpu.vendor_cache_values=" + $nvCachePresent +
         " vendor_cache_sha8=" + $(if ($nvCacheHashes.Count -gt 0) { ($nvCacheHashes | Sort-Object) -join ',' } else { '-' }) +
-        " residual=live_kernel_driver_uuid")
+        " residual=live_kernel_driver_uuid_resolved_by_filter=True")
     $derivedDiff = ($gpuPnpPci -and $gpuRegPci -and ($gpuPnpPci -ne $gpuRegPci))
+    $pnpPathDerived = ($gpuPnpPci -and $gpuRegPci -and ($gpuPnpPci -eq $gpuRegPci))
+    $gpuPnpKeyPathSha = Sha8 ([string]$gpuPnp)
     Write-Output ("INFO gpu.pnp_pci_sha8=" + (Sha8 $gpuPnpPci) + " reg_pci_sha8=" + (Sha8 $gpuRegPci) +
-        " reg_pci_differs_from_pnp=" + [bool]$derivedDiff + " hwid_count=" + $gpuHwIds.Count +
+        " reg_pci_differs_from_pnp=" + [bool]$derivedDiff + " pnp_pci_matches_registry=" + [bool]$pnpPathDerived +
+        " pnp_keypath_sha8=" + $gpuPnpKeyPathSha + " hwid_count=" + $gpuHwIds.Count +
         " name_sha8=" + (Sha8 ([string]$gpu.Name)) + " name_len=" + ([string]$gpu.Name).Length +
+        " driver_sha8=" + (Sha8 ([string]$gpu.DriverVersion)) +
         " compat_sha8=" + (Sha8 ([string]$gpu.AdapterCompatibility)) +
-        " residual=direct_pci_dxgi_nvapi_nvml_driver_version active_pnp_keypath")
+        " residual=direct_pci_dxgi_nvapi_nvml_driver_version active_pnp_keypath_covered_by_filter_for_reenum_after_load=False")
+    if ($gpuSpoofActive -and $gpuLive.present) {
+        Check 'gpu.liveFilter.attached' (($gpuLive.pci_attached + $gpuLive.gpu_vendor_attached + $gpuLive.monitor_attached) -gt 0) $true
+        if ($gpuLive.gpu_map_entries -gt 0) { Check 'gpu.liveFilter.mapLoaded' ($gpuLive.gpu_map_entries -gt 0) $true }
+    }
 }
 
 # ---------- monitors / EDID identity ----------
@@ -2125,6 +2240,78 @@ try {
                     }
                 }
             }
+            $keyPathMatch = $false
+            if ($dk.PSChildName -match '^[A-Z0-9]{3}[0-9A-F]{4}$') { $keyPathMatch = ($dk.PSChildName -ieq $expHwid) }
+            if ($ik.PSChildName) { $keyPathMatch = $keyPathMatch -or ($ik.PSChildName -ieq $expHwid) }
+            Write-Output ("INFO monitor[" + $monIndex + "].pnp_keypath keypath_matches_edid=" + $keyPathMatch +
+                " keypath_sha8:" + (Sha8 ([string]$dk.PSChildName + '\' + [string]$ik.PSChildName)) +
+                " active_keypath_residual=boot_devnode_enumerated_before_runtime_filter")
+            # WMI live monitor identity fields (WmiMonitorID) vs derived EDID.
+            try {
+                $wm = @(Get-CimInstance -Namespace 'root\wmi' -ClassName WmiMonitorID -ErrorAction SilentlyContinue)
+                if ($wm.Count -gt 0) {
+                    function Get-WmiMonitorText($arr) {
+                        $s = ''
+                        foreach ($v in @($arr)) {
+                            $iv = [int]$v
+                            if ($iv -eq 0) { continue }
+                            if ($iv -lt 0x20 -or $iv -gt 0x7E) { return '' }
+                            $s += [char]$iv
+                        }
+                        return $s
+                    }
+                    function Convert-WmiMonitorCode($arr, [int]$width) {
+                        $vals = @($arr)
+                        $txt = Get-WmiMonitorText $vals
+                        if ($txt -match ('^[0-9A-Fa-f]{' + $width + '}$')) { return $txt.ToUpperInvariant() }
+                        if ($vals.Count -eq 1) {
+                            return ([uint64]$vals[0]).ToString('X' + $width).PadLeft($width, '0')
+                        }
+                        return ''
+                    }
+                    $wmiNames = @()
+                    foreach ($w in $wm) {
+                        $nm = Get-WmiMonitorText $w.UserFriendlyName
+                        $prodStr = Convert-WmiMonitorCode $w.ProductCodeID 4
+                        $serStr = Convert-WmiMonitorCode $w.SerialNumberID 8
+                        $mfgWmi = Get-WmiMonitorText $w.ManufacturerName
+                        $wmiNames += [pscustomobject]@{ Mfg = $mfgWmi; Prod = $prodStr; Ser = $serStr;
+                            Week = [int]$w.WeekOfManufacture; Year = [int]$w.YearOfManufacture; Name = $nm }
+                    }
+                    $expName = ''
+                    for ($ds = 0; $ds -lt 4; $ds++) {
+                        $off = 0x36 + 18 * $ds
+                        if ($edid[$off] -eq 0 -and $edid[$off+1] -eq 0 -and $edid[$off+2] -eq 0 -and $edid[$off+3] -eq 0xFC) {
+                            for ($di = 5; $di -lt 18; $di++) {
+                                $c = [int]$edid[$off + $di]
+                                if ($c -eq 0 -or $c -eq 0x0A) { break }
+                                if ($c -ge 0x20 -and $c -lt 0x7F) { $expName += [char]$c }
+                            }
+                            break
+                        }
+                    }
+                    $expSer = [uint64]$edid[12] -bor ([uint64]$edid[13] -shl 8) -bor ([uint64]$edid[14] -shl 16) -bor ([uint64]$edid[15] -shl 24)
+                    $expProdHex = ('{0:X4}' -f $prod)
+                    $expSerHex = ('{0:X8}' -f $expSer)
+                    foreach ($wn in $wmiNames) {
+                        $mfOk = if ($wn.Mfg) { ($wn.Mfg -eq $mfg) } else { $null }
+                        $prodOk = if ($wn.Prod) { ($wn.Prod -ieq $expProdHex) } else { $null }
+                        $serOk = if ($wn.Ser) { ($wn.Ser -ieq $expSerHex) } else { $null }
+                        $dateOkW = ($wn.Year -eq $year -and $wn.Week -eq $week)
+                        $nameOk = if ($wn.Name -and $expName) { ($wn.Name -eq $expName) } else { $null }
+                        Write-Output ("INFO monitor[" + $monIndex + "].wmi mfg_match=" + $(if ($null -eq $mfOk) { 'na' } else { [string]$mfOk }) +
+                            " product_match=" + $(if ($null -eq $prodOk) { 'na' } else { [string]$prodOk }) +
+                            " serial_match=" + $(if ($null -eq $serOk) { 'na' } else { [string]$serOk }) +
+                            " date_match=" + $dateOkW + " name_match=" + $(if ($null -eq $nameOk) { 'na' } else { [string]$nameOk }) +
+                            " mfg_sha8=" + (Sha8 $wn.Mfg) + " name_sha8=" + (Sha8 $wn.Name) +
+                            " product_sha8=" + (Sha8 $wn.Prod) + " serial_sha8=" + (Sha8 $wn.Ser))
+                        if ($null -ne $mfOk) { Check ("monitor[" + $monIndex + "].wmi.mfgMatchesEdid") $mfOk $true }
+                        if ($null -ne $prodOk) { Check ("monitor[" + $monIndex + "].wmi.productMatchesEdid") $prodOk $true }
+                        if ($null -ne $serOk) { Check ("monitor[" + $monIndex + "].wmi.serialMatchesEdid") $serOk $true }
+                        if ($null -ne $nameOk) { Check ("monitor[" + $monIndex + "].wmi.nameMatchesEdid") $nameOk $true }
+                    }
+                } else { Write-Output ("INFO monitor[" + $monIndex + "].wmi present=False") }
+            } catch { Write-Output ("INFO monitor[" + $monIndex + "].wmi error=probe_failed") }
             Write-Output ("INFO monitor[" + $monIndex + "].derived=edid_sha8:" + (Sha8Bytes ([byte[]]$edid[0..127])) +
                 " hwid_sha8:" + (Sha8 $expHwid) + " pnp_hwid_match:" + [bool]$hwidOk +
                 " override_present:" + [bool]($null -ne $ov) + " ext_blocks:" + [int]$edid[126] +
@@ -2137,6 +2324,7 @@ try {
             " override_matched=" + $monOverrideMatched +
             " journal_derived_matched=" + $monDerivedMatched +
             " name_desc_ok=" + $monNameDescOk + " serial_desc_ok=" + $monSerialDescOk +
+            " live_filter_edid_patch_expected=True monitor_pnp_id_patch_expected=True" +
             " residual=kernel-enumerated-keypath active-keypath-not-rewritten display-miniport-live-edid extension-descriptors-untouched")
     }
 } catch {

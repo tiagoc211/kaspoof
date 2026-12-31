@@ -65,6 +65,17 @@
 // INQUIRY revision and 16-byte firmware info; placeholder revisions also mix
 // original model/serial), so two disks no longer report one global token.
 //
+// V5.1 live GPU/monitor layer (host-testable core + runtime hooks):
+//   * gpu-live-map.dat (OEMCFG_IOCTL_GPU_MAP) carries original->derived text,
+//     binary UUID and PCI pairs from CfgCtl; Loader pushes it after mapping.
+//   * PCI/display/monitor/vendor GPU device objects are attached best-effort.
+//   * Patches: GPU vendor IOCTL replies (GPU-<uuid>, binary UUID, mapped
+//     board-serial/driver-version/date/PCI/display strings), PnP query-ID
+//     DeviceID strings, PCI config-space VEN/DEV/SUBSYS/REV reads, monitor
+//     EDID block-0 buffers (extension blocks preserved), monitor ID strings
+//     and WMI buffers; per-boot caches keep rewrites idempotent.
+//   * Diagnostics are appended to OEMCFG_STATS (loader mirrors the tail).
+//
 // Install as a class upper filter of DiskDrive (HKLM\...\Class\{4D36E967-...}\
 // UpperFilters += OemCfgFilter) with the service OemCfgFilter (start= boot); a reboot
 // attaches the filter to every disk (see install-filter.ps1).
@@ -77,8 +88,16 @@
 typedef uint8_t UCHAR;
 typedef uint8_t BOOLEAN;
 typedef uint16_t USHORT;
+typedef uint16_t WCHAR;
 typedef uint32_t ULONG;
+typedef int32_t LONG;
 typedef UCHAR *PUCHAR;
+static LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
+static LONG InterlockedCompareExchange(volatile LONG *p, LONG exch, LONG comp) {
+    LONG old = *p;
+    if (old == comp) *p = exch;
+    return old;
+}
 typedef void VOID;
 typedef void *PVOID;
 #define RtlCopyMemory(dst, src, len) memcpy((dst), (src), (len))
@@ -188,9 +207,17 @@ typedef struct _GUID {
 #define OEMCFG_PATCH_LAST_BUFFERED 13u
 
 #ifndef OEMCFG_HOST_TEST
+#define OEMCFG_ROLE_DISK        0u
+#define OEMCFG_ROLE_SPACEPORT   1u
+#define OEMCFG_ROLE_PCI_GPU     2u
+#define OEMCFG_ROLE_MONITOR     3u
+#define OEMCFG_ROLE_VENDOR_GPU  4u
+
 typedef struct _DEVICE_EXTENSION {
     PDEVICE_OBJECT LowerDeviceObject;
     BOOLEAN IsSpaceport;
+    ULONG Role;
+    ULONG MapIndex;
 } DEVICE_EXTENSION, *PDEVICE_EXTENSION;
 
 static LONG g_AttachedCount = 0;
@@ -294,6 +321,20 @@ typedef struct _OEMCFG_STATS {
     ULONG gpt_cache_hits;
     ULONG ata_wwwn_patched;
     ULONG nvme_ieee_patched;
+    ULONG gpu_map_entries;
+    ULONG pci_attached;
+    ULONG gpu_vendor_attached;
+    ULONG monitor_attached;
+    ULONG gpu_live_ioctls;
+    ULONG gpu_live_patched;
+    ULONG monitor_ioctls;
+    ULONG monitor_ioctl_patched;
+    ULONG gpu_pnp_ids_patched;
+    ULONG monitor_pnp_ids_patched;
+    ULONG pci_config_reads;
+    ULONG pci_config_patched;
+    ULONG monitor_edid_patched;
+    ULONG gpu_attach_retries;
 } OEMCFG_STATS, *POEMCFG_STATS;
 static OEMCFG_STATS g_Stats = { 0x4F454D53u, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0 };
 static OEMCFG_CPU_PROFILE g_CpuProfile;
@@ -1432,6 +1473,1126 @@ static void OemCfgFilterPatchRevisionField(char *s, ULONG fieldLen,
 }
 
 /* ------------------------------------------------------------------------- */
+
+
+/* ==========================================================================
+ * Live GPU / monitor identity layer (v5.1, host-testable core).
+ *
+ * The filter intercepts live GPU/monitor surfaces on top of the registry/
+ * journal layers:
+ *   - display/GPU PnP device-ID queries and PCI config reads (derived PCI
+ *     identity map from CfgCtl);
+ *   - vendor display device IOCTL replies (GPU UUID tokens, mapped board
+ *     serial / driver version/date / PCI/display strings, binary UUID map);
+ *   - monitor EDID read replies (block-0 EDID derivation mirroring
+ *     edid-override.ps1) and monitor ID query strings (derived PNP/product).
+ * All derivations are deterministic from the same seed and shared domains as
+ * the user-mode layer; restores rely on reboot/driver unload and journaled
+ * registry originals. No raw identifier is logged.
+ * ========================================================================== */
+#define OEMCFG_GPU_MAP_MAX        192u
+#define OEMCFG_GPU_MAP_STR_MAX    127u
+#define OEMCFG_GPU_MAP_BUF_SIZE   128u
+#define OEMCFG_GPU_MAP_KIND_TEXT  1u
+#define OEMCFG_GPU_MAP_KIND_UUID  2u
+#define OEMCFG_GPU_MAP_KIND_PCI   3u
+#define OEMCFG_IOCTL_GPU_MAP      0x00222018u
+
+typedef struct _OEMCFG_GPU_MAP_ENTRY {
+    ULONG Kind;
+    ULONG OrigLen;
+    ULONG DerivedLen;
+    UCHAR Orig[OEMCFG_GPU_MAP_BUF_SIZE];
+    UCHAR Derived[OEMCFG_GPU_MAP_BUF_SIZE];
+} OEMCFG_GPU_MAP_ENTRY;
+
+typedef struct _OEMCFG_GPU_MAP {
+    ULONG Count;
+    OEMCFG_GPU_MAP_ENTRY Entries[OEMCFG_GPU_MAP_MAX];
+} OEMCFG_GPU_MAP;
+
+static int OemCfgFilterHexNibble(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static OEMCFG_GPU_MAP g_GpuMap = { 0 };
+#define OEMCFG_DERIVED_UUID_CACHE_MAX 128u
+#define OEMCFG_DERIVED_EDID_CACHE_MAX 8u
+static u8 g_DerivedUuidCache[OEMCFG_DERIVED_UUID_CACHE_MAX][16];
+static LONG g_DerivedUuidCount = 0;
+static u8 g_DerivedEdidCache[OEMCFG_DERIVED_EDID_CACHE_MAX][128];
+static LONG g_DerivedEdidCount = 0;
+#define OEMCFG_DERIVED_MONITOR_ID_MAX 64u
+static char g_DerivedMonitorIdCache[OEMCFG_DERIVED_MONITOR_ID_MAX][8];
+static LONG g_DerivedMonitorIdCount = 0;
+
+static int OemCfgFilterDerivedMonitorIdSeen(const char *id7)
+{
+    int k;
+    LONG count = InterlockedCompareExchange(&g_DerivedMonitorIdCount, 0, 0);
+    if (id7 == NULL || count <= 0) return 0;
+    if (count > (LONG)OEMCFG_DERIVED_MONITOR_ID_MAX) count = (LONG)OEMCFG_DERIVED_MONITOR_ID_MAX;
+    for (k = 0; k < (int)count; ++k) {
+        if (strcmp(g_DerivedMonitorIdCache[k], id7) == 0) return 1;
+    }
+    return 0;
+}
+
+static void OemCfgFilterDerivedMonitorIdRemember(const char *id7)
+{
+    LONG slot = InterlockedIncrement(&g_DerivedMonitorIdCount) - 1;
+    if (slot < 0) return;
+    if (slot >= (LONG)OEMCFG_DERIVED_MONITOR_ID_MAX) slot %= (LONG)OEMCFG_DERIVED_MONITOR_ID_MAX;
+    RtlCopyMemory(g_DerivedMonitorIdCache[slot], id7, 7);
+    g_DerivedMonitorIdCache[slot][7] = 0;
+}
+
+static int OemCfgFilterParseUuid36(const char *canon, u8 bytes[16])
+{
+    int i = 0, n = 0, hi = -1;
+    if (canon == NULL) return 0;
+    while (canon[i] != 0 && n < 16) {
+        char c = canon[i++];
+        int nib;
+        if (c == '-') continue;
+        nib = OemCfgFilterHexNibble(c);
+        if (nib < 0) return 0;
+        if (hi < 0) hi = nib;
+        else {
+            bytes[n++] = (u8)((hi << 4) | nib);
+            hi = -1;
+        }
+    }
+    for (; canon[i] != 0; ++i) if (canon[i] != '-') return 0;
+    return n == 16 && hi < 0;
+}
+
+static int OemCfgFilterDerivedUuidSeen(const char *canon)
+{
+    u8 bytes[16];
+    int k;
+    LONG count = InterlockedCompareExchange(&g_DerivedUuidCount, 0, 0);
+    if (canon == NULL || count <= 0) return 0;
+    if (!OemCfgFilterParseUuid36(canon, bytes)) return 0;
+    if (count > (LONG)OEMCFG_DERIVED_UUID_CACHE_MAX) count = (LONG)OEMCFG_DERIVED_UUID_CACHE_MAX;
+    for (k = (int)count - 1; k >= 0; --k) {
+        if (memcmp(g_DerivedUuidCache[k], bytes, 16) == 0) return 1;
+    }
+    return 0;
+}
+
+static void OemCfgFilterDerivedUuidRemember(const char *canon)
+{
+    u8 bytes[16];
+    LONG slot;
+    if (!OemCfgFilterParseUuid36(canon, bytes)) return;
+    slot = InterlockedIncrement(&g_DerivedUuidCount) - 1;
+    if (slot < 0) return;
+    if (slot >= (LONG)OEMCFG_DERIVED_UUID_CACHE_MAX) {
+        slot %= (LONG)OEMCFG_DERIVED_UUID_CACHE_MAX;
+    }
+    memcpy(g_DerivedUuidCache[slot], bytes, 16);
+}
+
+static int OemCfgFilterDerivedEdidSeen(const u8 *block)
+{
+    int k;
+    LONG count = InterlockedCompareExchange(&g_DerivedEdidCount, 0, 0);
+    if (block == NULL || count <= 0) return 0;
+    if (count > (LONG)OEMCFG_DERIVED_EDID_CACHE_MAX) count = (LONG)OEMCFG_DERIVED_EDID_CACHE_MAX;
+    for (k = 0; k < (int)count; ++k) {
+        if (memcmp(g_DerivedEdidCache[k], block, 128) == 0) return 1;
+    }
+    return 0;
+}
+
+static void OemCfgFilterDerivedEdidRemember(const u8 *block)
+{
+    LONG slot = InterlockedIncrement(&g_DerivedEdidCount) - 1;
+    if (slot < 0) return;
+    if (slot >= (LONG)OEMCFG_DERIVED_EDID_CACHE_MAX) {
+        slot %= (LONG)OEMCFG_DERIVED_EDID_CACHE_MAX;
+    }
+    memcpy(g_DerivedEdidCache[slot], block, 128);
+}
+
+static int OemCfgFilterIsHexCh(char c)
+{
+    return OemCfgFilterHexNibble(c) >= 0;
+}
+
+static int OemCfgFilterIsHexWide(WCHAR c)
+{
+    if (c >= L'0' && c <= L'9') return 1;
+    if (c >= L'a' && c <= L'f') return 1;
+    if (c >= L'A' && c <= L'F') return 1;
+    return 0;
+}
+
+static WCHAR OemCfgFilterUpperWide(WCHAR c)
+{
+    if (c >= L'a' && c <= L'z') return (WCHAR)(c - L'a' + L'A');
+    return c;
+}
+
+static void OemCfgFilterHashText(const char *text, u8 digest[32])
+{
+    Sha256((const u8 *)text, (u32)OemCfgFilterStrLen(text, OEMCFG_HASH_MAX), digest);
+}
+
+static int OemCfgFilterUuidTextCanonicalAt(const char *text, ULONG len, ULONG pos)
+{
+    ULONG i;
+    if (pos + 36 > len) return 0;
+    for (i = 0; i < 36; ++i) {
+        char c = text[pos + i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-') return 0;
+        } else if (!OemCfgFilterIsHexCh(c)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static ULONG OemCfgFilterAppendStr(char *dst, ULONG cap, ULONG pos, const char *src)
+{
+    if (dst == NULL || src == NULL) return pos;
+    while (*src != 0 && pos + 1 < cap) dst[pos++] = *src++;
+    if (cap > 0) dst[pos < cap ? pos : cap - 1] = 0;
+    return pos;
+}
+
+static ULONG OemCfgFilterAppendUInt(char *dst, ULONG cap, ULONG pos, unsigned int value,
+                                    int width, int hex, int upper)
+{
+    char tmp[24];
+    int n = 0;
+    static const char kLo[] = "0123456789abcdef";
+    static const char kUp[] = "0123456789ABCDEF";
+    if (width < 1) width = 1;
+    if (width > 16) width = 16;
+    do {
+        unsigned int d = hex ? (value & 0xFu) : (value % 10u);
+        tmp[n++] = (hex ? (upper ? kUp : kLo) : kLo)[d];
+        value = hex ? (value >> 4) : (value / 10u);
+    } while ((value != 0 || n < width) && n < 16);
+    while (pos + 1 < cap && n > 0) dst[pos++] = tmp[--n];
+    if (cap > 0) dst[pos < cap ? pos : cap - 1] = 0;
+    return pos;
+}
+
+static int OemCfgFilterStartsWithCI(const char *text, const char *prefix, ULONG maxLen)
+{
+    ULONG i;
+    if (text == NULL || prefix == NULL) return 0;
+    for (i = 0; prefix[i] != 0; ++i) {
+        char a, b;
+        if (i >= maxLen) return 0;
+        a = text[i];
+        b = prefix[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+/* Mirror CfgCtl DeriveGpuUuidCanonical (hwidlab/gpu-uuid/v1). */
+static void OemCfgFilterDeriveGpuUuidCanonical(const char *uuidText, int upper, char out[37])
+{
+    char key[40];
+    char material[256];
+    u8 digest[32];
+    ULONG i;
+    int attempt;
+
+    if (uuidText == NULL || OemCfgFilterStrLen(uuidText, 64) != 36) {
+        if (out != NULL) out[0] = 0;
+        return;
+    }
+    for (i = 0; i < 36; ++i) {
+        char c = uuidText[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        key[i] = c;
+    }
+    key[36] = 0;
+    for (attempt = 0; attempt < 32; ++attempt) {
+        ULONG m = 0;
+        static const char kHexLo[] = "0123456789abcdef";
+        static const char kHexUp[] = "0123456789ABCDEF";
+        const char *hx = upper ? kHexUp : kHexLo;
+        u8 b[16];
+        m = OemCfgFilterAppendStr(material, sizeof(material), m, "hwidlab/gpu-uuid/v1/");
+        m = OemCfgFilterAppendStr(material, sizeof(material), m, g_Seed);
+        material[m++] = ':';
+        m = OemCfgFilterAppendStr(material, sizeof(material), m, key);
+        if (attempt > 0) {
+            material[m++] = ':';
+            m = OemCfgFilterAppendUInt(material, sizeof(material), m, (unsigned int)attempt, 1, 0, 0);
+        }
+        material[m] = 0;
+        OemCfgFilterHashText(material, digest);
+        for (i = 0; i < 16; ++i) b[i] = digest[i];
+        b[6] = (u8)((b[6] & 0x0F) | 0x40);
+        b[8] = (u8)((b[8] & 0x3F) | 0x80);
+        for (i = 0; i < 16; ++i) {
+            out[i * 2] = hx[b[i] >> 4];
+            out[i * 2 + 1] = hx[b[i] & 0xF];
+        }
+        out[36] = 0;
+        {
+            char final[37];
+            ULONG p = 0;
+            ULONG k;
+            for (k = 0; k < 36; ++k) final[k] = out[k];
+            final[36] = 0;
+            for (k = 0; k < 8; ++k) out[p++] = final[k];
+            out[p++] = '-';
+            for (k = 8; k < 12; ++k) out[p++] = final[k];
+            out[p++] = '-';
+            for (k = 12; k < 16; ++k) out[p++] = final[k];
+            out[p++] = '-';
+            for (k = 16; k < 20; ++k) out[p++] = final[k];
+            out[p++] = '-';
+            for (k = 20; k < 32; ++k) out[p++] = final[k];
+            out[p] = 0;
+        }
+        {
+            int same = 1;
+            for (i = 0; i < 36; ++i) {
+                char a = out[i], bch = uuidText[i];
+                if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+                if (bch >= 'A' && bch <= 'Z') bch = (char)(bch - 'A' + 'a');
+                if (a != bch) { same = 0; break; }
+            }
+            if (!same) return;
+        }
+    }
+    for (i = 0; i < 36; ++i) out[i] = uuidText[i];
+    out[36] = 0;
+}
+
+static int OemCfgFilterRewriteGpuUuidTokensAscii(char *buf, ULONG len)
+{
+    ULONG i = 0;
+    int changed = 0;
+    if (buf == NULL || !OemCfgFilterSeedValid()) return 0;
+    while (i + 40 <= len) {
+        int prefix = (buf[i] == 'G' || buf[i] == 'g') &&
+                     (buf[i + 1] == 'P' || buf[i + 1] == 'p') &&
+                     (buf[i + 2] == 'U' || buf[i + 2] == 'u') && buf[i + 3] == '-';
+        int left = (i == 0) || !((buf[i - 1] >= '0' && buf[i - 1] <= '9') ||
+                                 (buf[i - 1] >= 'A' && buf[i - 1] <= 'Z') ||
+                                 (buf[i - 1] >= 'a' && buf[i - 1] <= 'z'));
+        int right = (i + 40 == len) || !((buf[i + 40] >= '0' && buf[i + 40] <= '9') ||
+                                         (buf[i + 40] >= 'A' && buf[i + 40] <= 'Z') ||
+                                         (buf[i + 40] >= 'a' && buf[i + 40] <= 'z'));
+        if (prefix && left && right && OemCfgFilterUuidTextCanonicalAt(buf, len, i + 4)) {
+            char orig[40], repl[40];
+            int upper = 0, has_up = 0, has_lo = 0;
+            ULONG k;
+            for (k = 0; k < 36; ++k) {
+                char c = buf[i + 4 + k];
+                orig[k] = c;
+                if (c >= 'A' && c <= 'F') has_up = 1;
+                if (c >= 'a' && c <= 'f') has_lo = 1;
+            }
+            orig[36] = 0;
+            upper = has_up && !has_lo;
+            if (OemCfgFilterDerivedUuidSeen(orig)) {
+                i += 40;
+                continue;
+            }
+            OemCfgFilterDeriveGpuUuidCanonical(orig, upper, repl);
+            if (OemCfgFilterStrLen(repl, 64) == 36) {
+                OemCfgFilterDerivedUuidRemember(repl);
+                for (k = 0; k < 36; ++k) {
+                    if (buf[i + 4 + k] != repl[k]) changed = 1;
+                    buf[i + 4 + k] = repl[k];
+                }
+            }
+            i += 40;
+            continue;
+        }
+        ++i;
+    }
+    return changed;
+}
+
+static int OemCfgFilterRewriteGpuUuidTokensWide(WCHAR *buf, ULONG chars)
+{
+    ULONG i = 0;
+    int changed = 0;
+    if (buf == NULL || !OemCfgFilterSeedValid()) return 0;
+    while (i + 40 <= chars) {
+        int prefix = (buf[i] == L'G' || buf[i] == L'g') &&
+                     (buf[i + 1] == L'P' || buf[i + 1] == L'p') &&
+                     (buf[i + 2] == L'U' || buf[i + 2] == L'u') && buf[i + 3] == L'-';
+        if (prefix) {
+            char orig[40], repl[40];
+            int upper = 0, has_up = 0, has_lo = 0, ok = 1;
+            ULONG k;
+            for (k = 0; k < 36; ++k) {
+                WCHAR c = buf[i + 4 + k];
+                if (k == 8 || k == 13 || k == 18 || k == 23) {
+                    if (c != L'-') { ok = 0; break; }
+                } else if (!OemCfgFilterIsHexWide(c)) { ok = 0; break; }
+                if (c <= 0x7F) {
+                    char a = (char)c;
+                    orig[k] = a;
+                    if (a >= 'A' && a <= 'F') has_up = 1;
+                    if (a >= 'a' && a <= 'f') has_lo = 1;
+                } else { ok = 0; break; }
+            }
+            if (ok) {
+                orig[36] = 0;
+                upper = has_up && !has_lo;
+                if (OemCfgFilterDerivedUuidSeen(orig)) {
+                    i += 40;
+                    continue;
+                }
+                OemCfgFilterDeriveGpuUuidCanonical(orig, upper, repl);
+                if (OemCfgFilterStrLen(repl, 64) == 36) {
+                    OemCfgFilterDerivedUuidRemember(repl);
+                    for (k = 0; k < 36; ++k) {
+                        if (buf[i + 4 + k] != (WCHAR)repl[k]) changed = 1;
+                        buf[i + 4 + k] = (WCHAR)repl[k];
+                    }
+                }
+                i += 40;
+                continue;
+            }
+        }
+        ++i;
+    }
+    return changed;
+}
+
+/* Mirror CfgCtl DeriveGpuFormatPreserving with domain gpu-board-serial. */
+static int OemCfgFilterGpuTokenAlnum(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+static void OemCfgFilterDeriveGpuToken(const char *domain, const char *token, char *out)
+{
+    ULONG n = OemCfgFilterStrLen(token, 128), i;
+    int has_digit = 0, hex_only = 1, changed = 0;
+    char material[OEMCFG_HASH_MAX];
+    u8 digest[32], tmp[32];
+    ULONG m = 0, byteIdx = 0;
+    const char *p;
+
+    if (n == 0 || n > 120) { out[0] = 0; return; }
+    for (i = 0; i < n; ++i) {
+        char c = token[i];
+        if (c >= '0' && c <= '9') has_digit = 1;
+        else if (!OemCfgFilterIsHexCh(c)) hex_only = 0;
+    }
+    if (!has_digit) { RtlCopyMemory(out, token, n + 1); return; }
+    for (p = "hwidlab/gpu-fw/v2/"; *p && m + 1 < sizeof(material); ++p) material[m++] = *p;
+    for (p = domain; *p && m + 1 < sizeof(material); ++p) material[m++] = *p;
+    material[m++] = ':';
+    for (p = g_Seed; *p && m + 1 < sizeof(material); ++p) material[m++] = *p;
+    material[m++] = ':';
+    for (i = 0; i < n && m + 1 < sizeof(material); ++i) material[m++] = token[i];
+    material[m] = 0;
+    OemCfgFilterHashText(material, digest);
+    for (i = 0; i < n; ++i) {
+        char c = token[i];
+        unsigned int b;
+        if (byteIdx >= 32) {
+            RtlCopyMemory(tmp, digest, 32);
+            Sha256(tmp, 32, digest);
+            byteIdx = 0;
+        }
+        b = digest[byteIdx++];
+        out[i] = c;
+        if (c >= '0' && c <= '9') out[i] = (char)('0' + (b % 10u));
+        else if (hex_only && ((c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'))) {
+            char base = (c >= 'A' && c <= 'F') ? 'A' : 'a';
+            out[i] = (char)(base + (b % 6u));
+        } else if (c >= 'A' && c <= 'Z') out[i] = (char)('A' + (b % 26u));
+        else if (c >= 'a' && c <= 'z') out[i] = (char)('a' + (b % 26u));
+    }
+    out[n] = 0;
+    for (i = 0; i < n; ++i) if (out[i] != token[i]) { changed = 1; break; }
+    if (!changed) {
+        for (i = 0; i < n; ++i) {
+            char c = token[i];
+            if (c >= '0' && c <= '9') { out[i] = (char)('0' + ((c - '0' + 1) % 10)); break; }
+            if (hex_only && ((c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'))) {
+                char base = (c >= 'A' && c <= 'F') ? 'A' : 'a';
+                out[i] = (char)(base + ((c - base + 1) % 6)); break;
+            }
+            if (c >= 'A' && c <= 'Z') { out[i] = (char)('A' + ((c - 'A' + 1) % 26)); break; }
+            if (c >= 'a' && c <= 'z') { out[i] = (char)('a' + ((c - 'a' + 1) % 26)); break; }
+        }
+    }
+}
+
+/* Format-preserving board serial derivation (same domain as CfgCtl).
+ * Golden vectors: seed-a N1234567890 -> V9878606555; ABC-12345 -> ABC-14152. */
+void OemCfgFilterDeriveBoardSerial(const char *orig, char *out, ULONG cap)
+{
+    static const char kDomain[] = "gpu-board-serial";
+    ULONG n, i = 0, o = 0;
+    int changed = 0;
+    if (cap == 0) return;
+    out[0] = 0;
+    if (orig == NULL || !OemCfgFilterSeedValid()) return;
+    n = OemCfgFilterStrLen(orig, 256);
+    while (i < n && o + 1 < cap) {
+        if (!OemCfgFilterGpuTokenAlnum(orig[i])) {
+            out[o++] = orig[i++];
+            continue;
+        }
+        {
+            ULONG j = i;
+            char tok[128], repl[128];
+            ULONG tl, rl;
+            while (j < n && OemCfgFilterGpuTokenAlnum(orig[j])) ++j;
+            tl = j - i;
+            if (tl >= sizeof(tok)) tl = sizeof(tok) - 1;
+            RtlCopyMemory(tok, orig + i, tl);
+            tok[tl] = 0;
+            OemCfgFilterDeriveGpuToken(kDomain, tok, repl);
+            rl = OemCfgFilterStrLen(repl, sizeof(repl));
+            if (rl != tl || strcmp(tok, repl) != 0) changed = 1;
+            if (rl == tl) {
+                if (o + tl + 1 > cap) break;
+                RtlCopyMemory(out + o, repl, tl);
+                o += tl;
+                i = j;
+            } else {
+                if (o + tl + 1 > cap) break;
+                RtlCopyMemory(out + o, tok, tl);
+                o += tl;
+                i = j;
+            }
+        }
+    }
+    out[o] = 0;
+    if (!changed) {
+        /* CfgCtl returns original when nothing changed. */
+        if (n + 1 <= cap) RtlCopyMemory(out, orig, n + 1);
+    }
+}
+
+static const char *const kEdidVendors[] = {
+    "AUO", "BOE", "LGD", "CMN", "IVO", "CSO", "SHP", "SDC", "HWP", "LEN",
+    "DEL", "ACR", "ACI", "AUS", "PAN", "HKC", "TCL", "XMI", "VSC", "MSI"
+};
+
+static u32 OemCfgFilterReadBe32(const u8 *p)
+{
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+}
+
+static void OemCfgFilterDecodeEdidPnp(const u8 *b, char out[4])
+{
+    unsigned int v = ((unsigned int)b[8] << 8) | b[9];
+    out[0] = (char)(64 + ((v >> 10) & 0x1F));
+    out[1] = (char)(64 + ((v >> 5) & 0x1F));
+    out[2] = (char)(64 + (v & 0x1F));
+    out[3] = 0;
+}
+
+static void OemCfgFilterEncodeEdidPnp(const char *mfg, u8 *b)
+{
+    unsigned int v = (unsigned int)((mfg[0] - 'A' + 1) << 10) |
+                     (unsigned int)((mfg[1] - 'A' + 1) << 5) |
+                     (unsigned int)(mfg[2] - 'A' + 1);
+    b[8] = (u8)((v >> 8) & 0xFF);
+    b[9] = (u8)(v & 0xFF);
+}
+
+static void OemCfgFilterDeriveEdidVendor(const char *origMfg, char out[4])
+{
+    char material[192];
+    u8 digest[32];
+    u32 h;
+    unsigned int idx, count = (unsigned int)(sizeof(kEdidVendors) / sizeof(kEdidVendors[0]));
+    ULONG m = 0;
+    m = OemCfgFilterAppendStr(material, sizeof(material), m, "hwidlab/edid/v1/vendor:");
+    m = OemCfgFilterAppendStr(material, sizeof(material), m, g_Seed);
+    material[m++] = ':';
+    m = OemCfgFilterAppendStr(material, sizeof(material), m, origMfg);
+    material[m] = 0;
+    OemCfgFilterHashText(material, digest);
+    h = OemCfgFilterReadBe32(digest);
+    idx = h % count;
+    if (strcmp(kEdidVendors[idx], origMfg) == 0) idx = (idx + 1) % count;
+    out[0] = kEdidVendors[idx][0];
+    out[1] = kEdidVendors[idx][1];
+    out[2] = kEdidVendors[idx][2];
+    out[3] = 0;
+}
+
+static unsigned int OemCfgFilterDeriveEdidProduct(const char *origHex4)
+{
+    char material[192];
+    char norm[8];
+    u8 digest[32];
+    unsigned int origProd = 0, prod = 0;
+    int i;
+    ULONG k;
+    if (origHex4 == NULL) return 0;
+    for (k = 0; k < 4 && origHex4[k]; ++k) {
+        int nib = OemCfgFilterHexNibble(origHex4[k]);
+        if (nib < 0) return 0;
+        origProd = (origProd << 4) | (unsigned int)nib;
+        if (origHex4[k] >= 'A' && origHex4[k] <= 'F') norm[k] = (char)(origHex4[k] - 'A' + 'a');
+        else norm[k] = origHex4[k];
+    }
+    if (k != 4) return 0;
+    norm[4] = 0;
+    for (i = 0; i < 64; ++i) {
+        ULONG m = 0;
+        m = OemCfgFilterAppendStr(material, sizeof(material), m, "hwidlab/edid/v1/product:");
+        m = OemCfgFilterAppendStr(material, sizeof(material), m, g_Seed);
+        material[m++] = ':';
+        m = OemCfgFilterAppendStr(material, sizeof(material), m, norm);
+        material[m++] = ':';
+        m = OemCfgFilterAppendUInt(material, sizeof(material), m, (unsigned int)i, 1, 0, 0);
+        material[m] = 0;
+        OemCfgFilterHashText(material, digest);
+        prod = OemCfgFilterReadBe32(digest) & 0xFFFFu;
+        if (prod != 0 && prod != 0xFFFFu && prod != origProd) break;
+    }
+    return prod;
+}
+
+static u32 OemCfgFilterDeriveEdidSerial(const char *origHex8)
+{
+    char material[192];
+    char norm[12];
+    u8 digest[32];
+    u32 orig = 0, val = 0;
+    int i;
+    ULONG k;
+    if (origHex8 == NULL) return 0;
+    for (k = 0; k < 8 && origHex8[k]; ++k) {
+        int nib = OemCfgFilterHexNibble(origHex8[k]);
+        if (nib < 0) return 0;
+        orig = (orig << 4) | (u32)nib;
+        if (origHex8[k] >= 'A' && origHex8[k] <= 'F') norm[k] = (char)(origHex8[k] - 'A' + 'a');
+        else norm[k] = origHex8[k];
+    }
+    if (k != 8) return 0;
+    norm[8] = 0;
+    for (i = 0; i < 64; ++i) {
+        ULONG m = 0;
+        m = OemCfgFilterAppendStr(material, sizeof(material), m, "hwidlab/edid/v1/serial:");
+        m = OemCfgFilterAppendStr(material, sizeof(material), m, g_Seed);
+        material[m++] = ':';
+        m = OemCfgFilterAppendStr(material, sizeof(material), m, norm);
+        material[m++] = ':';
+        m = OemCfgFilterAppendUInt(material, sizeof(material), m, (unsigned int)i, 1, 0, 0);
+        material[m] = 0;
+        OemCfgFilterHashText(material, digest);
+        val = OemCfgFilterReadBe32(digest);
+        if (val != 0 && val != orig) break;
+    }
+    return val;
+}
+
+static void OemCfgFilterBuildEdidTextDescriptor(u8 *d, int tag, const char *text)
+{
+    int i;
+    ULONG n = OemCfgFilterStrLen(text, 13);
+    RtlZeroMemory(d, 18);
+    d[3] = (u8)tag;
+    if (n > 12) n = 12;
+    for (i = 0; i < 13; ++i) d[5 + i] = 0x20;
+    for (i = 0; i < (int)n; ++i) d[5 + i] = (u8)text[i];
+    d[5 + n] = 0x0A;
+}
+
+int OemCfgFilterDeriveMonitorEdidBlock(const u8 *orig, u8 *out)
+{
+    u8 b[128];
+    char origMfg[4], mfg[4];
+    unsigned int origProd, prod;
+    u32 origSerial, serial;
+    char origProdHex[8], origSerialHex[12], nameText[16], serialText[16];
+    char material[192];
+    u8 digest[32];
+    int s, i;
+    int nameDone = 0, serDone = 0;
+    int freeOff[4], freeCount = 0, freeIdx = 0;
+    u8 nameDesc[18], serDesc[18];
+    static const char kSerialAlphabet[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+    if (orig == NULL || out == NULL || !OemCfgFilterSeedValid()) return 0;
+    if (orig[0] != 0x00 || orig[1] != 0xFF || orig[2] != 0xFF || orig[3] != 0xFF ||
+        orig[4] != 0xFF || orig[5] != 0xFF || orig[6] != 0xFF || orig[7] != 0x00) return 0;
+    RtlCopyMemory(b, orig, 128);
+    OemCfgFilterDecodeEdidPnp(orig, origMfg);
+    for (i = 0; i < 3; ++i) if (origMfg[i] < 'A' || origMfg[i] > 'Z') return 0;
+    OemCfgFilterDeriveEdidVendor(origMfg, mfg);
+    OemCfgFilterEncodeEdidPnp(mfg, b);
+    origProd = (unsigned int)orig[10] | ((unsigned int)orig[11] << 8);
+    {
+        ULONG p = 0;
+        origProdHex[0] = 0;
+        p = OemCfgFilterAppendUInt(origProdHex, sizeof(origProdHex), p, origProd, 4, 1, 0);
+        origProdHex[p] = 0;
+    }
+    prod = OemCfgFilterDeriveEdidProduct(origProdHex);
+    b[10] = (u8)(prod & 0xFF);
+    b[11] = (u8)((prod >> 8) & 0xFF);
+    origSerial = (u32)orig[12] | ((u32)orig[13] << 8) | ((u32)orig[14] << 16) | ((u32)orig[15] << 24);
+    {
+        ULONG p = 0;
+        origSerialHex[0] = 0;
+        p = OemCfgFilterAppendUInt(origSerialHex, sizeof(origSerialHex), p, (unsigned int)origSerial, 8, 1, 0);
+        origSerialHex[p] = 0;
+    }
+    serial = OemCfgFilterDeriveEdidSerial(origSerialHex);
+    b[12] = (u8)(serial & 0xFF);
+    b[13] = (u8)((serial >> 8) & 0xFF);
+    b[14] = (u8)((serial >> 16) & 0xFF);
+    b[15] = (u8)((serial >> 24) & 0xFF);
+    {
+        ULONG m = 0;
+        m = OemCfgFilterAppendStr(material, sizeof(material), m, "hwidlab/edid/v1/date:");
+        m = OemCfgFilterAppendStr(material, sizeof(material), m, g_Seed);
+        material[m] = 0;
+        OemCfgFilterHashText(material, digest);
+    }
+    b[16] = (u8)(1 + (digest[0] % 52));
+    b[17] = (u8)((2019 + (digest[1] % 5)) - 1990);
+    {
+        ULONG p = 0, m = 0;
+        p = OemCfgFilterAppendStr(nameText, sizeof(nameText), p, mfg);
+        p = OemCfgFilterAppendUInt(nameText, sizeof(nameText), p, prod & 0xFFFFu, 4, 1, 1);
+        nameText[p] = 0;
+        m = OemCfgFilterAppendStr(material, sizeof(material), m, "hwidlab/edid/v1/serialtext:");
+        m = OemCfgFilterAppendStr(material, sizeof(material), m, g_Seed);
+        material[m++] = ':';
+        m = OemCfgFilterAppendStr(material, sizeof(material), m, origSerialHex);
+        material[m] = 0;
+        OemCfgFilterHashText(material, digest);
+    }
+    for (i = 0; i < 10; ++i) serialText[i] = kSerialAlphabet[digest[i] % 36];
+    serialText[10] = 0;
+    OemCfgFilterBuildEdidTextDescriptor(nameDesc, 0xFC, nameText);
+    OemCfgFilterBuildEdidTextDescriptor(serDesc, 0xFF, serialText);
+    for (s = 0; s < 4; ++s) {
+        int off = 0x36 + 18 * s;
+        if (orig[off] != 0 || orig[off + 1] != 0 || orig[off + 2] != 0) continue;
+        if (orig[off + 3] == 0xFC) {
+            RtlCopyMemory(b + off, nameDesc, 18);
+            nameDone = 1;
+        } else if (orig[off + 3] == 0xFF) {
+            RtlCopyMemory(b + off, serDesc, 18);
+            serDone = 1;
+        } else if (orig[off + 3] == 0x00 || orig[off + 3] == 0x02 || orig[off + 3] == 0x10) {
+            if (freeCount < 4) freeOff[freeCount++] = off;
+        }
+    }
+    if (!nameDone && freeCount > 0) {
+        RtlCopyMemory(b + freeOff[0], nameDesc, 18);
+        nameDone = 1;
+        freeIdx = 1;
+    }
+    if (!serDone && freeIdx < freeCount) {
+        RtlCopyMemory(b + freeOff[freeIdx], serDesc, 18);
+        serDone = 1;
+    }
+    {
+        unsigned int sum = 0;
+        for (i = 0; i < 127; ++i) sum += b[i];
+        b[127] = (u8)((256 - (sum % 256)) % 256);
+    }
+    RtlCopyMemory(out, b, 128);
+    return 1;
+}
+
+int OemCfgFilterPatchMonitorEdidBuffer(u8 *buf, ULONG len)
+{
+    ULONG i;
+    int patched = 0;
+    if (buf == NULL || len < 128 || !OemCfgFilterSeedValid()) return 0;
+    for (i = 0; i + 128 <= len; ++i) {
+        u8 der[128];
+        unsigned int sum = 0;
+        int k;
+        if (!(buf[i] == 0 && buf[i + 1] == 0xFF && buf[i + 2] == 0xFF && buf[i + 3] == 0xFF &&
+              buf[i + 4] == 0xFF && buf[i + 5] == 0xFF && buf[i + 6] == 0xFF && buf[i + 7] == 0)) {
+            continue;
+        }
+        for (k = 0; k < 128; ++k) sum += buf[i + k];
+        if ((sum % 256) != 0) continue;
+        if (OemCfgFilterDerivedEdidSeen(buf + i)) {
+            i += 127;
+            continue;
+        }
+        if (!OemCfgFilterDeriveMonitorEdidBlock(buf + i, der)) continue;
+        OemCfgFilterDerivedEdidRemember(der);
+        if (memcmp(buf + i, der, 128) != 0) {
+            memcpy(buf + i, der, 128);
+            patched++;
+        }
+        i += 127;
+    }
+    return patched;
+}
+
+static int OemCfgFilterParseMonitorId7(const char *s, char outMfg[4], char outProd[8])
+{
+    int i;
+    if (s == NULL) return 0;
+    for (i = 0; i < 3; ++i) {
+        char c = s[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if (c < 'A' || c > 'Z') return 0;
+        outMfg[i] = c;
+    }
+    outMfg[3] = 0;
+    for (i = 0; i < 4; ++i) {
+        char c = s[3 + i];
+        if (!OemCfgFilterIsHexCh(c)) return 0;
+        if (c >= 'a' && c <= 'f') c = (char)(c - 'a' + 'A');
+        outProd[i] = c;
+    }
+    outProd[4] = 0;
+    return 1;
+}
+
+static void OemCfgFilterDeriveMonitorId7(const char *orig7, char out8[8])
+{
+    char omfg[4], oprod[8], mfg[4];
+    unsigned int prod;
+    if (!OemCfgFilterParseMonitorId7(orig7, omfg, oprod)) { out8[0] = 0; return; }
+    OemCfgFilterDeriveEdidVendor(omfg, mfg);
+    prod = OemCfgFilterDeriveEdidProduct(oprod);
+    {
+        ULONG p = 0;
+        p = OemCfgFilterAppendStr(out8, 8, p, mfg);
+        p = OemCfgFilterAppendUInt(out8, 8, p, prod & 0xFFFFu, 4, 1, 1);
+        out8[p < 8 ? p : 7] = 0;
+    }
+}
+
+int OemCfgFilterRewriteMonitorIdAscii(char *buf, ULONG len)
+{
+    ULONG i = 0;
+    int changed = 0;
+    if (buf == NULL || !OemCfgFilterSeedValid()) return 0;
+    while (i + 15 <= len) {
+        ULONG plen = 0;
+        if (OemCfgFilterStartsWithCI(buf + i, "DISPLAY\\", len - i) ||
+            OemCfgFilterStartsWithCI(buf + i, "MONITOR\\", len - i)) {
+            plen = 8;
+        }
+        if (plen == 8) {
+            char orig7[8], repl7[8];
+            ULONG k;
+            for (k = 0; k < 7; ++k) orig7[k] = buf[i + plen + k];
+            orig7[7] = 0;
+            if (OemCfgFilterDerivedMonitorIdSeen(orig7)) {
+                i += plen + 7;
+                continue;
+            }
+            OemCfgFilterDeriveMonitorId7(orig7, repl7);
+            if (OemCfgFilterStrLen(repl7, 8) == 7) {
+                OemCfgFilterDerivedMonitorIdRemember(repl7);
+                for (k = 0; k < 7; ++k) {
+                    if (buf[i + plen + k] != repl7[k]) changed = 1;
+                    buf[i + plen + k] = repl7[k];
+                }
+            }
+            i += plen + 7;
+            continue;
+        }
+        ++i;
+    }
+    return changed;
+}
+
+int OemCfgFilterRewriteMonitorIdWide(WCHAR *buf, ULONG chars)
+{
+    ULONG i = 0;
+    int changed = 0;
+    if (buf == NULL || !OemCfgFilterSeedValid()) return 0;
+    while (i + 15 <= chars) {
+        int disp = 0, mon = 0;
+        ULONG k;
+        for (k = 0; k < 7; ++k) {
+            WCHAR c = OemCfgFilterUpperWide(buf[i + k]);
+            if (c != (WCHAR)"DISPLAY"[k]) break;
+            if (k == 6) disp = 1;
+        }
+        if (!disp) {
+            for (k = 0; k < 7; ++k) {
+                WCHAR c = OemCfgFilterUpperWide(buf[i + k]);
+                if (c != (WCHAR)"MONITOR"[k]) break;
+                if (k == 6) mon = 1;
+            }
+        }
+        if ((disp || mon) && buf[i + 7] == L'\\') {
+            char orig7[8], repl7[8];
+            int ok = 1;
+            for (k = 0; k < 7; ++k) {
+                WCHAR c = buf[i + 8 + k];
+                if (c > 0x7F) { ok = 0; break; }
+                orig7[k] = (char)c;
+            }
+            orig7[7] = 0;
+            if (ok && !OemCfgFilterDerivedMonitorIdSeen(orig7)) {
+                OemCfgFilterDeriveMonitorId7(orig7, repl7);
+                if (OemCfgFilterStrLen(repl7, 8) == 7) {
+                    OemCfgFilterDerivedMonitorIdRemember(repl7);
+                    for (k = 0; k < 7; ++k) {
+                        if (buf[i + 8 + k] != (WCHAR)repl7[k]) changed = 1;
+                        buf[i + 8 + k] = (WCHAR)repl7[k];
+                    }
+                }
+            }
+            i += 16;
+            continue;
+        }
+        ++i;
+    }
+    return changed;
+}
+
+static int OemCfgFilterMapTextReplace(char *buf, ULONG len, const u8 *orig, ULONG origLen,
+                                      const u8 *der, ULONG derLen, int *changed)
+{
+    ULONG i = 0;
+    int hits = 0;
+    if (buf == NULL || origLen == 0 || derLen != origLen || origLen > len) return 0;
+    while (i + origLen <= len) {
+        if (memcmp(buf + i, orig, origLen) == 0) {
+            memcpy(buf + i, der, origLen);
+            *changed = 1;
+            hits++;
+            i += origLen;
+        } else {
+            ++i;
+        }
+    }
+    return hits;
+}
+
+static int OemCfgFilterMapWideReplace(WCHAR *buf, ULONG chars, const u8 *orig, ULONG origLen,
+                                      const u8 *der, ULONG derLen, int *changed)
+{
+    ULONG i;
+    int hits = 0;
+    if (buf == NULL || origLen == 0 || derLen != origLen || origLen > chars) return 0;
+    for (i = 0; i + origLen <= chars; ++i) {
+        ULONG k;
+        int match = 1;
+        for (k = 0; k < origLen; ++k) if (buf[i + k] != (WCHAR)orig[k]) { match = 0; break; }
+        if (match) {
+            for (k = 0; k < origLen; ++k) buf[i + k] = (WCHAR)der[k];
+            *changed = 1;
+            hits++;
+            i += origLen - 1;
+        }
+    }
+    return hits;
+}
+
+static int OemCfgFilterMapBinaryReplace(u8 *buf, ULONG len, const u8 *orig, const u8 *der)
+{
+    ULONG i;
+    int hits = 0;
+    if (buf == NULL || len < 16) return 0;
+    for (i = 0; i + 16 <= len; ++i) {
+        if (memcmp(buf + i, orig, 16) == 0) {
+            memcpy(buf + i, der, 16);
+            hits++;
+            i += 15;
+        }
+    }
+    return hits;
+}
+
+/* Returns number of changed regions/tokens in buf; safe no-op with invalid seed. */
+int OemCfgFilterPatchGpuLiveBuffer(u8 *buf, ULONG len)
+{
+    ULONG i;
+    int changed = 0;
+    if (buf == NULL || len == 0 || !OemCfgFilterSeedValid()) return 0;
+    for (i = 0; i < g_GpuMap.Count; ++i) {
+        const OEMCFG_GPU_MAP_ENTRY *e = &g_GpuMap.Entries[i];
+        if (e->OrigLen == 0 || e->OrigLen > OEMCFG_GPU_MAP_STR_MAX ||
+            e->DerivedLen == 0 || e->DerivedLen > OEMCFG_GPU_MAP_STR_MAX) continue;
+        if (e->Kind == OEMCFG_GPU_MAP_KIND_TEXT || e->Kind == OEMCFG_GPU_MAP_KIND_PCI) {
+            char *s = (char *)buf;
+            int ch = 0;
+            OemCfgFilterMapTextReplace(s, len, e->Orig, e->OrigLen, e->Derived, e->DerivedLen, &ch);
+            if (ch) changed = 1;
+            ch = 0;
+            OemCfgFilterMapWideReplace((WCHAR *)buf, len / 2, e->Orig, e->OrigLen,
+                                       e->Derived, e->DerivedLen, &ch);
+            if (ch) changed = 1;
+        } else if (e->Kind == OEMCFG_GPU_MAP_KIND_UUID && e->OrigLen == 16 && e->DerivedLen == 16) {
+            if (OemCfgFilterMapBinaryReplace(buf, len, e->Orig, e->Derived) > 0) changed = 1;
+        }
+    }
+    if (OemCfgFilterRewriteGpuUuidTokensAscii((char *)buf, len)) changed = 1;
+    if (OemCfgFilterRewriteGpuUuidTokensWide((WCHAR *)buf, len / 2)) changed = 1;
+    if (OemCfgFilterRewriteMonitorIdAscii((char *)buf, len)) changed = 1;
+    if (OemCfgFilterRewriteMonitorIdWide((WCHAR *)buf, len / 2)) changed = 1;
+    if (OemCfgFilterPatchMonitorEdidBuffer(buf, len) > 0) changed = 1;
+    return changed;
+}
+
+/* Parse a PCI text tuple (VEN_xxxx / DEV_xxxx / optional SUBSYS_xxxxxxxx / REV_xx). */
+typedef struct _OEMCFG_PCI_FIELDS {
+    int Valid;
+    int HasSubsys;
+    int HasRev;
+    unsigned int Ven;
+    unsigned int Dev;
+    unsigned int Subsys;   /* 32-bit INFs SUBSYS_<subsysid><subsysven> */
+    unsigned int Rev;
+} OEMCFG_PCI_FIELDS;
+
+static int OemCfgFilterParsePciFields(const char *text, ULONG len, OEMCFG_PCI_FIELDS *f)
+{
+    ULONG i;
+    int devFound = 0;
+    if (f == NULL) return 0;
+    RtlZeroMemory(f, sizeof(*f));
+    if (text == NULL) return 0;
+    for (i = 0; i + 8 <= len; ++i) {
+        if (OemCfgFilterStartsWithCI(text + i, "VEN_", len - i)) {
+            int k; unsigned int v = 0; int ok = 1;
+            for (k = 0; k < 4; ++k) {
+                int nib = OemCfgFilterHexNibble(text[i + 4 + k]);
+                if (nib < 0) { ok = 0; break; }
+                v = (v << 4) | (unsigned int)nib;
+            }
+            if (ok) { f->Ven = v; f->Valid = 1; break; }
+        }
+    }
+    if (!f->Valid) return 0;
+    for (i = i + 1; i + 8 <= len; ++i) {
+        if (OemCfgFilterStartsWithCI(text + i, "DEV_", len - i)) {
+            int k; unsigned int v = 0; int ok = 1;
+            for (k = 0; k < 4; ++k) {
+                int nib = OemCfgFilterHexNibble(text[i + 4 + k]);
+                if (nib < 0) { ok = 0; break; }
+                v = (v << 4) | (unsigned int)nib;
+            }
+            if (ok) { f->Dev = v; devFound = 1; break; }
+        }
+    }
+    if (!devFound) { f->Valid = 0; return 0; }
+    for (i = 0; i + 8 <= len; ++i) {
+        if (OemCfgFilterStartsWithCI(text + i, "SUBSYS_", len - i) && i + 15 <= len) {
+            int k; unsigned int v = 0; int ok = 1;
+            for (k = 0; k < 8; ++k) {
+                int nib = OemCfgFilterHexNibble(text[i + 7 + k]);
+                if (nib < 0) { ok = 0; break; }
+                v = (v << 4) | (unsigned int)nib;
+            }
+            if (ok) { f->Subsys = v; f->HasSubsys = 1; break; }
+        }
+    }
+    for (i = 0; i + 6 <= len; ++i) {
+        if (OemCfgFilterStartsWithCI(text + i, "REV_", len - i) && i + 6 <= len) {
+            int k; unsigned int v = 0; int ok = 1;
+            for (k = 0; k < 2; ++k) {
+                int nib = OemCfgFilterHexNibble(text[i + 4 + k]);
+                if (nib < 0) { ok = 0; break; }
+                v = (v << 4) | (unsigned int)nib;
+            }
+            if (ok) { f->Rev = v; f->HasRev = 1; break; }
+        }
+    }
+    return f->Valid;
+}
+
+static void OemCfgFilterPatchPciBytes(u8 *buf, ULONG len, ULONG offset,
+                                      ULONG fieldOff, const u8 *orig, const u8 *der,
+                                      ULONG fieldLen, int *changed)
+{
+    ULONG k;
+    for (k = 0; k < fieldLen; ++k) {
+        ULONG pos = fieldOff + k;
+        if (pos >= offset && pos < offset + len && pos >= fieldOff && pos < fieldOff + fieldLen) {
+            ULONG bi = pos - offset;
+            if (buf[bi] != der[k]) { buf[bi] = der[k]; *changed = 1; }
+        }
+    }
+    (void)orig;
+}
+
+/* Patch a PCI config read reply for a mapped GPU entry. mapIndex==0xFFFFFFFF
+ * auto-matches using bytes 0..3 when the read covers vendor/device. Returns
+ * non-zero when any byte changed. */
+int OemCfgFilterPatchPciConfigRead(ULONG mapIndex, u8 *buf, ULONG len, ULONG offset)
+{
+    ULONG i;
+    if (buf == NULL || len == 0 || !OemCfgFilterSeedValid()) return 0;
+    if (offset >= 256) return 0;
+    if (len > 4096) len = 4096;
+    if (mapIndex == 0xFFFFFFFFu && (offset != 0 || len < 4)) {
+        ULONG only = 0xFFFFFFFFu, count = 0;
+        for (i = 0; i < g_GpuMap.Count; ++i) {
+            if (g_GpuMap.Entries[i].Kind == OEMCFG_GPU_MAP_KIND_PCI) {
+                only = i;
+                count++;
+            }
+        }
+        if (count == 1) mapIndex = only;
+    }
+    for (i = 0; i < g_GpuMap.Count; ++i) {
+        const OEMCFG_GPU_MAP_ENTRY *e = &g_GpuMap.Entries[i];
+        OEMCFG_PCI_FIELDS of, df;
+        int changed = 0;
+        if (e->Kind != OEMCFG_GPU_MAP_KIND_PCI) continue;
+        if (mapIndex != 0xFFFFFFFFu && i != mapIndex) continue;
+        if (!OemCfgFilterParsePciFields((const char *)e->Orig, e->OrigLen, &of) ||
+            !OemCfgFilterParsePciFields((const char *)e->Derived, e->DerivedLen, &df)) continue;
+        if (mapIndex == 0xFFFFFFFFu) {
+            unsigned int v = 0, d = 0;
+            if (offset != 0 || len < 4) continue;
+            v = (unsigned int)buf[0] | ((unsigned int)buf[1] << 8);
+            d = (unsigned int)buf[2] | ((unsigned int)buf[3] << 8);
+            if (v != of.Ven || d != of.Dev) continue;
+        }
+        {
+            u8 od[4], dd[4], os[4], ds[4], orev[1], drev[1];
+            od[0] = (u8)(of.Ven & 0xFF); od[1] = (u8)((of.Ven >> 8) & 0xFF);
+            od[2] = (u8)(of.Dev & 0xFF); od[3] = (u8)((of.Dev >> 8) & 0xFF);
+            dd[0] = (u8)(df.Ven & 0xFF); dd[1] = (u8)((df.Ven >> 8) & 0xFF);
+            dd[2] = (u8)(df.Dev & 0xFF); dd[3] = (u8)((df.Dev >> 8) & 0xFF);
+            OemCfgFilterPatchPciBytes(buf, len, offset, 0, od, dd, 4, &changed);
+            orev[0] = (u8)(of.Rev & 0xFF);
+            drev[0] = (u8)(df.Rev & 0xFF);
+            if (of.HasRev && df.HasRev) {
+                OemCfgFilterPatchPciBytes(buf, len, offset, 8, orev, drev, 1, &changed);
+            }
+            if (of.HasSubsys && df.HasSubsys) {
+                os[0] = (u8)((of.Subsys >> 16) & 0xFF);
+                os[1] = (u8)((of.Subsys >> 24) & 0xFF);
+                os[2] = (u8)(of.Subsys & 0xFF);
+                os[3] = (u8)((of.Subsys >> 8) & 0xFF);
+                ds[0] = (u8)((df.Subsys >> 16) & 0xFF);
+                ds[1] = (u8)((df.Subsys >> 24) & 0xFF);
+                ds[2] = (u8)(df.Subsys & 0xFF);
+                ds[3] = (u8)((df.Subsys >> 8) & 0xFF);
+                OemCfgFilterPatchPciBytes(buf, len, offset, 0x2C, os, ds, 4, &changed);
+            }
+        }
+        if (changed) return 1;
+    }
+    return 0;
+}
 
 static void OemCfgFilterPatchDescriptor(PVOID Buffer, ULONG Length)
 {
@@ -3975,6 +5136,112 @@ static NTSTATUS OemCfgFilterPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp,
     return STATUS_SUCCESS;
 }
 
+typedef struct _OEMCFG_PCI_READ_CTX {
+    PVOID Buffer;
+    ULONG Length;
+    ULONG Offset;
+    ULONG MapIndex;
+} OEMCFG_PCI_READ_CTX, *POEMCFG_PCI_READ_CTX;
+
+static NTSTATUS OemCfgFilterGpuIoctlComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
+{
+    PIO_STACK_LOCATION sp;
+    ULONG outLen;
+    UNREFERENCED_PARAMETER(DeviceObject);
+    if (Irp->PendingReturned) IoMarkIrpPending(Irp);
+    if (!NT_SUCCESS(Irp->IoStatus.Status) || Irp->AssociatedIrp.SystemBuffer == NULL ||
+        Irp->MdlAddress != NULL) {
+        return STATUS_SUCCESS;
+    }
+    sp = IoGetCurrentIrpStackLocation(Irp);
+    outLen = (ULONG)Irp->IoStatus.Information;
+    if (outLen == 0 && sp != NULL) outLen = sp->Parameters.DeviceIoControl.OutputBufferLength;
+    if (outLen == 0 && sp != NULL) outLen = sp->Parameters.DeviceIoControl.InputBufferLength;
+    if (outLen == 0) return STATUS_SUCCESS;
+    if (outLen > 0x10000) outLen = 0x10000;
+    if ((ULONG_PTR)Context == 2) {
+        if (OemCfgFilterPatchMonitorEdidBuffer((u8 *)Irp->AssociatedIrp.SystemBuffer, outLen) > 0) {
+            InterlockedIncrement((LONG *)&g_Stats.monitor_edid_patched);
+        }
+        if (OemCfgFilterPatchGpuLiveBuffer((u8 *)Irp->AssociatedIrp.SystemBuffer, outLen) > 0) {
+            InterlockedIncrement((LONG *)&g_Stats.monitor_ioctl_patched);
+        }
+    } else if (OemCfgFilterPatchGpuLiveBuffer((u8 *)Irp->AssociatedIrp.SystemBuffer, outLen) > 0) {
+        InterlockedIncrement((LONG *)&g_Stats.gpu_live_patched);
+    }
+    return STATUS_SUCCESS;
+}
+
+typedef struct _OEMCFG_WMI_CTX {
+    PVOID Buffer;
+    ULONG Size;
+} OEMCFG_WMI_CTX, *POEMCFG_WMI_CTX;
+
+static NTSTATUS OemCfgFilterWmiComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
+{
+    POEMCFG_WMI_CTX ctx = (POEMCFG_WMI_CTX)Context;
+    UNREFERENCED_PARAMETER(DeviceObject);
+    if (Irp->PendingReturned) IoMarkIrpPending(Irp);
+    if (ctx != NULL) {
+        if (NT_SUCCESS(Irp->IoStatus.Status) && ctx->Buffer != NULL && ctx->Size > 0) {
+            if (OemCfgFilterPatchMonitorEdidBuffer((u8 *)ctx->Buffer, ctx->Size) > 0) {
+                InterlockedIncrement((LONG *)&g_Stats.monitor_edid_patched);
+            }
+            if (OemCfgFilterPatchGpuLiveBuffer((u8 *)ctx->Buffer, ctx->Size) > 0) {
+                InterlockedIncrement((LONG *)&g_Stats.monitor_ioctl_patched);
+            }
+        }
+        ExFreePoolWithTag(ctx, 'kdiH');
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS OemCfgFilterPnpIdComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
+{
+    PDEVICE_EXTENSION devExt = (PDEVICE_EXTENSION)Context;
+    PIO_STACK_LOCATION sp;
+    UNREFERENCED_PARAMETER(DeviceObject);
+    if (Irp->PendingReturned) IoMarkIrpPending(Irp);
+    if (!NT_SUCCESS(Irp->IoStatus.Status) || devExt == NULL || Irp->IoStatus.Information == 0) {
+        return STATUS_SUCCESS;
+    }
+    sp = IoGetCurrentIrpStackLocation(Irp);
+    if (sp == NULL || sp->MinorFunction != IRP_MN_QUERY_ID) return STATUS_SUCCESS;
+    if (sp->Parameters.QueryId.IdType != BusQueryDeviceID) return STATUS_SUCCESS;
+    {
+        WCHAR *ws = (WCHAR *)(ULONG_PTR)Irp->IoStatus.Information;
+        ULONG chars = 0;
+        while (chars < 512 && ws[chars] != 0) chars++;
+        if (chars > 0 && chars < 512) {
+            if (OemCfgFilterPatchGpuLiveBuffer((u8 *)ws, (chars + 1) * 2) > 0) {
+                if (devExt->Role == OEMCFG_ROLE_MONITOR) {
+                    InterlockedIncrement((LONG *)&g_Stats.monitor_pnp_ids_patched);
+                } else if (devExt->Role == OEMCFG_ROLE_PCI_GPU) {
+                    InterlockedIncrement((LONG *)&g_Stats.gpu_pnp_ids_patched);
+                }
+            }
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS OemCfgFilterPciReadComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
+{
+    POEMCFG_PCI_READ_CTX ctx = (POEMCFG_PCI_READ_CTX)Context;
+    UNREFERENCED_PARAMETER(DeviceObject);
+    if (Irp->PendingReturned) IoMarkIrpPending(Irp);
+    if (ctx != NULL) {
+        if (NT_SUCCESS(Irp->IoStatus.Status) && ctx->Buffer != NULL && ctx->Length > 0) {
+            if (OemCfgFilterPatchPciConfigRead(ctx->MapIndex, (u8 *)ctx->Buffer,
+                                               ctx->Length, ctx->Offset)) {
+                InterlockedIncrement((LONG *)&g_Stats.pci_config_patched);
+            }
+        }
+        ExFreePoolWithTag(ctx, 'kdiH');
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS OemCfgFilterReadComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
 {
     if (Irp->PendingReturned) IoMarkIrpPending(Irp);
@@ -4089,7 +5356,7 @@ static NTSTATUS OemCfgFilterDispatchRead(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         return STATUS_INVALID_DEVICE_REQUEST;
     }
-    if (devExt->IsSpaceport) {
+    if (devExt->Role != OEMCFG_ROLE_DISK) {
         IoSkipCurrentIrpStackLocation(Irp);
         return IoCallDriver(devExt->LowerDeviceObject, Irp);
     }
@@ -4241,6 +5508,38 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
             return Irp->IoStatus.Status;
         }
+        if (code == OEMCFG_IOCTL_GPU_MAP) {
+            ULONG inLen = irpSp->Parameters.DeviceIoControl.InputBufferLength;
+            PVOID sys = Irp->AssociatedIrp.SystemBuffer;
+            NTSTATUS mapStatus = STATUS_INVALID_PARAMETER;
+            if (sys != NULL && inLen >= sizeof(ULONG) && inLen <= sizeof(OEMCFG_GPU_MAP) &&
+                OemCfgFilterSeedValid()) {
+                const OEMCFG_GPU_MAP *src = (const OEMCFG_GPU_MAP *)sys;
+                ULONG n = src->Count, i, kept = 0;
+                if (n > OEMCFG_GPU_MAP_MAX) n = OEMCFG_GPU_MAP_MAX;
+                if (sizeof(ULONG) + n * sizeof(OEMCFG_GPU_MAP_ENTRY) <= inLen) {
+                    for (i = 0; i < n; ++i) {
+                        const OEMCFG_GPU_MAP_ENTRY *e = &src->Entries[i];
+                        if (e->Kind != OEMCFG_GPU_MAP_KIND_TEXT &&
+                            e->Kind != OEMCFG_GPU_MAP_KIND_UUID &&
+                            e->Kind != OEMCFG_GPU_MAP_KIND_PCI) continue;
+                        if (e->OrigLen == 0 || e->OrigLen > OEMCFG_GPU_MAP_STR_MAX ||
+                            e->DerivedLen == 0 || e->DerivedLen > OEMCFG_GPU_MAP_STR_MAX) continue;
+                        if (e->Kind == OEMCFG_GPU_MAP_KIND_UUID &&
+                            (e->OrigLen != 16 || e->DerivedLen != 16)) continue;
+                        RtlCopyMemory(&g_GpuMap.Entries[kept], e, sizeof(*e));
+                        kept++;
+                    }
+                    g_GpuMap.Count = kept;
+                    g_Stats.gpu_map_entries = kept;
+                    mapStatus = STATUS_SUCCESS;
+                }
+            }
+            Irp->IoStatus.Status = mapStatus;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return mapStatus;
+        }
         Irp->IoStatus.Status = STATUS_SUCCESS;
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -4255,6 +5554,25 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
     }
     irpSp = IoGetCurrentIrpStackLocation(Irp);
     code = irpSp->Parameters.DeviceIoControl.IoControlCode;
+    if (devExt->Role == OEMCFG_ROLE_VENDOR_GPU || devExt->Role == OEMCFG_ROLE_MONITOR) {
+        InterlockedIncrement((LONG *)&g_Stats.total_dev_control);
+        if (devExt->Role == OEMCFG_ROLE_MONITOR) {
+            InterlockedIncrement((LONG *)&g_Stats.monitor_ioctls);
+        } else {
+            InterlockedIncrement((LONG *)&g_Stats.gpu_live_ioctls);
+        }
+        if (Irp->MdlAddress == NULL && Irp->AssociatedIrp.SystemBuffer != NULL &&
+            (irpSp->Parameters.DeviceIoControl.OutputBufferLength > 0 ||
+             irpSp->Parameters.DeviceIoControl.InputBufferLength > 0)) {
+            IoCopyCurrentIrpStackLocationToNext(Irp);
+            IoSetCompletionRoutine(Irp, OemCfgFilterGpuIoctlComplete,
+                                   (PVOID)(ULONG_PTR)(devExt->Role == OEMCFG_ROLE_MONITOR ? 2u : 1u),
+                                   TRUE, TRUE, TRUE);
+            return IoCallDriver(devExt->LowerDeviceObject, Irp);
+        }
+        IoSkipCurrentIrpStackLocation(Irp);
+        return IoCallDriver(devExt->LowerDeviceObject, Irp);
+    }
     if (devExt->IsSpaceport) {
         PVOID spContext = NULL;
         InterlockedIncrement((LONG*)&g_Stats.total_dev_control);
@@ -4441,6 +5759,68 @@ static NTSTATUS OemCfgFilterDispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         IoSetCompletionRoutine(Irp, OemCfgFilterPnpRemoveComplete, devExt, TRUE, TRUE, TRUE);
         return IoCallDriver(devExt->LowerDeviceObject, Irp);
     }
+    if (irpSp->MinorFunction == IRP_MN_QUERY_ID &&
+        (devExt->Role == OEMCFG_ROLE_PCI_GPU || devExt->Role == OEMCFG_ROLE_MONITOR)) {
+        IoCopyCurrentIrpStackLocationToNext(Irp);
+        IoSetCompletionRoutine(Irp, OemCfgFilterPnpIdComplete, devExt, TRUE, TRUE, TRUE);
+        return IoCallDriver(devExt->LowerDeviceObject, Irp);
+    }
+    if (irpSp->MinorFunction == IRP_MN_READ_CONFIG &&
+        devExt->Role == OEMCFG_ROLE_PCI_GPU) {
+        ULONG len = irpSp->Parameters.ReadWriteConfig.Length;
+        PVOID buf = irpSp->Parameters.ReadWriteConfig.Buffer;
+        ULONG off = irpSp->Parameters.ReadWriteConfig.Offset;
+        ULONG which = irpSp->Parameters.ReadWriteConfig.WhichSpace;
+        if (len > 0 && len <= 4096 && buf != NULL && which == 0) {
+            POEMCFG_PCI_READ_CTX ctx = (POEMCFG_PCI_READ_CTX)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, sizeof(*ctx), 'kdiH');
+            if (ctx != NULL) {
+                ctx->Buffer = buf;
+                ctx->Length = len;
+                ctx->Offset = off;
+                ctx->MapIndex = devExt->MapIndex;
+                InterlockedIncrement((LONG *)&g_Stats.pci_config_reads);
+                IoCopyCurrentIrpStackLocationToNext(Irp);
+                IoSetCompletionRoutine(Irp, OemCfgFilterPciReadComplete, ctx, TRUE, TRUE, TRUE);
+                return IoCallDriver(devExt->LowerDeviceObject, Irp);
+            }
+        }
+    }
+    IoSkipCurrentIrpStackLocation(Irp);
+    return IoCallDriver(devExt->LowerDeviceObject, Irp);
+}
+
+static NTSTATUS OemCfgFilterDispatchSystemControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    PDEVICE_EXTENSION devExt = (PDEVICE_EXTENSION)DeviceObject->DeviceExtension;
+    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+    if (DeviceObject == g_ControlDevice) {
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+    if (devExt == NULL || devExt->LowerDeviceObject == NULL) {
+        Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    if (devExt->Role == OEMCFG_ROLE_MONITOR || devExt->Role == OEMCFG_ROLE_VENDOR_GPU) {
+        InterlockedIncrement((LONG *)&g_Stats.monitor_ioctls);
+        if (irpSp->Parameters.WMI.Buffer != NULL && irpSp->Parameters.WMI.BufferSize > 0 &&
+            irpSp->Parameters.WMI.BufferSize <= 0x10000) {
+            POEMCFG_WMI_CTX ctx = (POEMCFG_WMI_CTX)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                                    sizeof(*ctx), 'kdiH');
+            if (ctx != NULL) {
+                ctx->Buffer = irpSp->Parameters.WMI.Buffer;
+                ctx->Size = irpSp->Parameters.WMI.BufferSize;
+                IoCopyCurrentIrpStackLocationToNext(Irp);
+                IoSetCompletionRoutine(Irp, OemCfgFilterWmiComplete, ctx, TRUE, TRUE, TRUE);
+                return IoCallDriver(devExt->LowerDeviceObject, Irp);
+            }
+        }
+    }
     IoSkipCurrentIrpStackLocation(Irp);
     return IoCallDriver(devExt->LowerDeviceObject, Irp);
 }
@@ -4499,7 +5879,7 @@ static int OemCfgFilterGuidEqual(const GUID *a, const GUID *b)
 }
 
 static NTSTATUS OemCfgFilterAttachToTarget(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT TargetDevice,
-                                           BOOLEAN IsSpaceport, ULONG Source)
+                                           ULONG Role, ULONG Source)
 {
     PDEVICE_OBJECT filterDevice = NULL;
     PDEVICE_EXTENSION devExt;
@@ -4540,7 +5920,9 @@ static NTSTATUS OemCfgFilterAttachToTarget(PDRIVER_OBJECT DriverObject, PDEVICE_
     }
     devExt = (PDEVICE_EXTENSION)filterDevice->DeviceExtension;
     RtlZeroMemory(devExt, sizeof(*devExt));
-    devExt->IsSpaceport = IsSpaceport;
+    devExt->Role = Role;
+    devExt->IsSpaceport = (Role == OEMCFG_ROLE_SPACEPORT) ? TRUE : FALSE;
+    devExt->MapIndex = 0xFFFFFFFFu;
 
     {
         PDEVICE_OBJECT attached = NULL;
@@ -4562,7 +5944,7 @@ static NTSTATUS OemCfgFilterAttachToTarget(PDRIVER_OBJECT DriverObject, PDEVICE_
 
     KeAcquireSpinLock(&g_AttachTrackLock, &oldIrql);
     added = OemCfgFilterTrackerAdd(&g_AttachTracker, (PVOID)TargetDevice, (PVOID)filterDevice,
-                                   Source, IsSpaceport ? 1u : 0u);
+                                   Source, Role == OEMCFG_ROLE_SPACEPORT ? 1u : 0u);
     KeReleaseSpinLock(&g_AttachTrackLock, oldIrql);
     if (!added) {
         IoDetachDevice(devExt->LowerDeviceObject);
@@ -4573,7 +5955,10 @@ static NTSTATUS OemCfgFilterAttachToTarget(PDRIVER_OBJECT DriverObject, PDEVICE_
     }
 
     InterlockedIncrement(&g_AttachedCount);
-    if (IsSpaceport) InterlockedIncrement((LONG*)&g_Stats.spaceport_attached);
+    if (Role == OEMCFG_ROLE_SPACEPORT) InterlockedIncrement((LONG*)&g_Stats.spaceport_attached);
+    if (Role == OEMCFG_ROLE_PCI_GPU) InterlockedIncrement((LONG*)&g_Stats.pci_attached);
+    if (Role == OEMCFG_ROLE_VENDOR_GPU) InterlockedIncrement((LONG*)&g_Stats.gpu_vendor_attached);
+    if (Role == OEMCFG_ROLE_MONITOR) InterlockedIncrement((LONG*)&g_Stats.monitor_attached);
     if (Source == OEMCFG_ATTACH_SRC_PNP) {
         InterlockedIncrement((LONG*)&g_Stats.attached_dynamic);
         InterlockedIncrement((LONG*)&g_Stats.attached_pnp);
@@ -4587,7 +5972,7 @@ static NTSTATUS OemCfgFilterAttachToTarget(PDRIVER_OBJECT DriverObject, PDEVICE_
 
 NTSTATUS OemCfgFilterAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalDeviceObject)
 {
-    return OemCfgFilterAttachToTarget(DriverObject, PhysicalDeviceObject, FALSE, OEMCFG_ATTACH_SRC_INITIAL);
+    return OemCfgFilterAttachToTarget(DriverObject, PhysicalDeviceObject, OEMCFG_ROLE_DISK, OEMCFG_ATTACH_SRC_INITIAL);
 }
 
 /* Build \Device\HarddiskN\DRN without CRT swprintf. */
@@ -4619,7 +6004,7 @@ static VOID OemCfgFilterBuildDiskName(PULONG DiskNumber, PWCHAR Buffer, ULONG Bu
 }
 
 static BOOLEAN OemCfgFilterAttachUnicode(PDRIVER_OBJECT DriverObject, PUNICODE_STRING name,
-                                         BOOLEAN IsSpaceport, ULONG Source)
+                                         ULONG Role, ULONG Source)
 {
     PFILE_OBJECT fileObject = NULL;
     PDEVICE_OBJECT targetDevice = NULL;
@@ -4629,7 +6014,7 @@ static BOOLEAN OemCfgFilterAttachUnicode(PDRIVER_OBJECT DriverObject, PUNICODE_S
     if (name == NULL || name->Length == 0 || name->Buffer == NULL) return FALSE;
     status = IoGetDeviceObjectPointer(name, FILE_READ_ATTRIBUTES, &fileObject, &targetDevice);
     if (NT_SUCCESS(status) && targetDevice != NULL) {
-        NTSTATUS ast = OemCfgFilterAttachToTarget(DriverObject, targetDevice, IsSpaceport, Source);
+        NTSTATUS ast = OemCfgFilterAttachToTarget(DriverObject, targetDevice, Role, Source);
         if (NT_SUCCESS(ast)) attached = TRUE;
         if (fileObject != NULL) {
             ObDereferenceObject(fileObject);
@@ -4639,11 +6024,11 @@ static BOOLEAN OemCfgFilterAttachUnicode(PDRIVER_OBJECT DriverObject, PUNICODE_S
 }
 
 static BOOLEAN OemCfgFilterAttachName(PDRIVER_OBJECT DriverObject, const WCHAR *nameText,
-                                      BOOLEAN IsSpaceport, ULONG Source)
+                                      ULONG Role, ULONG Source)
 {
     UNICODE_STRING name;
     RtlInitUnicodeString(&name, nameText);
-    return OemCfgFilterAttachUnicode(DriverObject, &name, IsSpaceport, Source);
+    return OemCfgFilterAttachUnicode(DriverObject, &name, Role, Source);
 }
 
 /* Bounded disk-name scan used at load (256) and as a fallback when a PnP
@@ -4662,7 +6047,7 @@ static VOID OemCfgFilterScanDisks(PDRIVER_OBJECT DriverObject, ULONG Limit, ULON
             parsed != n) {
             continue;
         }
-        OemCfgFilterAttachName(DriverObject, nameBuf, FALSE, Source);
+        OemCfgFilterAttachName(DriverObject, nameBuf, OEMCFG_ROLE_DISK, Source);
     }
 }
 
@@ -4672,8 +6057,64 @@ static VOID OemCfgFilterScanDisks(PDRIVER_OBJECT DriverObject, ULONG Limit, ULON
  * keeps probing on a bounded schedule. */
 static BOOLEAN OemCfgFilterAttachSpaceport(PDRIVER_OBJECT DriverObject, ULONG Source)
 {
-    if (OemCfgFilterAttachName(DriverObject, L"\\Device\\spaceport", TRUE, Source)) return TRUE;
-    return OemCfgFilterAttachName(DriverObject, L"\\??\\spaceport", TRUE, Source);
+    if (OemCfgFilterAttachName(DriverObject, L"\\Device\\spaceport", OEMCFG_ROLE_SPACEPORT, Source)) return TRUE;
+    return OemCfgFilterAttachName(DriverObject, L"\\??\\spaceport", OEMCFG_ROLE_SPACEPORT, Source);
+}
+
+static void OemCfgFilterBuildIndexName(WCHAR *out, ULONG cap, const WCHAR *prefix,
+                                       ULONG value, int hex4)
+{
+    ULONG p = 0, i;
+    static const WCHAR kHex[] = L"0123456789ABCDEF";
+    if (cap == 0) return;
+    while (prefix[p] != 0 && p + 1 < cap) { out[p] = prefix[p]; ++p; }
+    if (hex4) {
+        for (i = 0; i < 4 && p + 1 < cap; ++i) {
+            out[p++] = kHex[(value >> (12 - i * 4)) & 0xF];
+        }
+    } else {
+        WCHAR digits[16];
+        ULONG d = 0;
+        if (value == 0) digits[d++] = L'0';
+        while (value > 0 && d < 16) { digits[d++] = (WCHAR)(L'0' + (value % 10)); value /= 10; }
+        while (d > 0 && p + 1 < cap) out[p++] = digits[--d];
+    }
+    out[p] = 0;
+}
+
+/* Attach to PCI/display/monitor and vendor GPU control device objects so PnP
+ * device-ID/read-config queries and vendor/monitor IOCTL/WMI replies can be
+ * patched. Names are tried best-effort; missing devices are harmless and
+ * reported through the gpu/monitor attach counters. */
+static VOID OemCfgFilterAttachGpuMonitor(PDRIVER_OBJECT DriverObject, ULONG Source)
+{
+    ULONG n;
+    static const WCHAR *const kVendorDevices[] = {
+        L"\\Device\\NvRm", L"\\Device\\NvRmApi", L"\\Device\\NvDisplay",
+        L"\\Device\\NvXDC", L"\\Device\\NvPCIFilter", L"\\Device\\NvMini",
+        L"\\Device\\NvKms", L"\\Device\\AMDGPU", L"\\Device\\AmdKmDap",
+        L"\\Device\\DxgKrnl"
+    };
+    WCHAR nameBuf[64];
+    for (n = 0; n < 256; ++n) {
+        OemCfgFilterBuildIndexName(nameBuf, (ULONG)(sizeof(nameBuf) / sizeof(nameBuf[0])),
+                                   L"\\Device\\NTPNP_PCI", n, 1);
+        OemCfgFilterAttachName(DriverObject, nameBuf, OEMCFG_ROLE_PCI_GPU, Source);
+    }
+    for (n = 0; n < 32; ++n) {
+        OemCfgFilterBuildIndexName(nameBuf, (ULONG)(sizeof(nameBuf) / sizeof(nameBuf[0])),
+                                   L"\\Device\\VideoPdo", n, 0);
+        OemCfgFilterAttachName(DriverObject, nameBuf, OEMCFG_ROLE_PCI_GPU, Source);
+        OemCfgFilterBuildIndexName(nameBuf, (ULONG)(sizeof(nameBuf) / sizeof(nameBuf[0])),
+                                   L"\\Device\\Monitor", n, 0);
+        OemCfgFilterAttachName(DriverObject, nameBuf, OEMCFG_ROLE_MONITOR, Source);
+        OemCfgFilterBuildIndexName(nameBuf, (ULONG)(sizeof(nameBuf) / sizeof(nameBuf[0])),
+                                   L"\\Device\\Display", n, 0);
+        OemCfgFilterAttachName(DriverObject, nameBuf, OEMCFG_ROLE_PCI_GPU, Source);
+    }
+    for (n = 0; n < (ULONG)(sizeof(kVendorDevices) / sizeof(kVendorDevices[0])); ++n) {
+        OemCfgFilterAttachName(DriverObject, kVendorDevices[n], OEMCFG_ROLE_VENDOR_GPU, Source);
+    }
 }
 
 static NTSTATUS OemCfgFilterPnpNotify(PVOID NotificationStructure, PVOID Context)
@@ -4713,6 +6154,12 @@ static VOID OemCfgFilterRetryWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
             OemCfgFilterScanDisks(drv, OEMCFG_DISK_SCAN_LIMIT, OEMCFG_ATTACH_SRC_RETRY);
         } else if (g_Stats.spaceport_attached == 0) {
             OemCfgFilterScanDisks(drv, OEMCFG_DISK_SAFETY_SCAN_LIMIT, OEMCFG_ATTACH_SRC_RETRY);
+        }
+        if (g_Stats.gpu_attach_retries < 20 &&
+            (g_Stats.pci_attached == 0 || g_Stats.monitor_attached == 0 ||
+             g_Stats.gpu_vendor_attached == 0)) {
+            InterlockedIncrement((LONG *)&g_Stats.gpu_attach_retries);
+            OemCfgFilterAttachGpuMonitor(drv, OEMCFG_ATTACH_SRC_RETRY);
         }
     }
     InterlockedExchange(&g_RetryWorkPending, 0);
@@ -5013,6 +6460,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     }
     (void)OemCfgFilterApplyProcessorFeatures; /* SharedUserData patch owned by OemCfgRuntime */
     OemCfgFilterInitCpuSpd();
+    {
+        /* Keep the shared board-serial derivation linked for host/vector parity
+         * (runtime map replacement uses the CfgCtl-derived pairs directly). */
+        char probe[4];
+        OemCfgFilterDeriveBoardSerial("", probe, sizeof(probe));
+    }
 
     g_DriverObject = DriverObject;
     OemCfgFilterRawCacheReset();
@@ -5042,6 +6495,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     DriverObject->MajorFunction[IRP_MJ_PNP] = OemCfgFilterDispatchPnp;
     DriverObject->MajorFunction[IRP_MJ_POWER] = OemCfgFilterDispatchPower;
     DriverObject->MajorFunction[IRP_MJ_READ] = OemCfgFilterDispatchRead;
+    DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = OemCfgFilterDispatchSystemControl;
 
     {
         WCHAR ctlName[17];
@@ -5087,6 +6541,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     if (!NT_SUCCESS(status)) g_PnpNotifyEntry = NULL;
     g_Stats.pnp_notify_registered = (g_PnpNotifyEntry != NULL) ? 1u : 0u;
     OemCfgFilterAttachSpaceport(DriverObject, OEMCFG_ATTACH_SRC_INITIAL);
+    OemCfgFilterAttachGpuMonitor(DriverObject, OEMCFG_ATTACH_SRC_INITIAL);
     if (g_Stats.spaceport_attached == 0 || g_PnpNotifyEntry == NULL) {
         g_RetryWorkItem = IoAllocateWorkItem(g_ControlDevice);
         if (g_RetryWorkItem != NULL) {

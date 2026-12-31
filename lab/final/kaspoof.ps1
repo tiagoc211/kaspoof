@@ -65,6 +65,7 @@ $MacSpoof = Join-Path $Repo 'lab\netcfg.ps1'
 $HwidJournal = 'C:\ProgramData\OemCfg\cfg-journal.dat'
 $MacJournal = 'C:\ProgramData\OemCfg\netcfg-journal.dat'
 $EdidJournal = 'C:\ProgramData\OemCfg\edid-journal.dat'
+$GpuLiveMap = 'C:\ProgramData\OemCfg\gpu-live-map.dat'
 $ProcJournal = 'C:\ProgramData\OemCfg\procctl-journal.dat'
 $ProcCtl = 'C:\ProgramData\OemCfg\procctl.exe'
 $EdidScript = Join-Path $Repo 'lab\edid-override.ps1'
@@ -1303,6 +1304,7 @@ function Get-StatusReport {
            ' data=' + $(if ($verState.data_present) { $verState.data_version } else { 'missing' }) +
            ' mixed=' + [bool]$verState.mixed + ' stamps_present=' + [bool]$verState.stamps_present)
     $L.Add('posture  : ac_compatible=' + [bool]$postureState.ac_compatible + ' warnings=' + (@($postureState.warnings) -join ',') + ' (honest; no fake compliance)')
+    $L.Add('gpu_live : map=' + $(if (Test-Path -LiteralPath $GpuLiveMap) { 'present' } else { 'absent' }) + ' kernel_hooks=edid+pnp_id+pci_config+vendor_ioctl (runtime filter after load-driver)')
     $L.Add('unified  : ' + $(if ($unified) { 'YES' } else { 'NO' }))
     $L.Add('missing  : ' + $(if ($missingReport.Count -gt 0) { ($missingReport -join ',') } else { 'none' }))
     if ($macState.exists -and -not $macState.valid) { $L.Add('warnings : mac_journal=' + $(if ($macState.empty) { 'empty' } else { 'corrupt' }) + ' ignored=True (not an active layer)') }
@@ -1346,7 +1348,13 @@ function Get-StatusReport {
     } catch { }
     try {
         $gpu = Get-CimInstance Win32_VideoController -ErrorAction Stop | Select-Object -First 1
-        $L.Add('gpu      : ' + $gpu.Name + ' / ' + $gpu.AdapterCompatibility)
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $h = { param($t) ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes([string]$t))) -replace '-', '').ToLower().Substring(0, 8) }
+            $L.Add('gpu      : name_sha8=' + (& $h $gpu.Name) + ' compat_sha8=' + (& $h $gpu.AdapterCompatibility) +
+                ' driver_sha8=' + (& $h $gpu.DriverVersion) + ' pnp_sha8=' + (& $h $gpu.PNPDeviceID) +
+                ' (hashes only; live kernel filter covers GPU/monitor queries after load-driver)')
+        } finally { $sha.Dispose() }
     } catch { }
     try {
         $cpuWmi = Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1
@@ -1779,6 +1787,8 @@ function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
     if ($cfgRestoreRc -ne 0) {
         throw ('cfgctl restore incomplete (journal kept, rc=' + $cfgRestoreRc + '); re-run restore after resolving the failure: ' + $cfgRestoreTail)
     }
+    if (Test-Path -LiteralPath $GpuLiveMap) { Remove-Item -LiteralPath $GpuLiveMap -Force -ErrorAction SilentlyContinue }
+    $log.Add('[gpu-live] map_removed=' + (-not (Test-Path -LiteralPath $GpuLiveMap)))
     return ($log -join [Environment]::NewLine)
 }
 
@@ -1953,6 +1963,14 @@ function Clear-DeepTraces {
             }
         } catch { }
         $done.Add('setup_pnp_values_removed=' + $pnpRemoved + ' remaining=' + $pnpKept)
+    }
+    if (Test-Path -LiteralPath $GpuLiveMap) {
+        if (Test-Path -LiteralPath $HwidJournal) {
+            $done.Add('gpu_live_map_removed=skipped_active_journal')
+        } else {
+            Remove-Item -LiteralPath $GpuLiveMap -Force -ErrorAction SilentlyContinue
+            $done.Add('gpu_live_map_removed=' + (-not (Test-Path -LiteralPath $GpuLiveMap)))
+        }
     }
     # Targeted network identity copies: DHCP cache, NDI keyword default,
     # DHCPv6 DUID, NetworkList signature gateway MAC/DNS suffix. Idempotent and
@@ -2813,7 +2831,7 @@ function Get-NewIdentityPlan([string]$SeedIn) {
     $L.Add('plan_4=SMBIOS ESP config -> mode=patch seed_present=True (active after restart)')
     $ap = @(Get-SpoofAdapterNames | Where-Object { Get-NetAdapter -Name $_ -ErrorAction SilentlyContinue })
     $L.Add('plan_5=mac-spoof apply on adapters=' + $(if ($ap.Count) { $ap -join ',' } else { '(none present)' }))
-    $L.Add('plan_6=EDID override (monitor identity, block 0) + Enum\DISPLAY value/orphan-key scrub seed_present=True (active PnP key path/kernel ID residual)')
+    $L.Add('plan_6=EDID override (monitor identity, block 0) + Enum\DISPLAY value/binary-cache/orphan scrub + gpu-live-map for kernel EDID/PNP-ID/PCI-config/vendor-IOCTL hooks seed_present=True (active boot key path remains kernel-enumerated)')
     if (Test-Path -LiteralPath $DiskLoader) { $L.Add('plan_7=after restart: run manual OemCfgLoader load (BYOVD runtime disk filter, Phase 2)') }
     $L.Add('reboot_required=True')
     return ($L -join [Environment]::NewLine)

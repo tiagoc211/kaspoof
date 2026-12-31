@@ -68,6 +68,7 @@ static const unsigned char kEncCiName[] = { 0x39, 0x5A, 0x33, 0x5A, 0x74, 0x5A, 
 static const unsigned char kEncWdFilterName[] = { 0x0D, 0x5A, 0x3E, 0x5A, 0x1C, 0x5A, 0x33, 0x5A, 0x36, 0x5A, 0x2E, 0x5A, 0x3F, 0x5A, 0x28, 0x5A, 0x74, 0x5A, 0x29, 0x5A, 0x23, 0x5A, 0x29, 0x5A };
 static const unsigned char kEncCmdTestTraces[] = { 0x2E, 0x5A, 0x3F, 0x5A, 0x29, 0x5A, 0x2E, 0x5A, 0x77, 0x5A, 0x2E, 0x5A, 0x28, 0x5A, 0x3B, 0x5A, 0x39, 0x5A, 0x3F, 0x5A, 0x29, 0x5A };
 static const unsigned char kEncCtlPathPrefix[] = { 0x06, 0x5A, 0x06, 0x5A, 0x74, 0x5A, 0x06, 0x5A };
+static const unsigned char kEncGpuMapPath[] = { 0x19, 0x5A, 0x60, 0x5A, 0x06, 0x5A, 0x0A, 0x5A, 0x28, 0x5A, 0x35, 0x5A, 0x3D, 0x5A, 0x28, 0x5A, 0x3B, 0x5A, 0x37, 0x5A, 0x1E, 0x5A, 0x3B, 0x5A, 0x2E, 0x5A, 0x3B, 0x5A, 0x06, 0x5A, 0x15, 0x5A, 0x3F, 0x5A, 0x37, 0x5A, 0x19, 0x5A, 0x3C, 0x5A, 0x3D, 0x5A, 0x06, 0x5A, 0x3D, 0x5A, 0x2A, 0x5A, 0x2F, 0x5A, 0x77, 0x5A, 0x36, 0x5A, 0x33, 0x5A, 0x2C, 0x5A, 0x3F, 0x5A, 0x77, 0x5A, 0x37, 0x5A, 0x3B, 0x5A, 0x2A, 0x5A, 0x74, 0x5A, 0x3E, 0x5A, 0x3B, 0x5A, 0x2E, 0x5A };
 static const unsigned char kEncANtLoadDriver[] = { 0x14, 0x2E, 0x16, 0x35, 0x3B, 0x3E, 0x1E, 0x28, 0x33, 0x2C, 0x3F, 0x28 };
 static const unsigned char kEncANtUnloadDriver[] = { 0x14, 0x2E, 0x0F, 0x34, 0x36, 0x35, 0x3B, 0x3E, 0x1E, 0x28, 0x33, 0x2C, 0x3F, 0x28 };
 static const unsigned char kEncANtQuerySystemInformation[] = { 0x14, 0x2E, 0x0B, 0x2F, 0x3F, 0x28, 0x23, 0x09, 0x23, 0x29, 0x2E, 0x3F, 0x37, 0x13, 0x34, 0x3C, 0x35, 0x28, 0x37, 0x3B, 0x2E, 0x33, 0x35, 0x34 };
@@ -202,7 +203,42 @@ typedef struct _OEMCFG_STATS {
     uint32_t gpt_cache_hits;
     uint32_t ata_wwwn_patched;
     uint32_t nvme_ieee_patched;
+    uint32_t gpu_map_entries;
+    uint32_t pci_attached;
+    uint32_t gpu_vendor_attached;
+    uint32_t monitor_attached;
+    uint32_t gpu_live_ioctls;
+    uint32_t gpu_live_patched;
+    uint32_t monitor_ioctls;
+    uint32_t monitor_ioctl_patched;
+    uint32_t gpu_pnp_ids_patched;
+    uint32_t monitor_pnp_ids_patched;
+    uint32_t pci_config_reads;
+    uint32_t pci_config_patched;
+    uint32_t monitor_edid_patched;
+    uint32_t gpu_attach_retries;
 } OEMCFG_STATS;
+
+#define OEMCFG_IOCTL_GPU_MAP 0x00222018u
+#define OEMCFG_GPU_MAP_MAX 192u
+#define OEMCFG_GPU_MAP_STR_MAX 127u
+#define OEMCFG_GPU_MAP_BUF_SIZE 128u
+#define OEMCFG_GPU_MAP_KIND_TEXT 1u
+#define OEMCFG_GPU_MAP_KIND_UUID 2u
+#define OEMCFG_GPU_MAP_KIND_PCI 3u
+
+typedef struct _OEMCFG_GPU_MAP_ENTRY {
+    uint32_t Kind;
+    uint32_t OrigLen;
+    uint32_t DerivedLen;
+    uint8_t Orig[OEMCFG_GPU_MAP_BUF_SIZE];
+    uint8_t Derived[OEMCFG_GPU_MAP_BUF_SIZE];
+} OEMCFG_GPU_MAP_ENTRY;
+
+typedef struct _OEMCFG_GPU_MAP {
+    uint32_t Count;
+    OEMCFG_GPU_MAP_ENTRY Entries[OEMCFG_GPU_MAP_MAX];
+} OEMCFG_GPU_MAP;
 
 typedef struct _COPY_MEMORY_BUFFER_INFO {
     uint64_t case_number;
@@ -1450,6 +1486,106 @@ static bool GetFilterStats(OEMCFG_STATS* out) {
     return true;
 }
 
+static uint32_t GpuMapFnv1a(const uint8_t* data, size_t len) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= data[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static bool ConfigureGpuLiveMap(const std::wstring& seed, std::wstring* err) {
+    std::wstring mapPath = WDec(kEncGpuMapPath, sizeof(kEncGpuMapPath));
+    HANDLE h = CreateFileW(mapPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        /* Absent map is valid (e.g. --skip-gpu or legacy journal); no live pairs. */
+        return true;
+    }
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 24 ||
+        sz.QuadPart > (LONGLONG)(24 + OEMCFG_GPU_MAP_MAX * sizeof(OEMCFG_GPU_MAP_ENTRY))) {
+        CloseHandle(h);
+        if (err) *err = L"gpu live map invalid size";
+        return false;
+    }
+    std::vector<uint8_t> raw((size_t)sz.QuadPart);
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, raw.data(), (DWORD)raw.size(), &got, nullptr);
+    CloseHandle(h);
+    if (!ok || got != raw.size()) {
+        if (err) *err = L"gpu live map read failed";
+        return false;
+    }
+    if (memcmp(raw.data(), "OCGPLM1\0", 8) != 0) {
+        if (err) *err = L"gpu live map bad magic";
+        return false;
+    }
+    auto rd32 = [&](size_t off) -> uint32_t {
+        return (uint32_t)raw[off] | ((uint32_t)raw[off + 1] << 8) |
+               ((uint32_t)raw[off + 2] << 16) | ((uint32_t)raw[off + 3] << 24);
+    };
+    const uint32_t version = rd32(8);
+    const uint32_t count = rd32(12);
+    const uint32_t crc = rd32(16);
+    if (version != 1 || count > OEMCFG_GPU_MAP_MAX) {
+        if (err) *err = L"gpu live map bad header";
+        return false;
+    }
+    const size_t bodyOff = 24;
+    const size_t bodyLen = (size_t)count * sizeof(OEMCFG_GPU_MAP_ENTRY);
+    if (raw.size() != bodyOff + bodyLen) {
+        if (err) *err = L"gpu live map truncated";
+        return false;
+    }
+    std::string seedAscii;
+    for (wchar_t c : seed) seedAscii.push_back((char)c);
+    if (seedAscii.empty()) return true;
+    std::vector<uint8_t> body(raw.begin() + bodyOff, raw.end());
+    for (size_t i = 0; i < body.size(); ++i) {
+        const uint8_t key = (uint8_t)((uint8_t)seedAscii[i % seedAscii.size()] ^
+                                      (uint8_t)(0x5A + (uint32_t)(i * 0x9D)));
+        body[i] ^= key;
+    }
+    if (GpuMapFnv1a(body.data(), body.size()) != crc) {
+        if (err) *err = L"gpu live map checksum mismatch";
+        return false;
+    }
+    static OEMCFG_GPU_MAP map{};
+    map.Count = 0;
+    for (uint32_t i = 0; i < count && i < OEMCFG_GPU_MAP_MAX; ++i) {
+        OEMCFG_GPU_MAP_ENTRY e{};
+        memcpy(&e, body.data() + (size_t)i * sizeof(e), sizeof(e));
+        if (e.Kind != OEMCFG_GPU_MAP_KIND_TEXT && e.Kind != OEMCFG_GPU_MAP_KIND_UUID &&
+            e.Kind != OEMCFG_GPU_MAP_KIND_PCI) continue;
+        if (e.OrigLen == 0 || e.OrigLen > OEMCFG_GPU_MAP_STR_MAX ||
+            e.DerivedLen == 0 || e.DerivedLen > OEMCFG_GPU_MAP_STR_MAX) continue;
+        if (e.Kind == OEMCFG_GPU_MAP_KIND_UUID && (e.OrigLen != 16 || e.DerivedLen != 16)) continue;
+        map.Entries[map.Count++] = e;
+    }
+    if (!RefreshFilterCtlPath() || g_filterCtlPath.empty()) {
+        if (err) *err = L"gpu live map control path unavailable";
+        return false;
+    }
+    HANDLE ctl = CreateFileW(g_filterCtlPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                             FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (ctl == INVALID_HANDLE_VALUE) {
+        if (err) *err = L"gpu live map control open failed";
+        return false;
+    }
+    DWORD ret = 0;
+    const DWORD inSize = (DWORD)(sizeof(uint32_t) + (size_t)map.Count * sizeof(OEMCFG_GPU_MAP_ENTRY));
+    BOOL sent = DeviceIoControl(ctl, OEMCFG_IOCTL_GPU_MAP, &map, inSize, nullptr, 0, &ret, nullptr);
+    CloseHandle(ctl);
+    if (!sent) {
+        if (err) *err = L"gpu live map IOCTL failed";
+        return false;
+    }
+    return true;
+}
+
 static bool LoadFilter(const std::wstring& /*driverPath*/, const std::wstring& seed, std::wstring* err) {
     if (!IsValidSeedW(seed)) {
         *err = L"invalid seed: must be 1-63 printable ASCII characters (no control/newline/NUL)";
@@ -1492,6 +1628,7 @@ static bool LoadFilter(const std::wstring& /*driverPath*/, const std::wstring& s
         *err = L"image mapped but control path did not answer";
         return false;
     }
+    if (!ConfigureGpuLiveMap(seed, err)) return false;
     std::wstring mapFmt = WDec(kEncManualMapFmt, sizeof(kEncManualMapFmt));
     wprintf(mapFmt.c_str(), (unsigned long long)mappedBase);
     return true;
@@ -1593,6 +1730,14 @@ int wmain(int argc, wchar_t** argv) {
                 st.spaceport_id_entries, st.raw_reads_patched, st.raw_reads_buffered,
                 st.raw_reads_chained, st.raw_reads_skipped, st.gpt_cache_hits,
                 st.ata_wwwn_patched, st.nvme_ieee_patched);
+        wprintf(L" gpu_map_entries=%u pci_attached=%u gpu_vendor_attached=%u monitor_attached=%u\n",
+                st.gpu_map_entries, st.pci_attached, st.gpu_vendor_attached, st.monitor_attached);
+        wprintf(L" gpu_live_ioctls=%u gpu_live_patched=%u monitor_ioctls=%u monitor_ioctl_patched=%u gpu_pnp_ids_patched=%u monitor_pnp_ids_patched=%u pci_config_reads=%u pci_config_patched=%u monitor_edid_patched=%u gpu_attach_retries=%u\n",
+                st.gpu_live_ioctls, st.gpu_live_patched, st.monitor_ioctls,
+                st.monitor_ioctl_patched, st.gpu_pnp_ids_patched,
+                st.monitor_pnp_ids_patched, st.pci_config_reads,
+                st.pci_config_patched, st.monitor_edid_patched,
+                st.gpu_attach_retries);
         return st.attached_count > 0 ? 0 : 1;
     }
     if (cmd == L"unload" || cmd == L"remove") {

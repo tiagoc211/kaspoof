@@ -45,11 +45,15 @@
 //             GPU-<uuid> strings and UUID/GUID values in display Enum/class/
 //             device keys (incl. UserModeDriverGUID) plus NVIDIA Global
 //             ClientUUID/PersistenceIdentifier/ChipsetMatchID caches, all
-//             journaled/restored and re-scrubbed after boot. The live UUID
-//             queried from the graphics kernel driver/DXGI remains residual.
-//             The instance key path (kernel PNPDeviceID), Driver/Service/
-//             ClassGUID binding, DriverVersion/DriverDate stay unchanged so
-//             driver enumeration keeps working.
+//             journaled/restored and re-scrubbed after boot. Board serial and
+//             DriverVersion/DriverDate metadata copies are derived too; on
+//             unwritable/protected keys DriverVersion/DriverDate stay unchanged.
+//             The live UUID queried from the graphics kernel driver/DXGI/vendor
+//             IOCTLs is covered by the runtime OemCfgFilter hooks via
+//             gpu-live-map.dat; the instance key path (kernel PNPDeviceID) and
+//             Driver/Service/ClassGUID binding remain binding-safe and active
+//             boot-enumerated paths stay residual until re-enumeration; opaque
+//             vendor firmware identifiers stay residual.
 //   diskpnp   DiskDrive-class PnP device instances (Enum\SCSI\* with ClassGUID
 //             {4d36e967-...}): FriendlyName -> disk "product" field token
 //             (same derivation as OemCfgFilter's StorageDeviceProperty ProductId
@@ -4365,6 +4369,264 @@ std::string DeriveGpuVbiosTextValue(const std::string& seed, const std::wstring&
     return DeriveGpuBiosVersion(seed, original);
 }
 
+// Live GPU identity metadata (v5.1): board serial, driver version and driver
+// date are derived format-preservingly so registry, WMI (Win32_VideoController),
+// DXGI/D3DKMT registry caches and vendor user-mode caches that read these
+// registry fields agree. The same strings are added to the obfuscated
+// gpu-live-map.dat consumed by OemCfgFilter for live vendor-API replies.
+bool EncodeStringLikeBytes(const RegValue& original, const std::wstring& newText,
+                           DWORD& outType, Bytes& outData);
+
+bool IsGpuBoardSerialValueName(const std::wstring& name) {
+    std::wstring norm;
+    norm.reserve(name.size());
+    for (wchar_t c : name) {
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+        if (c == L' ' || c == L'_' || c == L'-' || c == L'.') continue;
+        norm.push_back(c);
+    }
+    return norm == L"boardserial" || norm == L"boardserialnumber" ||
+           norm == L"gpuserial" || norm == L"gpusn" ||
+           norm == L"gpuserialnumber" || norm == L"serialnumber" ||
+           norm == L"adapterserial" || norm == L"adapterserialnumber" ||
+           norm == L"hardwareinformationserial" ||
+           norm == L"hardwareinformationboardserialnumber" ||
+           norm == L"hardwareinformationadapterserial";
+}
+
+const wchar_t* const kGpuDriverVersionValueName = L"Driver" L"Version";
+const wchar_t* const kGpuDriverDateValueName = L"Driver" L"Date";
+
+bool IsGpuDriverVersionValueName(const std::wstring& name) {
+    std::wstring norm;
+    norm.reserve(name.size());
+    for (wchar_t c : name) {
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+        if (c == L' ' || c == L'_' || c == L'-' || c == L'.') continue;
+        norm.push_back(c);
+    }
+    return norm == L"driverversion" || norm == L"driverdate" ||
+           norm == L"driverdatedata" || norm == L"driverdatestamp";
+}
+
+bool IsGpuMetadataValueName(const std::wstring& name) {
+    return IsGpuBoardSerialValueName(name) || IsGpuDriverVersionValueName(name);
+}
+
+std::string DeriveGpuBoardSerial(const std::string& seed, const std::string& original) {
+    if (original.empty()) return original;
+    return DeriveGpuFormatPreserving(seed, "gpu-board-serial", original);
+}
+
+// Dotted numeric driver version (e.g. 32.0.15.8180) keeps the exact group
+// count/width/punctuation and derives plausible numeric groups from the seed.
+std::string DeriveGpuDriverVersion(const std::string& seed, const std::string& original) {
+    if (original.empty()) return original;
+    struct Group { size_t pos; size_t len; };
+    std::vector<Group> groups;
+    size_t i = 0;
+    bool shapeOk = true;
+    while (i < original.size()) {
+        if (original[i] < '0' || original[i] > '9') { shapeOk = false; break; }
+        size_t a = i;
+        while (i < original.size() && original[i] >= '0' && original[i] <= '9') ++i;
+        if (i - a > 5 || groups.size() >= 8) { shapeOk = false; break; }
+        groups.push_back(Group{a, i - a});
+        if (i < original.size()) {
+            if (original[i] != '.' && original[i] != ',') { shapeOk = false; break; }
+            ++i;
+            if (i == original.size()) { shapeOk = false; break; }
+        }
+    }
+    if (!shapeOk || groups.size() < 2) {
+        return DeriveGpuFormatPreserving(seed, "gpu-driver-version", original);
+    }
+    static const char* digits = "0123456789";
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        std::string input = "hwidlab/gpu-live/v1/driver-version:" + seed + ":" + original;
+        if (attempt > 0) input += ":" + std::to_string(attempt);
+        const Hash32 h = Sha256(input);
+        std::string out = original;
+        size_t byteIdx = 0;
+        auto nextByte = [&]() -> unsigned int {
+            if (byteIdx >= h.size()) return 0x5Au;
+            return static_cast<unsigned int>(h[byteIdx++]);
+        };
+        for (size_t g = 0; g < groups.size(); ++g) {
+            const size_t len = groups[g].len;
+            for (size_t k = 0; k < len; ++k) {
+                const unsigned int b = nextByte();
+                unsigned int d;
+                if (g == 0 && k == 0 && len >= 2) {
+                    d = 2u + (b % 2u);  // 2..3 for modern Windows GPU drivers
+                } else {
+                    d = b % 10u;
+                }
+                out[groups[g].pos + k] = digits[d];
+            }
+        }
+        if (out != original) return out;
+    }
+    return DeriveGpuFormatPreserving(seed, "gpu-driver-version", original);
+}
+
+// Driver date (M-D-YYYY / MM/DD/YYYY / YYYY-MM-DD) derives a plausible
+// 2019..2024 date preserving separators and zero-padding.
+std::string DeriveGpuDriverDate(const std::string& seed, const std::string& original) {
+    if (original.empty()) return original;
+    size_t pos[3] = {0, 0, 0};
+    size_t len[3] = {0, 0, 0};
+    char sep1 = 0, sep2 = 0;
+    bool found = false;
+    size_t start = 0, end = 0;
+    for (size_t i = 0; i < original.size() && !found; ++i) {
+        if (!IsAsciiDigitCh(original[i])) continue;
+        if (i > 0 && IsAsciiDigitCh(original[i - 1])) continue;
+        size_t a = i;
+        while (a < original.size() && IsAsciiDigitCh(original[a])) ++a;
+        const size_t l1 = a - i;
+        if (l1 < 1 || l1 > 4 || a >= original.size()) continue;
+        const char s1 = original[a];
+        if (s1 != '/' && s1 != '-' && s1 != '.') continue;
+        size_t b = a + 1;
+        const size_t bStart = b;
+        while (b < original.size() && IsAsciiDigitCh(original[b])) ++b;
+        const size_t l2 = b - bStart;
+        if (l2 < 1 || l2 > 2 || b >= original.size()) continue;
+        const char s2 = original[b];
+        if (s2 != s1) continue;
+        size_t c = b + 1;
+        const size_t cStart = c;
+        while (c < original.size() && IsAsciiDigitCh(original[c])) ++c;
+        const size_t l3 = c - cStart;
+        if (l3 < 2 || l3 > 4) continue;
+        start = i; end = c;
+        pos[0] = i; len[0] = l1;
+        pos[1] = bStart; len[1] = l2;
+        pos[2] = cStart; len[2] = l3;
+        sep1 = s1; sep2 = s2;
+        found = true;
+    }
+    if (!found) return DeriveGpuFormatPreserving(seed, "gpu-driver-date", original);
+    int yearIdx = -1;
+    if (len[0] == 4 && len[1] <= 2 && len[2] <= 2) yearIdx = 0;
+    else if (len[2] >= 2 && len[2] <= 4 && len[0] <= 2 && len[1] <= 2) yearIdx = 2;
+    if (yearIdx < 0) return DeriveGpuFormatPreserving(seed, "gpu-driver-date", original);
+    const int monthIdx = (yearIdx == 0) ? 1 : 0;
+    const int dayIdx = (yearIdx == 0) ? 2 : 1;
+    uint32_t origYear = 0, origMonth = 0, origDay = 0;
+    if (!ReadDateDigits(original, pos[yearIdx], len[yearIdx], origYear) ||
+        !ReadDateDigits(original, pos[monthIdx], len[monthIdx], origMonth) ||
+        !ReadDateDigits(original, pos[dayIdx], len[dayIdx], origDay) ||
+        len[yearIdx] == 3) {
+        return DeriveGpuFormatPreserving(seed, "gpu-driver-date", original);
+    }
+    auto fmtPart = [](uint32_t value, size_t width) -> std::string {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%0*u", static_cast<int>(width), static_cast<unsigned>(value));
+        return std::string(buf);
+    };
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        std::string input = "hwidlab/gpu-live/v1/driver-date:" + seed + ":" + original;
+        if (attempt > 0) input += ":" + std::to_string(attempt);
+        const Hash32 h = Sha256(input);
+        const uint32_t y = (len[yearIdx] == 4) ? (2019u + (static_cast<uint32_t>(h[0]) % 6u))
+                                               : (19u + (static_cast<uint32_t>(h[0]) % 6u));
+        const uint32_t mo = 1u + (static_cast<uint32_t>(h[1]) % 12u);
+        const uint32_t d = 1u + (static_cast<uint32_t>(h[2]) % 28u);
+        std::string out = original.substr(0, start);
+        std::string groups[3];
+        groups[yearIdx] = fmtPart(y, len[yearIdx]);
+        groups[monthIdx] = fmtPart(mo, len[monthIdx]);
+        groups[dayIdx] = fmtPart(d, len[dayIdx]);
+        out += groups[0];
+        out.push_back(sep1);
+        out += groups[1];
+        out.push_back(sep2);
+        out += groups[2];
+        out += original.substr(end);
+        if (out != original) return out;
+    }
+    return DeriveGpuFormatPreserving(seed, "gpu-driver-date", original);
+}
+
+bool DeriveGpuDriverDateFileTime(const std::string& seed, uint64_t original, uint64_t& out) {
+    FILETIME ft{};
+    ft.dwLowDateTime = static_cast<DWORD>(original & 0xFFFFFFFFULL);
+    ft.dwHighDateTime = static_cast<DWORD>(original >> 32);
+    SYSTEMTIME st{};
+    if (!FileTimeToSystemTime(&ft, &st)) return false;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        std::string input = "hwidlab/gpu-live/v1/driver-date-ft:" + seed + ":" +
+                            std::to_string(original);
+        if (attempt > 0) input += ":" + std::to_string(attempt);
+        const Hash32 h = Sha256(input);
+        SYSTEMTIME n = st;
+        n.wYear = static_cast<WORD>(2019u + (static_cast<uint32_t>(h[0]) % 6u));
+        n.wMonth = static_cast<WORD>(1u + (static_cast<uint32_t>(h[1]) % 12u));
+        n.wDay = static_cast<WORD>(1u + (static_cast<uint32_t>(h[2]) % 28u));
+        FILETIME nf{};
+        if (!SystemTimeToFileTime(&n, &nf)) continue;
+        const uint64_t v = (static_cast<uint64_t>(nf.dwHighDateTime) << 32) | nf.dwLowDateTime;
+        if (v != original) {
+            out = v;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool BuildDerivedGpuMetadataData(const std::string& seedUtf8, const std::wstring& name,
+                                 const RegValue& original, DWORD& outType, Bytes& outData) {
+    if (!original.exists || !IsGpuMetadataValueName(name)) return false;
+    const bool dateName = _wcsicmp(name.c_str(), kGpuDriverDateValueName) == 0;
+    const bool dateDataName = _wcsicmp(name.c_str(), L"DriverDateData") == 0 ||
+                              _wcsicmp(name.c_str(), L"DriverDateStamp") == 0;
+    if (dateDataName && original.type == REG_BINARY && original.data.size() == 8) {
+        uint64_t orig = 0;
+        for (int i = 0; i < 8; ++i) orig |= static_cast<uint64_t>(original.data[i]) << (8 * i);
+        uint64_t next = 0;
+        if (!DeriveGpuDriverDateFileTime(seedUtf8, orig, next)) return false;
+        outType = REG_BINARY;
+        outData.assign(8, 0);
+        for (int i = 0; i < 8; ++i) outData[i] = static_cast<uint8_t>((next >> (8 * i)) & 0xFF);
+        return outData != original.data;
+    }
+    if (original.type == REG_MULTI_SZ) {
+        const std::vector<std::wstring> items = ParseMultiSzBytes(original.data);
+        if (items.empty()) return false;
+        std::vector<std::wstring> derived;
+        derived.reserve(items.size());
+        bool changed = false;
+        for (const std::wstring& item : items) {
+            const std::string orig = WideToUtf8(item);
+            std::string repl = orig;
+            if (IsGpuBoardSerialValueName(name)) repl = DeriveGpuBoardSerial(seedUtf8, orig);
+            else if (dateName) repl = DeriveGpuDriverDate(seedUtf8, orig);
+            else repl = DeriveGpuDriverVersion(seedUtf8, orig);
+            if (repl != orig) changed = true;
+            derived.push_back(Utf8ToWide(repl));
+        }
+        if (!changed) return false;
+        outType = REG_MULTI_SZ;
+        outData = MultiSzToBytes(derived);
+        return outData != original.data;
+    }
+    if (original.type == REG_SZ || original.type == REG_EXPAND_SZ || original.type == REG_BINARY) {
+        std::wstring text;
+        if (!DecodeRegText(original, text) || text.empty()) return false;
+        const std::string orig = WideToUtf8(text);
+        std::string repl;
+        if (IsGpuBoardSerialValueName(name)) repl = DeriveGpuBoardSerial(seedUtf8, orig);
+        else if (dateName) repl = DeriveGpuDriverDate(seedUtf8, orig);
+        else repl = DeriveGpuDriverVersion(seedUtf8, orig);
+        if (repl == orig) return false;
+        if (!EncodeStringLikeBytes(original, Utf8ToWide(repl), outType, outData)) return false;
+        return outData != original.data;
+    }
+    return false;
+}
+
 // Shared VBIOS derivation for apply planning and boot scrub replay. Preserves
 // the original registry representation (REG_MULTI_SZ, REG_SZ/EXPAND_SZ or
 // binary UTF-16 REG_BINARY), returns false when the value is absent/empty/
@@ -6727,6 +6989,20 @@ struct FileChange {
     Bytes newData;
 };
 
+// Live GPU/monitor kernel map (gpu-live-map.dat): obfuscated originals ->
+// derived string/UUID/PCI pairs handed by the BYOVD loader to OemCfgFilter so
+// live vendor IOCTL replies, PnP query-ID strings and PCI config reads match
+// the journaled registry/WMI identity. The file is removed on rollback/restore.
+const wchar_t* const kGpuLiveMapPath = L"C:\\ProgramData\\OemCfg\\gpu-live-map.dat";
+const size_t kGpuLiveMapMaxString = 127;
+const size_t kGpuLiveMapMaxPairs = 192;
+
+struct GpuLiveMapPair {
+    uint32_t kind = 1;  // 1=text pair, 2=binary 16-byte UUID, 3=PCI text tuple
+    std::string orig;
+    std::string derived;
+};
+
 struct Plan {
     std::vector<KeyOp> keyOps;
     std::vector<RegChange> regs;
@@ -6740,6 +7016,7 @@ struct Plan {
     int tpmAdminCaches = 0;
     int tpmMeasuredLogs = 0;
     int tpmSkipped = 0;
+    std::vector<GpuLiveMapPair> gpuLivePairs;
 };
 
 struct ApplyOptions {
@@ -8197,6 +8474,52 @@ bool AddGpuUuidValuesInKey(Plan& plan, const std::wstring& subkey, const std::st
     return planned;
 }
 
+// Board serial and driver version/date copies on GPU keys: journaled exact
+// originals and replayed idempotently from the same journal after boot.
+bool AddGpuMetadataValuesInKey(Plan& plan, const std::wstring& subkey, const std::string& seedUtf8) {
+    if (!RegKeyWritable(subkey)) return false;
+    std::vector<RegEnumEntry> entries;
+    try {
+        entries = RegEnumValues(subkey);
+    } catch (const std::exception&) {
+        return false;
+    }
+    bool planned = false;
+    for (const RegEnumEntry& e : entries) {
+        if (!IsGpuMetadataValueName(e.name)) continue;
+        if (e.type != REG_SZ && e.type != REG_EXPAND_SZ && e.type != REG_MULTI_SZ &&
+            e.type != REG_BINARY) {
+            continue;
+        }
+        RegValue old;
+        old.exists = true;
+        old.type = e.type;
+        old.data = e.data;
+        DWORD wantType = REG_NONE;
+        Bytes wantData;
+        if (!BuildDerivedGpuMetadataData(seedUtf8, e.name, old, wantType, wantData)) continue;
+        if (wantType == e.type && wantData == e.data) continue;
+        bool duplicate = false;
+        for (const RegChange& existing : plan.regs) {
+            if (_wcsicmp(existing.subkey.c_str(), subkey.c_str()) == 0 &&
+                _wcsicmp(existing.name.c_str(), e.name.c_str()) == 0) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        RegChange change;
+        change.subkey = subkey;
+        change.name = e.name;
+        change.old = old;
+        change.type = wantType;
+        change.newData = std::move(wantData);
+        plan.regs.push_back(std::move(change));
+        planned = true;
+    }
+    return planned;
+}
+
 bool WideStartsWithFold(const std::wstring& text, const std::wstring& prefix) {
     return text.size() >= prefix.size() &&
            _wcsnicmp(text.c_str(), prefix.c_str(), prefix.size()) == 0;
@@ -8289,6 +8612,248 @@ int ScrubGpuUuidRegistry(const std::string& seedUtf8, const std::vector<JournalR
         }
     }
     return updated;
+}
+
+// Idempotent boot scrub for GPU board serial and driver version/date registry
+// copies: replay the same format-preserving derivation from journaled
+// originals. Only existing writable values are rewritten; absolute missing or
+// protected values stay untouched.
+int ScrubGpuMetadataRegistry(const std::string& seedUtf8, const std::vector<JournalRec>& recs) {
+    int updated = 0;
+    const std::wstring enumPrefix = kEnumPciKey + L"\\";
+    for (const JournalRec& rec : recs) {
+        if (rec.kind != RecKind::Reg || rec.c == L"ABSENT") continue;
+        if (!IsGpuUuidScrubKey(rec.a)) continue;
+        if (!IsGpuMetadataValueName(rec.b)) continue;
+        if (WideStartsWithFold(rec.a, enumPrefix) && !RegKeyHasDisplayClassGuid(rec.a)) continue;
+        uint64_t typeValue = 0;
+        try {
+            typeValue = ParseUint64(rec.c);
+        } catch (const std::exception&) {
+            continue;
+        }
+        if (typeValue > 0xFFFFFFFFULL) continue;
+        RegValue orig;
+        orig.exists = true;
+        orig.type = static_cast<DWORD>(typeValue);
+        orig.data = rec.data;
+        DWORD wantType = REG_NONE;
+        Bytes wantData;
+        try {
+            if (!BuildDerivedGpuMetadataData(seedUtf8, rec.b, orig, wantType, wantData)) continue;
+            RegValue current = RegQueryValue(rec.a, rec.b);
+            if (!current.exists) continue;
+            if (current.type == wantType && current.data == wantData) continue;
+            if (!RegKeyWritable(rec.a)) continue;
+            RegSetValueData(rec.a, rec.b, wantType, wantData);
+            ++updated;
+        } catch (const std::exception&) {
+            // Volatile/optional GPU values: leave untouched if not writable.
+        }
+    }
+    return updated;
+}
+
+bool GpuLiveMapKeyRelevant(const std::wstring& key) {
+    const std::wstring classPrefix =
+        std::wstring(L"SYSTEM\\CurrentControlSet\\Control\\Class\\") + kDisplayClassGuid + L"\\";
+    if (WideStartsWithFold(key, classPrefix)) return true;
+    if (WideStartsWithFold(key, kEnumPciKey + L"\\")) return true;
+    if (WideStartsWithFold(key, L"SYSTEM\\CurrentControlSet\\Control\\Video\\")) return true;
+    static const wchar_t* const kNv[] = {
+        L"SOFTWARE\\NVIDIA Corporation\\Global",
+        L"SOFTWARE\\NVIDIA Corporation\\Global\\CoProcManager",
+        L"SOFTWARE\\WOW6432Node\\NVIDIA Corporation\\Global",
+        L"SOFTWARE\\WOW6432Node\\NVIDIA Corporation\\Global\\CoProcManager",
+    };
+    for (const wchar_t* nk : kNv) {
+        if (_wcsicmp(key.c_str(), nk) == 0) return true;
+    }
+    return WideStartsWithFold(key, L"HARDWARE\\DESCRIPTION\\System");
+}
+
+bool ParseCanonicalUuidSubstring(const std::string& text, Uuid16& out) {
+    for (size_t i = 0; i + 36 <= text.size(); ++i) {
+        if (IsCanonicalUuidTextAt(text, i)) {
+            return ParseCanonicalUuidBytes(text.substr(i, 36), out);
+        }
+    }
+    return false;
+}
+
+void AddGpuLivePair(std::vector<GpuLiveMapPair>& out, uint32_t kind,
+                    const std::string& orig, const std::string& derived) {
+    if (orig.empty() || derived.empty() || orig == derived) return;
+    if (orig.size() > kGpuLiveMapMaxString || derived.size() > kGpuLiveMapMaxString) return;
+    for (const GpuLiveMapPair& p : out) {
+        if (p.kind == kind && p.orig == orig && p.derived == derived) return;
+    }
+    if (out.size() >= kGpuLiveMapMaxPairs) return;
+    GpuLiveMapPair p;
+    p.kind = kind;
+    p.orig = orig;
+    p.derived = derived;
+    out.push_back(std::move(p));
+}
+
+void AddGpuLivePairWithUuid(std::vector<GpuLiveMapPair>& out, const std::string& orig,
+                            const std::string& derived) {
+    const bool pci = orig.find("VEN_") != std::string::npos &&
+                     orig.find("DEV_") != std::string::npos &&
+                     derived.find("VEN_") != std::string::npos &&
+                     derived.find("DEV_") != std::string::npos;
+    AddGpuLivePair(out, pci ? 3u : 1u, orig, derived);
+    Uuid16 ou{}, du{};
+    if (ParseCanonicalUuidSubstring(orig, ou) && ParseCanonicalUuidSubstring(derived, du)) {
+        std::string ob(ou.begin(), ou.end());
+        std::string db(du.begin(), du.end());
+        AddGpuLivePair(out, 2u, ob, db);
+    }
+}
+
+void CollectGpuLiveMapPairs(Plan& plan) {
+    for (const RegChange& change : plan.regs) {
+        if (!change.old.exists || change.remove) continue;
+        if (!GpuLiveMapKeyRelevant(change.subkey)) continue;
+        if (IsGpuUuidProtectedValueName(change.name)) continue;
+        const wchar_t* name = change.name.c_str();
+        if (!IsGpuUuidValueName(change.name) && !IsGpuMetadataValueName(change.name) &&
+            !IsGpuBoardSerialValueName(change.name)) {
+            // Display strings / PCI IDs / VBIOS names are also live-visible.
+            const bool known = _wcsicmp(name, L"HardwareID") == 0 ||
+                               _wcsicmp(name, L"CompatibleIDs") == 0 ||
+                               _wcsicmp(name, L"MatchingDeviceId") == 0 ||
+                               _wcsicmp(name, L"DeviceDesc") == 0 ||
+                               _wcsicmp(name, L"Mfg") == 0 ||
+                               _wcsicmp(name, L"FriendlyName") == 0 ||
+                               _wcsicmp(name, L"DriverDesc") == 0 ||
+                               _wcsicmp(name, L"ProviderName") == 0 ||
+                               _wcsicmp(name, L"VideoProcessor") == 0 ||
+                               _wcsicmp(name, L"HardwareInformation.AdapterString") == 0 ||
+                               _wcsicmp(name, L"HardwareInformation.ChipType") == 0 ||
+                               _wcsicmp(name, L"HardwareInformation.BiosString") == 0 ||
+                               _wcsicmp(name, L"VideoBiosVersion") == 0 ||
+                               _wcsicmp(name, L"VideoBiosDate") == 0;
+            if (!known) continue;
+        }
+        auto addTexts = [&](const std::vector<std::wstring>& olds,
+                            const std::vector<std::wstring>& news) {
+            const size_t n = std::min(olds.size(), news.size());
+            for (size_t i = 0; i < n; ++i) {
+                AddGpuLivePairWithUuid(plan.gpuLivePairs, WideToUtf8(olds[i]), WideToUtf8(news[i]));
+            }
+        };
+        auto decodeItems = [](DWORD type, const Bytes& data, std::vector<std::wstring>& out) {
+            out.clear();
+            if (type == REG_MULTI_SZ) {
+                out = ParseMultiSzBytes(data);
+                return;
+            }
+            RegValue tmp;
+            tmp.exists = true;
+            tmp.type = type;
+            tmp.data = data;
+            std::wstring text;
+            if (DecodeRegText(tmp, text) && !text.empty()) out.push_back(text);
+        };
+        std::vector<std::wstring> olds, news;
+        decodeItems(change.old.type, change.old.data, olds);
+        decodeItems(change.type, change.newData, news);
+        if (!olds.empty() && !news.empty()) addTexts(olds, news);
+    }
+}
+
+bool IsGpuLiveMaskedValueName(const std::wstring& name) {
+    if (IsGpuUuidValueName(name) || IsGpuMetadataValueName(name) ||
+        IsGpuBoardSerialValueName(name)) return true;
+    static const wchar_t* const kNames[] = {
+        L"HardwareID", L"CompatibleIDs", L"MatchingDeviceId", L"DeviceDesc",
+        L"Mfg", L"FriendlyName", L"DriverDesc", L"ProviderName", L"VideoProcessor",
+        L"HardwareInformation.AdapterString", L"HardwareInformation.ChipType",
+        L"HardwareInformation.BiosString", L"VideoBiosVersion", L"VideoBiosDate"};
+    for (const wchar_t* n : kNames) {
+        if (_wcsicmp(name.c_str(), n) == 0) return true;
+    }
+    return false;
+}
+
+uint32_t GpuLiveMapFnv1a(const uint8_t* data, size_t len) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= data[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+void GpuLiveMapXor(Bytes& data, const std::string& seed) {
+    if (seed.empty()) return;
+    for (size_t i = 0; i < data.size(); ++i) {
+        const uint8_t key = static_cast<uint8_t>(
+            static_cast<uint8_t>(seed[i % seed.size()]) ^
+            static_cast<uint8_t>(0x5A + (i * 0x9D)));
+        data[i] ^= key;
+    }
+}
+
+void RemoveGpuLiveMap();
+
+bool WriteGpuLiveMap(const std::wstring& seed, const std::vector<GpuLiveMapPair>& pairs) {
+    if (pairs.empty()) {
+        RemoveGpuLiveMap();
+        return true;
+    }
+    const std::string seedAscii = WideToUtf8(seed);
+    Bytes body;
+    auto putU32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) body.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    for (const GpuLiveMapPair& p : pairs) {
+        putU32(p.kind);
+        putU32(static_cast<uint32_t>(p.orig.size()));
+        putU32(static_cast<uint32_t>(p.derived.size()));
+        Bytes ob(p.orig.begin(), p.orig.end());
+        Bytes db(p.derived.begin(), p.derived.end());
+        ob.resize(128, 0);
+        db.resize(128, 0);
+        body.insert(body.end(), ob.begin(), ob.end());
+        body.insert(body.end(), db.begin(), db.end());
+    }
+    const uint32_t crc = GpuLiveMapFnv1a(body.data(), body.size());
+    GpuLiveMapXor(body, seedAscii);
+    Bytes file;
+    const char magic[8] = {'O','C','G','P','L','M','1','\0'};
+    file.insert(file.end(), magic, magic + 8);
+    auto fileU32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) file.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+    };
+    fileU32(1u);
+    fileU32(static_cast<uint32_t>(pairs.size()));
+    fileU32(crc);
+    fileU32(0u);
+    file.insert(file.end(), body.begin(), body.end());
+    std::wstring tmp = std::wstring(kGpuLiveMapPath) + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wrote = 0;
+    BOOL ok = WriteFile(h, file.data(), static_cast<DWORD>(file.size()), &wrote, nullptr);
+    FlushFileBuffers(h);
+    CloseHandle(h);
+    if (!ok || wrote != static_cast<DWORD>(file.size())) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), kGpuLiveMapPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+void RemoveGpuLiveMap() {
+    DeleteFileW(kGpuLiveMapPath);
+    DeleteFileW((std::wstring(kGpuLiveMapPath) + L".tmp").c_str());
 }
 
 const wchar_t* const kNetworkListKey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList";
@@ -10838,6 +11403,9 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 // GPU UUID cache copies on the display Enum instance/device key.
                 AddGpuUuidValuesInKey(plan, instKey, seedUtf8);
                 AddGpuUuidValuesInKey(plan, instKey + L"\\Device Parameters", seedUtf8);
+                // Board serial / driver version/date copies.
+                AddGpuMetadataValuesInKey(plan, instKey, seedUtf8);
+                AddGpuMetadataValuesInKey(plan, instKey + L"\\Device Parameters", seedUtf8);
             }
         }
         // Align each display-class key's driver strings with its catalog model
@@ -10854,6 +11422,7 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 AddRegGpuVbiosPlan(plan, clsKey, vn, seedUtf8);
             }
             AddGpuUuidValuesInKey(plan, clsKey, seedUtf8);
+            AddGpuMetadataValuesInKey(plan, clsKey, seedUtf8);
         }
         // Per-adapter device keys (Control\Video\{GUID}\0000) carry the same
         // cached display GUID/GPU UUID values on many drivers; journal/restore
@@ -10865,6 +11434,7 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 for (const std::wstring& sub : RegEnumSubkeys(vidKey)) {
                     if (sub.empty() || sub[0] < L'0' || sub[0] > L'9') continue;
                     AddGpuUuidValuesInKey(plan, vidKey + L"\\" + sub, seedUtf8);
+                    AddGpuMetadataValuesInKey(plan, vidKey + L"\\" + sub, seedUtf8);
                 }
             }
         } catch (const std::exception&) {
@@ -10878,6 +11448,7 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                  L"SOFTWARE\\WOW6432Node\\NVIDIA Corporation\\Global",
                  L"SOFTWARE\\WOW6432Node\\NVIDIA Corporation\\Global\\CoProcManager"}) {
             AddGpuUuidValuesInKey(plan, nvKey, seedUtf8);
+            AddGpuMetadataValuesInKey(plan, nvKey, seedUtf8);
         }
         const std::wstring hwSys = L"HARDWARE\\DESCRIPTION\\System";
         if (RegKeyWritable(hwSys)) {
@@ -10885,6 +11456,8 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 AddRegGpuVbiosPlan(plan, hwSys, vn, seedUtf8);
             }
         }
+        // Collect journaled live-visible GPU pairs for gpu-live-map.dat.
+        CollectGpuLiveMapPairs(plan);
     }
 
     if (!options.skipRegistry && !options.skipStorageCtrl) {
@@ -11442,6 +12015,9 @@ int CmdApply(const ApplyOptions& options) {
     bool failed = false;
     std::wstring failure;
     try {
+        if (!WriteGpuLiveMap(seed, plan.gpuLivePairs)) {
+            throw AppError("failed to write GPU live map", 1);
+        }
         for (const KeyOp& op : plan.keyOps) {
             if (op.remove) {
                 DeleteRegKeyTree(op.oldPath);
@@ -11489,8 +12065,14 @@ int CmdApply(const ApplyOptions& options) {
                               (static_cast<DWORD>(change.newData[2]) << 16) | (static_cast<DWORD>(change.newData[3]) << 24);
                     shownNew = L"<dword " + std::to_wstring(v) + L">";
                 } else if (change.type == REG_SZ || change.type == REG_EXPAND_SZ) {
-                    shownNew = IsCpuIdentityLogValue(change.subkey, change.name)
-                                   ? L"<derived CPU identity>"
+                    if (IsCpuIdentityLogValue(change.subkey, change.name)) {
+                        shownNew = L"<derived CPU identity>";
+                    } else if (GpuLiveMapKeyRelevant(change.subkey) &&
+                               IsGpuLiveMaskedValueName(change.name)) {
+                        shownNew = L"<seed-derived>";
+                    } else {
+                        shownNew = RegStringFromBytes(change.newData);
+                    }
                                    : RegStringFromBytes(change.newData);
                 } else if (_wcsicmp(change.subkey.c_str(), kMountedDevicesKey) == 0 &&
                            IsMountedVolumeAliasValueName(change.name)) {
@@ -11625,6 +12207,7 @@ int CmdApply(const ApplyOptions& options) {
         std::wstring errors;
         bool rolledBack = RestoreRecords(recs, errors);
         if (rolledBack) {
+            RemoveGpuLiveMap();
             RemoveJournal();
             PrintErr(L"rollback complete; journal removed");
         } else {
@@ -11633,6 +12216,8 @@ int CmdApply(const ApplyOptions& options) {
         throw AppError("apply failed", 1);
     }
     Print(L"journal: " + std::wstring(kJournalPath) + L" (" + std::to_wstring(recs.size()) + L" record(s))");
+    Print(L"gpu_live_map: entries=" + std::to_wstring(plan.gpuLivePairs.size()) +
+          L" path_present=" + (FileExists(kGpuLiveMapPath) ? L"true" : L"false"));
     Print(L"seed: " + seed);
     if (options.skipRegistry) Print(L"skipped: registry");
     if (options.skipVolume) Print(L"skipped: volume (VBR serial and mounted volume-GUID aliases)");
@@ -11673,6 +12258,7 @@ int CmdApply(const ApplyOptions& options) {
 
 int CmdRestore() {
     if (!FileExists(kJournalPath)) {
+        RemoveGpuLiveMap();
         Print(L"restore: no journal at " + std::wstring(kJournalPath) + L"; nothing to undo");
         return 0;
     }
@@ -11683,7 +12269,8 @@ int CmdRestore() {
                        WideToUtf8(errors));
     }
     RemoveJournal();
-    Print(L"restore ok: " + std::to_wstring(journal.recs.size()) + L" record(s) undone; journal removed");
+    RemoveGpuLiveMap();
+    Print(L"restore ok: " + std::to_wstring(journal.recs.size()) + L" record(s) undone; journal removed; gpu_live_map_removed=true");
     return 0;
 }
 
@@ -13646,6 +14233,9 @@ int CmdScrubNet(bool quiet) {
     const int gpuUuidUpdated = journalRecs.empty()
                                    ? 0
                                    : ScrubGpuUuidRegistry(seedUtf8, journalRecs);
+    const int gpuMetadataUpdated = journalRecs.empty()
+                                       ? 0
+                                       : ScrubGpuMetadataRegistry(seedUtf8, journalRecs);
     const int gpuUpdated = journalRecs.empty()
                                ? 0
                                : ScrubGpuRegistry(seedUtf8, journalRecs, gpuVbiosUpdated);
@@ -13699,6 +14289,7 @@ int CmdScrubNet(bool quiet) {
               L" gpu_registry_updated=" + std::to_wstring(gpuUpdated - gpuVbiosUpdated) +
               L" gpu_vbios_updated=" + std::to_wstring(gpuVbiosUpdated) +
               L" gpu_uuid_updated=" + std::to_wstring(gpuUuidUpdated) +
+              L" gpu_metadata_updated=" + std::to_wstring(gpuMetadataUpdated) +
               L" cpu_updated=" + std::to_wstring(cpuUpdated) +
               L" cpu_skipped=" + std::to_wstring(cpuSkipped) +
               L" activation_updated=" + std::to_wstring(activationUpdated) +
@@ -15446,6 +16037,108 @@ int CmdSelftest() {
                   guRecs[0].c == L"1" && guRecs[0].data == guChange.old.data &&
                   guChange.newData != guChange.old.data,
               "gpu uuid journal restore parity");
+    }
+
+    // Live GPU metadata + map layer (v5.1): board serial, driver version/date,
+    // map pair collection and journal/restore parity.
+    {
+        check(DeriveGpuBoardSerial("seed-a", "N1234567890") == "V9878606555" &&
+                  DeriveGpuBoardSerial("seed-a", "N1234567890") ==
+                      DeriveGpuBoardSerial("seed-a", "N1234567890") &&
+                  DeriveGpuBoardSerial("seed-b", "N1234567890") != "V9878606555" &&
+                  DeriveGpuBoardSerial("seed-a", "") == "",
+              "gpu board serial golden deterministic");
+        check(DeriveGpuBoardSerial("seed-a", "ABC-12345") == "ABC-14152" &&
+                  DeriveGpuBoardSerial("seed-a", "ABC-12345").size() == 9 &&
+                  DeriveGpuBoardSerial("seed-a", "ABC-12345")[3] == '-',
+              "gpu board serial format preserved");
+        check(DeriveGpuDriverVersion("seed-a", "32.0.15.8180") == "21.9.28.1747" &&
+                  DeriveGpuDriverVersion("seed-a", "32.0.15.8180") ==
+                      DeriveGpuDriverVersion("seed-a", "32.0.15.8180") &&
+                  DeriveGpuDriverVersion("seed-b", "32.0.15.8180") == "30.5.83.7547" &&
+                  DeriveGpuDriverVersion("seed-a", "31.0.15.3699") == "37.3.72.1465" &&
+                  DeriveGpuDriverVersion("seed-a", "32.0.15.8180").size() == 12,
+              "gpu driver version golden deterministic");
+        check(DeriveGpuDriverDate("seed-a", "6-21-2024") == "3-05-2019" &&
+                  DeriveGpuDriverDate("seed-a", "06/21/2024") == "05/11/2020" &&
+                  DeriveGpuDriverDate("seed-a", "2024-06-21") == "2019-01-23" &&
+                  DeriveGpuDriverDate("seed-b", "6-21-2024") == "2-19-2021" &&
+                  DeriveGpuDriverDate("seed-a", "6-21-2024") != "6-21-2024",
+              "gpu driver date golden deterministic");
+        check(IsGpuBoardSerialValueName(L"BoardSerialNumber") &&
+                  IsGpuBoardSerialValueName(L"HardwareInformation.BoardSerialNumber") &&
+                  IsGpuBoardSerialValueName(L"SerialNumber") &&
+                  IsGpuDriverVersionValueName(kGpuDriverVersionValueName) &&
+                  IsGpuDriverVersionValueName(kGpuDriverDateValueName) &&
+                  IsGpuDriverVersionValueName(L"DriverDateData") &&
+                  !IsGpuMetadataValueName(L"ContainerID") &&
+                  !IsGpuMetadataValueName(L"VideoBiosVersion") &&
+                  !IsGpuMetadataValueName(L"ClassGUID"),
+              "gpu metadata value names policy");
+        RegValue mv;
+        mv.exists = true;
+        mv.type = REG_SZ;
+        mv.data = RegStringBytes(L"N1234567890");
+        DWORD mt = REG_NONE;
+        Bytes md;
+        check(BuildDerivedGpuMetadataData("seed-a", L"BoardSerialNumber", mv, mt, md) &&
+                  mt == REG_SZ && WideToUtf8(RegStringFromBytes(md)) == "V9878606555",
+              "gpu metadata serial plan/scrub parity");
+        mv.data = RegStringBytes(L"32.0.15.8180");
+        check(BuildDerivedGpuMetadataData("seed-a", kGpuDriverVersionValueName, mv, mt, md) &&
+                  WideToUtf8(RegStringFromBytes(md)) == "21.9.28.1747",
+              "gpu metadata driver version plan parity");
+        mv.data = RegStringBytes(L"6-21-2024");
+        check(BuildDerivedGpuMetadataData("seed-a", kGpuDriverDateValueName, mv, mt, md) &&
+                  WideToUtf8(RegStringFromBytes(md)) == "3-05-2019",
+              "gpu metadata driver date plan parity");
+        mv.type = REG_BINARY;
+        mv.data = WStringToBytes(L"N1234567890");
+        check(BuildDerivedGpuMetadataData("seed-a", L"SerialNumber", mv, mt, md) &&
+                  mt == REG_BINARY && RegStringFromBytes(md) == L"V9878606555",
+              "gpu metadata binary utf16 preserved");
+        Plan mapPlan;
+        RegChange mc;
+        mc.subkey = L"SYSTEM\\CurrentControlSet\\Control\\Class\\" +
+                    std::wstring(kDisplayClassGuid) + L"\\0000";
+        mc.name = L"UserModeDriverGUID";
+        mc.old.exists = true;
+        mc.old.type = REG_SZ;
+        mc.old.data = RegStringBytes(L"{9A516B97-E7C1-451B-9165-C5035994A3F5}");
+        mc.type = REG_SZ;
+        mc.newData = RegStringBytes(L"{0F7CC4B5-4820-44AA-B7D9-90C4A9289A92}");
+        mapPlan.regs.push_back(mc);
+        RegChange pci;
+        pci.subkey = L"SYSTEM\\CurrentControlSet\\Enum\\PCI\\VEN_10DE&DEV_1C03&SUBSYS_000010DE&REV_A1\\0000";
+        pci.name = L"HardwareID";
+        pci.old.exists = true;
+        pci.old.type = REG_MULTI_SZ;
+        pci.old.data = RegMultiStringBytes({L"PCI\\VEN_10DE&DEV_1C03&SUBSYS_000010DE&REV_A1"});
+        pci.type = REG_MULTI_SZ;
+        pci.newData = RegMultiStringBytes({L"PCI\\VEN_10DE&DEV_1F08&SUBSYS_1F0810DE&REV_A1"});
+        mapPlan.regs.push_back(pci);
+        CollectGpuLiveMapPairs(mapPlan);
+        bool hasText = false, hasUuid = false, hasPci = false;
+        for (const GpuLiveMapPair& gp : mapPlan.gpuLivePairs) {
+            if (gp.kind == 1u && gp.orig.find("GPU-") == std::string::npos) hasText = true;
+            if (gp.kind == 2u && gp.orig.size() == 16 && gp.derived.size() == 16) hasUuid = true;
+            if (gp.kind == 3u && gp.orig.find("VEN_") != std::string::npos) hasPci = true;
+        }
+        check(!mapPlan.gpuLivePairs.empty() && hasUuid && hasPci,
+              "gpu live map collects uuid binary and pci pairs");
+        (void)hasText;
+        const std::vector<JournalRec> mapRecs = PlanToRecords(mapPlan);
+        check(mapRecs.size() == 2 && mapRecs[0].kind == RecKind::Reg &&
+                  mapRecs[0].a == mc.subkey && mapRecs[0].data == mc.old.data &&
+                  mapRecs[1].b == L"HardwareID" && mapRecs[1].data == pci.old.data,
+              "gpu live map journal restore parity");
+        check(GpuLiveMapKeyRelevant(L"SYSTEM\\CurrentControlSet\\Enum\\PCI\\VEN_10DE&DEV_1C03\\0000") &&
+                  GpuLiveMapKeyRelevant(L"SYSTEM\\CurrentControlSet\\Control\\Video\\{GUID}\\0000") &&
+                  IsGpuLiveMaskedValueName(L"UserModeDriverGUID") &&
+                  IsGpuLiveMaskedValueName(kGpuDriverVersionValueName) &&
+                  IsGpuLiveMaskedValueName(L"BoardSerialNumber") &&
+                  !IsGpuLiveMaskedValueName(L"FriendlyNameTestOnly"),
+              "gpu live map key scope and log masking");
     }
 
     // Activation/licensing registry caches (v4.5.28): CRC32, format-preserving
