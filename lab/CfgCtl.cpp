@@ -6857,7 +6857,7 @@ void AddSmbiosLiveCachePlan(Plan& plan, const std::string& seedUtf8) {
     Bytes source;
     std::string reason;
     if (!ChooseSmbiosCacheSource(haveRaw, raw, cachePresent, cacheBinary, cache, source, reason)) {
-        Print(L"smbios cache: skipped (" + Utf8ToWide(reason) + ")");
+        Print(L"smbios cache: skipped (" + Utf8ToWide(reason) + L")");
         return;
     }
     if (!cachePresent || !cacheBinary || !RegKeyWritable(kMssmbiosDataKey)) {
@@ -6867,7 +6867,7 @@ void AddSmbiosLiveCachePlan(Plan& plan, const std::string& seedUtf8) {
     Bytes derived;
     SmbiosTablePatchInfo info;
     if (!BuildDerivedSmbiosTable(seedUtf8, source, derived, &info)) {
-        Print(L"smbios cache: skipped (unsupported table: " + Utf8ToWide(info.reason) + ")");
+        Print(L"smbios cache: skipped (unsupported table: " + Utf8ToWide(info.reason) + L")");
         return;
     }
     if (!info.changed || derived == cache) {
