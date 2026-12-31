@@ -167,6 +167,26 @@ unchanged. Validated on LAPTOP (TPM off): no auto task registered, post-reboot
 stayed `PHASE 2 PENDING`, manual load reached `SPOOF ACTIVE` 98/0, second
 manual load idempotent, restore returned ORIGINAL 100/0.
 
+V4.5.24 realistic MAC derivation: `netcfg.ps1` `Get-DerivedMac` now preserves
+a valid original globally administered unicast vendor OUI and derives the last
+3 bytes from versioned `SHA-256("hwidlab/net/v2/" + seed + ":" + orig12)` with
+deterministic retry so the result is always different, unicast and globally
+administered (no `02:` LAA tell). LAA/multicast/all-zero/all-FF/zero-or-FF-OUI
+originals use a curated fallback of real globally administered OUIs keyed by
+seed/original (`00:1B:21`, `3C:52:82`, `50:EB:71` Intel; `00:E0:4C` Realtek;
+`00:10:18` Broadcom; `B4:2E:99` GIGA-BYTE; `F4:8E:38` Dell; `2C:F0:5D`
+Micro-Star) rather than clearing bits to create a fake/unassigned vendor OUI.
+`CfgCtl.cpp` uses the same algorithm/fallback list for historical
+`DefaultGatewayMac` signatures and a seed-keyed real-OUI fallback for active
+ARP/NetworkList signature/DHCP gateway cache plus the DHCPv6 DUID link-layer
+address, so cached network signatures stay consistent. Journal, restore,
+reapply and idempotence are preserved (re-derive from the journaled original,
+never from an already-spoofed MAC). Residual unchanged:
+`Get-NetAdapter.PermanentAddress` / NDIS miniport cached hardware MAC cannot be
+changed in user mode and remains reported via `permanent_differs`. Windows
+build/LAPTOP validation is pending (host contract/golden vectors and CfgCtl
+selftests added in source).
+
 UEFI SMBIOS loader footprint (v4.5.17–v4.5.18): the firmware entry uses the
 generic description `Windows Boot Manager`; `stage-uefi.ps1` migrates legacy
 `OEM Configuration Table Loader` entries and removes leftover staging files so

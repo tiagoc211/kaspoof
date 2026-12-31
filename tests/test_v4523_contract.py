@@ -54,8 +54,8 @@ def test_installer_consistency_and_build_remove_autoload() -> None:
     assert "OemCfgPhase2Load" not in cons
     build = _read("lab/final/build-release.ps1")
     verify = _read("lab/final/verify-reproducible-build.ps1")
-    assert "[string]$Version = '4.5.23'" in build
-    assert "[string]$Version = '4.5.23'" in verify
+    assert "[string]$Version = '4.5.24'" in build
+    assert "[string]$Version = '4.5.24'" in verify
     assert "V4.5.23:" in build
     assert "TWO-PHASE (x64 BYOVD; phase 2 manual once per boot):" in build
     assert "After restart run manual Load disk driver (Phase 2)" in build
@@ -66,7 +66,7 @@ def test_docs_restore_manual_two_phase() -> None:
     roadmap = _read("docs/v2-roadmap.md")
     release = _read("docs/release-steps.md")
     readme = _read("lab/driver/byovd/README.md")
-    assert "4.5.1–4.5.23" in roadmap
+    assert "4.5.1–4.5.24" in roadmap
     assert "4.5.23 — restore manual two-phase" in roadmap
     assert "4.5.23 host-side tests" in release
     assert "V4.5.23" in readme and "manual two-phase" in readme

@@ -679,8 +679,15 @@ try {
         $perm = ([string]$na.PermanentAddress -replace '[^0-9A-Fa-f]', '').ToUpper()
         if ($perm.Length -eq 12 -and $perm -ne $cur) {
             $permDiff++
-            $isLocal = ($cur.Length -eq 12 -and $cur.Substring(1, 1) -match '[26ae]')
-            Write-Output ("INFO nic.permanent_differs=1 name=" + $na.Name + " current_is_locally_administered=" + $isLocal + " source=ndis_miniport_cache residual=documented")
+            $isGlobal = $false
+            if ($cur.Length -eq 12 -and $cur -ne '000000000000' -and $cur -ne 'FFFFFFFFFFFF') {
+                try {
+                    $b0 = [Convert]::ToByte($cur.Substring(0, 2), 16)
+                    $oui = $cur.Substring(0, 6)
+                    $isGlobal = (($b0 -band 0x03) -eq 0 -and $oui -ne '000000' -and $oui -ne 'FFFFFF')
+                } catch { $isGlobal = $false }
+            }
+            Write-Output ("INFO nic.permanent_differs=1 name=" + $na.Name + " current_is_global_unicast=" + $isGlobal + " source=ndis_miniport_cache residual=documented")
         }
     }
     if ($permDiff -gt 0) {

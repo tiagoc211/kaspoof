@@ -600,14 +600,78 @@ Uuid16 DeriveUuid(const std::string& seed, const std::string& domain) {
     return out;
 }
 
-// MAC spoof: locally administered unicast (bit 1 set, bit 0 cleared)
-// so it never looks like a vendor-assigned 52:... NIC
+// MAC spoof (v4.5.24): realistic globally administered unicast derivation.
+// Preserve a valid global-unicast original OUI and derive the last 3 bytes
+// from SHA-256("hwidlab/net/v2/" + seed + ":" + orig_lower), retrying with
+// ":" + attempt on collision. LAA/multicast/all-zero/all-FF/zero-FF OUI (or
+// any non-global original) uses a deterministic curated real-OUI fallback:
+// SHA-256("hwidlab/net/v2/fallback/" + seed + ":" + key), OUI = list[h[0]%8],
+// last 3 bytes = h[1:4], retrying on collision. Never clear bits to invent an
+// unassigned OUI and never emit 02: LAA. Mirrors lab/netcfg.ps1 Get-DerivedMac.
+const uint8_t kNetMacV2FallbackOuis[][3] = {
+    {0x00, 0x1B, 0x21},  // Intel
+    {0x00, 0xE0, 0x4C},  // Realtek
+    {0x00, 0x10, 0x18},  // Broadcom
+    {0x3C, 0x52, 0x82},  // Intel
+    {0x50, 0xEB, 0x71},  // Intel
+    {0xB4, 0x2E, 0x99},  // GIGA-BYTE
+    {0xF4, 0x8E, 0x38},  // Dell
+    {0x2C, 0xF0, 0x5D},  // Micro-Star
+};
+const size_t kNetMacV2FallbackOuiCount =
+    sizeof(kNetMacV2FallbackOuis) / sizeof(kNetMacV2FallbackOuis[0]);
+
+bool IsGlobalUnicastMac(const Mac6& mac) {
+    bool allZero = true, allFF = true;
+    for (uint8_t b : mac) {
+        if (b != 0x00) allZero = false;
+        if (b != 0xFF) allFF = false;
+    }
+    if (allZero || allFF) return false;
+    if ((mac[0] & 0x03) != 0) return false;  // multicast bit0 / local bit1
+    if (mac[0] == 0x00 && mac[1] == 0x00 && mac[2] == 0x00) return false;
+    if (mac[0] == 0xFF && mac[1] == 0xFF && mac[2] == 0xFF) return false;
+    return true;
+}
+
+Mac6 DeriveFallbackMac(const std::string& seed, const std::string& key,
+                       const Mac6* avoid) {
+    Mac6 last{};
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        std::string input = "hwidlab/net/v2/fallback/" + seed + ":" + key;
+        if (attempt > 0) input += ":" + std::to_string(attempt);
+        const Hash32 h = Sha256(input);
+        const uint8_t* oui = kNetMacV2FallbackOuis[h[0] % kNetMacV2FallbackOuiCount];
+        Mac6 mac{oui[0], oui[1], oui[2], h[1], h[2], h[3]};
+        last = mac;
+        if (avoid == nullptr || !(mac == *avoid)) return mac;
+    }
+    if (avoid != nullptr && last == *avoid) last[5] = static_cast<uint8_t>(last[5] ^ 0x01);
+    return last;
+}
+
+Mac6 DeriveMacFromOriginal(const std::string& seed, const Mac6& orig) {
+    const std::string origHex = HexEncode(Bytes(orig.begin(), orig.end()));
+    if (IsGlobalUnicastMac(orig)) {
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            std::string input = "hwidlab/net/v2/" + seed + ":" + origHex;
+            if (attempt > 0) input += ":" + std::to_string(attempt);
+            const Hash32 h = Sha256(input);
+            Mac6 mac = orig;
+            mac[3] = h[0];
+            mac[4] = h[1];
+            mac[5] = h[2];
+            if (!(mac == orig)) return mac;
+        }
+    }
+    return DeriveFallbackMac(seed, origHex, &orig);
+}
+
+// Gateway ARP spoof has no adapter OUI; use the curated real-OUI fallback
+// keyed by seed. Same value is used for active NetworkList signatures and the
+// DHCP gateway cache so cached network signatures stay consistent.
 Mac6 DeriveMac(const std::string& seed) {
-    Bytes raw = Derive(seed, "arp-mac", 6);
-    Mac6 mac{};
-    std::copy(raw.begin(), raw.end(), mac.begin());
-    mac[0] = static_cast<uint8_t>((mac[0] & 0xFC) | 0x02);
-    return mac;
+    return DeriveFallbackMac(seed, "gateway", nullptr);
 }
 
 // 8-byte NTFS volume serial derived from seed, drive-specific domain
@@ -648,19 +712,20 @@ Uuid16 DeriveUuidStruct(const std::string& seed, const std::string& domain) {
     return out;
 }
 
-// DUID-LLT with a derived, locally administered link-layer address. Used both
-// when planning DHCPv6 DUID at apply time and when re-scrubbing copies later.
+// DUID-LLT with a derived realistic globally administered link-layer address
+// (curated real OUI fallback keyed by seed). Used both when planning DHCPv6
+// DUID at apply time and when re-scrubbing copies later.
 Bytes DeriveDhcpv6Duid(const std::string& seedUtf8, size_t size) {
     if (size < 10) size = 10;
     Bytes nd(size);
-    Hash32 h = Sha256("hwidlab/hwidctl/v1/dhcpv6-duid:" + seedUtf8);
+    Hash32 h = Sha256("hwidlab/net/v2/dhcpv6-duid:" + seedUtf8);
     Hash32 h2 = Sha256(std::string(reinterpret_cast<const char*>(h.data()), h.size()));
     nd[0] = 0x00; nd[1] = 0x01; nd[2] = 0x00; nd[3] = 0x01;  // DUID-LLT, Ethernet
     size_t k = 4;
     for (uint8_t b : h) { if (k < nd.size()) nd[k++] = b; }
     for (uint8_t b : h2) { if (k < nd.size()) nd[k++] = b; }
-    size_t la = nd.size() - 6;  // last 6 bytes: locally administered unicast link address
-    nd[la] = static_cast<uint8_t>((nd[la] & 0xFC) | 0x02);
+    const Mac6 ll = DeriveFallbackMac(seedUtf8, "dhcpv6-duid", nullptr);
+    std::copy(ll.begin(), ll.end(), nd.end() - 6);
     return nd;
 }
 
@@ -3754,12 +3819,9 @@ std::wstring DeriveDnsSuffix(const std::string& seed, const std::wstring& oldSuf
 }
 
 Mac6 DeriveGatewayMac(const std::string& seed, const Mac6& orig) {
-    const std::string hex = HexEncode(Bytes(orig.begin(), orig.end()));
-    Bytes raw = Derive(seed, "net-gateway:" + hex, 6);
-    Mac6 mac{};
-    std::copy(raw.begin(), raw.end(), mac.begin());
-    mac[0] = static_cast<uint8_t>((mac[0] & 0xFC) | 0x02);
-    return mac;
+    // Historical/inactive network signature gateway MAC: same OUI-preserving
+    // derivation as netcfg/CfgCtl adapter MACs for the same original.
+    return DeriveMacFromOriginal(seed, orig);
 }
 
 bool SendArpGatewayMac(const RouteInfo& route, Mac6& out) {
@@ -6540,10 +6602,43 @@ int CmdSelftest() {
               "mounted device string is not mbr blob");
     }
 
-    // Locally administered unicast MAC and text parsing.
-    const Mac6 m1 = DeriveMac("seed-a");
-    check((m1[0] & 0x03) == 0x02, "mac locally administered unicast");
-    check(m1 == DeriveMac("seed-a") && m1 != DeriveMac("seed-b"), "mac derive");
+    // Realistic globally administered unicast MAC (v4.5.24): OUI preservation,
+    // curated real-OUI fallback, deterministic per seed/original, no orig==derived.
+    const Mac6 gOrig = ParseMac(L"00-1B-21-AA-BB-CC");
+    const Mac6 m1 = DeriveMacFromOriginal("seed-a", gOrig);
+    check(IsGlobalUnicastMac(m1) && (m1[0] & 0x03) == 0x00, "mac derived globally administered unicast");
+    check(m1[0] == gOrig[0] && m1[1] == gOrig[1] && m1[2] == gOrig[2], "mac preserves real OUI");
+    check(FormatMac(m1) == L"00-1B-21-0B-DC-16", "mac OUI preservation vector");
+    check(m1 == DeriveMacFromOriginal("seed-a", gOrig) &&
+              FormatMac(DeriveMacFromOriginal("seed-b", gOrig)) == L"00-1B-21-E3-CF-43" &&
+              m1 != DeriveMacFromOriginal("seed-b", gOrig) && m1 != gOrig,
+          "mac derive deterministic and seed separated");
+    const Mac6 webOrig = ParseMac(L"3C-52-82-12-34-56");
+    check(FormatMac(DeriveMacFromOriginal("phase4-net-laptop", webOrig)) ==
+              L"3C-52-82-7D-9F-4D",
+          "mac web OUI preservation vector");
+    const Mac6 laaOrig = ParseMac(L"02-00-00-00-00-99");
+    const Mac6 fb1 = DeriveMacFromOriginal("seed-a", laaOrig);
+    check(IsGlobalUnicastMac(fb1) && FormatMac(fb1) == L"00-E0-4C-68-26-ED" &&
+              fb1 != laaOrig && (fb1[0] & 0x03) == 0x00,
+          "mac LAA fallback vector");
+    const Mac6 zeroOrig{};
+    const Mac6 fbZero = DeriveMacFromOriginal("seed-a", zeroOrig);
+    check(FormatMac(fbZero) == L"00-1B-21-EF-B3-A0" && IsGlobalUnicastMac(fbZero),
+          "mac all-zero fallback vector");
+    const Mac6 ffOrig = ParseMac(L"FF-FF-FF-FF-FF-FF");
+    const Mac6 fbFF = DeriveMacFromOriginal("seed-a", ffOrig);
+    check(FormatMac(fbFF) == L"50-EB-71-4F-24-FB" && IsGlobalUnicastMac(fbFF),
+          "mac broadcast fallback vector");
+    const Mac6 mcOrig = ParseMac(L"01-00-5E-00-00-01");
+    const Mac6 fbMc = DeriveMacFromOriginal("seed-a", mcOrig);
+    check(FormatMac(fbMc) == L"3C-52-82-24-47-C6" && IsGlobalUnicastMac(fbMc),
+          "mac multicast fallback vector");
+    const Mac6 gwSeed = DeriveMac("seed-a");
+    check(IsGlobalUnicastMac(gwSeed) && FormatMac(gwSeed) == L"00-1B-21-31-D0-73",
+          "mac seed-only gateway fallback vector");
+    check(gwSeed == DeriveMac("seed-a") && gwSeed != DeriveMac("seed-b"),
+          "mac gateway derive deterministic and seed separated");
     check(FormatMac(ParseMac(L"fe-b2-14-35-bf-64")) == L"FE-B2-14-35-BF-64", "mac parse/format");
     check(ParseMac(L"02:00:00:00:00:99") == (Mac6{0x02, 0, 0, 0, 0, 0x99}), "mac colon separator");
     expectThrow([] { ParseMac(L"FE-B2-14-35-BF"); }, "mac short");
@@ -6603,9 +6698,14 @@ int CmdSelftest() {
         const Mac6 og{0xFE, 0xB2, 0x14, 0x35, 0xBF, 0x64};
         const Mac6 gm1 = DeriveGatewayMac("seed-a", og);
         const Mac6 gm2 = DeriveGatewayMac("seed-b", og);
-        check((gm1[0] & 0x03) == 0x02 && gm1 == DeriveGatewayMac("seed-a", og) && gm1 != gm2 &&
-                  gm1 != og,
-              "net gateway mac derived locally administered");
+        check(IsGlobalUnicastMac(gm1) && FormatMac(gm1) == L"00-1B-21-E3-16-7C" &&
+                  gm1 == DeriveGatewayMac("seed-a", og) && gm1 != gm2 && gm1 != og &&
+                  IsGlobalUnicastMac(gm2),
+              "net gateway mac LAA fallback derived globally administered");
+        const Mac6 ggOrig{0x00, 0x1B, 0x21, 0xAA, 0xBB, 0xCC};
+        const Mac6 gg = DeriveGatewayMac("seed-a", ggOrig);
+        check(FormatMac(gg) == L"00-1B-21-0B-DC-16" && gg == DeriveMacFromOriginal("seed-a", ggOrig),
+              "net gateway mac preserves OUI and matches adapter derivation");
         const std::wstring suffix = DeriveDnsSuffix("seed-a", L"home");
         check(suffix.rfind(L"home-", 0) == 0 && suffix.size() == 15 &&
                   suffix == DeriveDnsSuffix("seed-a", L"home") &&
@@ -6618,10 +6718,14 @@ int CmdSelftest() {
               "net dns suffix scrub idempotent");
         const Bytes duid1 = DeriveDhcpv6Duid("seed-a", 14);
         const Bytes duid2 = DeriveDhcpv6Duid("seed-b", 14);
+        Mac6 duidLl{};
+        std::copy(duid1.end() - 6, duid1.end(), duidLl.begin());
         check(duid1.size() == 14 && duid1[0] == 0x00 && duid1[1] == 0x01 && duid1[2] == 0 &&
-                  duid1[3] == 0x01 && (duid1[8] & 0x03) == 0x02 && duid1 == DeriveDhcpv6Duid("seed-a", 14) &&
-                  duid1 != duid2 && DeriveDhcpv6Duid("seed-a", 4).size() == 10,
-              "dhcpv6 duid derived locally administered");
+                  duid1[3] == 0x01 && IsGlobalUnicastMac(duidLl) &&
+                  FormatMac(duidLl) == L"2C-F0-5D-D8-45-08" &&
+                  duid1 == DeriveDhcpv6Duid("seed-a", 14) && duid1 != duid2 &&
+                  DeriveDhcpv6Duid("seed-a", 4).size() == 10,
+              "dhcpv6 duid link-layer globally administered unicast");
 
         // GPU VBIOS version/date derivation (format preserving).
         const std::string gpuVer = DeriveGpuBiosVersion("seed-a", "Version 86.06.3C.00.1B");

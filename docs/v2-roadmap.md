@@ -91,7 +91,7 @@
   `GET_DRIVES` replies and `load-driver` refreshes the provider cache
   (validated on LAPTOP; non-NAA/EUI provider formats remain residual).
 
-## V4.5 identity surface expansion (4.5.1–4.5.23)
+## V4.5 identity surface expansion (4.5.1–4.5.24)
 
 Each point was implemented on an isolated branch/worktree as `4.5.N` against
 the `4.5.0` baseline and then merged in order into the combined `4.5.17`
@@ -505,6 +505,32 @@ validated in the same combined cycle (see below).
   storage cache synced), second manual load idempotent; auto-load mode
   rejected by ValidateSet; restore returned ORIGINAL 100/0 with no task/log/
   journals/baseline and TPM originals restored.
+- [x] **4.5.24 — realistic global-unicast MAC derivation (preserve vendor OUI)**:
+  `lab/netcfg.ps1` `Get-DerivedMac` no longer emits `02:` locally administered
+  tokens. Valid globally administered unicast originals (unicast bit0=0,
+  global bit1=0, not all-zero/all-FF, OUI not 00:00:00/FF:FF:FF) keep their
+  real 3-byte vendor OUI and derive the last 3 bytes from versioned
+  `SHA-256("hwidlab/net/v2/" + seed + ":" + orig12lower)` with a deterministic
+  `:attempt` retry on collision so the result always differs from the original.
+  LAA/multicast/all-zero/all-FF/zero-FF-OUI originals use a deterministic
+  curated real globally administered OUI fallback keyed by seed/original
+  (`hwidlab/net/v2/fallback/`, 8 real OUIs: Intel `00:1B:21`/`3C:52:82`/
+  `50:EB:71`, Realtek `00:E0:4C`, Broadcom `00:10:18`, GIGA-BYTE `B4:2E:99`,
+  Dell `F4:8E:38`, Micro-Star `2C:F0:5D`; last 3 bytes from hash) — bits are
+  never blindly cleared to invent an unassigned/vendor-mismatched OUI and no
+  derived MAC is LAA/multicast/all-zero/FF. Journal/restore/reapply and
+  idempotence are unchanged (re-derived from journaled original, never from
+  an already-spoofed MAC; no-journal partial-apply recovery uses
+  `PermanentAddress` whenever live differs). `lab/CfgCtl.cpp`
+  `DeriveMacFromOriginal`/`DeriveGatewayMac` share the exact algorithm/fallback
+  list with `netcfg.ps1`; active gateway ARP + NetworkList signature +
+  `DhcpGatewayHardware` cache use the same seed-only real-OUI `DeriveMac`
+  fallback, and `DeriveDhcpv6Duid` link-layer address uses the same global
+  fallback (no `02:` LAA). Shared golden vectors/OUI-fallback/determinism/
+  cache-matching host contract tests and CfgCtl selftests added. Windows build
+  + LAPTOP validation pending (see `docs/release-steps.md`). Residual unchanged:
+  `Get-NetAdapter.PermanentAddress`/NDIS miniport cache stays hardware-backed
+  and is reported via `permanent_differs`.
 
 ## V3 BYOVD architecture (3.2.x, x64)
 
@@ -636,8 +662,10 @@ validated in the same combined cycle (see below).
     renames profile keys to derived UUIDv4s, rewrites signature `ProfileGuid`
     references, derives `ProfileName`/`Description`/`FirstNetwork`,
     `DateCreated`/`DateLastConnected`, signature `DefaultGatewayMac` (matching the
-    ARP spoof for the active gateway, deterministic locally administered MACs for
-    historical networks) and `DnsSuffix`. Journaled as full registry-tree
+    ARP spoof for the active gateway; deterministic globally administered
+    OUI-preserving MACs for historical networks from 4.5.24, with curated
+    real-OUI fallback for LAA/invalid originals; earlier builds used locally
+    administered `02:` MACs) and `DnsSuffix`. Journaled as full registry-tree
     snapshots (`keytree` records) so restore puts original profile keys/values back.
     Verified on ARM64 VM (48/1 → repair 49/0 → restore original → reapply 48/1) and
     real x64 DESKTOP 2.1.0: post-reboot verify 70/0, both profiles renamed to

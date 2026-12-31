@@ -532,10 +532,48 @@ function Invoke-UnloadDiskDriver([switch]$RemoveService) {
     return @{ ok = ($r.rc -eq 0); out = $r.out }
 }
 function Get-DerivedNetMac([string]$seed, [string]$orig12) {
+    # Keep in lockstep with netcfg.ps1 Get-DerivedMac / CfgCtl DeriveMacFromOriginal:
+    # preserve a valid global-unicast OUI; otherwise use the curated real-OUI
+    # fallback keyed by seed/original. Never emit 02: LAA or bit-cleared OUIs.
+    $ouis = @('001b21', '00e04c', '001018', '3c5282', '50eb71', 'b42e99', 'f48e38', '2cf05d')
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
-        $h = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes("hwidlab/net/v1/$seed`:$orig12"))
-        return ('02' + (($h[0..4] | ForEach-Object { $_.ToString('x2') }) -join ''))
+        $norm = ([string]$orig12).ToLowerInvariant()
+        $isHex = ($norm -match '^[0-9a-f]{12}$')
+        $valid = $false
+        if ($isHex) {
+            $b0 = [Convert]::ToByte($norm.Substring(0, 2), 16)
+            $oui0 = $norm.Substring(0, 6)
+            $valid = ($norm -ne '000000000000' -and $norm -ne 'ffffffffffff' -and
+                $oui0 -ne '000000' -and $oui0 -ne 'ffffff' -and (($b0 -band 0x03) -eq 0))
+        }
+        if ($valid) {
+            $oui = $norm.Substring(0, 6)
+            $origTail = $norm.Substring(6, 6)
+            for ($attempt = 0; $attempt -lt 32; $attempt++) {
+                $dom = 'hwidlab/net/v2/' + $seed + ':' + $norm
+                if ($attempt -gt 0) { $dom += ':' + $attempt }
+                $h = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($dom))
+                $tail = (($h[0..2] | ForEach-Object { $_.ToString('x2') }) -join '')
+                if ($tail -ne $origTail) { return ($oui + $tail) }
+            }
+        }
+        $key = if ($isHex) { $norm } else { 'invalid:' + $norm }
+        $last = ''
+        for ($attempt = 0; $attempt -lt 32; $attempt++) {
+            $dom = 'hwidlab/net/v2/fallback/' + $seed + ':' + $key
+            if ($attempt -gt 0) { $dom += ':' + $attempt }
+            $h = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($dom))
+            $idx = [int]$h[0] % $ouis.Count
+            $tail = (($h[1..3] | ForEach-Object { $_.ToString('x2') }) -join '')
+            $last = $ouis[$idx] + $tail
+            if (-not $isHex -or $last -ne $norm) { return $last }
+        }
+        if ($last -eq $norm -and $last.Length -eq 12) {
+            $b = [Convert]::ToByte($last.Substring(10, 2), 16)
+            $last = $last.Substring(0, 10) + (($b -bxor 1).ToString('x2'))
+        }
+        return $last
     } finally { $sha.Dispose() }
 }
 
