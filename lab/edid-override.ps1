@@ -53,8 +53,17 @@
 #     than EDID/EDID_OVERRIDE), Properties, EDID extension blocks (128+),
 #     other descriptor tags and the active PnP key path/kernel PNPDeviceID
 #     remain untouched/documented residuals.
+#   * Post-5.0.1 monitor residual coverage: collect ALL block-0 0xFC Name and
+#     0xFF Serial descriptors (not just the first) and journal original
+#     names/serials plus derived serial text; replace every duplicate
+#     descriptor; `reapply` idempotently re-writes EDID/EDID_OVERRIDE from the
+#     journal when PnP resets them (skips a changed/replaced monitor EDID), so
+#     the live display path recovers after boot. Status/apply/preview emit
+#     hashes/lengths/booleans only (never raw mfg/product/serial/name text).
+#     Live display-miniport/kernel PNPDeviceID, active Enum\DISPLAY key path,
+#     extension blocks and other descriptor tags remain residual.
 #
-# Actions: status | apply -Seed <s> | revert
+# Actions: status | apply -Seed <s> | revert | reapply | preview
 [CmdletBinding()]
 param(
     [ValidateSet('status', 'apply', 'revert', 'preview', 'reapply')]
@@ -75,6 +84,10 @@ function Get-Sha([string]$text) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try { return $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text)) } finally { $sha.Dispose() }
 }
+function Get-ShaBytes([byte[]]$bytes) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return $sha.ComputeHash($bytes) } finally { $sha.Dispose() }
+}
 function Get-U32([byte[]]$h, [int]$off = 0) {
     return ([uint64]$h[$off] -shl 24) -bor ([uint64]$h[$off + 1] -shl 16) -bor ([uint64]$h[$off + 2] -shl 8) -bor [uint64]$h[$off + 3]
 }
@@ -94,8 +107,9 @@ $MonitorClassGuid = '{4d36e96e-e325-11ce-bfc1-08002be10318}'
 $EnumDisplaySubKey = 'SYSTEM\CurrentControlSet\Enum\DISPLAY'
 $ClassSubKey = 'SYSTEM\CurrentControlSet\Control\Class'
 
-function Get-EdidTextDescriptor([byte[]]$base, [int]$tag) {
-    if ($null -eq $base -or $base.Length -lt 128) { return '' }
+function Get-EdidTextDescriptors([byte[]]$base, [int]$tag) {
+    $list = @()
+    if ($null -eq $base -or $base.Length -lt 128) { return @() }
     for ($s = 0; $s -lt 4; $s++) {
         $off = 0x36 + 18 * $s
         if ($base[$off] -ne 0 -or $base[$off + 1] -ne 0 -or $base[$off + 2] -ne 0) { continue }
@@ -106,19 +120,30 @@ function Get-EdidTextDescriptor([byte[]]$base, [int]$tag) {
             if ($c -eq 0 -or $c -eq 0x0A) { break }
             if ($c -ge 0x20 -and $c -lt 0x7F) { $chars += [char]$c }
         }
-        return (($chars -join '').Trim())
+        $txt = (($chars -join '').Trim())
+        if ($txt) { $list += $txt }
     }
+    return @($list)
+}
+function Get-EdidTextDescriptor([byte[]]$base, [int]$tag) {
+    $all = @(Get-EdidTextDescriptors $base $tag)
+    if ($all.Count -gt 0) { return [string]$all[0] }
     return ''
 }
 
-function Get-MonitorReplacementPairs([string]$origHwid, [string]$derHwid, [string]$origName, [string]$origSerial, [string]$derName, [string]$derSerial) {
+function Get-MonitorReplacementPairs([string]$origHwid, [string]$derHwid, $origNames, $origSerials, [string]$derName, [string]$derSerial) {
     $pairs = @()
     $seen = @{}
-    $cands = @(
-        @{ old = $origHwid; new = $derHwid; always = $true; needDigit = $false },
-        @{ old = $origName; new = $derName; always = $false; needDigit = $true },
-        @{ old = $origSerial; new = $derSerial; always = $false; needDigit = $false }
-    )
+    $cands = @()
+    $cands += @{ old = $origHwid; new = $derHwid; always = $true; needDigit = $false }
+    foreach ($on in @($origNames)) {
+        if ($null -eq $on) { continue }
+        $cands += @{ old = [string]$on; new = $derName; always = $false; needDigit = $true }
+    }
+    foreach ($os in @($origSerials)) {
+        if ($null -eq $os) { continue }
+        $cands += @{ old = [string]$os; new = $derSerial; always = $false; needDigit = $false }
+    }
     foreach ($c in $cands) {
         $old = [string]$c.old
         $new = [string]$c.new
@@ -685,10 +710,11 @@ function Get-OverrideState($m) {
 
 # ---------------------------------------------------------------------------
 if ($Action -eq 'reapply') {
-    # Boot-time PnP value re-scrub: PnP may rewrite Enum/DISPLAY string values
-    # (e.g. HardwareID) back to hardware originals after the initial apply.
-    # Use the existing journal (seed + original EDID) to re-apply only the
-    # value scrub; do not rewrite EDID/overrides or the journal.
+    # Boot-time EDID/override + PnP value re-scrub: PnP may reset EDID/
+    # EDID_OVERRIDE or rewrite Enum/DISPLAY string values back to hardware
+    # originals after the initial apply. Re-apply only from the existing
+    # journal (never rewrites/journals originals); mismatched monitor EDID is
+    # left untouched so a replaced display is never overwritten.
     $j = $null
     try { $j = Read-Journal } catch { Write-Output 'reapply=journal_error'; exit 0 }
     if (-not $j -or -not $j.seed) { Write-Output 'reapply=no_journal'; exit 0 }
@@ -696,6 +722,9 @@ if ($Action -eq 'reapply') {
     $edits = New-Object System.Collections.ArrayList
     $editedSet = @{}
     $scrubbed = 0
+    $edidUpdated = 0
+    $overrideUpdated = 0
+    $skippedChanged = 0
     foreach ($je in @($j.entries)) {
         if ($null -eq $je -or -not $je.origB64) { continue }
         $m = @($mons | Where-Object { $_.InstPath -eq $je.instPath }) | Select-Object -First 1
@@ -705,15 +734,52 @@ if ($Action -eq 'reapply') {
         $origBlock = New-Object byte[] 128
         [Array]::Copy($origFull, 0, $origBlock, 0, 128)
         $der = New-DerivedBlock $origBlock ([string]$j.seed)
-        $origNameDesc = Get-EdidTextDescriptor $origBlock 0xFC
-        $origSerialDesc = Get-EdidTextDescriptor $origBlock 0xFF
-        $pairs = Get-MonitorReplacementPairs $m.PnpId ([string]$der.name) $origNameDesc $origSerialDesc ([string]$der.name) ([string]$der.serialText)
+        $block = [byte[]]$der.block
+        $derFull = New-Object byte[] $origFull.Length
+        [Array]::Copy($origFull, 0, $derFull, 0, $origFull.Length)
+        [Array]::Copy($block, 0, $derFull, 0, 128)
+        $origB64 = [Convert]::ToBase64String($origBlock)
+        $blockB64 = [Convert]::ToBase64String($block)
+        $curEdid = $null
+        try { $curEdid = (Get-ItemProperty -LiteralPath $m.DpKey -Name EDID -ErrorAction Stop).EDID } catch { }
+        $curBlockSame = $false
+        $curIsDerived = $false
+        if ($curEdid -is [byte[]] -and $curEdid.Length -ge 128) {
+            $cb = New-Object byte[] 128
+            [Array]::Copy($curEdid, 0, $cb, 0, 128)
+            $cb64 = [Convert]::ToBase64String($cb)
+            $curBlockSame = ($cb64 -eq $origB64 -or $cb64 -eq $blockB64)
+            $curIsDerived = ($cb64 -eq $blockB64)
+        }
+        if (-not $curBlockSame) {
+            $skippedChanged++
+            continue
+        }
+        if (-not $curIsDerived) {
+            Set-ItemProperty -LiteralPath $m.DpKey -Name EDID -Value $derFull -Type Binary
+            $edidUpdated++
+        }
+        foreach ($k in @($m.EnumKey, $m.DpKey, $m.DriverKey)) {
+            if (-not $k -or -not (Test-Path -LiteralPath $k)) { continue }
+            $ok = Join-Path $k 'EDID_OVERRIDE'
+            if (-not (Test-Path -LiteralPath $ok)) { New-Item -Path $ok -Force | Out-Null }
+            $curOv = $null
+            try { $curOv = (Get-ItemProperty -LiteralPath $ok -Name '0' -ErrorAction Stop).'0' } catch { }
+            $same = ($curOv -is [byte[]] -and $curOv.Length -eq 128 -and ([Convert]::ToBase64String($curOv) -eq $blockB64))
+            if (-not $same) {
+                Set-ItemProperty -LiteralPath $ok -Name '0' -Value $block -Type Binary
+                $overrideUpdated++
+            }
+        }
+        $origNames = @(Get-EdidTextDescriptors $origBlock 0xFC)
+        $origSerials = @(Get-EdidTextDescriptors $origBlock 0xFF)
+        $pairs = Get-MonitorReplacementPairs $m.PnpId ([string]$der.name) $origNames $origSerials ([string]$der.name) ([string]$der.serialText)
         foreach ($ks in @($m.EnumSubKey, $m.ModelSubKey, $m.DpSubKey, $m.DriverSubKey)) {
             if (-not $ks) { continue }
             $scrubbed += (Scrub-MonitorKeyValues $ks $pairs $edits $editedSet)
         }
     }
-    Write-Output ("reapply=done scrub_edits=" + $scrubbed)
+    Write-Output ("reapply=done scrub_edits=" + $scrubbed + " edid_updated=" + $edidUpdated + " override_updated=" + $overrideUpdated + " skipped_changed=" + $skippedChanged)
     exit 0
 }
 
@@ -732,7 +798,8 @@ if ($Action -eq 'preview') {
     $block = [byte[]]$der.block
     $chk = Test-DerivedBlock $ob $block
     $sum = 0; foreach ($x in $block) { $sum += [int]$x }
-    Write-Output ("preview: block_valid=" + (-not $chk) + " errs=" + $chk + " sum_mod256=" + ($sum % 256) + " mfg=" + $der.mfg + " product=" + ('0x{0:X4}' -f $der.product) + " serial=" + ('0x{0:X8}' -f $der.serial) + " week=" + $der.week + " year=" + $der.year + " name=" + $der.name + " serial_text=" + $der.serialText + " name_desc=" + $der.nameDesc + " serial_desc=" + $der.serialDesc)
+    $prevSha8 = ([BitConverter]::ToString((Get-ShaBytes $block)).Replace('-', '').ToLower()).Substring(0, 8)
+    Write-Output ("preview: block_valid=" + (-not $chk) + " errs=" + $chk + " sum_mod256=" + ($sum % 256) + " block_sha8=" + $prevSha8 + " mfg_sha8=" + (([BitConverter]::ToString((Get-Sha $der.mfg)).Replace('-', '').ToLower()).Substring(0, 8)) + " product_shape=True serial_nonzero=" + ($der.serial -ne 0) + " week=" + $der.week + " year=" + $der.year + " name_len=" + $der.name.Length + " serial_text_len=" + $der.serialText.Length + " name_desc=" + $der.nameDesc + " serial_desc=" + $der.serialDesc)
     if ($Out) { [IO.File]::WriteAllBytes($Out, $block); Write-Output ("wrote=" + $Out + " bytes=" + $block.Length) }
     exit 0
 }
@@ -751,8 +818,8 @@ if ($Action -eq 'status') {
         $eqDerived = $false
         $overrideChecksumOk = $false
         $origHwid = ''
-        $origName = ''
-        $origSerial = ''
+        $origNames = @()
+        $origSerials = @()
         $ov = $null
         try { $ov = (Get-ItemProperty -LiteralPath (Join-Path $m.DpKey 'EDID_OVERRIDE') -Name '0' -ErrorAction Stop).'0' } catch { }
         if ($ov) {
@@ -767,8 +834,8 @@ if ($Action -eq 'status') {
                         $ob = [Convert]::FromBase64String($je.origB64)
                         if ($ob.Length -ge 128) {
                             $origHwid = (ConvertFrom-Pnp $ob[8] $ob[9]) + ('{0:X4}' -f ([int]$ob[10] -bor ([int]$ob[11] -shl 8)))
-                            $origName = Get-EdidTextDescriptor $ob 0xFC
-                            $origSerial = Get-EdidTextDescriptor $ob 0xFF
+                            if ($je.PSObject.Properties.Name -contains 'origNames' -and $je.origNames) { $origNames = @($je.origNames) } else { $origNames = @(Get-EdidTextDescriptors $ob 0xFC) }
+                            if ($je.PSObject.Properties.Name -contains 'origSerials' -and $je.origSerials) { $origSerials = @($je.origSerials) } else { $origSerials = @(Get-EdidTextDescriptors $ob 0xFF) }
                         }
                     }
                 }
@@ -785,14 +852,23 @@ if ($Action -eq 'status') {
             foreach ($ks in @($m.EnumSubKey, $m.ModelSubKey, $m.DpSubKey, $m.DriverSubKey)) {
                 if (-not $ks) { continue }
                 if (Test-MonitorKeyContainsToken $ks $origHwid) { $origInVals = $true }
-                if ($origName -and $origName.Length -ge 4 -and (Test-MonitorKeyContainsToken $ks $origName)) { $origInVals = $true }
-                if ($origSerial -and $origSerial.Length -ge 6 -and (Test-MonitorKeyContainsToken $ks $origSerial)) { $origInVals = $true }
+                foreach ($on in @($origNames)) {
+                    if ($on -and $on.Length -ge 4 -and (Test-MonitorKeyContainsToken $ks ([string]$on))) { $origInVals = $true }
+                }
+                foreach ($os in @($origSerials)) {
+                    if ($os -and $os.Length -ge 6 -and (Test-MonitorKeyContainsToken $ks ([string]$os))) { $origInVals = $true }
+                }
             }
         }
         $keyPathMatches = ($m.PnpId -ieq $expHwid)
+        $curNames = @(Get-EdidTextDescriptors $e 0xFC)
+        $curSerials = @(Get-EdidTextDescriptors $e 0xFF)
+        $nameMatches = $false
+        foreach ($cn in @($curNames)) { if ([string]$cn -ieq $expHwid) { $nameMatches = $true } }
         $serVal = [uint64]$e[12] -bor ([uint64]$e[13] -shl 8) -bor ([uint64]$e[14] -shl 16) -bor ([uint64]$e[15] -shl 24)
         $serLen = if ($serVal -eq 0) { 0 } else { 8 }
-        Write-Output ("monitor: id_sha8=" + (([BitConverter]::ToString((Get-Sha $m.InstPath)).Replace('-', '').ToLower()).Substring(0, 8)) + " edid_len=" + $e.Length + " override_hkr=" + $st.DriverOverride + " override_enum=" + $st.EnumOverride + " override_dp=" + $st.DpOverride + " override_blk_len=" + $st.DpLen + " override_checksum_ok=" + $overrideChecksumOk + " edid_is_derived=" + $eqDerived + " mfg=" + $curMfg + " product=" + ('0x{0:X4}' -f $curProd) + " serial_len=" + $serLen + " week=" + $e[16] + " year=" + (1990 + $e[17]) + " pnp_hwid_matches_edid=" + $hwField + " pnp_orig_in_values=" + ([string]$origInVals) + " pnp_keypath_matches_edid=" + $keyPathMatches)
+        $edSha8 = ([BitConverter]::ToString((Get-ShaBytes ([byte[]]$e[0..127]))).Replace('-', '').ToLower()).Substring(0, 8)
+        Write-Output ("monitor: id_sha8=" + (([BitConverter]::ToString((Get-Sha $m.InstPath)).Replace('-', '').ToLower()).Substring(0, 8)) + " edid_len=" + $e.Length + " edid_sha8=" + $edSha8 + " override_hkr=" + $st.DriverOverride + " override_enum=" + $st.EnumOverride + " override_dp=" + $st.DpOverride + " override_blk_len=" + $st.DpLen + " override_checksum_ok=" + $overrideChecksumOk + " edid_is_derived=" + $eqDerived + " name_desc_count=" + $curNames.Count + " name_desc_matches_hwid=" + $nameMatches + " serial_desc_count=" + $curSerials.Count + " serial_len=" + $serLen + " pnp_hwid_matches_edid=" + $hwField + " pnp_orig_in_values=" + ([string]$origInVals) + " pnp_keypath_matches_edid=" + $keyPathMatches)
     }
     exit 0
 }
@@ -847,6 +923,9 @@ if ($Action -eq 'apply') {
             derivedB64 = [Convert]::ToBase64String($block)
             mfg = $der.mfg; product = ('0x{0:X4}' -f $der.product); week = $der.week; year = $der.year; name = $der.name
             nameDesc = $der.nameDesc; serialDesc = $der.serialDesc
+            origNames = @(Get-EdidTextDescriptors $origBlock 0xFC)
+            origSerials = @(Get-EdidTextDescriptors $origBlock 0xFF)
+            serialText = $der.serialText
         }
     }
     $pnpValueEdits = New-Object System.Collections.ArrayList
@@ -856,9 +935,9 @@ if ($Action -eq 'apply') {
         $m = $mp.m
         $der = $mp.der
         $origBlock = $mp.origBlock
-        $origNameDesc = Get-EdidTextDescriptor $origBlock 0xFC
-        $origSerialDesc = Get-EdidTextDescriptor $origBlock 0xFF
-        $pairs = Get-MonitorReplacementPairs $m.PnpId ([string]$der.name) $origNameDesc $origSerialDesc ([string]$der.name) ([string]$der.serialText)
+        $origNames = @(Get-EdidTextDescriptors $origBlock 0xFC)
+        $origSerials = @(Get-EdidTextDescriptors $origBlock 0xFF)
+        $pairs = Get-MonitorReplacementPairs $m.PnpId ([string]$der.name) $origNames $origSerials ([string]$der.name) ([string]$der.serialText)
         foreach ($ks in @($m.EnumSubKey, $m.ModelSubKey, $m.DpSubKey, $m.DriverSubKey)) {
             if (-not $ks) { continue }
             foreach ($ch in @(Get-MonitorKeyScrubPlan $ks $pairs $pnpEditedSet)) {
@@ -887,7 +966,8 @@ if ($Action -eq 'apply') {
             Set-ItemProperty -LiteralPath $ok -Name '0' -Value $block -Type Binary
         }
         Set-ItemProperty -LiteralPath $m.DpKey -Name 'EDID' -Value $derFull -Type Binary
-        Write-Output ("applied: id_sha8=" + (([BitConverter]::ToString((Get-Sha $m.InstPath)).Replace('-', '').ToLower()).Substring(0, 8)) + " mfg=" + $der.mfg + " product=" + ('0x{0:X4}' -f $der.product) + " week=" + $der.week + " year=" + $der.year + " name=" + $der.name + " name_desc=" + $der.nameDesc + " serial_desc=" + $der.serialDesc + " block_valid=True")
+        $derSha8 = ([BitConverter]::ToString((Get-ShaBytes ([byte[]]$block))).Replace('-', '').ToLower()).Substring(0, 8)
+        Write-Output ("applied: id_sha8=" + (([BitConverter]::ToString((Get-Sha $m.InstPath)).Replace('-', '').ToLower()).Substring(0, 8)) + " edid_sha8=" + $derSha8 + " week=" + $der.week + " year=" + $der.year + " name_desc=" + $der.nameDesc + " serial_desc=" + $der.serialDesc + " block_valid=True")
     }
     $pnpScrubCount = 0
     foreach ($ch in @($pnpPlan)) {
@@ -939,7 +1019,8 @@ if ($Action -eq 'revert') {
         }
         $st = Get-OverrideState $m
         $cur = (Get-ItemProperty -LiteralPath $m.DpKey -Name EDID -ErrorAction SilentlyContinue).EDID
-        Write-Output ("reverted: id_sha8=" + (([BitConverter]::ToString((Get-Sha $m.InstPath)).Replace('-', '').ToLower()).Substring(0, 8)) + " orig_restored=" + $restored + " override_enum=" + $st.EnumOverride + " override_dp=" + $st.DpOverride + " mfg=" + (ConvertFrom-Pnp $cur[8] $cur[9]) + " week=" + $cur[16] + " year=" + (1990 + $cur[17]))
+        $curSha8 = if ($cur -is [byte[]] -and $cur.Length -ge 128) { ([BitConverter]::ToString((Get-ShaBytes ([byte[]]$cur[0..127]))).Replace('-', '').ToLower()).Substring(0, 8) } else { 'none' }
+        Write-Output ("reverted: id_sha8=" + (([BitConverter]::ToString((Get-Sha $m.InstPath)).Replace('-', '').ToLower()).Substring(0, 8)) + " orig_restored=" + $restored + " override_enum=" + $st.EnumOverride + " override_dp=" + $st.DpOverride + " edid_sha8=" + $curSha8 + " edid_len=" + $(if ($cur -is [byte[]]) { $cur.Length } else { 0 }))
     }
     $pnpValues = 0; $pnpKeys = 0; $pnpErrors = 0
     if ($j -and ($j.PSObject.Properties.Name -contains 'pnp') -and $j.pnp) {

@@ -814,6 +814,62 @@ function Normalize-NetGuid([string]$g) {
     if ($null -eq $g) { return '' }
     return (([string]$g).Trim().Trim([char[]]'{}').ToUpperInvariant())
 }
+function Test-DerivedDnsSuffix([string]$s) {
+    return ([string]$s -match '^home-[0-9a-f]{6}\.lan$')
+}
+function Get-EdidDescriptors([byte[]]$b, [int]$tag) {
+    $list = @()
+    if ($null -eq $b -or $b.Length -lt 128) { return @() }
+    for ($s = 0; $s -lt 4; $s++) {
+        $off = 0x36 + 18 * $s
+        if ($b[$off] -ne 0 -or $b[$off + 1] -ne 0 -or $b[$off + 2] -ne 0) { continue }
+        if ([int]$b[$off + 3] -ne $tag) { continue }
+        $chars = @()
+        for ($i = 5; $i -lt 18; $i++) {
+            $c = [int]$b[$off + $i]
+            if ($c -eq 0 -or $c -eq 0x0A) { break }
+            if ($c -ge 0x20 -and $c -lt 0x7F) { $chars += [char]$c }
+        }
+        $t = (($chars -join '').Trim())
+        if ($t) { $list += $t }
+    }
+    return @($list)
+}
+function Test-KeyTreeContainsToken([string]$subkey, [string]$token) {
+    if (-not $subkey -or -not $token -or $token.Length -lt 4) { return $false }
+    $root = [Microsoft.Win32.Registry]::LocalMachine
+    $k = $null
+    try { $k = $root.OpenSubKey($subkey, $false) } catch { return $false }
+    if (-not $k) { return $false }
+    try {
+        foreach ($n in @($k.GetValueNames())) {
+            $kind = $k.GetValueKind($n)
+            if ($kind -ne [Microsoft.Win32.RegistryValueKind]::String -and
+                $kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString -and
+                $kind -ne [Microsoft.Win32.RegistryValueKind]::MultiString) { continue }
+            $raw = $k.GetValue($n, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            foreach ($s in @($raw)) {
+                if ($null -eq $s) { continue }
+                if (([string]$s).IndexOf($token, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+            }
+        }
+    } finally { $k.Close() }
+    return $false
+}
+function Read-EdidJournalForCheck {
+    $path = 'C:\ProgramData\OemCfg\edid-journal.dat'
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    try {
+        Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
+        $lines = @(Get-Content -LiteralPath $path | Where-Object { $_ -and $_.Trim() })
+        if ($lines.Count -lt 2) { return $null }
+        $ent = [Text.Encoding]::UTF8.GetBytes('hwidlab-edid-v1')
+        $dec = [System.Security.Cryptography.ProtectedData]::Unprotect(
+            [Convert]::FromBase64String($lines[1].Trim()), $ent,
+            [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
+        return ([Text.Encoding]::UTF8.GetString($dec) | ConvertFrom-Json)
+    } catch { return $null }
+}
 function Check([string]$name, [string]$a, [string]$b) {
     $x = if ($null -eq $a) { '' } else { ([string]$a).Trim().Trim([char]0) }
     $y = if ($null -eq $b) { '' } else { ([string]$b).Trim().Trim([char]0) }
@@ -1713,9 +1769,13 @@ if ($gpu) {
 # ---------- monitors / EDID identity ----------
 try {
     $hasEdidJournal = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\edid-journal.dat'
+    $edidJ = Read-EdidJournalForCheck
     $monIndex = 0
     $monHwidMatch = 0
     $monOverrideMatched = 0
+    $monDerivedMatched = 0
+    $monNameDescOk = 0
+    $monSerialDescOk = 0
     $dispRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum\DISPLAY'
     foreach ($dk in @(Get-ChildItem -LiteralPath $dispRoot -ErrorAction SilentlyContinue | Sort-Object PSChildName)) {
         foreach ($ik in @(Get-ChildItem -LiteralPath $dk.PSPath -ErrorAction SilentlyContinue | Sort-Object PSChildName)) {
@@ -1785,15 +1845,84 @@ try {
             } elseif ($hasEdidJournal) {
                 Check ("monitor[" + $monIndex + "].overridePresentWithJournal") $false $true
             }
+            $curNames = @(Get-EdidDescriptors ([byte[]]$edid) 0xFC)
+            $curSerials = @(Get-EdidDescriptors ([byte[]]$edid) 0xFF)
+            $nameOk = ($curNames.Count -gt 0)
+            $serialOk = ($curSerials.Count -gt 0)
+            foreach ($cn in @($curNames)) { if ([string]$cn -ine $expHwid) { $nameOk = $false } }
+            if ($hasEdidJournal -and $null -ne $edidJ) {
+                $rel = [string]$dk.PSChildName + '\' + [string]$ik.PSChildName
+                $je = $null
+                foreach ($jentry in @($edidJ.entries)) { if ($jentry.instPath -eq $rel) { $je = $jentry; break } }
+                if ($null -ne $je) {
+                    $edMatch = $false
+                    $derBlock = $null
+                    if ($je.derivedB64) {
+                        $derBlock = [Convert]::FromBase64String([string]$je.derivedB64)
+                        if ($derBlock.Length -ge 128) {
+                            $edMatch = ([Convert]::ToBase64String([byte[]]$edid[0..127]) -eq [Convert]::ToBase64String([byte[]]$derBlock[0..127]))
+                        }
+                    }
+                    if ($edMatch) { $monDerivedMatched++ }
+                    Check ("monitor[" + $monIndex + "].edid.matchesJournalDerived") $edMatch $true
+                    $derNames = if ($derBlock) { @(Get-EdidDescriptors ([byte[]]$derBlock) 0xFC) } else { @() }
+                    $derSerials = if ($derBlock) { @(Get-EdidDescriptors ([byte[]]$derBlock) 0xFF) } else { @() }
+                    if ($derNames.Count -gt 0) {
+                        $okNames = ($curNames.Count -gt 0)
+                        foreach ($cn in @($curNames)) { if ([string]$cn -ine $expHwid) { $okNames = $false } }
+                        if ($okNames) { $monNameDescOk++ }
+                        Check ("monitor[" + $monIndex + "].nameDescriptorMatchesHwid") $okNames $true
+                    }
+                    if ($derSerials.Count -gt 0) {
+                        $okSerials = ($curSerials.Count -gt 0)
+                        $wantSer = ''
+                        if ($je.PSObject.Properties.Name -contains 'serialText') { $wantSer = [string]$je.serialText }
+                        if ($wantSer) {
+                            foreach ($cs in @($curSerials)) { if ([string]$cs -ine $wantSer) { $okSerials = $false } }
+                        }
+                        if ($okSerials) { $monSerialDescOk++ }
+                        Check ("monitor[" + $monIndex + "].serialDescriptorMatchesJournal") $okSerials $true
+                    }
+                    if ($je.origB64) {
+                        $ob = [Convert]::FromBase64String([string]$je.origB64)
+                        if ($ob.Length -ge 128) {
+                            $ov16 = ([int]$ob[8] -shl 8) -bor [int]$ob[9]
+                            $om1 = 64 + (($ov16 -shr 10) -band 0x1F)
+                            $om2 = 64 + (($ov16 -shr 5) -band 0x1F)
+                            $om3 = 64 + ($ov16 -band 0x1F)
+                            $origHwid = ('' + [char]$om1 + [char]$om2 + [char]$om3) +
+                                ('{0:X4}' -f ([int]$ob[10] -bor ([int]$ob[11] -shl 8)))
+                            $origNames = @(Get-EdidDescriptors ([byte[]]$ob) 0xFC)
+                            $origSerials = @(Get-EdidDescriptors ([byte[]]$ob) 0xFF)
+                            $keyPaths = @(
+                                'SYSTEM\CurrentControlSet\Enum\DISPLAY\' + $rel,
+                                'SYSTEM\CurrentControlSet\Enum\DISPLAY\' + [string]$dk.PSChildName,
+                                'SYSTEM\CurrentControlSet\Enum\DISPLAY\' + $rel + '\Device Parameters')
+                            if ($drv) { $keyPaths += ('SYSTEM\CurrentControlSet\Control\Class\' + ($drv -replace '/', '\')) }
+                            $origFound = $false
+                            foreach ($kp in $keyPaths) {
+                                if (Test-KeyTreeContainsToken $kp $origHwid) { $origFound = $true }
+                                foreach ($on in @($origNames)) { if ($on -and $on.Length -ge 4 -and (Test-KeyTreeContainsToken $kp ([string]$on))) { $origFound = $true } }
+                                foreach ($os in @($origSerials)) { if ($os -and $os.Length -ge 6 -and (Test-KeyTreeContainsToken $kp ([string]$os))) { $origFound = $true } }
+                            }
+                            Check ("monitor[" + $monIndex + "].pnp.noOriginalTokens") (-not $origFound) $true
+                        }
+                    }
+                }
+            }
             Write-Output ("INFO monitor[" + $monIndex + "].derived=edid_sha8:" + (Sha8Bytes ([byte[]]$edid[0..127])) +
                 " hwid_sha8:" + (Sha8 $expHwid) + " pnp_hwid_match:" + [bool]$hwidOk +
-                " override_present:" + [bool]($null -ne $ov) + " ext_blocks:" + [int]$edid[126])
+                " override_present:" + [bool]($null -ne $ov) + " ext_blocks:" + [int]$edid[126] +
+                " name_desc_count:" + $curNames.Count + " serial_desc_count:" + $curSerials.Count +
+                " name_desc_matches_hwid:" + $nameOk + " serial_desc_present:" + $serialOk)
         }
     }
     if ($monIndex -gt 0) {
         Write-Output ("INFO monitor.count=" + $monIndex + " pnp_hwid_match=" + $monHwidMatch +
             " override_matched=" + $monOverrideMatched +
-            " residual=kernel-enumerated-keypath active-keypath-not-rewritten extension-descriptors-untouched")
+            " journal_derived_matched=" + $monDerivedMatched +
+            " name_desc_ok=" + $monNameDescOk + " serial_desc_ok=" + $monSerialDescOk +
+            " residual=kernel-enumerated-keypath active-keypath-not-rewritten display-miniport-live-edid extension-descriptors-untouched")
     }
 } catch {
     Write-Output ("monitor.check.error=" + $_.Exception.Message)
@@ -1838,6 +1967,49 @@ foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { 
         if ($ndi -and $ndi.default -and $naddr) { CheckBaseline ("nic." + $na.Name + ".ndi_default==NetworkAddress") ([string]$ndi.default) $naddr }
     }
 }
+
+# ---------- ARP / gateway neighbor + interface GUID residual ----------
+# Gateway ARP is spoofed by default through the journaled static neighbor
+# entry and re-applied by OemCfgNetScrub after reboot. Report booleans/state
+# only (never raw gateway IP/MAC). InterfaceGuid/NetCfgInstanceId rotation is
+# intentionally not attempted: renaming the binding GUID breaks miniport add.
+try {
+    $cfgJournalActive = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
+    $defRoutes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
+        Where-Object { $_.NextHop -and $_.NextHop -ne '0.0.0.0' } | Sort-Object RouteMetric, InterfaceMetric)
+    if ($defRoutes.Count -gt 0) {
+        $r0 = $defRoutes[0]
+        $nb = @(Get-NetNeighbor -AddressFamily IPv4 -IPAddress $r0.NextHop -InterfaceIndex $r0.ifIndex -ErrorAction SilentlyContinue | Select-Object -First 1)
+        if ($nb.Count -gt 0) {
+            $nbState = [string]$nb[0].State
+            $nbBits = Get-MacBits ([string]$nb[0].LinkLayerAddress)
+            Write-Output ("INFO arp.gateway_neighbor state=" + $nbState + " static=" + ($nbState -eq 'Permanent') +
+                " valid_unicast=" + [bool]($nbBits.global -or $nbBits.laa) + " global_unicast=" + $nbBits.global +
+                " active_journal=" + $cfgJournalActive)
+            if ($cfgJournalActive) {
+                Check 'arp.gateway_neighbor_static' ($nbState -eq 'Permanent') $true
+                Check 'arp.gateway_neighbor_unicast' ([bool]($nbBits.global -or $nbBits.laa)) $true
+                Check 'arp.gateway_neighbor_global_class' ([bool]$nbBits.global) $true
+            }
+        } elseif ($cfgJournalActive) {
+            Write-Output ("INFO arp.gateway_neighbor state=absent active_journal=" + $cfgJournalActive)
+            Check 'arp.gateway_neighbor_present_when_active' $false $true
+        }
+    } else {
+        Write-Output ("INFO arp.gateway_neighbor route=False active_journal=" + $cfgJournalActive)
+    }
+    $guidRotated = $false
+    foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Present' })) {
+        $g = Normalize-NetGuid ([string]$na.InterfaceGuid)
+        $ckg = Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue |
+            Where-Object { $_.PSChildName -match '^\d{4}$' } |
+            ForEach-Object { Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue } |
+            Where-Object { $g -and (Normalize-NetGuid ([string]$_.NetCfgInstanceId)) -eq $g } | Select-Object -First 1
+        if ($ckg) { Check ("nic." + $na.Name + ".interface_guid_matches_netcfg") $true $true }
+    }
+    Write-Output ("INFO network.interface_guid_rotation_safe=False rotated=" + $guidRotated +
+        " reason=miniport_binding_preserved recovered_by_rebind_needed")
+} catch { Write-Output ('INFO arp.check.error=' + $_.Exception.Message) }
 
 # ---------- NIC PnP registry derivation (informational) ----------
 # PNPDeviceID itself is the kernel/hardware-enumerated Enum path and stays a
@@ -2143,6 +2315,128 @@ try {
     Write-Output ('INFO posture.ac_compatible=' + [bool]$pAcCompat + ' warnings=' + (($pWarn | Sort-Object -Unique) -join ',') +
         ' note=modern_ac_may_require_secure_boot_tpm2_iommu_dma_guard_vbs_hvci_and_flag_disabled_security; this_flow_requires_security_off_and_byovd; no_fake_compliance')
 } catch { Write-Output ('INFO posture.inspect_error=' + $_.Exception.Message) }
+# ---------- DNS suffix / DHCPv6 DUID / OneSettings cache checks ----------
+# Static DNS suffix/search-list values are journaled+derived by CfgCtl; DHCP
+# suffix values are volatile and aligned to NetworkList signatures. DUID copies
+# are derived from the active seed (global + per-interface must agree).
+try {
+    $cfgJournalActive = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
+    $dnsTotal = 0; $dnsDerived = 0; $dnsInSigs = 0; $dnsBad = 0
+    $dnsRoots = @(
+        'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters',
+        'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters',
+        'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces',
+        'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces')
+    $dnsKeys = @()
+    foreach ($dr in $dnsRoots) {
+        if ($dr -match '\\Interfaces$') {
+            $dnsKeys += @(Get-ChildItem -LiteralPath $dr -ErrorAction SilentlyContinue | ForEach-Object { $_.PSPath })
+        } else { $dnsKeys += $dr }
+    }
+    foreach ($dk in $dnsKeys) {
+        foreach ($dn in 'Domain', 'SearchList') {
+            $dv = $null
+            try { $dv = (Get-ItemProperty -LiteralPath $dk -Name $dn -ErrorAction Stop).$dn } catch { continue }
+            if ($null -eq $dv) { continue }
+            foreach ($item in @($dv)) {
+                foreach ($tok in @(([string]$item) -split '[,;\s]+' | Where-Object { $_ })) {
+                    $dnsTotal++
+                    $tl = $tok.ToLower()
+                    if (Test-DerivedDnsSuffix $tl) { $dnsDerived++ }
+                    elseif ($sigSuffixes -contains $tl) { $dnsInSigs++ }
+                    elseif ($cfgJournalActive) {
+                        $dnsBad++
+                        Write-Output ('INFO network.staticDnsUnscrubbed=1 token_sha8=' + (Sha8 $tl))
+                    }
+                }
+            }
+        }
+    }
+    Write-Output ('INFO network.staticDns values=' + $dnsTotal + ' derived=' + $dnsDerived +
+        ' inSignatures=' + $dnsInSigs + ' unscrubbed_active=' + $dnsBad)
+    if ($cfgJournalActive) {
+        Check 'netprof.staticDns.allDerivedOrSignature' ($dnsBad -eq 0) $true
+    }
+
+    $duidGlobal = $null
+    try { $duidGlobal = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name 'Dhcpv6DUID' -ErrorAction Stop).Dhcpv6DUID } catch { }
+    $duidCopies = 0; $duidTypeOk = $true; $duidAllEqual = $true; $duidLengths = @()
+    if ($duidGlobal -is [byte[]]) {
+        $duidLengths += $duidGlobal.Length
+        if ($duidGlobal.Length -lt 10 -or $duidGlobal.Length -gt 64 -or $duidGlobal[0] -ne 0 -or $duidGlobal[1] -ne 1 -or $duidGlobal[2] -ne 0 -or $duidGlobal[3] -ne 1) { $duidTypeOk = $false }
+        $duidCopies = 1
+    }
+    foreach ($ik in @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces' -ErrorAction SilentlyContinue)) {
+        $pd = $null
+        try { $pd = (Get-ItemProperty -LiteralPath $ik.PSPath -Name 'Dhcpv6DUID' -ErrorAction Stop).Dhcpv6DUID } catch { continue }
+        if ($pd -is [byte[]]) {
+            $duidCopies++; $duidLengths += $pd.Length
+            if ($pd.Length -lt 10 -or $pd.Length -gt 64) { $duidTypeOk = $false }
+            if ($duidGlobal -is [byte[]] -and $pd.Length -eq $duidGlobal.Length -and ([Convert]::ToBase64String($pd) -ne [Convert]::ToBase64String($duidGlobal))) { $duidAllEqual = $false }
+        }
+    }
+    Write-Output ('INFO network.duid copies=' + $duidCopies + ' type_ok=' + $duidTypeOk +
+        ' copies_equal=' + $duidAllEqual + ' lengths=' + (($duidLengths | Sort-Object -Unique) -join ','))
+    if ($cfgJournalActive -and $duidCopies -gt 0) {
+        Check 'network.duid.typeValid' $duidTypeOk $true
+        Check 'network.duid.copiesEqual' $duidAllEqual $true
+    }
+
+    $oneRoots = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OneSettings',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\OneSettings')
+    $oneTotal = 0; $oneMismatch = 0
+    $telemetry = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\SQMClient' -ErrorAction SilentlyContinue).MachineId
+    foreach ($or in $oneRoots) {
+        if (-not (Test-Path -LiteralPath $or)) { continue }
+        $oneKeys = @($or) + @(Get-ChildItem -LiteralPath $or -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $_.PSPath })
+        foreach ($okp in $oneKeys) {
+            $op = Get-ItemProperty -LiteralPath $okp -ErrorAction SilentlyContinue
+            if ($null -eq $op) { continue }
+            foreach ($prop in @($op.PSObject.Properties)) {
+                if ($prop.Name -notmatch '(?i)^device-?id$') { continue }
+                $oneTotal++
+                if ($telemetry -and ([string]$prop.Value -ne [string]$telemetry)) {
+                    $oneMismatch++
+                    Write-Output ('INFO network.onesettingsMismatch=1 key_sha8=' + (Sha8 ([string]$okp)))
+                }
+            }
+        }
+    }
+    Write-Output ('INFO network.onesettings deviceids=' + $oneTotal + ' mismatch=' + $oneMismatch)
+    if ($cfgJournalActive -and $oneTotal -gt 0) {
+        Check 'network.onesettings.deviceId==telemetry' ($oneMismatch -eq 0) $true
+    }
+} catch { Write-Output ('INFO network.cache.error=' + $_.Exception.Message) }
+
+# ---------- OemCfgNetScrub scheduled task timing/actions ----------
+try {
+    $cfgJournalActive = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
+    $nt = Get-ScheduledTask -TaskName 'OemCfgNetScrub' -ErrorAction SilentlyContinue
+    $ntPresent = [bool]$nt
+    $ntActions = 0; $ntHasCfg = $false; $ntHasNetcfg = $false; $ntHasEdid = $false; $ntTriggers = 0
+    if ($nt) {
+        $ntActions = @($nt.Actions).Count
+        foreach ($act in @($nt.Actions)) {
+            $argsText = [string]$act.Arguments
+            if ($argsText -match 'scrub-net') { $ntHasCfg = $true }
+            if ($argsText -match 'netcfg\.ps1' -and $argsText -match 'reapply') { $ntHasNetcfg = $true }
+            if ($argsText -match 'edid-override\.ps1' -and $argsText -match 'reapply') { $ntHasEdid = $true }
+        }
+        $ntTriggers = @($nt.Triggers).Count
+        $ntInfo = Get-ScheduledTaskInfo -TaskName 'OemCfgNetScrub' -ErrorAction SilentlyContinue
+        Write-Output ('INFO net.task_present=True actions=' + $ntActions + ' triggers=' + $ntTriggers +
+            ' has_cfg_scrub=' + $ntHasCfg + ' has_netcfg_reapply=' + $ntHasNetcfg +
+            ' has_edid_reapply=' + $ntHasEdid +
+            ' last_result=' + $(if ($ntInfo) { [string]$ntInfo.LastTaskResult } else { 'unknown' }))
+    } else {
+        Write-Output ('INFO net.task_present=False active_journal=' + $cfgJournalActive)
+    }
+    if ($cfgJournalActive) {
+        Check 'net.task.present_when_active' $ntPresent $true
+        Check 'net.task.has_all_reapply_actions' ([bool]($ntHasCfg -and $ntHasNetcfg -and $ntHasEdid)) $true
+    }
+} catch { Write-Output ('INFO net.task.error=' + $_.Exception.Message) }
 
 # ---------- TPM state / EK registry cache diagnostics (booleans/counts/hashes only) ----------
 # Hardware EK/TPM2 identity remains residual. Registry EK caches are scrubbed

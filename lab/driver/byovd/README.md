@@ -49,6 +49,43 @@ storage provider cache and restarts `smphost` only on mismatch. Validated on
 LAPTOP (4.5.27): `physicaldisk_uniqueid=synced`, both disks match, verify
 113/0; restore returns originals and ORIGINAL 109/0.
 
+Post-5.0.1 network/monitor residual layer (host-tested; hardware validation
+pending): ARP/gateway neighbor spoofing is now enabled by default in kaspoof
+apply/repair (no `--skip-arp`), planned/skipped safely when no IPv4 default
+route exists, replaces only the gateway neighbor row (no full cache flush),
+verifies and falls back to dynamic ARP on failure, journals original neighbor
+state/MAC, restores original permanent entries or re-resolves dynamic ARP, and
+is re-applied by `OemCfgNetScrub`/`scrub-net` after reboot only when the
+current default route ifIndex+gateway match the journal; output prints
+booleans/states only. InterfaceGuid/NetCfgInstanceId rotation remains
+intentionally disabled because renaming the binding GUID breaks NDIS miniport
+add after reboot (`interface_guid_rotation_safe=False
+reason=miniport_binding_preserved`). NIC PnP/PCI/USB class/Enum descriptive and
+HardwareID copies now also cover installed network class keys without a
+hardware-ID token (Bluetooth PAN/virtual/WAN); live `PNPDeviceID`/Enum paths
+remain kernel-enumerated residuals. Static DNS `Domain`/`SearchList`
+(global+per-interface Tcpip/Tcpip6), all reachable OneSettings `deviceid`
+copies (native+WOW6432Node), DUID global/per-interface copies and newly created
+NetworkList profiles/signature `DnsSuffix`/active gateway MAC are scrubbed
+idempotently (profile rename/repoint is write-ahead journaled);
+boot-discovered persistent values are write-ahead journaled
+(original/ABSENT) before mutation so restore remains exact. `OemCfgNetScrub`
+has a 20s boot settle delay, logon trigger, 1-minute fallback, DHCP-Client/Admin
+50036–50041 and NetworkProfile event triggers, and the task is removed before
+`cfgctl restore` to avoid the scrub-vs-restore race. Bluetooth PAN/virtual
+adapters keep the journaled `NetworkAddress` keyword attempt and report
+`driver_honors_keyword`/`keyword_limit` honestly while `vwifimp`/`wanarp`
+services and Bluetooth radio `BD_ADDR`/permanent NDIS MAC stay untouched
+residuals. Monitor EDID now replaces all block-0 0xFC Name and 0xFF Serial
+descriptors, journals original names/serials, and `edid-override.ps1 reapply`
+re-applies EDID/EDID_OVERRIDE when PnP resets them (skipping a changed
+monitor); consistency checks journal-derived EDID, Name/Serial descriptors and
+absence of original tokens in active Enum\DISPLAY/class keys, while live
+display-miniport/kernel PnPDeviceID, active Enum\DISPLAY key paths, EDID
+extension blocks and other descriptor tags remain documented residuals. Host
+tests pass; real-hardware validation is pending and output/logs/tests never
+print raw identifiers.
+
 Requirements:
 - x64 Windows, administrator, Secure Boot OFF (unsigned UEFI SMBIOS loader),
   DSE ON, Memory Integrity/HVCI OFF.

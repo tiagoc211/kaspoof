@@ -113,6 +113,16 @@
 #     waits for reboot), so stopping/restarting vwifimp/wanarp is NOT needed;
 #     those shared services are deliberately left untouched (no networking
 #     disruption, no service-state journal mutation).
+#   * Bluetooth/virtual keyword limit reporting (post-5.0.1): class-key lookup
+#     falls back read-only to the PnP Enum instance Driver value when no
+#     NetCfgInstanceId copy matches. Output reports driver_honors_keyword and
+#     keyword_limit honestly; a driver that ignores NetworkAddress leaves the
+#     live MAC hardware-backed (documented residual, never fatal to apply).
+#   * Adapter InterfaceGuid/NetCfgInstanceId rotation is intentionally NOT
+#     attempted: renaming the binding GUID breaks NDIS miniport add after boot.
+#     Binding keys are preserved; status reports
+#     interface_guid_rotation_safe=False reason=miniport_binding_preserved.
+#     Derived MAC output is printed as spoof_sha8 (hash only, never raw).
 #
 # Actions:
 #   apply   - derive + set NetworkAddress for each -Adapter, scrub registry
@@ -243,6 +253,25 @@ function Find-ClassKey($a) {
             return [pscustomobject]@{ Path = $k.PSPath; SubKey = $k.PSChildName; Props = $p }
         }
     }
+    # Safe fallback for virtual / Bluetooth PAN adapters whose class key lacks
+    # a matching NetCfgInstanceId copy: resolve the class subkey from the PnP
+    # Enum instance Driver value (read-only lookup; never rewrites bindings or
+    # InterfaceGuid/NetCfgInstanceId).
+    try {
+        $pnp = [string]$a.PNPDeviceID
+        if ($pnp) {
+            $enumKey = 'HKLM:\SYSTEM\CurrentControlSet\Enum\' + $pnp
+            $drv = [string](Get-ItemProperty -LiteralPath $enumKey -Name 'Driver' -ErrorAction Stop).Driver
+            $m = [regex]::Match($drv, '(?i)^\{4D36E972-E325-11CE-BFC1-08002BE10318\}\\(\d+)$')
+            if ($m.Success) {
+                $k = Get-Item -LiteralPath (Join-Path $ClassBase $m.Groups[1].Value) -ErrorAction SilentlyContinue
+                if ($k) {
+                    $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+                    if ($p) { return [pscustomobject]@{ Path = $k.PSPath; SubKey = $k.PSChildName; Props = $p } }
+                }
+            }
+        }
+    } catch { }
     return $null
 }
 
@@ -861,6 +890,7 @@ $entries = @(Get-Journal)
 
 if ($Action -eq 'status') {
     Out ("journal_entries=" + $entries.Count)
+    Out "interface_guid_rotation_safe=False reason=miniport_binding_preserved (NetCfgInstanceId/InterfaceGuid kept)"
     foreach ($name in $adapterNames) {
         $a = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
         if (-not $a) { Out ("adapter=$name present=False"); continue }
@@ -1048,12 +1078,16 @@ if ($Action -eq 'apply') {
         $permMatches = ($permPresent -and ($permAfter -eq $spoof.ToUpper()))
         $macEquals = ($after -eq $spoof)
         $honors = if ($NoRestart) { 'pending_restart' } else { [bool]$macEquals }
-        Out ("adapter=$name spoof=$spoof wireless=$wifiOnly bluetooth=$bluetooth virtual=$virtual adapter_class=$adapterClass sibling=$isSibling" +
+        $keywordIgnored = ((-not $NoRestart) -and (-not $macEquals))
+        $keywordLimit = ($keywordIgnored -and (@('bluetooth_pan', 'virtual_wifi_direct', 'virtual_wan', 'virtual') -contains $adapterClass))
+        $spoofSha8 = (([BitConverter]::ToString((Get-Sha256Ascii $spoof))).Replace('-', '').ToLower()).Substring(0, 8)
+        Out ("adapter=$name spoof_sha8=$spoofSha8 wireless=$wifiOnly bluetooth=$bluetooth virtual=$virtual adapter_class=$adapterClass sibling=$isSibling" +
              " mac_class=" + $(if ($wireless) { 'laa_unicast' } else { 'global_unicast' }) +
              " registry_set=True param_key_created=$madeParam registry_copies_updated=" +
              $updated + " restarted=$restarted " +
              "mac_equals_spoof=$macEquals" +
              " driver_honors_keyword=$honors" +
+             " keyword_limit=$keywordLimit" +
              " mac_is_global_unicast=" + (Test-GlobalUnicastMac12 $after) +
              " mac_is_laa_unicast=" + (Test-LocallyAdministeredUnicastMac12 $after) +
              " permanent_differs=" + (Get-PermanentDiffers $a2) +

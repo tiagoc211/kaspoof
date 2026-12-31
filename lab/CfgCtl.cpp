@@ -69,9 +69,12 @@
 //   nicpnp    network-class PnP device instances/class keys ({4d36e972-...}):
 //             class DriverDesc/ProviderName/ComponentId/MatchingDeviceId and
 //             Enum DeviceDesc/FriendlyName/Mfg/HardwareID/CompatibleIDs and
-//             legacy NetworkCards Description are seed-derived. Key names,
-//             NetCfgInstanceId/Linkage/Service/Driver and hardware-enumerated
-//             PNPDeviceID paths are preserved for driver binding (residual).
+//             legacy NetworkCards Description are seed-derived (also installed
+//             Bluetooth PAN/virtual/WAN class keys without a hardware-ID token).
+//             Key names, NetCfgInstanceId/Linkage/Service/Driver and
+//             hardware-enumerated PNPDeviceID paths are preserved for driver
+//             binding (residual; interface GUID rotation intentionally not
+//             attempted because it breaks miniport add after reboot).
 //   volume    NTFS boot-sector serial (8 bytes at offset 0x48) of every fixed
 //             NTFS volume (all drive letters: C:, D:, E:, ...), patched through
 //             \\.\X: at both the primary VBR (sector 0) and the backup boot
@@ -145,10 +148,13 @@
 //   restore
 //   status [--json]       (also summarizes NDIS cached permanent MAC surfaces:
 //                          counts/booleans only; read-only residual)
-//   scrub-net [--quiet]   (boot-time cache/copy scrubber: DHCP gateway MAC/
-//                          suffix, NDI NetworkAddress default, DUID, stale
-//                          NetworkList signature gateway MAC/DNS suffix, NIC
-//                          PnP repair, GPU registry/VBIOS, CPU and TPM EK caches)
+//   scrub-net [--quiet]   (boot-time cache/copy scrubber: ARP gateway neighbor
+//                          reapply, DHCP gateway MAC/suffix, static DNS
+//                          Domain/SearchList, OneSettings deviceid copies, NDI
+//                          NetworkAddress default, DUID, NetworkList signature
+//                          gateway MAC/DNS suffix, NIC PnP repair, GPU
+//                          registry/VBIOS, CPU and TPM EK caches; persistent new
+//                          values are write-ahead journaled before mutation)
 //   selftest
 //   EAC-facing surfaces: WindowsUpdate SusClientId/SusClientIdValidation,
 //                        WAT AdminObject\Store MachineId (journaled/derived),
@@ -1065,6 +1071,25 @@ bool RegDeleteValueIfExists(const std::wstring& subkey, const std::wstring& name
                                              static_cast<DWORD>(rc))));
 }
 
+std::vector<std::wstring> RegEnumSubkeys(const std::wstring& subkey);
+
+void CollectRegSubkeysRecursive(const std::wstring& root, std::vector<std::wstring>& out,
+                                int depth = 0, size_t limit = 256) {
+    if (out.size() >= limit || depth > 4) return;
+    std::vector<std::wstring> subs;
+    try {
+        subs = RegEnumSubkeys(root);
+    } catch (const std::exception&) {
+        return;
+    }
+    for (const std::wstring& sub : subs) {
+        if (out.size() >= limit) break;
+        const std::wstring full = root + L"\\" + sub;
+        out.push_back(full);
+        CollectRegSubkeysRecursive(full, out, depth + 1, limit);
+    }
+}
+
 std::vector<std::wstring> RegEnumSubkeys(const std::wstring& subkey) {
     std::vector<std::wstring> names;
     HKEY key = nullptr;
@@ -1842,46 +1867,109 @@ MIB_IPNET_ROW2 MakeNeighborRow(uint32_t ifIndex, const std::wstring& ip, const M
     return row;
 }
 
+bool TriggerGatewayArp(uint32_t ifIndex, const std::wstring& gateway, Mac6* resolved) {
+    (void)ifIndex;
+    ULONG macBuf[2] = {0, 0};
+    ULONG len = 6;
+    DWORD arp = SendARP(static_cast<ULONG>(IpToNetwork(gateway)), 0, macBuf, &len);
+    if (arp == NO_ERROR && len == 6) {
+        if (resolved != nullptr) {
+            const uint8_t* bytes = reinterpret_cast<const uint8_t*>(macBuf);
+            std::memcpy(resolved->data(), bytes, 6);
+        }
+        return true;
+    }
+    return false;
+}
+
+// Delete only the gateway neighbor entry (never flush the whole interface
+// neighbor cache, which can disrupt active connections). Falls back to an ARP
+// probe so a failed replace leaves a working dynamic entry behind.
+bool DeleteGatewayNeighborEntry(uint32_t ifIndex, const std::wstring& gateway, const Mac6& mac) {
+    MIB_IPNET_ROW2 row = MakeNeighborRow(ifIndex, gateway, mac);
+    DWORD del = DeleteIpNetEntry2(&row);
+    return del == NO_ERROR || del == ERROR_NOT_FOUND || del == ERROR_FILE_NOT_FOUND;
+}
+
 void AddStaticGatewayNeighbor(uint32_t ifIndex, const std::wstring& gateway, const Mac6& mac) {
-    DWORD rc = FlushIpNetTable2(AF_INET, static_cast<NET_IFINDEX>(ifIndex));
-    if (rc != NO_ERROR) {
-        throw AppError(WideToUtf8(Win32ErrorText(L"FlushIpNetTable2", rc)));
+    // Safe replace: remove only the gateway row if present, then create the
+    // permanent spoofed row. No whole-table flush / adapter reset is issued.
+    NeighborInfo cur = QueryNeighbor(ifIndex, gateway);
+    if (cur.found) {
+        (void)DeleteGatewayNeighborEntry(ifIndex, gateway, cur.mac);
     }
     MIB_IPNET_ROW2 row = MakeNeighborRow(ifIndex, gateway, mac);
-    rc = CreateIpNetEntry2(&row);
+    DWORD rc = CreateIpNetEntry2(&row);
+    if (rc == ERROR_OBJECT_ALREADY_EXISTS || rc == ERROR_FILE_EXISTS) {
+        NeighborInfo again = QueryNeighbor(ifIndex, gateway);
+        if (again.found) (void)DeleteGatewayNeighborEntry(ifIndex, gateway, again.mac);
+        rc = CreateIpNetEntry2(&row);
+    }
     if (rc != NO_ERROR) {
+        // Safe fallback: restore a dynamic gateway entry by ARP probing.
+        (void)TriggerGatewayArp(ifIndex, gateway, nullptr);
         throw AppError(WideToUtf8(Win32ErrorText(L"CreateIpNetEntry2", rc)));
     }
 }
 
-// Remove the static spoofed entry (if any), flush the interface cache, then
-// trigger ARP resolution of the real gateway so a dynamic entry comes back.
+// Remove our static spoofed entry (if present), then trigger ARP resolution of
+// the real gateway so a dynamic entry comes back. Only deletes when the cached
+// entry is actually our permanent spoof (never deletes an unrelated entry or
+// flushes the whole neighbor table).
 void RemoveStaticGatewayNeighbor(uint32_t ifIndex, const std::wstring& gateway, const Mac6& mac,
                                  std::wstring* note) {
+    NeighborInfo cur = QueryNeighbor(ifIndex, gateway);
+    // Only delete our exact permanent spoof row; never remove an unrelated
+    // dynamic/static gateway entry if apply was skipped or nobody installed it.
+    if (cur.found && cur.state == NlnsPermanent && cur.mac == mac) {
+        MIB_IPNET_ROW2 delRow = MakeNeighborRow(ifIndex, gateway, mac);
+        DWORD del = DeleteIpNetEntry2(&delRow);
+        if (del != NO_ERROR && del != ERROR_NOT_FOUND && del != ERROR_FILE_NOT_FOUND) {
+            if (note != nullptr) {
+                *note += L" DeleteIpNetEntry2=" + Win32Message(del) + L";";
+            }
+        }
+    } else {
+        if (note != nullptr) *note += L" spoof_entry_not_present=True;";
+    }
+    if (TriggerGatewayArp(ifIndex, gateway, nullptr)) {
+        if (note != nullptr) *note += L" gateway_arp_reresolved=True;";
+    } else if (note != nullptr) {
+        *note += L" gateway_arp_reresolved=False (entry re-resolves on traffic);";
+    }
+}
+
+// Restore an original permanent neighbor entry exactly when apply captured one.
+bool RestoreStaticGatewayNeighbor(uint32_t ifIndex, const std::wstring& gateway, const Mac6& mac,
+                                  std::wstring* note) {
+    NeighborInfo cur = QueryNeighbor(ifIndex, gateway);
+    if (cur.found) (void)DeleteGatewayNeighborEntry(ifIndex, gateway, cur.mac);
     MIB_IPNET_ROW2 row = MakeNeighborRow(ifIndex, gateway, mac);
-    DWORD del = DeleteIpNetEntry2(&row);
-    if (del != NO_ERROR && del != ERROR_NOT_FOUND && del != ERROR_FILE_NOT_FOUND) {
-        if (note != nullptr) {
-            *note += L" DeleteIpNetEntry2=" + Win32Message(del) + L";";
-        }
-    }
-    DWORD rc = FlushIpNetTable2(AF_INET, static_cast<NET_IFINDEX>(ifIndex));
+    DWORD rc = CreateIpNetEntry2(&row);
     if (rc != NO_ERROR) {
-        throw AppError(WideToUtf8(Win32ErrorText(L"FlushIpNetTable2", rc)));
+        (void)TriggerGatewayArp(ifIndex, gateway, nullptr);
+        if (note != nullptr) *note += L" original_static_restore=" + Win32Message(rc) + L";";
+        return false;
     }
-    ULONG macBuf[2] = {0, 0};
-    ULONG len = 6;
-    DWORD arp = SendARP(static_cast<ULONG>(IpToNetwork(gateway)), 0, macBuf, &len);
-    if (note != nullptr) {
-        if (arp == NO_ERROR && len == 6) {
-            const uint8_t* bytes = reinterpret_cast<const uint8_t*>(macBuf);
-            Mac6 resolved{};
-            std::memcpy(resolved.data(), bytes, 6);
-            *note += L" gateway ARP re-resolved to " + FormatMac(resolved) + L";";
-        } else {
-            *note += L" SendARP=" + Win32Message(arp) + L" (entry will re-resolve on traffic);";
-        }
-    }
+    if (note != nullptr) *note += L" original_static_restored=True;";
+    return true;
+}
+
+Bytes EncodeArpOriginal(bool found, NL_NEIGHBOR_STATE state, const Mac6& mac) {
+    if (!found) return Bytes();
+    Bytes out(7, 0);
+    out[0] = static_cast<uint8_t>(static_cast<int>(state) & 0xFF);
+    std::copy(mac.begin(), mac.end(), out.begin() + 1);
+    return out;
+}
+
+bool DecodeArpOriginal(const Bytes& data, bool& found, NL_NEIGHBOR_STATE& state, Mac6& mac) {
+    found = false;
+    if (data.size() != 7) return false;
+    found = true;
+    state = static_cast<NL_NEIGHBOR_STATE>(data[0]);
+    std::copy(data.begin() + 1, data.begin() + 7, mac.begin());
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -2463,6 +2551,63 @@ void RemoveJournal() {
             throw AppError(WideToUtf8(Win32ErrorText(L"remove journal", err)));
         }
     }
+}
+
+bool JournalHasKeyTreePath(const JournalFile& j, const std::wstring& path) {
+    for (const JournalRec& rec : j.recs) {
+        if (rec.kind != RecKind::KeyTree) continue;
+        if (_wcsicmp(rec.a.c_str(), path.c_str()) == 0) return true;
+    }
+    return false;
+}
+
+bool JournalHasRegRecord(const JournalFile& j, const std::wstring& subkey,
+                         const std::wstring& name) {
+    for (const JournalRec& rec : j.recs) {
+        if (rec.kind != RecKind::Reg) continue;
+        if (_wcsicmp(rec.a.c_str(), subkey.c_str()) == 0 &&
+            _wcsicmp(rec.b.c_str(), name.c_str()) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Write-ahead helper for boot-time scrubs that discover a value Windows
+// created after apply. Records the current value (or ABSENT) before the first
+// mutation so restore can always undo it. Returns true when a new record was
+// appended (caller must flush the journal before writing the derived value).
+bool JournalEnsureRegRecord(JournalFile& j, const std::wstring& subkey,
+                            const std::wstring& name, bool& dirty) {
+    if (JournalHasRegRecord(j, subkey, name)) return false;
+    if (j.seed.empty() || !IsValidSeedText(j.seed)) return false;
+    RegValue cur;
+    try {
+        cur = RegQueryValue(subkey, name);
+    } catch (const std::exception&) {
+        return false;
+    }
+    JournalRec rec;
+    rec.kind = RecKind::Reg;
+    rec.a = subkey;
+    rec.b = name;
+    if (cur.exists) {
+        rec.c = std::to_wstring(cur.type);
+        rec.data = cur.data;
+    } else {
+        rec.c = L"ABSENT";
+    }
+    j.recs.push_back(std::move(rec));
+    dirty = true;
+    return true;
+}
+
+void FlushJournalIfDirty(JournalFile& j, bool& dirty) {
+    if (!dirty) return;
+    int marker = -1;
+    if (j.tpmLayerKnown) marker = j.tpmLayerActive ? 1 : 0;
+    WriteJournal(j.seed, j.recs, marker);
+    dirty = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -6247,6 +6392,7 @@ struct Plan {
     std::vector<VolumeChange> volumes;
     std::vector<FileChange> files;
     ArpChange arp;
+    std::wstring arpSkipReason;
     int tpmEkCertEntries = 0;
     bool tpmEkPubPlanned = false;
     int tpmAdminCaches = 0;
@@ -7838,6 +7984,48 @@ std::wstring DeriveDnsSuffix(const std::string& seed, const std::wstring& oldSuf
     return AsciiToWide(buf);
 }
 
+bool IsDerivedDnsSuffix(const std::wstring& s) {
+    if (s.size() != 15) return false;
+    if (s.compare(0, 5, L"home-") != 0) return false;
+    if (s.compare(11, 4, L".lan") != 0) return false;
+    for (size_t i = 5; i < 11; ++i) {
+        wchar_t c = s[i];
+        if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return false;
+    }
+    return true;
+}
+
+std::wstring ScrubDnsSuffix(const std::string& seedUtf8, const std::wstring& old) {
+    if (old.empty() || IsDerivedDnsSuffix(old)) return old;
+    return DeriveDnsSuffix(seedUtf8, LowerAscii(old));
+}
+
+std::wstring ScrubDnsSuffixList(const std::string& seedUtf8, const std::wstring& old) {
+    if (old.empty()) return old;
+    std::wstring out;
+    size_t pos = 0;
+    while (pos <= old.size()) {
+        size_t end = old.find_first_of(L",; ", pos);
+        if (end == std::wstring::npos) end = old.size();
+        const std::wstring token = old.substr(pos, end - pos);
+        if (!token.empty()) out += ScrubDnsSuffix(seedUtf8, token);
+        if (end < old.size()) out.push_back(old[end]);
+        if (end == old.size()) break;
+        pos = end + 1;
+    }
+    return out;
+}
+
+bool IsOneSettingsDeviceIdName(const std::wstring& name) {
+    return _wcsicmp(name.c_str(), L"deviceid") == 0 ||
+           _wcsicmp(name.c_str(), L"device-id") == 0;
+}
+
+const wchar_t* const kOneSettingsRoot =
+    L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OneSettings";
+const wchar_t* const kOneSettingsWowRoot =
+    L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\OneSettings";
+
 Mac6 DeriveGatewayMac(const std::string& seed, const Mac6& orig) {
     // Historical/inactive network signature gateway MAC: same OUI-preserving
     // derivation as netcfg/CfgCtl adapter MACs for the same original.
@@ -7971,6 +8159,72 @@ void AddNetProfilePlan(Plan& plan, const std::string& seedUtf8, const Mac6& arpS
                     std::wstring newSuffix = DeriveDnsSuffix(seedUtf8, LowerAscii(oldSuffix));
                     if (newSuffix != oldSuffix) AddRegPlan(plan, sigPath, L"DnsSuffix", WideToUtf8(newSuffix));
                 }
+            }
+        }
+    }
+}
+
+void AddDnsSuffixSettingPlan(Plan& plan, const std::string& seedUtf8,
+                             const std::wstring& subkey, const std::wstring& name,
+                             bool listMode) {
+    RegValue v;
+    try { v = RegQueryValue(subkey, name); } catch (const std::exception&) { return; }
+    if (!v.exists) return;
+    if (v.type == REG_SZ || v.type == REG_EXPAND_SZ) {
+        const std::wstring old = RegStringFromBytes(v.data);
+        if (old.empty()) return;
+        const std::wstring repl = listMode ? ScrubDnsSuffixList(seedUtf8, old)
+                                           : ScrubDnsSuffix(seedUtf8, old);
+        if (repl != old) {
+            if (v.type == REG_SZ) AddRegPlan(plan, subkey, name, WideToUtf8(repl));
+            else AddRegRawPlan(plan, subkey, name, REG_EXPAND_SZ, RegStringBytes(repl));
+        }
+    } else if (v.type == REG_MULTI_SZ) {
+        std::vector<std::wstring> items = ParseMultiSzList(v.data);
+        if (items.empty()) return;
+        bool changed = false;
+        for (std::wstring& item : items) {
+            const std::wstring repl = ScrubDnsSuffix(seedUtf8, item);
+            if (repl != item) { item = repl; changed = true; }
+        }
+        if (changed) AddRegRawPlan(plan, subkey, name, REG_MULTI_SZ, EncodeMultiSzList(items));
+    }
+}
+
+void AddStaticDnsSuffixPlan(Plan& plan, const std::string& seedUtf8) {
+    const std::wstring tcpipParams = L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters";
+    const std::wstring tcpip6Params = L"SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters";
+    AddDnsSuffixSettingPlan(plan, seedUtf8, tcpipParams, L"Domain", false);
+    AddDnsSuffixSettingPlan(plan, seedUtf8, tcpipParams, L"SearchList", true);
+    AddDnsSuffixSettingPlan(plan, seedUtf8, tcpip6Params, L"Domain", false);
+    AddDnsSuffixSettingPlan(plan, seedUtf8, tcpip6Params, L"SearchList", true);
+    auto doInterfaces = [&](const wchar_t* root) {
+        for (const std::wstring& iface : RegEnumSubkeys(root)) {
+            const std::wstring path = std::wstring(root) + L"\\" + iface;
+            AddDnsSuffixSettingPlan(plan, seedUtf8, path, L"Domain", false);
+            AddDnsSuffixSettingPlan(plan, seedUtf8, path, L"SearchList", true);
+        }
+    };
+    doInterfaces(kTcpipInterfacesKey);
+    doInterfaces(kTcpip6InterfacesKey);
+}
+
+void AddOneSettingsPlan(Plan& plan, const std::string& telemetryValue) {
+    const wchar_t* roots[] = {kOneSettingsRoot, kOneSettingsWowRoot};
+    for (const wchar_t* root : roots) {
+        if (!RegKeyExists(root)) continue;
+        std::vector<std::wstring> keys;
+        keys.push_back(root);
+        CollectRegSubkeysRecursive(root, keys);
+        for (const std::wstring& key : keys) {
+            std::vector<RegEnumEntry> vals;
+            try { vals = RegEnumValues(key); } catch (const std::exception&) { continue; }
+            for (const RegEnumEntry& val : vals) {
+                if (!IsOneSettingsDeviceIdName(val.name)) continue;
+                if (val.type != REG_SZ) continue;
+                const std::string cur = WideToUtf8(RegStringFromBytes(val.data));
+                if (cur == telemetryValue) continue;
+                AddRegPlan(plan, key, val.name, telemetryValue);
             }
         }
     }
@@ -8335,6 +8589,11 @@ void AddNicPnpPlan(Plan& plan, const std::string& seedUtf8) {
                 e.selected = true;
             }
         }
+        // Also cover installed network class keys without a hardware-ID token
+        // (Bluetooth PAN / virtual / WAN miniports): their DriverDesc and
+        // ProviderName are still safe descriptive copies.
+        RegValue ncid = RegQueryValue(e.path, L"NetCfgInstanceId");
+        if (ncid.exists && ncid.type == REG_SZ) e.selected = true;
         classes.push_back(std::move(e));
     }
 
@@ -9264,6 +9523,8 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
         // Windows install-time network/update identifiers (B6/B12): DHCPv6 DUID
         // and the Windows Update client id. Per-interface DUID copies are also
         // scrubbed if present (Windows normally keeps only the global value).
+        // Persistent static DNS domain/search-list values are journaled here;
+        // DHCP/DHCPv6 volatile caches are scrubbed idempotently by scrub-net.
         {
             RegValue duid = RegQueryValue(kTcpip6ParametersKey, L"Dhcpv6DUID");
             if (duid.exists && duid.type == REG_BINARY && duid.data.size() >= 10 && duid.data.size() <= 64) {
@@ -9278,6 +9539,7 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                     if (nd != idu.data) AddRegBinaryPlan(plan, path, L"Dhcpv6DUID", nd);
                 }
             }
+            AddStaticDnsSuffixPlan(plan, seedUtf8);
         }
         // NIC class keys keep the original hardware MAC in
         // Ndi\Params\NetworkAddress\default unless netcfg re-syncs it (or an
@@ -9356,16 +9618,10 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 }
             }
         }
-        // OneSettings cached telemetry device id keeps a copy of the old id.
-        {
-            const std::wstring onesKey =
-                L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OneSettings\\WSD\\SetupPlatform\\QueryParameters";
-            RegValue dev = RegQueryValue(onesKey, L"deviceid");
-            if (dev.exists && dev.type == REG_SZ) {
-                const std::string cur = WideToUtf8(RegStringFromBytes(dev.data));
-                if (cur != newTelemetry) AddRegPlan(plan, onesKey, L"deviceid", newTelemetry);
-            }
-        }
+        // OneSettings cached telemetry device id (all reachable subkeys/copies
+        // including WOW6432Node) keeps a copy of the old id; scrub-net also
+        // repairs keys created after apply (write-ahead journaled).
+        AddOneSettingsPlan(plan, newTelemetry);
         // Windows ProductId + InstallDate (what Win32_OperatingSystem reports).
         // ProductId is also copied to DefaultProductKey2 and IE Registration.
         const std::wstring cvKey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
@@ -9725,18 +9981,31 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
     }
 
     if (!options.skipArp) {
-        RouteInfo route = FindDefaultRoute();
-        if (!route.found) throw AppError("no IPv4 default route found (ARP layer cannot be planned)");
-        plan.arp.enabled = true;
-        plan.arp.ifIndex = route.ifIndex;
-        plan.arp.gateway = route.gateway;
-        NeighborInfo current = QueryNeighbor(route.ifIndex, route.gateway);
-        plan.arp.oldFound = current.found;
-        if (current.found) {
-            plan.arp.oldState = current.state;
-            plan.arp.oldMac = current.mac;
+        // Default-safe ARP: derive and stage the gateway neighbor entry when a
+        // live IPv4 default route exists, otherwise skip without failing the
+        // rest of apply. The mutation itself is verified/fallback-guarded in
+        // CmdApply and re-applied by scrub-net after reboot.
+        try {
+            RouteInfo route = FindDefaultRoute();
+            if (!route.found) {
+                plan.arpSkipReason = L"no_default_route";
+            } else {
+                (void)IpToNetwork(route.gateway);
+                NeighborInfo current = QueryNeighbor(route.ifIndex, route.gateway);
+                plan.arp.enabled = true;
+                plan.arp.ifIndex = route.ifIndex;
+                plan.arp.gateway = route.gateway;
+                plan.arp.oldFound = current.found;
+                if (current.found) {
+                    plan.arp.oldState = current.state;
+                    plan.arp.oldMac = current.mac;
+                }
+                plan.arp.newMac = arpSpoofMac;
+            }
+        } catch (const std::exception&) {
+            plan.arp = ArpChange();
+            plan.arpSkipReason = L"net_query_failed";
         }
-        plan.arp.newMac = arpSpoofMac;
     }
     return plan;
 }
@@ -9823,6 +10092,7 @@ std::vector<JournalRec> PlanToRecords(const Plan& plan) {
         rec.a = std::to_wstring(plan.arp.ifIndex);
         rec.b = plan.arp.gateway;
         rec.c = FormatMac(plan.arp.newMac);
+        rec.data = EncodeArpOriginal(plan.arp.oldFound, plan.arp.oldState, plan.arp.oldMac);
         recs.push_back(std::move(rec));
     }
     return recs;
@@ -9949,10 +10219,18 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                 uint64_t ifIndex = ParseUint64(rec.a);
                 if (ifIndex > 0xFFFFFFFFULL) throw AppError("interface index out of range", 1);
                 Mac6 mac = ParseMac(rec.c);
+                bool oldFound = false;
+                NL_NEIGHBOR_STATE oldState = NlnsUnreachable;
+                Mac6 oldMac{};
+                DecodeArpOriginal(rec.data, oldFound, oldState, oldMac);
                 std::wstring note;
-                RemoveStaticGatewayNeighbor(static_cast<uint32_t>(ifIndex), rec.b, mac, &note);
-                Print(L"restore arp: " + rec.b + L" ifIndex " + rec.a +
-                      L" static entry removed, cache flushed;" + note);
+                if (oldFound && oldState == NlnsPermanent) {
+                    RestoreStaticGatewayNeighbor(static_cast<uint32_t>(ifIndex), rec.b, oldMac, &note);
+                } else {
+                    RemoveStaticGatewayNeighbor(static_cast<uint32_t>(ifIndex), rec.b, mac, &note);
+                }
+                Print(L"restore arp: ifIndex " + rec.a +
+                      L" spoof_entry_removed=True;" + note);
             }
         } catch (const std::exception& exc) {
             const bool optionalEventLog =
@@ -10173,16 +10451,46 @@ int CmdApply(const ApplyOptions& options) {
             tick();
         }
         if (plan.arp.enabled) {
-            AddStaticGatewayNeighbor(plan.arp.ifIndex, plan.arp.gateway, plan.arp.newMac);
-            NeighborInfo check = QueryNeighbor(plan.arp.ifIndex, plan.arp.gateway);
-            if (!check.found || check.state != NlnsPermanent || check.mac != plan.arp.newMac) {
-                throw AppError("neighbor table verification failed after CreateIpNetEntry2", 1);
+            bool arpOk = false;
+            std::wstring arpReason;
+            try {
+                // Re-check the route immediately before mutating: if it moved
+                // between planning and apply, or create/verify fails, skip with
+                // a safe dynamic fallback instead of failing the whole layer.
+                RouteInfo now = FindDefaultRoute();
+                if (!now.found || now.ifIndex != plan.arp.ifIndex ||
+                    now.gateway != plan.arp.gateway) {
+                    arpReason = L"route_changed";
+                } else {
+                    AddStaticGatewayNeighbor(plan.arp.ifIndex, plan.arp.gateway, plan.arp.newMac);
+                    NeighborInfo check = QueryNeighbor(plan.arp.ifIndex, plan.arp.gateway);
+                    if (check.found && check.state == NlnsPermanent && check.mac == plan.arp.newMac) {
+                        arpOk = true;
+                    } else {
+                        arpReason = L"verify_failed";
+                        try {
+                            RemoveStaticGatewayNeighbor(plan.arp.ifIndex, plan.arp.gateway,
+                                                        plan.arp.newMac, nullptr);
+                        } catch (const std::exception&) {
+                        }
+                    }
+                }
+            } catch (const std::exception&) {
+                arpReason = L"apply_failed";
+                try {
+                    RemoveStaticGatewayNeighbor(plan.arp.ifIndex, plan.arp.gateway,
+                                                plan.arp.newMac, nullptr);
+                } catch (const std::exception&) {
+                }
             }
-            std::wstring oldText = plan.arp.oldFound
-                                       ? FormatMac(plan.arp.oldMac) + L" " + NeighborStateName(plan.arp.oldState)
-                                       : L"<no entry>";
-            Print(L"arp: " + plan.arp.gateway + L" ifIndex " + std::to_wstring(plan.arp.ifIndex) + L": " +
-                  oldText + L" -> " + FormatMac(plan.arp.newMac) + L" Permanent (per-boot; reboot clears it)");
+            if (arpOk) {
+                Print(L"arp: ifIndex " + std::to_wstring(plan.arp.ifIndex) +
+                      L" static_gateway_entry=set permanent=True old_state=" +
+                      NeighborStateName(plan.arp.oldState) +
+                      L" (per-boot; scrub-net reapplies it)");
+            } else {
+                Print(L"arp: skipped (safe fallback: " + arpReason + L")");
+            }
             tick();
         }
     } catch (const std::exception& exc) {
@@ -10211,6 +10519,9 @@ int CmdApply(const ApplyOptions& options) {
     if (options.skipStorageCtrl) Print(L"skipped: storagectrl");
     if (options.skipNicPnp) Print(L"skipped: nicpnp");
     if (options.skipArp) Print(L"skipped: arp");
+    else if (!plan.arpSkipReason.empty()) {
+        Print(L"arp: skipped (safe fallback: " + plan.arpSkipReason + L")");
+    }
     if (options.skipNetProf) Print(L"skipped: netprof");
     if (!SppLiveIdentifiersOptIn(options.sppIdentifiers, options.skipSpp) &&
         !SppTokenRewriteOptIn(options.sppTokens, options.skipSpp)) {
@@ -10263,34 +10574,16 @@ int CmdRestore() {
 // apply get the original gateway MAC/DNS suffix; DHCPv6 DUID can be rewritten.
 // This command is idempotent and run at apply time + by a scheduled task at
 // boot/logon (and periodically); it is a no-op unless the journal/seed is
-// present. Values are not journaled: DHCP cache and derived network copies are
-// regenerated from the journaled originals/seed and restored naturally when
-// the task is removed and the journal is restored.
+// present. Volatile DHCP caches are regenerated from the seed and restored
+// naturally when the task is removed and the journal is restored; persistent
+// values discovered after apply (static DNS, OneSettings, DUID/signature
+// copies) are write-ahead journaled before the first mutation so restore is
+// exact. The ARP entry is volatile and re-applied only when the current
+// default route still matches the journaled ifIndex+gateway.
 // ---------------------------------------------------------------------------
-bool IsDerivedDnsSuffix(const std::wstring& s) {
-    if (s.size() != 15) return false;
-    if (s.compare(0, 5, L"home-") != 0) return false;
-    if (s.compare(11, 4, L".lan") != 0) return false;
-    for (size_t i = 5; i < 11; ++i) {
-        wchar_t c = s[i];
-        if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return false;
-    }
-    return true;
-}
-
-std::wstring ScrubDnsSuffix(const std::string& seedUtf8, const std::wstring& old) {
-    if (old.empty() || IsDerivedDnsSuffix(old)) return old;
-    return DeriveDnsSuffix(seedUtf8, LowerAscii(old));
-}
-
 struct JournalSigMac {
     std::wstring subkey;
     Mac6 mac{};
-};
-
-struct JournalSigSuffix {
-    std::wstring subkey;
-    std::wstring suffix;
 };
 
 bool FindJournalRegOriginal(const std::vector<JournalRec>& recs, const std::wstring& subkey,
@@ -11492,11 +11785,87 @@ int CmdScrubNet(bool quiet) {
     }
     const std::string seedUtf8 = WideToUtf8(seed);
     const Mac6 spoofGw = DeriveMac(seedUtf8);
+    bool journalDirty = false;
+    const bool canJournalNew = haveJournal && !journal.seed.empty() && IsValidSeedText(journal.seed);
+    // Write persistent values discovered/rewritten after apply. A new value is
+    // journaled (original or ABSENT) and flushed before the first mutation so
+    // restore can undo it exactly. Volatile DHCP caches keep their existing
+    // regenerate-on-lease behavior and are not routed through this helper.
+    auto writePersistent = [&](const std::wstring& key, const std::wstring& name, DWORD type,
+                               const Bytes& data) -> bool {
+        RegValue cur;
+        try { cur = RegQueryValue(key, name); } catch (const std::exception&) { return false; }
+        if (cur.exists && cur.type == type && cur.data == data) return false;
+        const bool hadRec = JournalHasRegRecord(journal, key, name);
+        if (!hadRec) {
+            if (!canJournalNew) return false;
+            try {
+                if (!JournalEnsureRegRecord(journal, key, name, journalDirty)) return false;
+                FlushJournalIfDirty(journal, journalDirty);
+            } catch (const std::exception&) {
+                return false;
+            }
+        }
+        try {
+            RegSetValueData(key, name, type, data);
+            return true;
+        } catch (const std::exception&) {
+            return false;
+        }
+    };
+
+    // Re-apply the journaled static gateway neighbor after reboot (neighbor
+    // cache is volatile). Only when the current default route still matches
+    // the journaled ifIndex+gateway; otherwise skip safely (no disruption).
+    int arpReapplied = 0, arpAlready = 0, arpSkipped = 0;
+    if (haveJournal) {
+        RouteInfo route;
+        bool routeOk = false;
+        try {
+            route = FindDefaultRoute();
+            routeOk = route.found;
+        } catch (const std::exception&) {
+            routeOk = false;
+        }
+        for (const JournalRec& rec : journal.recs) {
+            if (rec.kind != RecKind::Arp) continue;
+            uint64_t recIf = 0;
+            bool parsable = true;
+            try { recIf = ParseUint64(rec.a); } catch (const std::exception&) { parsable = false; }
+            Mac6 spoof{};
+            if (!parsable || recIf > 0xFFFFFFFFULL) { arpSkipped++; continue; }
+            try { spoof = ParseMac(rec.c); } catch (const std::exception&) { arpSkipped++; continue; }
+            if (!routeOk || route.ifIndex != static_cast<uint32_t>(recIf) ||
+                route.gateway != rec.b) {
+                arpSkipped++;
+                continue;
+            }
+            try {
+                NeighborInfo cur = QueryNeighbor(route.ifIndex, route.gateway);
+                if (cur.found && cur.state == NlnsPermanent && cur.mac == spoof) {
+                    arpAlready++;
+                    continue;
+                }
+                AddStaticGatewayNeighbor(route.ifIndex, route.gateway, spoof);
+                NeighborInfo check = QueryNeighbor(route.ifIndex, route.gateway);
+                if (check.found && check.state == NlnsPermanent && check.mac == spoof) {
+                    arpReapplied++;
+                } else {
+                    arpSkipped++;
+                    try { RemoveStaticGatewayNeighbor(route.ifIndex, route.gateway, spoof, nullptr); }
+                    catch (const std::exception&) {}
+                }
+            } catch (const std::exception&) {
+                arpSkipped++;
+                try { RemoveStaticGatewayNeighbor(route.ifIndex, route.gateway, spoof, nullptr); }
+                catch (const std::exception&) {}
+            }
+        }
+    }
 
     // Old signature values recorded by CfgCtl apply let us repair a signature
     // that still carries the original value (and stay idempotent once derived).
     std::vector<JournalSigMac> journalSigMacs;
-    std::vector<JournalSigSuffix> journalSigSuffixes;
     if (haveJournal) {
         const std::wstring sigPrefix = std::wstring(kNetworkListKey) + L"\\Signatures\\";
         for (const JournalRec& rec : journal.recs) {
@@ -11508,27 +11877,12 @@ int CmdScrubNet(bool quiet) {
                 m.subkey = rec.a;
                 std::copy(rec.data.begin(), rec.data.end(), m.mac.begin());
                 journalSigMacs.push_back(std::move(m));
-            } else if (_wcsicmp(rec.b.c_str(), L"DnsSuffix") == 0 &&
-                       (rec.c == L"1" || rec.c == L"2") && !rec.data.empty()) {
-                const std::wstring oldSuffix = RegStringFromBytes(rec.data);
-                if (!oldSuffix.empty()) {
-                    JournalSigSuffix s;
-                    s.subkey = rec.a;
-                    s.suffix = LowerAscii(oldSuffix);
-                    journalSigSuffixes.push_back(std::move(s));
-                }
             }
         }
     }
 
     int interfaces = 0, gwUpdated = 0, domUpdated = 0, cpuUpdated = 0, cpuSkipped = 0;
-    std::vector<std::wstring> seenOrigSuffixes;
-    auto rememberOrigSuffix = [&](const std::wstring& s) {
-        if (s.empty() || IsDerivedDnsSuffix(s)) return;
-        const std::wstring low = LowerAscii(s);
-        for (const auto& e : seenOrigSuffixes) if (e == low) return;
-        seenOrigSuffixes.push_back(low);
-    };
+    int dnsUpdated = 0, onesettingsUpdated = 0;
     const std::wstring base = kTcpipInterfacesKey;
     for (const std::wstring& iface : RegEnumSubkeys(base)) {
         interfaces++;
@@ -11551,7 +11905,6 @@ int CmdScrubNet(bool quiet) {
                 const std::wstring old = RegStringFromBytes(v.data);
                 const std::wstring repl = ScrubDnsSuffix(seedUtf8, old);
                 if (repl != old) {
-                    rememberOrigSuffix(old);
                     RegSetValueData(path, name, REG_SZ, RegStringBytes(repl));
                     domUpdated++;
                 }
@@ -11568,7 +11921,6 @@ int CmdScrubNet(bool quiet) {
                         const std::wstring repl = ScrubDnsSuffix(seedUtf8, item);
                         if (repl != item) {
                             changed = true;
-                            rememberOrigSuffix(item);
                         }
                         items.push_back(repl);
                     }
@@ -11588,6 +11940,154 @@ int CmdScrubNet(bool quiet) {
             }
         }
     }
+    // Static DNS suffix/search-list values (global + per-interface, Tcpip and
+    // Tcpip6). Persistent values are journaled write-ahead on first change;
+    // DHCP domain fields above are volatile and regenerate on lease.
+    {
+        auto scrubDnsKey = [&](const std::wstring& key) {
+            for (const wchar_t* name : {L"Domain", L"SearchList"}) {
+                RegValue v;
+                try { v = RegQueryValue(key, name); } catch (const std::exception&) { continue; }
+                if (!v.exists) continue;
+                if (v.type == REG_SZ || v.type == REG_EXPAND_SZ) {
+                    const std::wstring old = RegStringFromBytes(v.data);
+                    if (old.empty()) continue;
+                    const bool listMode = (std::wstring(name) == L"SearchList");
+                    const std::wstring repl = listMode ? ScrubDnsSuffixList(seedUtf8, old)
+                                                       : ScrubDnsSuffix(seedUtf8, old);
+                    if (repl == old) continue;
+                    if (writePersistent(key, name, v.type, RegStringBytes(repl))) dnsUpdated++;
+                } else if (v.type == REG_MULTI_SZ) {
+                    std::vector<std::wstring> items;
+                    if (!ParseMultiSz(v.data, items)) continue;
+                    bool changed = false;
+                    for (std::wstring& item : items) {
+                        const std::wstring repl = ScrubDnsSuffix(seedUtf8, item);
+                        if (repl != item) { item = repl; changed = true; }
+                    }
+                    if (!changed) continue;
+                    if (writePersistent(key, name, REG_MULTI_SZ, BuildMultiSz(items))) dnsUpdated++;
+                }
+            }
+        };
+        const std::wstring tcpipParams =
+            L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters";
+        const std::wstring tcpip6Params =
+            L"SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters";
+        scrubDnsKey(tcpipParams);
+        scrubDnsKey(tcpip6Params);
+        for (const wchar_t* root : {kTcpipInterfacesKey, kTcpip6InterfacesKey}) {
+            for (const std::wstring& iface : RegEnumSubkeys(root)) {
+                scrubDnsKey(std::wstring(root) + L"\\" + iface);
+            }
+        }
+    }
+
+    // OneSettings cached telemetry device id copies: sync every reachable
+    // deviceid value to the derived SQM/telemetry id (write-ahead journal for
+    // keys created after apply).
+    {
+        const std::string telemetry =
+            FormatUuid(DeriveUuid(seedUtf8, "telemetry-machine-id"), true, true, true);
+        const Bytes desired = RegStringBytes(Utf8ToWide(telemetry));
+        for (const wchar_t* root : {kOneSettingsRoot, kOneSettingsWowRoot}) {
+            if (!RegKeyExists(root)) continue;
+            std::vector<std::wstring> keys;
+            keys.push_back(root);
+            CollectRegSubkeysRecursive(root, keys);
+            for (const std::wstring& key : keys) {
+                std::vector<RegEnumEntry> vals;
+                try { vals = RegEnumValues(key); } catch (const std::exception&) { continue; }
+                for (const RegEnumEntry& val : vals) {
+                    if (!IsOneSettingsDeviceIdName(val.name) || val.type != REG_SZ) continue;
+                    if (writePersistent(key, val.name, REG_SZ, desired)) onesettingsUpdated++;
+                }
+            }
+        }
+    }
+
+    // NetworkList profiles created after apply (new network after reboot):
+    // rename to the same derived UUID/name/date scheme and update matching
+    // signature references, with write-ahead KeyTree/Reg journal records so
+    // restore recovers the newly created original profile/signature exactly.
+    int netProfileScrubbed = 0;
+    if (canJournalNew) {
+        const std::wstring profilesKey = std::wstring(kNetworkListKey) + L"\\Profiles";
+        try {
+            for (const std::wstring& oldGuid : RegEnumSubkeys(profilesKey)) {
+                if (oldGuid.size() < 3 || oldGuid.front() != L'{' || oldGuid.back() != L'}') continue;
+                const std::wstring oldPath = profilesKey + L"\\" + oldGuid;
+                if (JournalHasKeyTreePath(journal, oldPath)) continue;
+                RegTree oldTree = ReadRegTree(oldPath);
+                if (oldTree.values.empty() && oldTree.subkeys.empty()) continue;
+                const std::wstring oldLower = LowerAscii(oldGuid);
+                std::wstring newGuid;
+                for (int attempt = 0; attempt < 16; ++attempt) {
+                    const std::string domain = "net-profile:" + WideToUtf8(oldLower) +
+                                               (attempt == 0 ? std::string() : ":" + std::to_string(attempt));
+                    const std::wstring cand =
+                        AsciiToWide(FormatUuid(DeriveUuid(seedUtf8, domain), true, true, true));
+                    const std::wstring candPath = profilesKey + L"\\" + cand;
+                    if (_wcsicmp(cand.c_str(), oldGuid.c_str()) == 0) continue;
+                    if (RegKeyExists(candPath) || JournalHasKeyTreePath(journal, candPath)) continue;
+                    newGuid = cand;
+                    break;
+                }
+                if (newGuid.empty()) continue;
+                const std::wstring newPath = profilesKey + L"\\" + newGuid;
+                const std::wstring newName = DeriveNetProfileName(seedUtf8, oldLower);
+                RegTree newTree = oldTree;
+                TreeSetString(newTree, L"ProfileName", newName);
+                TreeSetString(newTree, L"Description", newName);
+                Bytes created, last;
+                DeriveProfileDates(seedUtf8, oldLower, created, last);
+                TreeSetSystemTime(newTree, L"DateCreated", created);
+                TreeSetSystemTime(newTree, L"DateLastConnected", last);
+                // Write-ahead keytree records (old PRESENT -> new ABSENT) before
+                // moving the key. Restore reverses them in reverse order.
+                JournalRec oldRec;
+                oldRec.kind = RecKind::KeyTree;
+                oldRec.a = oldPath;
+                oldRec.b = L"old";
+                oldRec.c = L"PRESENT";
+                oldRec.data = SerializeRegTree(oldTree);
+                journal.recs.push_back(std::move(oldRec));
+                JournalRec newRec;
+                newRec.kind = RecKind::KeyTree;
+                newRec.a = newPath;
+                newRec.b = L"new";
+                newRec.c = L"ABSENT";
+                journal.recs.push_back(std::move(newRec));
+                journalDirty = true;
+                FlushJournalIfDirty(journal, journalDirty);
+                DeleteRegKeyTree(oldPath);
+                WriteRegTreeRecursive(newPath, newTree);
+                netProfileScrubbed++;
+                // Repoint matching signatures to the derived profile GUID/name.
+                for (const wchar_t* kind : {L"Unmanaged", L"Managed"}) {
+                    const std::wstring sigRoot =
+                        std::wstring(kNetworkListKey) + L"\\Signatures\\" + kind;
+                    for (const std::wstring& sigKey : RegEnumSubkeys(sigRoot)) {
+                        const std::wstring sigPath = sigRoot + L"\\" + sigKey;
+                        RegValue pg = RegQueryValue(sigPath, L"ProfileGuid");
+                        if (!pg.exists || pg.type != REG_SZ) continue;
+                        if (_wcsicmp(RegStringFromBytes(pg.data).c_str(), oldGuid.c_str()) != 0) continue;
+                        writePersistent(sigPath, L"ProfileGuid", REG_SZ, RegStringBytes(newGuid));
+                        for (const wchar_t* name : {L"Description", L"FirstNetwork"}) {
+                            RegValue v = RegQueryValue(sigPath, name);
+                            if (v.exists && v.type == REG_SZ &&
+                                _wcsicmp(RegStringFromBytes(v.data).c_str(), newName.c_str()) != 0) {
+                                writePersistent(sigPath, name, REG_SZ, RegStringBytes(newName));
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (const std::exception&) {
+            // Keep the other scrub layers resilient; next tick retries.
+        }
+    }
+
     int nicPnpUpdated = 0;
     if (haveJournal) {
         try {
@@ -11623,8 +12123,7 @@ int CmdScrubNet(bool quiet) {
         RegValue d = RegQueryValue(key, L"Dhcpv6DUID");
         if (!d.exists || d.type != REG_BINARY || d.data.size() < 10 || d.data.size() > 64) return;
         Bytes nd = DeriveDhcpv6Duid(seedUtf8, d.data.size());
-        if (nd != d.data) {
-            RegSetValueData(key, L"Dhcpv6DUID", REG_BINARY, nd);
+        if (nd != d.data && writePersistent(key, L"Dhcpv6DUID", REG_BINARY, nd)) {
             duidUpdated++;
         }
     };
@@ -11670,37 +12169,23 @@ int CmdScrubNet(bool quiet) {
                     }
                 }
                 if (repl != cur) {
-                    RegSetValueData(sigPath, L"DefaultGatewayMac", REG_BINARY,
-                                    Bytes(repl.begin(), repl.end()));
-                    sigGwUpdated++;
+                    if (writePersistent(sigPath, L"DefaultGatewayMac", REG_BINARY,
+                                        Bytes(repl.begin(), repl.end()))) {
+                        sigGwUpdated++;
+                    }
                 }
             }
             RegValue dns = RegQueryValue(sigPath, L"DnsSuffix");
             if (dns.exists && dns.type == REG_SZ) {
                 const std::wstring cur = RegStringFromBytes(dns.data);
+                // Any non-derived suffix is rewritten every boot tick (new
+                // signatures after apply are journaled write-ahead on first
+                // rewrite, so restore still recovers their original suffix).
                 if (!cur.empty() && !IsDerivedDnsSuffix(cur)) {
-                    const std::wstring low = LowerAscii(cur);
-                    bool stale = false;
-                    for (const auto& old : journalSigSuffixes) {
-                        if (_wcsicmp(old.subkey.c_str(), sigPath.c_str()) == 0 && old.suffix == low) {
-                            stale = true;
-                            break;
-                        }
-                    }
-                    if (!stale) {
-                        for (const auto& s : seenOrigSuffixes) {
-                            if (s == low) {
-                                stale = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (stale) {
-                        const std::wstring repl = DeriveDnsSuffix(seedUtf8, low);
-                        if (repl != cur) {
-                            RegSetValueData(sigPath, L"DnsSuffix", REG_SZ, RegStringBytes(repl));
-                            sigSuffixUpdated++;
-                        }
+                    const std::wstring repl = DeriveDnsSuffix(seedUtf8, LowerAscii(cur));
+                    if (repl != cur &&
+                        writePersistent(sigPath, L"DnsSuffix", REG_SZ, RegStringBytes(repl))) {
+                        sigSuffixUpdated++;
                     }
                 }
             }
@@ -11749,9 +12234,15 @@ int CmdScrubNet(bool quiet) {
         Print(L"scrub-net: interfaces=" + std::to_wstring(interfaces) +
               L" gateway_mac_updated=" + std::to_wstring(gwUpdated) +
               L" domain_updated=" + std::to_wstring(domUpdated) +
+              L" dns_updated=" + std::to_wstring(dnsUpdated) +
+              L" onesettings_updated=" + std::to_wstring(onesettingsUpdated) +
+              L" netprofiles_scrubbed=" + std::to_wstring(netProfileScrubbed) +
               L" nicpnp_updated=" + std::to_wstring(nicPnpUpdated) +
               L" nic_default_updated=" + std::to_wstring(nicDefaultUpdated) +
               L" duid_updated=" + std::to_wstring(duidUpdated) +
+              L" arp_reapplied=" + std::to_wstring(arpReapplied) +
+              L" arp_already_ok=" + std::to_wstring(arpAlready) +
+              L" arp_skipped=" + std::to_wstring(arpSkipped) +
               L" sig_gw_updated=" + std::to_wstring(sigGwUpdated) +
               L" sig_suffix_updated=" + std::to_wstring(sigSuffixUpdated) +
               L" gpu_registry_updated=" + std::to_wstring(gpuUpdated - gpuVbiosUpdated) +
@@ -12785,6 +13276,55 @@ int CmdSelftest() {
                   duid1 == DeriveDhcpv6Duid("seed-a", 14) && duid1 != duid2 &&
                   DeriveDhcpv6Duid("seed-a", 4).size() == 10,
               "dhcpv6 duid link-layer globally administered unicast");
+        // Static DNS search-list suffix scrub: every token derived, separators
+        // preserved, idempotent, seed separated.
+        const std::wstring dnsList = L"corp.example, lab.local;home";
+        const std::wstring dnsListScrubbed = ScrubDnsSuffixList("seed-a", dnsList);
+        const std::wstring dnsOne = DeriveDnsSuffix("seed-a", L"corp.example");
+        check(dnsListScrubbed.rfind(dnsOne + L", ", 0) == 0 &&
+                  dnsListScrubbed.find(L";home-") != std::wstring::npos &&
+                  dnsListScrubbed == ScrubDnsSuffixList("seed-a", dnsListScrubbed) &&
+                  ScrubDnsSuffixList("seed-a", dnsList) !=
+                      ScrubDnsSuffixList("seed-b", dnsList) &&
+                  ScrubDnsSuffixList("seed-a", L"") == L"",
+              "net dns suffix list scrub idempotent");
+        check(IsOneSettingsDeviceIdName(L"deviceid") &&
+                  IsOneSettingsDeviceIdName(L"DeviceId") &&
+                  !IsOneSettingsDeviceIdName(L"deviceid2"),
+              "one settings deviceid name match");
+        const Mac6 arpOrig{0x00, 0x1B, 0x21, 0xAA, 0xBB, 0xCC};
+        const Bytes arpData = EncodeArpOriginal(true, NlnsReachable, arpOrig);
+        bool arpFound = false;
+        NL_NEIGHBOR_STATE arpState = NlnsUnreachable;
+        Mac6 arpDecoded{};
+        check(arpData.size() == 7 &&
+                  DecodeArpOriginal(arpData, arpFound, arpState, arpDecoded) && arpFound &&
+                  arpState == NlnsReachable && arpDecoded == arpOrig,
+              "arp journal original state roundtrip");
+        check(EncodeArpOriginal(false, NlnsUnreachable, Mac6{}).empty() &&
+                  !DecodeArpOriginal(Bytes{}, arpFound, arpState, arpDecoded) && !arpFound &&
+                  !DecodeArpOriginal(Bytes{1, 2}, arpFound, arpState, arpDecoded),
+              "arp journal original absent/legacy safe");
+        JournalFile arpJournal;
+        JournalRec arpRec;
+        arpRec.kind = RecKind::Arp;
+        arpRec.a = L"7";
+        arpRec.b = L"192.168.64.1";
+        arpRec.c = FormatMac(arpOrig);
+        arpRec.data = arpData;
+        arpJournal.recs.push_back(arpRec);
+        JournalRec ktRec;
+        ktRec.kind = RecKind::KeyTree;
+        ktRec.a = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList\\Profiles\\{TEST}";
+        ktRec.b = L"old";
+        ktRec.c = L"PRESENT";
+        arpJournal.recs.push_back(ktRec);
+        check(JournalHasRegRecord(arpJournal, L"A", L"B") == false,
+              "journal reg record lookup ignores arp/keytree");
+        check(JournalHasKeyTreePath(arpJournal, ktRec.a) &&
+                  JournalHasKeyTreePath(arpJournal, L"software\\microsoft\\windows nt\\currentversion\\networklist\\profiles\\{test}") &&
+                  !JournalHasKeyTreePath(arpJournal, L"SOFTWARE\\Missing"),
+              "journal keytree path lookup");
 
         // GPU VBIOS version/date derivation (format preserving).
         const std::string gpuVer = DeriveGpuBiosVersion("seed-a", "Version 86.06.3C.00.1B");
@@ -14159,11 +14699,14 @@ void PrintHelp() {
     Print(L"      Read-only report of current identifiers, journal, gateway neighbor and");
     Print(L"      NDIS cached PermanentAddress residual counts/booleans (never raw MACs).");
     Print(L"  CfgCtl.exe scrub-net [--quiet]");
-    Print(L"      Idempotently align DHCP gateway MAC/DNS cache, NDI NetworkAddress default,");
-    Print(L"      DHCPv6 DUID, stale NetworkList signature MAC/suffix, GPU VBIOS, CPU,");
-    Print(L"      activation/licensing registry caches and TPM EK/Admin registry caches");
-    Print(L"      plus measured-boot logs with the active seed/journal (TPM re-scrub only");
-    Print(L"      when the journal layer was active; no TPM commands).");
+    Print(L"      Idempotently align ARP gateway neighbor (route-matched), DHCP gateway");
+    Print(L"      MAC/DNS cache, static DNS Domain/SearchList, OneSettings deviceid,");
+    Print(L"      NDI NetworkAddress default, DHCPv6 DUID, NetworkList signature MAC/");
+    Print(L"      DNS suffix, NIC PnP, GPU VBIOS/registry, CPU, activation/licensing");
+    Print(L"      registry caches and TPM EK/Admin registry caches plus measured-boot");
+    Print(L"      logs with the active seed/journal (persistent discovered values");
+    Print(L"      write-ahead journaled before mutation; TPM re-scrub only when the");
+    Print(L"      journal layer was active; no TPM commands).");
     Print(L"  CfgCtl.exe scrub-oem [--quiet]");
     Print(L"      Idempotently align cached OEM/SMBIOS registry copies and stale UUID keys.");
     Print(L"  CfgCtl.exe selftest");

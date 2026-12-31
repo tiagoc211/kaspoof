@@ -1415,6 +1415,8 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag, [switch]$Hi
     # 1) undo any existing spoof (originals become the baseline again)
     Add-ProcCtlRestoreLog $log
     $null = Remove-LegacyPhase2Task
+    $oldTaskRemoved = Remove-NetScrubTask
+    if ($oldTaskRemoved) { $log.Add('[net-scrub] previous task removed before restore=True') }
     $du = Invoke-UnloadDiskDriver -RemoveService
     if ($du.out -notmatch 'loader_missing') { $log.Add('[oemcfgfilter] detach skipped at runtime (filter stays attached until restart)') }
     if (Test-Path -LiteralPath $HwidJournal) {
@@ -1504,7 +1506,7 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag, [switch]$Hi
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $applyArgs = @('apply', '--seed', $newSeed, '--skip-arp')
+        $applyArgs = @('apply', '--seed', $newSeed)
         if ($SppIdentifiers) { $applyArgs += '--spp-identifiers' }
         if ($ProductKeys) { $applyArgs += '--product-keys' }
         if ($SppTokens) { $applyArgs += '--spp-tokens' }
@@ -1711,6 +1713,10 @@ function Invoke-RestoreOriginals([switch]$NoRebootFlag) {
     Add-ProcCtlRestoreLog $log
     $legacyTaskRemoved = Remove-LegacyPhase2Task
     $log.Add('[phase2] legacy autoload task removed=' + $legacyTaskRemoved)
+    # Stop the boot scrub task BEFORE restoring so it cannot race journal
+    # restore and re-apply ARP/network/monitor values after originals return.
+    $scrubRemoved = Remove-NetScrubTask
+    $log.Add('[net-scrub] task removed=' + $scrubRemoved)
     $cfgRestoreRc = 0
     $cfgRestoreTail = ''
     if (Test-Path -LiteralPath $HwidJournal) {
@@ -2062,22 +2068,22 @@ function Ensure-NetScrubTask {
     $name = 'OemCfgNetScrub'
     $tmp = Join-Path $env:TEMP 'oemcfg-netscrub-task.xml'
     try {
-        # Boot/logon + every minute fallback + event triggers (DHCP domain change
-        # notification 50041 and NetworkProfile state transitions) so a DHCP lease
-        # renewal is scrubbed immediately instead of waiting for the next tick.
+        # Boot (short settle delay) + logon + 1-minute fallback + DHCP/network
+        # event triggers so post-boot DHCP/DNS/NetworkList/ARP writes are scrubbed
+        # immediately instead of waiting for the next periodic tick.
         $sub = '&lt;QueryList&gt;' +
             '&lt;Query Id="0" Path="Microsoft-Windows-Dhcp-Client/Admin"&gt;' +
-            '&lt;Select Path="Microsoft-Windows-Dhcp-Client/Admin"&gt;*[System[(EventID=50041)]]&lt;/Select&gt;' +
+            '&lt;Select Path="Microsoft-Windows-Dhcp-Client/Admin"&gt;*[System[(EventID=50036 or EventID=50037 or EventID=50038 or EventID=50039 or EventID=50040 or EventID=50041)]]&lt;/Select&gt;' +
             '&lt;/Query&gt;' +
             '&lt;Query Id="1" Path="Microsoft-Windows-NetworkProfile/Operational"&gt;' +
-            '&lt;Select Path="Microsoft-Windows-NetworkProfile/Operational"&gt;*[System[(EventID=10000 or EventID=4004 or EventID=4002)]]&lt;/Select&gt;' +
+            '&lt;Select Path="Microsoft-Windows-NetworkProfile/Operational"&gt;*[System[(EventID=10000 or EventID=10001 or EventID=4004 or EventID=4002)]]&lt;/Select&gt;' +
             '&lt;/Query&gt;&lt;/QueryList&gt;'
         $xml = @'
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>OEM Configuration boot cache scrub (network + NIC registry copies + GPU VBIOS + CPU + TPM EK registry caches)</Description></RegistrationInfo>
+  <RegistrationInfo><Description>OEM Configuration boot cache scrub (network/ARP/DHCP/DNS/NetworkList/OneSettings + NIC registry copies + monitor EDID/PNP reapply + GPU/CPU + TPM EK registry caches)</Description></RegistrationInfo>
   <Triggers>
-    <BootTrigger><Enabled>true</Enabled></BootTrigger>
+    <BootTrigger><Enabled>true</Enabled><Delay>PT20S</Delay></BootTrigger>
     <LogonTrigger><Enabled>true</Enabled></LogonTrigger>
     <TimeTrigger><StartBoundary>2025-01-01T00:00:00</StartBoundary><Enabled>true</Enabled><Repetition><Interval>PT1M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition></TimeTrigger>
     <EventTrigger><Enabled>true</Enabled><Subscription>__SUBSCRIPTION__</Subscription></EventTrigger>
@@ -2530,7 +2536,7 @@ function Invoke-Repair {
             $needReboot = $true
         } else { $L.Add('[test-signing] testsigning=' + $tsRep.testsigning) }
     } catch { $L.Add('[test-signing] check failed: ' + $_.Exception.Message) }
-    $repairApply = @('apply', '--seed', $expected, '--skip-arp')
+    $repairApply = @('apply', '--seed', $expected)
     if ($SppIdentifiers) { $repairApply += '--spp-identifiers' }
     if ($ProductKeys) { $repairApply += '--product-keys' }
     if ($SppTokens) { $repairApply += '--spp-tokens' }

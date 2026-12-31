@@ -522,6 +522,68 @@ licensing and local MSA/telemetry layer:
   references; renaming can leave Windows unbootable) and reported hash/count
   only in consistency, not rewritten; encrypted physical store WMI state and
   server-side MSA/activation identities impossible locally.
+## Post-5.0.1 network/monitor residual coverage (host-tested; hardware validation pending)
+
+The post-5.0.1 follow-up covers remaining safe locally-spoofable network and
+monitor residuals without changing the version defaults (`5.0.1`) or claiming
+new hardware validation:
+
+- **ARP/gateway default**: kaspoof apply/repair no longer pass `--skip-arp`.
+  CfgCtl safely plans/skips when no IPv4 default route exists, replaces only
+  the gateway neighbor row (no full interface cache flush), verifies the
+  static spoof, falls back to dynamic ARP on failure, and journals original
+  neighbor state/MAC so restore restores an original permanent row or removes
+  the spoof and re-resolves the real gateway. `scrub-net`/`OemCfgNetScrub`
+  re-applies the volatile static entry after reboot only when the current
+  default route ifIndex+gateway match the journal. Output is boolean/state
+  only (no raw gateway/MAC).
+- **Adapter InterfaceGuid/NetCfgInstanceId**: rotation remains intentionally
+  disabled (renaming the binding GUID breaks NDIS miniport add after reboot);
+  netcfg preserves the binding keys, reports
+  `interface_guid_rotation_safe=False reason=miniport_binding_preserved`, and
+  consistency reports the residual. Safer GUID-adjacent surfaces (NetworkList
+  profile GUIDs/names, DUID, DNS suffix, PnP descriptive/ID copies) remain
+  covered.
+- **NIC PnP/PCI/USB IDs**: nicpnp covers installed network class keys without a
+  hardware-ID token (Bluetooth PAN/virtual/WAN) and preserves journaled
+  class/Enum PCI/USB ID derivations; live `PNPDeviceID`/Enum key paths remain
+  kernel-enumerated residuals.
+- **DHCP/DUID/NetworkList/DNS/OneSettings cache races**: static DNS
+  `Domain`/`SearchList` (Tcpip/Tcpip6 global+interfaces) are journaled+derived
+  at apply; scrub-net re-derives them, all reachable OneSettings `deviceid`
+  copies (native+WOW6432Node), DUID copies, newly created NetworkList
+  profiles (derived UUID/name/date + signature ProfileGuid/Description/
+  FirstNetwork repoint) and signature `DnsSuffix`/active gateway MAC. New
+  persistent boot-scrub values
+  are write-ahead journaled (original or ABSENT) before mutation; volatile
+  DHCP caches keep idempotent alignment.
+- **OemCfgNetScrub timing**: 20s boot settle delay, logon trigger, 1-minute
+  fallback, DHCP-Client/Admin 50036–50041 and NetworkProfile event triggers,
+  plus the existing `cfgctl scrub-net` / netcfg reapply / EDID reapply actions.
+  Restore removes the task before `cfgctl restore` (and new-identity removes
+  the old task before its restore) to eliminate the scrub-vs-restore race.
+  Consistency checks task presence/actions/triggers and network cache agreement
+  while the cfg journal is active.
+- **Bluetooth/virtual adapters**: read-only PnP Driver fallback for class-key
+  lookup; journaled `NetworkAddress`/NDI/copy scrub still attempted; honest
+  `driver_honors_keyword`/`keyword_limit` booleans; `vwifimp`/`wanarp` services
+  remain untouched. Drivers that ignore the keyword and Bluetooth radio
+  `BD_ADDR`/NDIS permanent MAC remain hardware/firmware residuals.
+- **Monitor EDID/display-miniport/kernel PnP + Name/Serial descriptors**:
+  all block-0 0xFC Name / 0xFF Serial descriptors are collected and replaced;
+  journal stores original names/serials/serial text; `reapply` re-applies
+  EDID/EDID_OVERRIDE from the journal when PnP resets them (skipping a changed
+  monitor), and status/apply/preview print hashes/booleans only. Consistency
+  verifies journal-derived EDID equality, Name descriptor matches derived
+  hwid, Serial descriptor matches journal text, and no original
+  hwid/name/serial tokens remain in active Enum\DISPLAY/Device Parameters/
+  monitor class keys. Live display-miniport/kernel `PNPDeviceID`, active
+  `Enum\DISPLAY\<hwid>\<instance>` key paths, EDID extension blocks and other
+  descriptor tags remain documented residuals.
+- **Host tests**: `PYTHONPATH=src python3 -m pytest -q` passes (including the
+  new `tests/test_network_monitor_residual_contract.py` and CfgCtl selftest
+  source vectors). Real-hardware validation of this follow-up is pending/not
+  done; no raw identifiers are printed in output/logs/tests.
 
 ## V5.0.0 release notes and validation status
 

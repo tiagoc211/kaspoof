@@ -387,6 +387,86 @@ is flashed and no auto-load task is added (manual two-phase remains).
   only in consistency, not rewritten; encrypted physical store WMI state and
   server-side MSA/activation identities impossible locally.
 
+## Post-5.0.1 network/monitor residual layer (host-tested; hardware validation pending)
+
+This follow-up closes the remaining safe locally-spoofable network/user-mode
+and monitor residual surfaces while keeping the two-phase manual flow, journal/
+restore/idempotent scrub and host-side validation only (no hardware/V5
+validation claim yet):
+
+- **ARP/gateway neighbor by default**: kaspoof apply/repair/plan no longer pass
+  `--skip-arp`. CfgCtl plans the gateway neighbor only when a live IPv4 default
+  route exists; no-route/query failures become a safe no-route fallback rather
+  than failing the whole layer. Apply replaces only the gateway neighbor row
+  (no whole-interface flush, no adapter reset), rechecks the current route,
+  verifies the permanent spoofed entry, and rolls back to a dynamic ARP probe
+  on create/verify failure. The journal records the original neighbor state/MAC
+  (opaque `ARP` record data) so restore either restores an original permanent
+  entry exactly or deletes only our spoofed permanent entry and re-resolves the
+  real gateway by ARP. `scrub-net`/`OemCfgNetScrub` re-applies the volatile
+  static entry after reboot only when the current default route ifIndex+gateway
+  still match the journal (otherwise safe skip). Output prints booleans/states
+  only, never raw gateway/MAC values.
+- **Adapter InterfaceGuid/NetCfgInstanceId**: safe rotation remains NOT
+  attempted. Renaming the binding GUID/class `NetCfgInstanceId` requires a full
+  PnP reference sweep and breaks NDIS miniport add after reboot (adapter
+  disappears / `CM_PROB_FAILED_ADD`); netcfg/CfgCtl preserve these binding keys
+  (including the GUID copy paths), report `interface_guid_rotation_safe=False
+  reason=miniport_binding_preserved` and keep the safer NetworkList profile
+  GUID/name, MAC, DUID, DNS and PnP descriptive surfaces covered below.
+- **NIC PnP/PCI/USB IDs**: `nicpnp` now also covers installed network class
+  keys without a hardware-ID token (Bluetooth PAN / virtual / WAN miniports)
+  and preserves the existing journaled class/Enum `DriverDesc`/`ProviderName`/
+  `ComponentId`/`MatchingDeviceId`/`DeviceDesc`/`FriendlyName`/`Mfg`/
+  `HardwareID`/`CompatibleIDs` PCI/USB `VEN_/DEV_/SUBSYS_/REV_/VID_/PID_`
+  derivations plus NetworkCards Description. Live `PNPDeviceID`/Enum instance
+  paths remain kernel-enumerated residuals.
+- **DHCP/DUID/NetworkList/DNS/OneSettings cache races**: CfgCtl apply now
+  journals and derives static DNS `Domain`/`SearchList` values (global and
+  per-interface Tcpip/Tcpip6) alongside DUID and OneSettings; `scrub-net`
+  re-derives static DNS, all reachable OneSettings `deviceid` copies (including
+  WOW6432Node), DUID global/per-interface copies, and any newly created
+  NetworkList profiles (derived UUID/name/date + signature ProfileGuid/Description/
+  FirstNetwork repoint) and signature `DnsSuffix`/active gateway `DefaultGatewayMac`.
+  Boot-time persistent mutations discovered after apply are write-ahead
+  appended to the DPAPI journal before the first write so restore still
+  recovers the exact original/absent state; volatile DHCP caches remain
+  regenerated/aligned idempotently. `AddStaticDnsSuffixPlan`,
+  `AddOneSettingsPlan`, `ScrubDnsSuffixList`, `JournalEnsureRegRecord` and
+  selftest vectors cover the new fixed behavior.
+- **OemCfgNetScrub boot timing**: task now has a 20-second BootTrigger settle
+  delay, logon trigger, 1-minute fallback, DHCP-Client/Admin event IDs
+  50036–50041 and NetworkProfile events 10000/10001/4004/4002, and runs
+  `cfgctl scrub-net`, `netcfg.ps1 reapply` and `edid-override.ps1 reapply`.
+  Restore removes the task BEFORE `cfgctl restore` (and before replacing an
+  existing spoof in new-identity) so the boot scrubber cannot race journal
+  restore and re-apply ARP/network/monitor values after originals return.
+  Consistency validates task presence/actions/triggers and network cache
+  agreement when the cfg journal is active.
+- **Bluetooth/virtual adapter keyword limits**: class-key resolution has a
+  read-only PnP `Driver` fallback for adapters without a matching
+  `NetCfgInstanceId` copy; Bluetooth PAN/virtual/WAN adapters still attempt the
+  journaled `NetworkAddress`/NDI/copy scrub and report `driver_honors_keyword`
+  plus `keyword_limit` honestly. `vwifimp`/`wanarp` services remain untouched
+  (no stop/restart mutation); drivers that ignore the keyword stay a documented
+  residual (Bluetooth radio BD_ADDR/permanent NDIS MAC are hardware backed).
+- **Monitor EDID/display-miniport/kernel PnP + Name/Serial descriptors**:
+  `edid-override.ps1` collects all block-0 0xFC Name and 0xFF Serial
+  descriptors (replacing every one, not just the first), journals original
+  names/serials plus derived serial text, and `reapply` now idempotently
+  restores EDID/EDID_OVERRIDE from the journal when Windows/PnP resets them,
+  while leaving a mismatched/changed monitor EDID untouched. Status/apply/
+  preview emit hashes, lengths and booleans instead of raw monitor identifiers.
+  Consistency checks journal-derived EDID equality, Name descriptor matches
+  derived hwid, Serial descriptor matches journal, and absence of original
+  hwid/name/serial tokens in active Enum\DISPLAY/Device Parameters/monitor class
+  keys. Live display-miniport/kernel `PNPDeviceID` and active
+  `Enum\DISPLAY\<hwid>\<instance>` key paths remain hardware/bus-enumerated
+  residuals; EDID extension blocks and other descriptor tags stay untouched.
+- **Host tests**: `tests/test_network_monitor_residual_contract.py` plus
+  existing contract suites pass; no real-machine identifiers are printed in
+  output/logs/tests. Hardware validation of this follow-up remains pending.
+
 ## V5.0 identity realism, activation and cross-layer coherence (5.0.0)
 
 V5.0.0 is the post-4.5.27 release line. The build/verify scripts default to
