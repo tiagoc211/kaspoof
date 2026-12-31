@@ -4378,9 +4378,6 @@ static void OemCfgFilterInitCpuSpd(void)
     }
     if (profClass == NULL) g_CpuProfileValid = 0;
     g_Stats.cpuid_hook_active = g_CpuProfileValid ? 1u : 0u;
-    if (g_CpuProfileValid) {
-        (void)OemCfgFilterApplyProcessorFeatures();
-    }
 
     /* Build virtual SPD image(s) from the current (already patched) SMBIOS. */
     g_SpdCacheSlots = 0;
@@ -4418,6 +4415,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         }
         (void)OemCfgRuntimeApplySharedUserDataFeatures(g_Seed, runtimeSeedLen);
     }
+    (void)OemCfgFilterApplyProcessorFeatures; /* SharedUserData patch owned by OemCfgRuntime */
     OemCfgFilterInitCpuSpd();
 
     g_DriverObject = DriverObject;
