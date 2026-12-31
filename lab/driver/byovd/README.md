@@ -584,3 +584,21 @@ OFF, no service or boot driver) now also runs a lightweight CPU/SPD helper:
   `tests/test_cpu_spd_contract.py`; registry/WMI/SMBIOS alignment lives in
   `CfgCtl.cpp` / `OemCfgUefi.c` (journaled, restored, boot-scrubbed) and
   `consistency-check.ps1` reports booleans/hashes only.
+
+### EAC SharedUserData processor-feature hash (supplemental)
+
+`HWID_HashProcessorFeatures` in EAC-collected evidence hashes
+`KUSER_SHARED_DATA` at `0x7FFE0000 + 0x274` for `0x40` bytes. At load the
+helper reads the kernel alias of that 0x40-byte `ProcessorFeatures[64]` region,
+preserves active bytes 0..55, derives high reserved slots 56..63 as
+seed-based booleans (0/1) and writes them back under SEH, changing the hash
+while keeping active x64 feature flags intact. Originals are kept in kernel
+memory and restored via IOCTL `0x00222010` (`restore-processor-features`) or
+`DriverUnload`; the mutation is runtime-only and reboot restores the shared
+page. Loader stats append `proc_features_active` and `proc_features_restored`;
+consistency-check reports `INFO cpu.shared_userdata_features` hash/ones/len
+only. Residual: direct CPUID/ProcessorId execution by EAC or other user-mode
+tools is still hardware-original because no hypervisor/CPUID-faulting trap is
+installed; HWID-Privacy CPU items are aligned through registry/SMBIOS Type 4
+and the virtual CPUID IOCTL, and per-slot memory serials through Type 17 plus
+the virtual SPD cache IOCTL (direct SMBus reads still hardware).

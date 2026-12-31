@@ -259,6 +259,27 @@ public static class HwCheck
         return empty;
     }
 
+    // KUSER_SHARED_DATA.ProcessorFeatures[64] at user 0x7FFE0000 + 0x274
+    // (0x40 bytes). EAC HWID_HashProcessorFeatures hashes this region; report
+    // only length/boolean count/hash, never raw feature flags.
+    public static string ProcessorFeaturesInfo()
+    {
+        try
+        {
+            IntPtr p = new IntPtr(0x7FFE0000 + 0x274);
+            byte[] b = new byte[0x40];
+            Marshal.Copy(p, b, 0, 0x40);
+            int ones = 0;
+            for (int i = 0; i < b.Length; i++) if (b[i] != 0) ones++;
+            byte[] h;
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                h = sha.ComputeHash(b);
+            return "offset=0x274 len=0x40 ones=" + ones +
+                " sha8=" + h[0].ToString("x2") + h[1].ToString("x2") + h[2].ToString("x2") + h[3].ToString("x2");
+        }
+        catch { return "offset=0x274 len=0x40 available=False"; }
+    }
+
     // Type 4 Processor Information: manufacturer, version, family byte,
     // family2 word, ProcessorId text (EDX:EAX hex, WMI format), max/current
     // speed, cores, threads. Empty strings when absent/malformed.
@@ -2146,8 +2167,11 @@ try {
             ' smbios_hash8=' + (Sha8 ($t4[1] + '|' + $t4[4])))
         Write-Output ('INFO cpu.cache_hash8 name=' + (Sha8 $regName) + ' identifier=' + (Sha8 $regId) +
             ' pid=' + (Sha8 $wmiPid) + ' vendor=' + (Sha8 $regVendor))
+        Write-Output ('INFO cpu.shared_userdata_features ' + [HwCheck]::ProcessorFeaturesInfo() +
+            ' source=0x7FFE0000+0x274 eac_hwid_hash_processor_features_covered=best_effort_driver')
         Write-Output ('INFO cpu.residual direct_cpuid=hardware_backed actual_microcode=hardware_backed ' +
             'scheduler_core_count=hardware_backed live_process_env=requires_restart ' +
+            'eac_shareduserdata_features=kernel_helper_reserved_slots direct_cpuid_hash=hardware_backed ' +
             'writable=false')
     }
 } catch { }

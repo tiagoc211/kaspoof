@@ -259,10 +259,41 @@ static void test_spd_vectors(void)
     }
 }
 
+
+static void test_processor_features_vectors(void)
+{
+    u8 orig[OEMCFG_PROC_FEATURES_LEN];
+    u8 a[OEMCFG_PROC_FEATURES_LEN], b[OEMCFG_PROC_FEATURES_LEN];
+    u8 c[OEMCFG_PROC_FEATURES_LEN];
+    u8 zero[OEMCFG_PROC_FEATURES_LEN];
+    ULONG i;
+
+    for (i = 0; i < OEMCFG_PROC_FEATURES_LEN; ++i) orig[i] = (u8)((i % 5) == 0 ? 1 : 0);
+    OemCfgFilterDeriveProcessorFeatures("test-seed", orig, a);
+    OemCfgFilterDeriveProcessorFeatures("test-seed", orig, b);
+    CHECK(memcmp(a, b, sizeof(a)) == 0, "processor features deterministic");
+    OemCfgFilterDeriveProcessorFeatures("other-seed", orig, c);
+    CHECK(memcmp(a, c, sizeof(a)) != 0, "processor features seed separated");
+    CHECK(memcmp(a, orig, sizeof(a)) != 0, "processor features differ from original");
+    CHECK(memcmp(a, orig, OEMCFG_PROC_FEATURES_KEEP) == 0,
+          "processor features active bytes preserved");
+    for (i = OEMCFG_PROC_FEATURES_KEEP; i < OEMCFG_PROC_FEATURES_LEN; ++i) {
+        CHECK(a[i] == 0 || a[i] == 1, "processor features high slot boolean");
+    }
+    memset(zero, 0, sizeof(zero));
+    OemCfgFilterDeriveProcessorFeatures("test-seed", zero, a);
+    CHECK(memcmp(a, zero, OEMCFG_PROC_FEATURES_KEEP) == 0 &&
+              memcmp(a, zero, sizeof(a)) != 0,
+          "processor features zero original still derived");
+    OemCfgFilterDeriveProcessorFeatures("test-seed", NULL, a);
+    CHECK(a[0] == 0, "processor features null original safe");
+}
+
 int main(void)
 {
     test_cpu_profile_vectors();
     test_spd_vectors();
+    test_processor_features_vectors();
     if (failures != 0) {
         fprintf(stderr, "%d cpu/spd vector check(s) failed\n", failures);
         return 1;

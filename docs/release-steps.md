@@ -455,6 +455,17 @@ consistency booleans/hashes only. Host validation:
 `PYTHONPATH=src python3 -m pytest -q` (including
 `tests/test_cpu_spd_contract.py`, compiled CPU/SPD vectors normal +
 ASAN/UBSAN), UEFI/CfgCtl SMBIOS vectors; real-hardware validation pending.
+Supplemental findings incorporated: EAC `HWID_HashProcessorFeatures` hashes
+SharedUserData at `0x7FFE0000 + 0x274` for `0x40` bytes; the x64 helper derives
+reserved slots 56..63 as seed-based booleans (active bytes 0..55 preserved),
+saves originals, and restores them via IOCTL `0x00222010`/`DriverUnload`
+(runtime-only; `proc_features_active`/`proc_features_restored` loader stats;
+consistency reports length/ones/hash only). HWID-Privacy CPU/memory inventory
+items map to ProcessorNameString/ProcessorId/CPUID vendor-family-model-stepping
+(registry + SMBIOS Type 4 + helper virtual CPUID) and per-slot
+Win32_PhysicalMemory/SPD serials (SMBIOS Type 17 + helper virtual SPD cache).
+Host vectors cover the 0x274 0x40 derivation (deterministic, seed-separated,
+0..55 preserved, high slots boolean, differs from original).
 Residuals (honest): direct ring-3 CPUID instructions are not trapped globally
 (hypervisor/CPUID-faulting/firmware needed), direct MSR microcode / actual
 scheduler topology / live process environments / P-state clocks remain

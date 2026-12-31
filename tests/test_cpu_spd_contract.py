@@ -228,8 +228,11 @@ def test_driver_cpu_spd_kernel_integration_contract() -> None:
         "spd_cache_slots",
         "spd_reads_served",
         "spd_patched",
+        "proc_features_active",
+        "proc_features_restored",
         "cpuid_hook_active=%u cpuid_requests=%u cpuid_patched=%u",
         "spd_cache_slots=%u spd_reads_served=%u spd_patched=%u",
+        "proc_features_active=%u proc_features_restored=%u",
     ):
         assert token in loader, token
     # No DSE disable/tamper/VMProtect/auto-load additions in this layer.
@@ -367,8 +370,13 @@ def test_consistency_cpu_spd_checks_and_no_raw_ids() -> None:
         "INFO spd.residual",
         "direct_smbus_eeprom_0x50_0x57=hardware_backed",
         "spd_read_0x220004",
+        "INFO cpu.shared_userdata_features",
+        "eac_hwid_hash_processor_features_covered",
+        "eac_shareduserdata_features=kernel_helper_reserved_slots",
     ):
         assert token in section, token
+    for token in ("ProcessorFeaturesInfo", "0x7FFE0000 + 0x274", "offset=0x274 len=0x40"):
+        assert token in cons, token
     # New CPU/SPD INFO lines never interpolate raw identifier fields.
     raw_tokens = ("$cpuWmi.ProcessorId", "$cpuReg.ProcessorNameString", "[string]$t4[4]",
                   "$memFlat[$base + 1]", "$memFlat[$base + 2]", "$envIdent")
@@ -415,3 +423,11 @@ def test_docs_record_cpu_spd_layer_and_honest_residuals() -> None:
     assert "[string]$Version = '5.0.1'" in build
     assert "V5.0.1:" in build
     assert "CPU/SPD" in build or "cpu/spd" in build.lower()
+    for token in ("SharedUserData", "0x7FFE0000", "0x274", "0x40",
+                  "HWID_HashProcessorFeatures", "HWID-Privacy"):
+        assert token.lower() in build.lower(), token
+    for text in (roadmap, release, readme):
+        low = text.lower()
+        for token in ("shareduserdata", "0x7ffe0000", "0x274", "0x40",
+                      "hwid_hashprocessorfeatures", "hwid-privacy"):
+            assert token in low, (token, text[:20])

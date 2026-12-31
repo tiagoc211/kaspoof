@@ -285,6 +285,24 @@ is flashed and no auto-load task is added (manual two-phase remains).
   format-preservingly patches an existing SPD snapshot and repairs CRCs.
   `OemCfgLoader stats` prints `cpuid_hook_active/cpuid_requests/cpuid_patched/
   spd_cache_slots/spd_reads_served/spd_patched`.
+- **EAC SharedUserData processor-feature hash (supplemental finding)**:
+  EAC's `HWID_HashProcessorFeatures` hashes `KUSER_SHARED_DATA` at
+  `0x7FFE0000 + 0x274` for `0x40` bytes (`ProcessorFeatures[64]`). The x64
+  helper now derives bytes 56..63 (unused/reserved high slots on x64) as
+  deterministic seed-based booleans while preserving active feature bytes
+  0..55, changing the 0x40-byte hash without altering active x64 feature
+  semantics. The original 64 bytes are saved in kernel memory and restored by
+  control IOCTL `0x00222010` or `DriverUnload` (runtime-only; reboot restores
+  the shared page). Loader stats append `proc_features_active` /
+  `proc_features_restored`; consistency reports `INFO
+  cpu.shared_userdata_features` as length/ones/hash only.
+- **HWID-Privacy CPU and memory inventory mapping**: ProcessorNameString,
+  ProcessorId and CPUID vendor/family/model/stepping are covered by the
+  aligned registry caches, SMBIOS Type 4 fields and the helper's virtual CPUID
+  leaves; per-slot `Win32_PhysicalMemory`/SPD serials and memory identity are
+  covered by SMBIOS Type 17 plus the helper's virtualized SPD cache. Direct
+  SPD SMBus reads and direct ring-3 CPUID execution remain documented hardware
+  residuals below.
 - **Consistency reporting**: `consistency-check.ps1` now parses `SmbiosType4`
   and `SmbiosMemory` in C# and reports CPU/SPD alignment as booleans/hashes only
   (`cpu.name_cache_matches_wmi`, `cpu.env_identifier==reg`,
@@ -1368,7 +1386,10 @@ validated in the same combined cycle (see below).
   `0x00222008`. Residual: direct ring-3/inline CPUID instructions are not
   trapped globally (requires hypervisor/CPUID-faulting VM-exit or firmware),
   direct MSR microcode, real scheduler topology, live process environments
-  and WMI providers that execute CPUID directly remain hardware-original.
+  and WMI providers/tools (including EAC CPUID/ProcessorId collection) that
+  execute CPUID directly remain hardware-original; EAC's SharedUserData
+  processor-feature hash is changed only through the helper's reserved-slot
+  derivation above (best-effort runtime component, no hypervisor).
 - [ ] GPU PCI ID / `PNPDeviceID` / VBIOS / driver version/date / GPU UUID / board
   serial — 4.5.10 derived registry PCI ID copies (`HardwareID`/`CompatibleIDs`/
   `MatchingDeviceId` as decoys), 4.5.11 derived registry VBIOS strings

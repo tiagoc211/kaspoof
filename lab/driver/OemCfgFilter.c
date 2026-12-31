@@ -211,6 +211,7 @@ static WCHAR g_CtlLinkNameBuf[64];
 #define OEMCFG_IOCTL_CPUID_QUERY 0x00222008u
 #define OEMCFG_IOCTL_SPD_READ    0x00222004u
 #define OEMCFG_IOCTL_SPD_PATCH   0x0022200Cu
+#define OEMCFG_IOCTL_PROC_FEATURES_RESTORE 0x00222010u
 typedef struct _OEMCFG_CPUID_QUERY {
     ULONG leaf;
     ULONG subleaf;
@@ -279,12 +280,16 @@ typedef struct _OEMCFG_STATS {
     ULONG spd_cache_slots;
     ULONG spd_reads_served;
     ULONG spd_patched;
+    ULONG proc_features_active;
+    ULONG proc_features_restored;
 } OEMCFG_STATS, *POEMCFG_STATS;
 static OEMCFG_STATS g_Stats = { 0x4F454D53u, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0 };
 static OEMCFG_CPU_PROFILE g_CpuProfile;
 static int g_CpuProfileValid = 0;
 static u8 g_SpdCache[8][OEMCFG_SPD_LEN];
 static ULONG g_SpdCacheSlots = 0;
+static u8 g_OrigProcFeatures[OEMCFG_PROC_FEATURES_LEN];
+static ULONG g_ProcFeaturesApplied = 0;
 
 /* CTL_CODE(IOCTL_STORAGE_BASE=0x2D, 0x0700, METHOD_BUFFERED, FILE_ANY_ACCESS) */
 #define OEMCFG_IOCTL_FW_GET_INFO   0x002D1C00u
@@ -2930,6 +2935,43 @@ static int OemCfgFilterVirtualCpuid(const OEMCFG_CPU_PROFILE *prof, u32 leaf, u3
     return 1;
 }
 
+/* ---------------- SharedUserData ProcessorFeatures (EAC HWID) ----------------
+ * EAC's HWID_HashProcessorFeatures hashes KUSER_SHARED_DATA at user address
+ * 0x7FFE0000 + 0x274 for 0x40 bytes (ProcessorFeatures[64]). The kernel alias
+ * is 0xFFFFF78000000000. Preserve the active feature bytes 0..55 exactly and
+ * derive the high unused/reserved slots 56..63 as deterministic booleans from
+ * seed + original bytes, changing the 0x40-byte hash without changing active
+ * x64 PF_* feature semantics. The original 64 bytes are kept in the helper so
+ * restore/unload can put them back byte-for-byte (runtime-only, reboot clears).
+ */
+#define OEMCFG_PROC_FEATURES_LEN 64u
+#define OEMCFG_PROC_FEATURES_KEEP 56u
+#define OEMCFG_KUSER_SHARED_DATA_USER_ADDR 0x000000007FFE0000ULL
+#define OEMCFG_KUSER_SHARED_DATA_KERNEL_ADDR 0xFFFFF78000000000ULL
+#define OEMCFG_KUSER_PROCESSOR_FEATURES_OFFSET 0x274u
+
+static void OemCfgFilterDeriveProcessorFeatures(const char *seed, const u8 *orig,
+                                                u8 out[OEMCFG_PROC_FEATURES_LEN])
+{
+    u8 in[OEMCFG_PROC_FEATURES_LEN];
+    u8 h[32];
+    ULONG i;
+    int same = 1;
+    if (orig != NULL) RtlCopyMemory(in, orig, OEMCFG_PROC_FEATURES_LEN);
+    else RtlZeroMemory(in, sizeof(in));
+    if (out == NULL) return;
+    RtlCopyMemory(out, in, OEMCFG_PROC_FEATURES_LEN);
+    OemCfgFilterBuildDigest("hwidlab/cpu-features/v1/", NULL, seed ? seed : "",
+                            (const char *)in, OEMCFG_PROC_FEATURES_LEN, h);
+    for (i = OEMCFG_PROC_FEATURES_KEEP; i < OEMCFG_PROC_FEATURES_LEN; ++i) {
+        out[i] = (u8)((h[i - OEMCFG_PROC_FEATURES_KEEP] & 1u) ? 1u : 0u);
+    }
+    for (i = 0; i < OEMCFG_PROC_FEATURES_LEN; ++i) {
+        if (out[i] != in[i]) { same = 0; break; }
+    }
+    if (same) out[OEMCFG_PROC_FEATURES_LEN - 1] ^= 1u;
+}
+
 /* ---------------- SPD virtual cache helpers ---------------- */
 #define OEMCFG_SPD_LEN 512u
 #define OEMCFG_SPD_BASE_ADDR 0x50u
@@ -3580,6 +3622,13 @@ static NTSTATUS OemCfgFilterDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
             return Irp->IoStatus.Status;
         }
+        if (code == OEMCFG_IOCTL_PROC_FEATURES_RESTORE) {
+            int ok = OemCfgFilterRestoreProcessorFeatures();
+            Irp->IoStatus.Information = 0;
+            Irp->IoStatus.Status = ok ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return Irp->IoStatus.Status;
+        }
         if (code == OEMCFG_IOCTL_SPD_PATCH &&
             irpSp->Parameters.DeviceIoControl.OutputBufferLength >= OEMCFG_SPD_LEN &&
             irpSp->Parameters.DeviceIoControl.InputBufferLength >= 12 &&
@@ -4108,6 +4157,7 @@ static VOID OemCfgFilterUnload(PDRIVER_OBJECT DriverObject)
     PDEVICE_OBJECT filterDevice;
     UNREFERENCED_PARAMETER(DriverObject);
 
+    (void)OemCfgFilterRestoreProcessorFeatures();
     InterlockedExchange(&g_ShuttingDown, 1);
     OemCfgRuntimeShutdown();
     KeAcquireSpinLock(&g_RetryLock, &oldIrql);
@@ -4247,6 +4297,57 @@ static void OemCfgFilterReadCpuVendorBrand(char *vendor, ULONG vcap, char *brand
 #endif
 }
 
+#if defined(_M_X64)
+static int OemCfgFilterApplyProcessorFeatures(void)
+{
+    volatile u8 *p = (volatile u8 *)(OEMCFG_KUSER_SHARED_DATA_KERNEL_ADDR +
+                                     OEMCFG_KUSER_PROCESSOR_FEATURES_OFFSET);
+    u8 orig[OEMCFG_PROC_FEATURES_LEN];
+    u8 derived[OEMCFG_PROC_FEATURES_LEN];
+    ULONG i;
+    int ok = 0;
+    __try {
+        for (i = 0; i < OEMCFG_PROC_FEATURES_LEN; ++i) orig[i] = p[i];
+        OemCfgFilterDeriveProcessorFeatures(g_Seed, orig, derived);
+        for (i = 0; i < OEMCFG_PROC_FEATURES_LEN; ++i) p[i] = derived[i];
+        ok = 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = 0;
+    }
+    if (ok) {
+        RtlCopyMemory(g_OrigProcFeatures, orig, sizeof(orig));
+        g_ProcFeaturesApplied = 1;
+        g_Stats.proc_features_active = 1;
+    }
+    return ok;
+}
+
+static int OemCfgFilterRestoreProcessorFeatures(void)
+{
+    volatile u8 *p;
+    ULONG i;
+    int ok = 0;
+    if (!g_ProcFeaturesApplied) return 0;
+    p = (volatile u8 *)(OEMCFG_KUSER_SHARED_DATA_KERNEL_ADDR +
+                        OEMCFG_KUSER_PROCESSOR_FEATURES_OFFSET);
+    __try {
+        for (i = 0; i < OEMCFG_PROC_FEATURES_LEN; ++i) p[i] = g_OrigProcFeatures[i];
+        ok = 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = 0;
+    }
+    if (ok) {
+        g_ProcFeaturesApplied = 0;
+        g_Stats.proc_features_active = 0;
+        InterlockedIncrement((LONG*)&g_Stats.proc_features_restored);
+    }
+    return ok;
+}
+#else
+static int OemCfgFilterApplyProcessorFeatures(void) { return 0; }
+static int OemCfgFilterRestoreProcessorFeatures(void) { return 0; }
+#endif
+
 /* Initialize the virtual CPU profile (from real CPUID vendor/brand + seed)
  * and the virtualized SPD cache (from the patched SMBIOS Type 17 records).
  * Safe no-op if the seed is missing/invalid. Must run at PASSIVE_LEVEL. */
@@ -4277,6 +4378,9 @@ static void OemCfgFilterInitCpuSpd(void)
     }
     if (profClass == NULL) g_CpuProfileValid = 0;
     g_Stats.cpuid_hook_active = g_CpuProfileValid ? 1u : 0u;
+    if (g_CpuProfileValid) {
+        (void)OemCfgFilterApplyProcessorFeatures();
+    }
 
     /* Build virtual SPD image(s) from the current (already patched) SMBIOS. */
     g_SpdCacheSlots = 0;

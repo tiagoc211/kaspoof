@@ -192,6 +192,8 @@ typedef struct _OEMCFG_STATS {
     uint32_t spd_cache_slots;
     uint32_t spd_reads_served;
     uint32_t spd_patched;
+    uint32_t proc_features_active;
+    uint32_t proc_features_restored;
 } OEMCFG_STATS;
 
 typedef struct _COPY_MEMORY_BUFFER_INFO {
@@ -1577,6 +1579,8 @@ int wmain(int argc, wchar_t** argv) {
         wprintf(L" cpuid_hook_active=%u cpuid_requests=%u cpuid_patched=%u spd_cache_slots=%u spd_reads_served=%u spd_patched=%u\n",
                 st.cpuid_hook_active, st.cpuid_requests, st.cpuid_patched,
                 st.spd_cache_slots, st.spd_reads_served, st.spd_patched);
+        wprintf(L" proc_features_active=%u proc_features_restored=%u\n",
+                st.proc_features_active, st.proc_features_restored);
         return st.attached_count > 0 ? 0 : 1;
     }
     if (cmd == L"unload" || cmd == L"remove") {
