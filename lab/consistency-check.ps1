@@ -207,6 +207,32 @@ function Sha8Bytes([byte[]]$b) {
     $h = [System.Security.Cryptography.SHA256]::Create().ComputeHash([byte[]]$b)
     return ([BitConverter]::ToString($h) -replace '-', '').Substring(0, 8).ToLower() + '/len' + $b.Length
 }
+function Get-MacBits([string]$mac) {
+    $r = @{ valid = $false; global = $false; laa = $false }
+    $m = ([string]$mac).ToUpperInvariant()
+    if ($m.Length -eq 12 -and $m -ne '000000000000' -and $m -ne 'FFFFFFFFFFFF' -and $m -match '^[0-9A-F]{12}$') {
+        try {
+            $b0 = [Convert]::ToByte($m.Substring(0, 2), 16)
+            $r.valid = $true
+            $r.laa = (($b0 -band 0x03) -eq 0x02)
+            $r.global = (($b0 -band 0x03) -eq 0 -and $m.Substring(0, 6) -ne '000000' -and $m.Substring(0, 6) -ne 'FFFFFF')
+        } catch { }
+    }
+    return $r
+}
+function Test-WirelessNetAdapter($na) {
+    if (-not $na) { return $false }
+    try {
+        $nd = 0
+        try { if ($null -ne $na.NdisPhysicalMedium) { $nd = [int]$na.NdisPhysicalMedium } } catch { }
+        if ($nd -eq 9) { return $true }
+        if ([string]$na.MediaType -match '(?i)802\.11|wireless|wlan') { return $true }
+        if ([string]$na.PhysicalMediaType -match '(?i)802\.11|wireless|wlan') { return $true }
+        if ([string]$na.InterfaceDescription -match '(?i)wi-?fi|wireless|wlan|802\.11') { return $true }
+        if ([string]$na.Name -match '(?i)^wi-?fi|wireless|wlan') { return $true }
+    } catch { }
+    return $false
+}
 function Check([string]$name, [string]$a, [string]$b) {
     $x = if ($null -eq $a) { '' } else { ([string]$a).Trim().Trim([char]0) }
     $y = if ($null -eq $b) { '' } else { ([string]$b).Trim().Trim([char]0) }
@@ -551,10 +577,26 @@ try {
 # ---------- network ----------
 foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -or $_.Name -like 'Wi-Fi*' -or $_.Name -like 'Ethernet*' })) {
     $mac = ($na.MacAddress -replace '[^0-9A-Fa-f]', '').ToUpper()
+    $wifi = Test-WirelessNetAdapter $na
     $ck = Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' } | ForEach-Object { Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue } | Where-Object { $_.NetCfgInstanceId -eq $na.InterfaceGuid } | Select-Object -First 1
     if ($ck) {
         $naddr = [string]$ck.NetworkAddress
-        if ($naddr) { Check ("nic." + $na.Name + ".mac==NetworkAddress") $mac $naddr }
+        if ($naddr) {
+            # Adapter-class policy applies only to spoofed adapters (ORIGINAL
+            # hardware Wi-Fi MACs are normally global-unicast).
+            Check ("nic." + $na.Name + ".mac==NetworkAddress") $mac $naddr
+            $bits = Get-MacBits $mac
+            if ($wifi) {
+                Check ("nic." + $na.Name + ".mac_is_laa_unicast") ([bool]$bits.laa) $true
+                Check ("nic." + $na.Name + ".mac_is_global_unicast") ([bool]$bits.global) $false
+            } else {
+                Check ("nic." + $na.Name + ".mac_is_global_unicast") ([bool]$bits.global) $true
+                Check ("nic." + $na.Name + ".mac_is_laa_unicast") ([bool]$bits.laa) $false
+            }
+            $nbits = Get-MacBits $naddr
+            if ($wifi) { Check ("nic." + $na.Name + ".networkaddress_is_laa_unicast") ([bool]$nbits.laa) $true }
+            else { Check ("nic." + $na.Name + ".networkaddress_is_global_unicast") ([bool]$nbits.global) $true }
+        }
         $ndi = Get-ItemProperty (Join-Path ($ck.PSPath -replace '^Microsoft\.PowerShell\.Core\\Registry::', 'HKLM:\') 'Ndi\Params\NetworkAddress') -ErrorAction SilentlyContinue
         if ($ndi -and $ndi.default -and $naddr) { Check ("nic." + $na.Name + ".ndi_default==NetworkAddress") ([string]$ndi.default) $naddr }
     }
@@ -775,15 +817,13 @@ try {
         $perm = ([string]$na.PermanentAddress -replace '[^0-9A-Fa-f]', '').ToUpper()
         if ($perm.Length -eq 12 -and $perm -ne $cur) {
             $permDiff++
-            $isGlobal = $false
-            if ($cur.Length -eq 12 -and $cur -ne '000000000000' -and $cur -ne 'FFFFFFFFFFFF') {
-                try {
-                    $b0 = [Convert]::ToByte($cur.Substring(0, 2), 16)
-                    $oui = $cur.Substring(0, 6)
-                    $isGlobal = (($b0 -band 0x03) -eq 0 -and $oui -ne '000000' -and $oui -ne 'FFFFFF')
-                } catch { $isGlobal = $false }
-            }
-            Write-Output ("INFO nic.permanent_differs=1 name=" + $na.Name + " current_is_global_unicast=" + $isGlobal + " source=ndis_miniport_cache residual=documented")
+            $bits = Get-MacBits $cur
+            $wifi = Test-WirelessNetAdapter $na
+            $classOk = if ($wifi) { [bool]$bits.laa } else { [bool]$bits.global }
+            Write-Output ("INFO nic.permanent_differs=1 name=" + $na.Name + " wireless=" + $wifi +
+                " expected_class=" + $(if ($wifi) { 'laa_unicast' } else { 'global_unicast' }) +
+                " current_is_global_unicast=" + $bits.global + " current_is_laa_unicast=" + $bits.laa +
+                " mac_class_ok=" + $classOk + " source=ndis_miniport_cache residual=documented")
         }
     }
     if ($permDiff -gt 0) {

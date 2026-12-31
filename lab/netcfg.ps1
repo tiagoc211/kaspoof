@@ -1,9 +1,9 @@
 # netcfg.ps1 - Phase 4 user-mode NIC MAC layer.
 #
-# Derives a deterministic realistic globally administered unicast MAC per
-# adapter from the adapter's original MAC and a seed, preserving the real
-# vendor OUI when the original is a valid global-unicast MAC, and applies it
-# through the vendor NetworkAddress keyword on the adapter's class key:
+# Derives a deterministic realistic unicast MAC per adapter from the adapter's
+# original MAC and a seed, preserving the real vendor OUI when the original is
+# a valid global-unicast MAC, and applies it through the vendor NetworkAddress
+# keyword on the adapter's class key:
 #
 #   v2 domain = "hwidlab/net/v2/" + seed + ":" + orig_mac_12hex_lower
 #   valid global original (unicast, not locally administered, not all-zero/
@@ -18,10 +18,20 @@
 #         00:1B:21 Intel, 00:E0:4C Realtek, 00:10:18 Broadcom, 3C:52:82 Intel,
 #         50:EB:71 Intel, B4:2E:99 GIGA-BYTE, F4:8E:38 Dell, 2C:F0:5D Micro-Star
 #     Never blindly clear bits to invent an unassigned/vendor-mismatched OUI
-#     and never emit 02: LAA/multicast/all-zero/all-FF for a derived MAC.
+#     and never emit multicast/all-zero/all-FF for a derived MAC.
+#   Adapter class (v4.5.27 validation): Ethernet derives a globally
+#     administered unicast MAC. Wireless/Wi-Fi adapters (MediaType 802.11 /
+#     NdisPhysicalMedium 9 / Wi-Fi|Wireless|WLAN name/description) require a
+#     locally administered unicast MAC: the same canonical derivation is
+#     computed, then the LAA bit (0x02) is set on the first octet (unicast bit
+#     stays 0, OUI bytes 1-2 and tail preserved). Intel/Windows Native 802.11
+#     drivers ignore a global NetworkAddress and keep the original MAC; an LAA
+#     address is honored and matches NetworkAddress. CfgCtl gateway/DUID paths
+#     remain globally administered (they are not adapter NetworkAddress keys).
 #   Golden vectors (v4.5.24, shared with CfgCtl selftest):
 #     seed-a, 00:1b:21:aa:bb:cc -> 00-1B-21-0B-DC-16 (OUI preserved)
-#     seed-a, 02:00:00:00:00:99 -> 00-E0-4C-68-26-ED (LAA fallback)
+#     seed-a, 02:00:00:00:00:99 -> 00-E0-4C-68-26-ED (LAA original fallback)
+#     seed-a wireless 00:1b:21:aa:bb:cc -> 02-1B-21-0B-DC-16 (LAA bit set)
 #     seed-a gateway seed-only  -> 00-1B-21-31-D0-73
 #   NetworkAddress = derived token (12 hex, uppercase)
 #
@@ -175,9 +185,44 @@ function Test-GlobalUnicastMac12([string]$mac12) {
     return (($b0 -band 0x03) -eq 0)
 }
 
-function Get-DerivedMac([string]$seed, [string]$orig12) {
+function Test-LocallyAdministeredUnicastMac12([string]$mac12) {
+    $m = ([string]$mac12).ToLowerInvariant()
+    if ($m -notmatch '^[0-9a-f]{12}$') { return $false }
+    if ($m -eq '000000000000' -or $m -eq 'ffffffffffff') { return $false }
+    $b0 = [Convert]::ToByte($m.Substring(0, 2), 16)
+    return (($b0 -band 0x03) -eq 0x02)
+}
+
+function Set-MacLaa([string]$mac12) {
+    $m = ([string]$mac12).ToLowerInvariant()
+    if ($m -notmatch '^[0-9a-f]{12}$') { return $m }
+    $b0 = [Convert]::ToByte($m.Substring(0, 2), 16)
+    $b0 = (($b0 -bor 0x02) -band 0xFE)
+    return ($b0.ToString('x2') + $m.Substring(2))
+}
+
+function Test-WirelessAdapter($a) {
+    if (-not $a) { return $false }
+    try {
+        $media = [string]$a.MediaType
+        $phys = [string]$a.PhysicalMediaType
+        $name = [string]$a.Name
+        $desc = [string]$a.InterfaceDescription
+        $ndis = 0
+        try { if ($null -ne $a.NdisPhysicalMedium) { $ndis = [int]$a.NdisPhysicalMedium } } catch { }
+        if ($ndis -eq 9) { return $true }
+        if ($media -match '(?i)802\.11|wireless|wlan') { return $true }
+        if ($phys -match '(?i)802\.11|wireless|wlan') { return $true }
+        if ($name -match '(?i)^wi-?fi|wireless|wlan') { return $true }
+        if ($desc -match '(?i)wi-?fi|wireless|wlan|802\.11') { return $true }
+    } catch { }
+    return $false
+}
+
+function Get-DerivedMac([string]$seed, [string]$orig12, [switch]$Wireless) {
     $norm = ([string]$orig12).ToLowerInvariant()
     $isHex = ($norm -match '^[0-9a-f]{12}$')
+    $out = ''
     if ($isHex -and (Test-GlobalUnicastMac12 $norm)) {
         $oui = $norm.Substring(0, 6)
         $origTail = $norm.Substring(6, 6)
@@ -186,7 +231,9 @@ function Get-DerivedMac([string]$seed, [string]$orig12) {
             if ($attempt -gt 0) { $domain += ':' + $attempt }
             $h = Get-Sha256Ascii $domain
             $tail = (($h[0..2] | ForEach-Object { $_.ToString('x2') }) -join '')
-            if ($tail -ne $origTail) { return ($oui + $tail) }
+            $cand = $oui + $tail
+            if ($Wireless) { $cand = Set-MacLaa $cand }
+            if ($tail -ne $origTail -and $cand -ne $norm) { return $cand }
         }
     }
     $key = if ($isHex) { $norm } else { 'invalid:' + $norm }
@@ -198,13 +245,16 @@ function Get-DerivedMac([string]$seed, [string]$orig12) {
         $idx = [int]$h[0] % $script:NetMacV2FallbackOuis.Count
         $oui = [string]$script:NetMacV2FallbackOuis[$idx]
         $tail = (($h[1..3] | ForEach-Object { $_.ToString('x2') }) -join '')
-        $last = $oui + $tail
-        if (-not $isHex -or $last -ne $norm) { return $last }
+        $out = $oui + $tail
+        if ($Wireless) { $out = Set-MacLaa $out }
+        $last = $out
+        if (-not $isHex -or $out -ne $norm) { return $out }
     }
     if ($last -eq $norm -and $last.Length -eq 12) {
         $b = [Convert]::ToByte($last.Substring(10, 2), 16)
         $last = $last.Substring(0, 10) + (($b -bxor 1).ToString('x2'))
     }
+    if ($Wireless -and -not (Test-LocallyAdministeredUnicastMac12 $last)) { $last = Set-MacLaa $last }
     return $last
 }
 
@@ -476,12 +526,17 @@ if ($Action -eq 'status') {
             } catch { }
         }
         $globalUnicast = Test-GlobalUnicastMac12 $cur
+        $laaUnicast = Test-LocallyAdministeredUnicastMac12 $cur
+        $wireless = Test-WirelessAdapter $a
+        $classOk = if ($wireless) { $laaUnicast } else { $globalUnicast }
         $scrubCount = 0
         if ($j -and ($j.PSObject.Properties.Name -contains 'scrubs')) { $scrubCount = @($j.scrubs).Count }
         Out ("adapter=$name status=" + $a.Status + " class_key=" + $(if ($ck) { $ck.SubKey } else { 'none' }) +
+             " wireless=$wireless mac_class=" + $(if ($wireless) { 'laa_unicast' } else { 'global_unicast' }) +
              " has_network_address_value=" + $hasVal + " param_key_present=" + $paramKey +
              " ndi_default_matches=" + $ndiDefaultMatch +
-             " current_is_global_unicast=" + $globalUnicast + " journaled=" + [bool]$j +
+             " current_is_global_unicast=" + $globalUnicast + " current_is_laa_unicast=" + $laaUnicast +
+             " mac_class_ok=" + $classOk + " journaled=" + [bool]$j +
              " journal_scrubs=$scrubCount permanent_differs=" + (Get-PermanentDiffers $a) +
              " current_equals_journal_spoof=" + [bool]($j -and ($j.spoof -eq $cur)))
     }
@@ -542,7 +597,8 @@ if ($Action -eq 'apply') {
             $hadDefault = $hadDefaultNow
             $origDefault = $defaultNow
         }
-        $spoof = Get-DerivedMac $Seed $orig
+        $wireless = Test-WirelessAdapter $a
+        $spoof = Get-DerivedMac $Seed $orig -Wireless:$wireless
         if (-not $keyNow) { $createdParam = $true }
         $priorScrubs = @()
         if ($j -and ($j.PSObject.Properties.Name -contains 'scrubs')) { $priorScrubs = @($j.scrubs) }
@@ -563,6 +619,7 @@ if ($Action -eq 'apply') {
             hadDefault      = $hadDefault
             origDefault     = $origDefault
             origSource      = $origSource
+            wireless        = [bool]$wireless
             scrubs          = @($scrubPlan.Scrubs)
         }
         $entries = @($entries | Where-Object { $_.guid -ne $a.InterfaceGuid }) + @($rec)
@@ -578,9 +635,13 @@ if ($Action -eq 'apply') {
         if ($restarted) { Start-Sleep -Seconds 3 }
         $a2 = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
         $after = if ($a2) { Get-Mac12 $a2 } else { '' }
-        Out ("adapter=$name spoof=$spoof registry_set=True param_key_created=$madeParam registry_copies_updated=" +
+        Out ("adapter=$name spoof=$spoof wireless=$wireless mac_class=" + $(if ($wireless) { 'laa_unicast' } else { 'global_unicast' }) +
+             " registry_set=True param_key_created=$madeParam registry_copies_updated=" +
              $updated + " restarted=$restarted " +
-             "mac_equals_spoof=" + ($after -eq $spoof) + " permanent_differs=" + (Get-PermanentDiffers $a2) +
+             "mac_equals_spoof=" + ($after -eq $spoof) +
+             " mac_is_global_unicast=" + (Test-GlobalUnicastMac12 $after) +
+             " mac_is_laa_unicast=" + (Test-LocallyAdministeredUnicastMac12 $after) +
+             " permanent_differs=" + (Get-PermanentDiffers $a2) +
              " status=" + $(if ($a2) { $a2.Status } else { 'missing' }) +
              " ipv4_count=" + $(if ($a2) { @(Get-NetIPAddress -InterfaceIndex $a2.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).Count } else { 0 }))
     }
@@ -652,6 +713,7 @@ if ($Action -eq 'revert') {
         Out ("adapter=$name removed_value=$removedValue removed_param_key=$removedParam restored_registry_copies=" +
              $restoredScrubs + " journal_present=" + [bool]$j + " restarted=$restarted " +
              "mac_is_global_unicast=" + (Test-GlobalUnicastMac12 $after) +
+             " mac_is_laa_unicast=" + (Test-LocallyAdministeredUnicastMac12 $after) +
              " status=" + $(if ($a2) { $a2.Status } else { 'missing' }))
     }
     exit 0

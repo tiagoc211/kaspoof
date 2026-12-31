@@ -594,6 +594,115 @@ static void test_spaceport_uniqueid(void)
         CHECK((buf[0xCAA] >> 4) == 6, "spaceport raw 16-byte preserves NAA type");
     }
 
+    /* Current Windows drive-info layout: identifier table header at +0xA58
+     * (count, total size, list offset) with a variable-offset STORAGE_IDENTIFIER
+     * walk. SATA/RAID disks expose the UniqueId as a binary descriptor; a
+     * stale fixed raw offset (+0xCAA) now lands on the descriptor length field
+     * and misses the identifier. */
+    {
+        u8 buf[0x1000];
+        u8 orig[8];
+        u8 want[8];
+        ULONG listOff = 0xD00, listSize = 28;
+        hex_to_bytes(kOrigUpper, orig, 8);
+        OemCfgFilterFillBytes("uid-id", (const char *)orig, 8, want, 8);
+        want[0] = (u8)((orig[0] & 0xF0) | (want[0] & 0x0F));
+        memset(buf, 0, sizeof(buf));
+        /* Decoy byte at the legacy raw offset: the descriptor's idSize=8. */
+        buf[0xCAA] = 8;
+        put_le32(buf + 0xA58, 1);           /* NumberOfIdentifiers */
+        put_le32(buf + 0xA5C, listSize);    /* Size */
+        put_le32(buf + 0xA60, listOff);     /* ListOffset */
+        put_le32(buf + listOff, 1);         /* CodeSet: binary */
+        put_le32(buf + listOff + 4, 3);     /* Type: NAA */
+        buf[listOff + 8] = 8;               /* IdentifierSize */
+        buf[listOff + 9] = 0;
+        buf[listOff + 10] = 28;             /* NextOffset: 0x1C */
+        buf[listOff + 11] = 0;
+        memcpy(buf + listOff + 16, orig, 8);
+        CHECK(OemCfgFilterPatchSpaceport(buf, sizeof(buf)) >= 1,
+              "spaceport identifier-table binary patched");
+        CHECK(memcmp(buf + listOff + 16, want, 8) == 0,
+              "spaceport identifier-table binary matches uid-id");
+        CHECK(buf[0xCAA] == 8 && buf[0xCB2] == 0,
+              "spaceport identifier-table leaves legacy decoy untouched");
+    }
+    {
+        u8 buf[0x1000];
+        u8 orig[8];
+        u8 want[8];
+        ULONG listOff = 0xBC0, listSize = 2 * 28;
+        hex_to_bytes(kOrigUpper, orig, 8);
+        OemCfgFilterFillBytes("uid-id", (const char *)orig, 8, want, 8);
+        want[0] = (u8)((orig[0] & 0xF0) | (want[0] & 0x0F));
+        memset(buf, 0, sizeof(buf));
+        put_le32(buf + 0xA58, 2);
+        put_le32(buf + 0xA5C, listSize);
+        put_le32(buf + 0xA60, listOff);
+        /* entry 0: binary NAA */
+        put_le32(buf + listOff, 1);
+        put_le32(buf + listOff + 4, 3);
+        buf[listOff + 8] = 8;
+        buf[listOff + 10] = 28;
+        memcpy(buf + listOff + 16, orig, 8);
+        /* entry 1: ASCII vendor-specific model string, not a UID token */
+        put_le32(buf + listOff + 28, 2);
+        put_le32(buf + listOff + 32, 1);
+        buf[listOff + 36] = 8;
+        buf[listOff + 38] = 28;
+        memcpy(buf + listOff + 28 + 16, "DISKMDL1", 8);
+        CHECK(OemCfgFilterPatchSpaceport(buf, sizeof(buf)) >= 1,
+              "spaceport multi-entry identifier list patched");
+        CHECK(memcmp(buf + listOff + 16, want, 8) == 0,
+              "spaceport multi-entry binary derived");
+        CHECK(memcmp(buf + listOff + 28 + 16, "DISKMDL1", 8) == 0,
+              "spaceport multi-entry ascii model preserved");
+    }
+    {
+        /* Identifier table with a UTF-8 "eui.<16hex>" descriptor (NVMe):
+         * the printable pass derives it once; the header prevents the legacy
+         * raw fallback from touching unrelated bytes. */
+        u8 buf[0x1000];
+        ULONG listOff = 0xCC0, listSize = 40;
+        char exp[24];
+        memset(buf, 0, sizeof(buf));
+        put_le32(buf + 0xA58, 1);
+        put_le32(buf + 0xA5C, listSize);
+        put_le32(buf + 0xA60, listOff);
+        put_le32(buf + listOff, 3);         /* CodeSet: UTF-8 */
+        put_le32(buf + listOff + 4, 8);     /* Type: SCSI name string */
+        buf[listOff + 8] = 20;
+        buf[listOff + 10] = 40;
+        strcpy((char *)buf + listOff + 16, kEuiLower);
+        strcpy(exp, "eui.6734e194b25a7d7d");
+        CHECK(OemCfgFilterPatchSpaceport(buf, sizeof(buf)) >= 1,
+              "spaceport identifier-table utf8 token patched");
+        CHECK(strcmp((char *)buf + listOff + 16, exp) == 0,
+              "spaceport identifier-table utf8 token matches uid-id");
+    }
+    {
+        /* Malformed identifier table is rejected without mutating entries;
+         * the legacy fixed raw fallback still works when no table exists. */
+        u8 buf[0x1000];
+        u8 before[8];
+        u8 orig8[8];
+        memset(buf, 0, sizeof(buf));
+        hex_to_bytes(kOrigUpper, orig8, 8);
+        put_le32(buf + 0xA58, 2);           /* count 2 but only one entry */
+        put_le32(buf + 0xA5C, 28);
+        put_le32(buf + 0xA60, 0xD00);
+        put_le32(buf + 0xD00, 1);
+        put_le32(buf + 0xD04, 3);
+        buf[0xD08] = 8;
+        buf[0xD0A] = 28;
+        memcpy(buf + 0xD10, orig8, 8);
+        memcpy(before, buf + 0xD10, 8);
+        CHECK(OemCfgFilterPatchSpaceport(buf, sizeof(buf)) == 0,
+              "spaceport invalid identifier table not patched");
+        CHECK(memcmp(buf + 0xD10, before, 8) == 0,
+              "spaceport invalid identifier table bytes unchanged");
+    }
+
     /* Malformed/short buffers are left alone and null/empty is safe. */
     {
         u8 buf[32];

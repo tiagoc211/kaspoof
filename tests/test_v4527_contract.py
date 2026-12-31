@@ -159,7 +159,9 @@ def test_v4527_version_docs_release_notes_and_residuals() -> None:
     assert "4.5.1–4.5.27" in roadmap
     assert "4.5.27 — GPU catalog realism/consistency" in roadmap
     assert "V4.5.27 host-side tests" in release
-    assert "V4.5.27 Windows x64/arm64 build + LAPTOP validation (pending)" in release
+    assert "V4.5.27 Windows x64/arm64 build + LAPTOP validation:" in release
+    assert "spaceport identifier-table" in release
+    assert "113/0" in release and "109/0" in release
     assert "V4.5.27" in readme and "curated catalog of real GPU PCI IDs" in readme
     for text in (readme, roadmap, release):
         lowered = text.lower()
@@ -179,3 +181,14 @@ def test_v4527_version_docs_release_notes_and_residuals() -> None:
     # Manual two-phase and no automatic Phase 2 mode remain unchanged.
     assert "V4.5.27" in build and "After restart run manual Load disk driver (Phase 2)" in build
     assert "V4.5.23: removed automatic Phase 2 auto-load task" in build
+    # LAPTOP validation fixes folded into 4.5.27: spaceport identifier table
+    # header parsing (fixes SATA/RAID Get-PhysicalDisk.UniqueId independent of
+    # the stale fixed raw offset) and legacy fallback retained.
+    drv = _read("lab/driver/OemCfgFilter.c")
+    assert "#define OEMCFG_SP_COUNT_OFF 0xA58u" in drv
+    assert "#define OEMCFG_SP_SIZE_OFF  0xA5Cu" in drv
+    assert "#define OEMCFG_SP_LIST_OFF  0xA60u" in drv
+    assert "OemCfgFilterSpaceportPatchIdentifiers" in drv
+    assert "OemCfgFilterSpaceportPatchRawField" in drv
+    assert "legacy `+0xCAA` raw fallback" in readme or "legacy fixed `+0xCAA` raw" in readme
+    assert "spaceport identifier-table" in readme.lower() or "identifier table" in readme.lower()

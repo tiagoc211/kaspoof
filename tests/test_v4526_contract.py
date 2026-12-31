@@ -152,7 +152,8 @@ def test_reporting_docs_and_version_4526() -> None:
     assert "4.5.1–4.5.27" in roadmap
     assert "4.5.26 — SMBIOS remaining field coverage" in roadmap
     assert "V4.5.26 host-side tests" in release
-    assert "V4.5.26 Windows x64/arm64 build + reproducibility + LAPTOP validation pending" in release
+    assert "V4.5.26 Windows x64/arm64 build + reproducibility + LAPTOP validation:" in release
+    assert "36 PASS checks" in release
     assert "V4.5.26" in readme and "SMBIOS remaining field coverage" in readme
     # New reporting fields in audit/consistency (hashes/counts only).
     audit = _read("lab/uefi-audit.ps1")

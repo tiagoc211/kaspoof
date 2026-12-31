@@ -39,12 +39,15 @@ storage-adapter serial (wide), ASCII FRU IDs, NVMe namespace NGUID/EUI64
 binary/checksummed FRUs are preserved. In v4.5.1 the filter
 also attaches above `\Device\spaceport` and patches
 `IOCTL_SPACEPORT_GET_DRIVE_INFO` (0xE70408) / `GET_DRIVES` (0xE70404) replies:
-printable `eui.`/`naa.`/bare UniqueId runs use the same `"uid"` transform as
-`StorageDeviceUniqueIdProperty` (matching `Get-Disk.UniqueId`), and the raw NAA
-field at record `+0xAA` (8 bytes for NAA type 2/5, 16 for type 6) uses
-`"uid-id"` when no printable token is present. `load-driver` refreshes the
+printable `eui.`/`naa.`/bare UniqueId runs use the same `"uid-id"`/`"uid"`
+derivation as `StorageDeviceUniqueIdProperty` (matching `Get-Disk.UniqueId`),
+and the identifier table at `+0xA58` (count/size/list offset) is parsed to
+derive binary `STORAGE_IDENTIFIER` payloads such as the 8-byte NAA of
+SATA/RAID disks; the legacy fixed `+0xCAA` raw NAA fallback remains for
+synthetic/older records without a valid table. `load-driver` refreshes the
 storage provider cache and restarts `smphost` only on mismatch. Validated on
-LAPTOP: `physicaldisk_uniqueid=synced`, both disks match, verify 94/0.
+LAPTOP (4.5.27): `physicaldisk_uniqueid=synced`, both disks match, verify
+113/0; restore returns originals and ORIGINAL 109/0.
 
 Requirements:
 - x64 Windows, administrator, Secure Boot OFF (unsigned UEFI SMBIOS loader),
@@ -176,8 +179,11 @@ disks still separate by identity. CfgCtl `diskpnp` mirrors the 8-char token
 for Enum\SCSI revision values. Host vectors (normal + ASAN/UBSAN) cover
 distinct disks, repeated determinism, same-disk cross-surface agreement,
 placeholder/zero originals and bounds/padding; all existing storage-surface
-patches and tests are preserved. Pending Windows x64/arm64 build + LAPTOP
-validation after merge.
+patches and tests are preserved. Validated in the combined 4.5.27 x64/arm64
+build on LAPTOP: both disks show distinct 8-char firmware tokens,
+`Get-Disk.FirmwareVersion == Get-PhysicalDisk.FirmwareVersion` 2/2 and
+consistency disk firmware checks 4 PASS / 0 FAIL; restore returns original
+firmware.
 
 V4.5.23 manual two-phase: automatic Phase 2 (`OemCfgPhase2Load` task,
 `auto-load-driver`/`phase2-task` modes, auto-load status fields/log) added in
@@ -206,9 +212,19 @@ address, so cached network signatures stay consistent. Journal, restore,
 reapply and idempotence are preserved (re-derive from the journaled original,
 never from an already-spoofed MAC). Residual unchanged:
 `Get-NetAdapter.PermanentAddress` / NDIS miniport cached hardware MAC cannot be
-changed in user mode and remains reported via `permanent_differs`. Windows
-build/LAPTOP validation is pending (host contract/golden vectors and CfgCtl
-selftests added in source).
+changed in user mode and remains reported via `permanent_differs`. Validation
+fix (combined 4.5.27 LAPTOP run): Ethernet stays globally administered, while
+wireless adapters (`MediaType` 802.11 / `NdisPhysicalMedium=9` / Wi-Fi,
+Wireless or WLAN name/description) use the same canonical derivation with the
+LAA bit `0x02` set on the first octet (unicast bit stays 0, OUI bytes 1-2 and
+tail preserved), because Windows Native 802.11 ignored a globally administered
+`NetworkAddress` and kept the original MAC. `consistency-check.ps1` enforces
+the adapter-class bits only when `NetworkAddress` is present (ORIGINAL
+hardware Wi-Fi MACs are normally global-unicast). LAPTOP validated: Wi-Fi 2
+`mac_class=laa_unicast`, Ethernet 2 `global_unicast`, both `mac ==
+NetworkAddress`, NDI defaults matched, active consistency 113/0, restore
+returned hardware MACs and ORIGINAL 109/0; CfgCtl gateway/DUID paths remain
+globally administered.
 
 V4.5.26 SMBIOS remaining field coverage: the UEFI loader now also derives
 Type 0 BIOS vendor/version/release date (date-shaped originals derive valid
@@ -227,8 +243,10 @@ updates cached `SystemInformation`, `HardwareConfig` and
 `HARDWARE\DESCRIPTION\System\BIOS` copies only when the existing value
 matches the firmware original and the field is non-empty/non-placeholder
 (BIOSReleaseDate/ChassisManufacturer/ChassisVersion also re-synced post-boot).
-Host UEFI/CfgCtl selftest vectors cover every new field; Windows x64/arm64
-build and LAPTOP validation are pending.
+Host UEFI/CfgCtl selftest vectors cover every new field. Validated in the
+combined 4.5.27 build on LAPTOP: active consistency 113/0 with 36 PASS checks
+across BIOS/System/BaseBoard/Chassis/biosreg/sysinfo/hardwareconfig and 0 FAIL;
+restore returns originals and ORIGINAL stays 109/0.
 
 V4.5.27 GPU registry catalog realism/consistency + monitor audit: CfgCtl no
 longer invents arbitrary decoy PCI IDs for `Enum\PCI` display `HardwareID`/
@@ -262,8 +280,19 @@ only (no raw IDs) and checks class/Enum PCI agreement. Residuals: direct PCI
 config space, DXGI, NVAPI/NVML/NV-SMI VBIOS/UUID/board serial, driver
 version/date, GPU/monitor active PnP key paths and live kernel `PNPDeviceID`
 remain hardware/vendor-driver backed and require kernel graphics/vendor driver
-or hypervisor. Host-side tests pass; Windows x64/arm64 build and LAPTOP
-validation remain pending.
+or hypervisor. Validated in the combined 4.5.27 build on LAPTOP: active
+verify/consistency 113/0, `gpu.classMatchingIdMatchesHwid` PASS, GPU/monitor
+INFO hash/boolean-only (`monitor.count=1 pnp_hwid_match=1 override_matched=1`,
+monitor checks 7/7 PASS); restore returns originals and post-reboot ORIGINAL
+109/0. Validation fix: the spaceport drive-info reply carries a
+`STORAGE_IDENTIFIER` table header at `+0xA58` (NumberOfIdentifiers, Size,
+ListOffset); the filter now validates that walk and derives each binary
+`STORAGE_IDENTIFIER` payload (e.g. SATA/RAID 8-byte NAA) while skipping it in
+the printable passes, so `Get-PhysicalDisk.UniqueId` follows the actual
+variable-offset table instead of a stale fixed `+0xCAA` raw field (legacy
+`+0xCAA` fallback retained for synthetic/older records). LAPTOP
+`Get-Disk.UniqueId == Get-PhysicalDisk.UniqueId` 2/2,
+`physicaldisk_uniqueid=synced`, `spaceport_patched=6`.
 
 UEFI SMBIOS loader footprint (v4.5.17–v4.5.18): the firmware entry uses the
 generic description `Windows Boot Manager`; `stage-uefi.ps1` migrates legacy

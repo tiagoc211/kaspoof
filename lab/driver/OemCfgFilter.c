@@ -1494,21 +1494,98 @@ static void OemCfgFilterPatchUniqueId(PVOID Buffer, ULONG Length)
  * (IOCTL_SPACEPORT_GET_DRIVE_INFO = 0xE70408 / GET_DRIVES = 0xE70404), not
  * from a live StorageDeviceIdProperty query. The cached UniqueId is an ASCII
  * rendering of the same binary identifier exposed through VPD 0x83 /
- * StorageDeviceIdProperty (e.g. "eui.<16hex>" or bare "<16hex>"). Decode each
- * identifier token with the canonical byte derivation, and re-encode in place
- * keeping prefix, case and width; matching raw binary copies in the reply are
- * patched too. The reply is a METHOD_BUFFERED SystemBuffer copy, so this only
- * edits the caller's output data and cannot corrupt kernel structures. */
+ * StorageDeviceIdProperty (e.g. "eui.<16hex>" or bare "<16hex>").
+ *
+ * Current Windows drive-info replies carry a STORAGE_DEVICE_ID_DESCRIPTOR-like
+ * table at +0xA58: NumberOfIdentifiers (ULONG), Size (ULONG), ListOffset
+ * (ULONG); the list is a walk of STORAGE_IDENTIFIER entries (CodeSet, Type,
+ * IdentifierSize, NextOffset, Association, Identifier). SATA/RAID drives put
+ * the identifier in a binary descriptor (CodeSet=1, Type=3, e.g. 8-byte NAA),
+ * so the compact table offset moves with preceding variable-length strings.
+ * Parse/validate the table and derive each binary identifier's payload bytes;
+ * record those ranges so the printable passes never double-derive them.
+ * Printable eui./naa./bare tokens (NVMe / UTF-16 copies) are still derived by
+ * the printable scans. Older/synthetic records without a valid table fall back
+ * to the fixed raw NAA field at +0xCAA. The reply is a METHOD_BUFFERED
+ * SystemBuffer copy, so this only edits the caller's output data and cannot
+ * corrupt kernel structures. */
 
-static ULONG OemCfgFilterSpaceportPatchAscii(u8 *buf, ULONG len, ULONG *tokens)
+#define OEMCFG_SP_COUNT_OFF 0xA58u
+#define OEMCFG_SP_SIZE_OFF  0xA5Cu
+#define OEMCFG_SP_LIST_OFF  0xA60u
+
+static int OemCfgFilterSpaceportPatchIdentifiers(u8 *buf, ULONG len,
+                                                 OEMCFG_SKIP_RANGE *ranges,
+                                                 ULONG *rangeCount, ULONG *changed)
+{
+    ULONG count, size, off, cur, k;
+
+    if (changed != NULL) *changed = 0;
+    if (buf == NULL || len < OEMCFG_SP_LIST_OFF + 4) return 0;
+    count = *(ULONG *)(buf + OEMCFG_SP_COUNT_OFF);
+    size = *(ULONG *)(buf + OEMCFG_SP_SIZE_OFF);
+    off = *(ULONG *)(buf + OEMCFG_SP_LIST_OFF);
+    if (count == 0 || count > 32) return 0;
+    if (size < 16 || size > len) return 0;
+    if (off < 16 || off > len || size > len - off) return 0;
+
+    /* Validate the whole identifier walk before mutating any bytes. */
+    cur = off;
+    for (k = 0; k < count; ++k) {
+        ULONG codeSet, idSize, nextOff;
+        if (cur > len - 16) return 0;
+        codeSet = *(ULONG *)(buf + cur);
+        idSize = *(USHORT *)(buf + cur + 8);
+        nextOff = *(USHORT *)(buf + cur + 10);
+        if (codeSet == 0 || codeSet > 4) return 0;
+        if (idSize == 0 || idSize > 512) return 0;
+        if (nextOff < 16 || nextOff < 16 + idSize) return 0;
+        if (nextOff > len - cur) return 0;
+        if (cur + nextOff > off + size) return 0;
+        cur += nextOff;
+    }
+    if (cur != off + size) return 0;
+
+    cur = off;
+    for (k = 0; k < count; ++k) {
+        ULONG codeSet = *(ULONG *)(buf + cur);
+        ULONG idSize = *(USHORT *)(buf + cur + 8);
+        ULONG nextOff = *(USHORT *)(buf + cur + 10);
+        if (codeSet == 1 && idSize >= 4) {
+            u8 *payload = buf + cur + 16;
+            u8 derived[64];
+            ULONG n = idSize > sizeof(derived) ? sizeof(derived) : idSize;
+            OemCfgFilterDeriveStorageIdBytes(payload, idSize, derived, n);
+            if (memcmp(payload, derived, n) != 0) {
+                RtlCopyMemory(payload, derived, n);
+                if (changed != NULL) (*changed)++;
+            }
+            if (ranges != NULL && rangeCount != NULL) {
+                OemCfgFilterAddSkip(ranges, rangeCount, cur + 16, idSize);
+            }
+        }
+        cur += nextOff;
+    }
+    return 1;
+}
+
+static ULONG OemCfgFilterSpaceportPatchAscii(u8 *buf, ULONG len, ULONG *tokens,
+                                             const OEMCFG_SKIP_RANGE *ranges,
+                                             ULONG rangeCount)
 {
     ULONG i = 0, changed = 0;
 
     while (i < len) {
+        ULONG skipEnd;
+        if (OemCfgFilterSkipEnd(ranges, rangeCount, i, &skipEnd)) {
+            i = skipEnd;
+            continue;
+        }
         if (buf[i] >= 0x20 && buf[i] <= 0x7E) {
             ULONG start = i, n;
             char out[64];
-            while (i < len && buf[i] >= 0x20 && buf[i] <= 0x7E) i++;
+            while (i < len && buf[i] >= 0x20 && buf[i] <= 0x7E &&
+                   !OemCfgFilterSkipEnd(ranges, rangeCount, i, &skipEnd)) i++;
             n = i - start;
             if (n >= 16 && n <= 36 &&
                 OemCfgFilterDeriveUidToken((const char *)buf + start, n, out)) {
@@ -1525,16 +1602,23 @@ static ULONG OemCfgFilterSpaceportPatchAscii(u8 *buf, ULONG len, ULONG *tokens)
     return changed;
 }
 
-static ULONG OemCfgFilterSpaceportPatchUtf16(u8 *buf, ULONG len, ULONG *tokens)
+static ULONG OemCfgFilterSpaceportPatchUtf16(u8 *buf, ULONG len, ULONG *tokens,
+                                             const OEMCFG_SKIP_RANGE *ranges,
+                                             ULONG rangeCount)
 {
     ULONG i = 0, changed = 0;
 
     while (i + 1 < len) {
+        ULONG skipEnd;
+        if (OemCfgFilterSkipEnd(ranges, rangeCount, i, &skipEnd)) {
+            i = skipEnd;
+            continue;
+        }
         if (buf[i] >= 0x20 && buf[i] < 0x7F && buf[i + 1] == 0) {
             ULONG runStart = i, n = 0, k;
             char tmp[128], out[128];
             while (i + 1 < len && buf[i] >= 0x20 && buf[i] < 0x7F && buf[i + 1] == 0 &&
-                   n < 127) {
+                   !OemCfgFilterSkipEnd(ranges, rangeCount, i, &skipEnd) && n < 127) {
                 tmp[n++] = (char)buf[i];
                 i += 2;
             }
@@ -1558,11 +1642,12 @@ static ULONG OemCfgFilterSpaceportPatchUtf16(u8 *buf, ULONG len, ULONG *tokens)
     return changed;
 }
 
-/* Raw binary NAA/EUI identifier in the spaceport drive record (at 0xCAA):
+/* Legacy raw binary NAA/EUI identifier fallback (record +0xCAA):
  * SATA/SAS drives expose the 8-byte identifier here and Windows formats it as
  * uppercase hex for Get-PhysicalDisk.UniqueId. NVMe drives carry a printable
  * eui./naa. token elsewhere in the record (handled above). Derive 8 bytes for
- * NAA type 2/5 and 16 bytes for NAA type 6 with the canonical uid-id rule. */
+ * NAA type 2/5 and 16 bytes for NAA type 6 with the canonical uid-id rule.
+ * Only used when the identifier table at +0xA58 is absent/unparseable. */
 static ULONG OemCfgFilterSpaceportPatchRawField(u8 *buf, ULONG len)
 {
     const ULONG off = 0xCAA;
@@ -1595,12 +1680,20 @@ static ULONG OemCfgFilterSpaceportPatchRawField(u8 *buf, ULONG len)
 static ULONG OemCfgFilterPatchSpaceport(PVOID Buffer, ULONG Length)
 {
     u8 *buf = (u8 *)Buffer;
-    ULONG tokens = 0, changed = 0;
+    ULONG tokens = 0, changed = 0, identChanged = 0;
+    OEMCFG_SKIP_RANGE ranges[OEMCFG_MAX_SKIP_RANGES];
+    ULONG rangeCount = 0;
+    int listParsed;
 
     if (buf == NULL || Length == 0 || !OemCfgFilterSeedValid()) return 0;
-    changed += OemCfgFilterSpaceportPatchAscii(buf, Length, &tokens);
-    changed += OemCfgFilterSpaceportPatchUtf16(buf, Length, &tokens);
-    if (tokens == 0) changed += OemCfgFilterSpaceportPatchRawField(buf, Length);
+    listParsed = OemCfgFilterSpaceportPatchIdentifiers(buf, Length, ranges, &rangeCount,
+                                                       &identChanged);
+    changed += identChanged;
+    changed += OemCfgFilterSpaceportPatchAscii(buf, Length, &tokens, ranges, rangeCount);
+    changed += OemCfgFilterSpaceportPatchUtf16(buf, Length, &tokens, ranges, rangeCount);
+    if (!listParsed && tokens == 0) {
+        changed += OemCfgFilterSpaceportPatchRawField(buf, Length);
+    }
     return changed;
 }
 

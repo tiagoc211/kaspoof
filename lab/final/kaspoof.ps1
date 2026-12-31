@@ -531,10 +531,13 @@ function Invoke-UnloadDiskDriver([switch]$RemoveService) {
     $r = Invoke-DiskLoader @($cmd)
     return @{ ok = ($r.rc -eq 0); out = $r.out }
 }
-function Get-DerivedNetMac([string]$seed, [string]$orig12) {
+function Get-DerivedNetMac([string]$seed, [string]$orig12, [switch]$Wireless) {
     # Keep in lockstep with netcfg.ps1 Get-DerivedMac / CfgCtl DeriveMacFromOriginal:
     # preserve a valid global-unicast OUI; otherwise use the curated real-OUI
-    # fallback keyed by seed/original. Never emit 02: LAA or bit-cleared OUIs.
+    # fallback keyed by seed/original. Wireless adapters then set the LAA bit
+    # (unicast stays set) because Native 802.11 drivers ignore a global
+    # NetworkAddress; Ethernet stays globally administered.
+    # Wireless golden vector: seed-a, 00:1b:21:aa:bb:cc -> 02-1B-21-0B-DC-16.
     $ouis = @('001b21', '00e04c', '001018', '3c5282', '50eb71', 'b42e99', 'f48e38', '2cf05d')
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
@@ -547,6 +550,7 @@ function Get-DerivedNetMac([string]$seed, [string]$orig12) {
             $valid = ($norm -ne '000000000000' -and $norm -ne 'ffffffffffff' -and
                 $oui0 -ne '000000' -and $oui0 -ne 'ffffff' -and (($b0 -band 0x03) -eq 0))
         }
+        $result = ''
         if ($valid) {
             $oui = $norm.Substring(0, 6)
             $origTail = $norm.Substring(6, 6)
@@ -555,25 +559,36 @@ function Get-DerivedNetMac([string]$seed, [string]$orig12) {
                 if ($attempt -gt 0) { $dom += ':' + $attempt }
                 $h = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($dom))
                 $tail = (($h[0..2] | ForEach-Object { $_.ToString('x2') }) -join '')
-                if ($tail -ne $origTail) { return ($oui + $tail) }
+                if ($tail -ne $origTail) { $result = $oui + $tail; break }
             }
         }
-        $key = if ($isHex) { $norm } else { 'invalid:' + $norm }
-        $last = ''
-        for ($attempt = 0; $attempt -lt 32; $attempt++) {
-            $dom = 'hwidlab/net/v2/fallback/' + $seed + ':' + $key
-            if ($attempt -gt 0) { $dom += ':' + $attempt }
-            $h = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($dom))
-            $idx = [int]$h[0] % $ouis.Count
-            $tail = (($h[1..3] | ForEach-Object { $_.ToString('x2') }) -join '')
-            $last = $ouis[$idx] + $tail
-            if (-not $isHex -or $last -ne $norm) { return $last }
+        if (-not $result) {
+            $key = if ($isHex) { $norm } else { 'invalid:' + $norm }
+            $last = ''
+            for ($attempt = 0; $attempt -lt 32; $attempt++) {
+                $dom = 'hwidlab/net/v2/fallback/' + $seed + ':' + $key
+                if ($attempt -gt 0) { $dom += ':' + $attempt }
+                $h = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($dom))
+                $idx = [int]$h[0] % $ouis.Count
+                $tail = (($h[1..3] | ForEach-Object { $_.ToString('x2') }) -join '')
+                $last = $ouis[$idx] + $tail
+                if (-not $isHex -or $last -ne $norm) { $result = $last; break }
+            }
+            if (-not $result) {
+                if ($last.Length -eq 12) {
+                    $b = [Convert]::ToByte($last.Substring(10, 2), 16)
+                    $result = $last.Substring(0, 10) + (($b -bxor 1).ToString('x2'))
+                } else {
+                    $result = $last
+                }
+            }
         }
-        if ($last -eq $norm -and $last.Length -eq 12) {
-            $b = [Convert]::ToByte($last.Substring(10, 2), 16)
-            $last = $last.Substring(0, 10) + (($b -bxor 1).ToString('x2'))
+        if ($Wireless -and $result.Length -eq 12) {
+            $b0 = [Convert]::ToByte($result.Substring(0, 2), 16)
+            $b0 = (($b0 -bor 0x02) -band 0xFE)
+            $result = $b0.ToString('x2') + $result.Substring(2)
         }
-        return $last
+        return $result
     } finally { $sha.Dispose() }
 }
 

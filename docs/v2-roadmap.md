@@ -36,18 +36,23 @@
   rolling XOR; executable pool tag randomized per load; temp file/service name
   no longer use a fixed `oc` prefix. Real x64 validation: `test-traces` all
   `cleaned`, full `load-driver` with instrumented filter still 82/2.
-- [x] `Get-PhysicalDisk.UniqueId` sync (4.5.1 validated on real x64 LAPTOP):
-  cached identifier comes from Storage Spaces `spaceport.sys`
-  (`IOCTL_SPACEPORT_GET_DRIVE_INFO` 0xE70408 / `GET_DRIVES` 0xE70404). The filter
-  attaches above `\Device\spaceport`, applies the same `"uid"` whole-string
-  transform as `StorageDeviceUniqueIdProperty` to printable `eui.`/`naa.`/bare
-  UniqueId tokens, and applies `"uid-id"` (top-nibble preserved) to the raw NAA
-  field at record `+0xAA` when no printable token is present; `load-driver`
-  refreshes the provider cache twice and restarts `smphost` on mismatch.
-  LAPTOP validation: `storage_cache=refreshed physicaldisk_uniqueid=synced`,
-  both disks match, verify 94/0, `OemCfgLoader stats` `spaceport_attached=1
-  spaceport_patched=5`. Residuals: non-NAA/EUI provider formats, or hosts where
-  `\Device\spaceport` is unavailable/denied.
+- [x] `Get-PhysicalDisk.UniqueId` sync (4.5.1 validated on real x64 LAPTOP;
+  v4.5.27 validation fix): cached identifier comes from Storage Spaces
+  `spaceport.sys` (`IOCTL_SPACEPORT_GET_DRIVE_INFO` 0xE70408 / `GET_DRIVES`
+  0xE70404). The filter attaches above `\Device\spaceport`, applies the same
+  `"uid-id"` canonical bytes derivation (top-nibble preserved) as
+  `StorageDeviceUniqueIdProperty`, parses the drive-info identifier table
+  header at `+0xA58` (NumberOfIdentifiers/Size/ListOffset) and derives binary
+  `STORAGE_IDENTIFIER` payloads (e.g. SATA/RAID 8-byte NAA; NVMe printable
+  `eui.`/`naa.`/bare tokens and UTF-16 copies still derived by printable
+  passes), with the legacy fixed `+0xCAA` raw NAA fallback retained for
+  synthetic/older records; `load-driver` refreshes the provider cache and
+  restarts `smphost` on mismatch. LAPTOP validation (combined 4.5.27):
+  `storage_cache=refreshed physicaldisk_uniqueid=synced`, both disks match
+  (`Get-Disk.UniqueId == Get-PhysicalDisk.UniqueId` 2/2), active consistency
+  113/0, `OemCfgLoader stats` `spaceport_attached=1 spaceport_patched=6`.
+  Residuals: non-NAA/EUI provider formats, or hosts where `\Device\spaceport`
+  is unavailable/denied.
 - [x] Seed registry artifact removed (4.3.0): seed moved from the bespoke
   `HKLM\SOFTWARE\OemCfg\Seed` key into an existing Windows key
   (`CurrentVersion\Multimedia\SystemProfile`, value `LastProfileUpdate`);
@@ -104,6 +109,16 @@ combined 4.5.17 package was validated on real x64 LAPTOP hardware (ORIGINAL
 verify 100/0 → apply → reboot → load-driver → SPOOF ACTIVE
 verify/consistency 94/0 → restore → reboot → ORIGINAL verify 100/0; see
 `docs/release-steps.md` for per-surface results and residual/absent fields).
+The combined 4.5.27 package (4.5.24–4.5.27) was validated on x64 LAPTOP with
+TPM off and manual two-phase: ORIGINAL 109/0 → apply → reboot → manual
+`load-driver` (`spaceport_patched=6`, storage cache synced) → SPOOF ACTIVE
+verify/consistency 113/0 with distinct per-disk 8-char firmware, matching
+`Get-Disk`/`Get-PhysicalDisk` UniqueId 2/2, wireless LAA/Ethernet global
+adapter MACs, SMBIOS cached-field 36 PASS/0 FAIL and GPU/monitor checks PASS →
+restore → reboot → ORIGINAL 109/0. 4.5.27 validation also added the WiFi LAA
+class split (Native 802.11 ignores global NetworkAddress) and spaceport
+identifier-table parsing; details in `docs/release-steps.md` and
+`lab/driver/byovd/README.md`.
 The combined 4.5.19 package was validated on x64 LAPTOP with TPM enabled
 (active/restored verify+consistency 98/0 and 100/0, chassis serial placeholder
 derived, boot-time EK cache re-scrub, restore returns original TPM caches) and
@@ -504,8 +519,11 @@ validated in the same combined cycle (see below).
   mirrors the 8-char token using the original PnP revision/model. Host vectors
   (normal + ASAN/UBSAN) cover two different disks, repeated determinism,
   same-disk cross-surface agreement, placeholder/zero safety and field
-  bounds/padding; all existing storage patches/tests remain unchanged. Windows
-  x64/arm64 build + LAPTOP validation pending merge/build.
+  bounds/padding; all existing storage patches/tests remain unchanged.
+  Validated in the combined 4.5.27 x64/arm64 build on LAPTOP: both disks show
+  distinct per-disk 8-char firmware tokens, `Get-Disk.FirmwareVersion ==
+  Get-PhysicalDisk.FirmwareVersion` 2/2 and consistency disk firmware checks
+  4 PASS / 0 FAIL; restore returns original firmware.
 - [x] **4.5.23 — restore manual two-phase (remove auto-load)**:
   removed the automatic Phase 2 `OemCfgPhase2Load` task registration/wiring and
   the `auto-load-driver`/`phase2-task` modes plus status/preflight/JSON/
@@ -545,8 +563,17 @@ validated in the same combined cycle (see below).
   `DhcpGatewayHardware` cache use the same seed-only real-OUI `DeriveMac`
   fallback, and `DeriveDhcpv6Duid` link-layer address uses the same global
   fallback (no `02:` LAA). Shared golden vectors/OUI-fallback/determinism/
-  cache-matching host contract tests and CfgCtl selftests added. Windows build
-  + LAPTOP validation pending (see `docs/release-steps.md`). Residual unchanged:
+  cache-matching host contract tests and CfgCtl selftests added. Validation
+  fix (combined 4.5.27 LAPTOP run): Ethernet adapters stay globally
+  administered, while wireless/Native 802.11 adapters (`MediaType` 802.11 /
+  `NdisPhysicalMedium=9` / Wi-Fi|Wireless|WLAN name or description) derive the
+  same canonical MAC with the LAA bit `0x02` set on the first octet (unicast
+  stays 0, OUI bytes 1-2 and tail preserved); Windows Native 802.11 ignored a
+  globally administered `NetworkAddress` and kept the original MAC. CfgCtl
+  gateway/DUID paths remain globally administered. LAPTOP validation: Wi-Fi 2
+  `mac_class=laa_unicast`, Ethernet 2 `global_unicast`, both `mac ==
+  NetworkAddress`, NDI default matches, class consistency checks pass (active
+  113/0), restore returns hardware MACs and ORIGINAL 109/0. Residual unchanged:
   `Get-NetAdapter.PermanentAddress`/NDIS miniport cache stays hardware-backed
   and is reported via `permanent_differs`.
 - [x] **4.5.26 — SMBIOS remaining field coverage (Type 0/1/2/3/4 + multi-structure indexing)**:
@@ -572,7 +599,10 @@ validated in the same combined cycle (see below).
   family/CPUID preservation. Windows x64/arm64 build + LAPTOP validation
   pending (see `docs/release-steps.md`); residuals: CPUID/Processor Family
   enum, ACPI/MSDM, SPD SMBus, vendor kernel caches and non-primary SMBIOS
-  structure caches outside Windows registry views.
+  structure caches outside Windows registry views. Validated on LAPTOP in the
+  combined 4.5.27 run: active consistency 113/0 with 36 PASS checks across
+  BIOS/System/BaseBoard/Chassis/biosreg/sysinfo/hardwareconfig and 0 FAIL;
+  restore returns originals and post-reboot ORIGINAL 109/0.
 - [x] **4.5.27 — GPU catalog realism/consistency + monitor registry audit**:
   CfgCtl replaces arbitrary decoy `VEN_/DEV_/SUBSYS_/REV_` values with a
   deterministic choice from a curated catalog of real GPU PCI identities
@@ -609,8 +639,18 @@ validated in the same combined cycle (see below).
   NVAPI/NVML/NV-SMI VBIOS/UUID/board serial, driver version/date, active PnP
   key paths/kernel `PNPDeviceID`, monitor EDID extension blocks/binary copies
   and active monitor key path remain hardware/vendor-driver backed (needs
-  kernel graphics/vendor driver or hypervisor). Windows build/LAPTOP validation
-  pending.
+  kernel graphics/vendor driver or hypervisor). Validated on LAPTOP in the
+  combined 4.5.27 run: active verify/consistency 113/0, `gpu.classMatchingIdMatchesHwid`
+  PASS, GPU/monitor INFO hash/boolean-only (`monitor.count=1 pnp_hwid_match=1
+  override_matched=1`, monitor checks 7/7 PASS), restore returns originals and
+  post-reboot ORIGINAL 109/0. Validation also fixed spaceport UniqueId sync
+  for SATA/RAID disks: the reply identifier table header at `+0xA58`
+  (NumberOfIdentifiers/Size/ListOffset) is parsed and binary
+  STORAGE_IDENTIFIER payloads are derived (and skipped by the printable
+  passes), so disk0's 8-byte NAA is patched regardless of variable preceding
+  strings (legacy `+0xCAA` raw fallback retained for synthetic/older records);
+  LAPTOP `Get-Disk.UniqueId == Get-PhysicalDisk.UniqueId` 2/2 and
+  `physicaldisk_uniqueid=synced`.
 
 ## V3 BYOVD architecture (3.2.x, x64)
 
