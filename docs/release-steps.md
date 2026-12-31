@@ -32,7 +32,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.23 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.26 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -75,7 +75,7 @@ V3 BYOVD prerequisites (x64):
    - `kaspoof -Mode status` → `unified : YES`
    - `kaspoof -Mode verify` → `SUMMARY pass=N fail=0` (includes disk raw
      serial/model/firmware/UniqueId, `netprof.*`, `monitor.*`, DHCP cache).
-     The combined V4.5.23 release includes all 23 `4.5.x` surfaces documented
+     The combined V4.5.26 release includes all 26 `4.5.x` surfaces documented
      in `docs/v2-roadmap.md`: disk PnP value surfaces (`diskpnp`), NTFS backup
      VBR serial, MountedDevices volume-GUID aliases, extended raw GPT/MBR
      patching, extra storage properties/controller scrubs, permanent-MAC
@@ -94,6 +94,11 @@ V3 BYOVD prerequisites (x64):
      residual. On the QEMU VM the VirtIO GPU quirk and baseline disk firmware
      diff may remain documented failures. V4.5.18 adds the SMBIOS Type 3 Chassis
      Serial placeholder fallback and cached chassis serial copy alignment.
+     V4.5.26 adds SMBIOS Type 0 BIOS vendor/version/release-date, Type 1/2/3
+     manufacturer/product/version and Type 4 processor manufacturer/version
+     string derivation (occurrence-indexed Type 2/3/4/22 structures; CPUID and
+     Processor Family enum stay hardware residuals) with CfgCtl cached
+     SystemInformation/HardwareConfig/BIOS copy parity.
    - Confirm `Get-NetConnectionProfile` shows the derived profile name and
      internet connectivity still works after the network profile layer is applied
    - `kaspoof -Mode audit` → runs registry + filesystem leak audits if
@@ -188,6 +193,8 @@ hardware must report `fail=0`.
   - [x] 4.5.17 UEFI SMBIOS/boot footprint: Type 2 serial changed (asset absent on this unit); Type 3 fields placeholder/empty/unset left unchanged; ESP held only `oemcfg.efi` + `config.txt` (no `report.txt`/`raw-*.bin`), config `mode=patch`/`report=0` (probe on restore); firmware boot entry description `Windows Boot Manager`, no duplicate path, first in `{fwbootmgr}` displayorder; legacy entry migration handled by `stage-uefi.ps1` best-effort bcdedit state verification; ESP path/config residual documented.
   - [x] 4.5.18 Chassis serial placeholder fallback: validated on LAPTOP with combined 4.5.19 build — `Win32_SystemEnclosure.SerialNumber` changed from placeholder `Chassis Serial Number` (equals_placeholder=False, len 21), active verify/consistency `pass=98 fail=0`, all 4 `smbios.chassis.*` checks PASS; restore returned placeholder. Cached `ChassisSerialNumber` values were absent on this unit (0 under SystemInformation/HardwareConfig/BIOS), so cached-copy alignment is covered by host vectors/selftest only here.
 - [x] Validation fixes applied during LAPTOP run: corrected SMBIOS Type 3 offsets across UEFI/CfgCtl/consistency/audit/tests; NTFS backup sector offset + 4Kn aligned raw-volume IO with `FSCTL_ALLOW_EXTENDED_DASD_IO`; `CfgCtl` skipped ACL-protected Net class `Properties`; `stage-uefi.ps1` verifies bcdedit state before failing; `edid-override.ps1` skips unreadable ACL child keys and adds `reapply`; `OemCfgNetScrub` runs cfgctl scrub-net plus EDID reapply; `netcfg.ps1` handles generic list conversion and removes empty journal; `kaspoof.ps1` rolls back post-apply layer failures; MountedDevices supports Windows 26H2 UTF-16 path-data aliases; spaceport UniqueId derives printable/raw IDs to match `StorageDeviceUniqueIdProperty`.
+- [x] V4.5.26 host-side tests: full host pytest suite plus UEFI/CfgCtl vectors pass, covering SMBIOS Type 0 vendor/version/date shapes (MM/DD/YYYY, YYYY-MM-DD, MM/DD/YY, non-date fallback), Type 1/2/3 manufacturer/product/version, Type 4 processor manufacturer/version with family enum/CPUID bytes preserved, non-placeholder derivation, placeholder/empty skip (incl. existing v4.5.18 Type 3 chassis serial rule), length/format preservation, deterministic and seed-separated output, per-structure occurrence indexing for multiple Type 2/3/4/22 structures, `fields` bit 256 gating/default `0x1FF`, CfgCtl cached-copy derivation parity and placeholder/empty cache-skip policy.
+- [ ] V4.5.26 Windows x64/arm64 build + reproducibility + LAPTOP validation pending: build with `build-release.ps1 -Version 4.5.26` and `verify-reproducible-build.ps1 -Version 4.5.26`; validate on LAPTOP (TPM off) that derived Type 0/1/2/3/4 fields and aligned cached SystemInformation/HardwareConfig/BIOS copies show via raw SMBIOS/WMI/registry consistency-check with `fail=0`, restore returns originals and ORIGINAL stays `100/0`, and record remaining residuals (CPUID/Processor Family enum, ACPI/MSDM, SPD SMBus, non-primary SMBIOS structure caches).
 - [x] Package hashes recorded in `runs/release-4.5.17/SHA256SUMS.txt`, `runs/release-4.5.19/SHA256SUMS.txt`, `runs/release-4.5.20/SHA256SUMS.txt`, `runs/release-4.5.22/SHA256SUMS.txt` and `runs/release-4.5.23/SHA256SUMS.txt` (local artifacts; not pushed).
 - Note: the unsigned test-signed setup can trigger a Windows Defender heuristic
   (`Trojan:Win32/Wacatac.B!ml` false positive) on some builds; add a local

@@ -46,9 +46,29 @@ static STRUC *find_type(u8 type, u32 nth) {
     return 0;
 }
 
+static int has_day_shape(const char *s) {
+    if (s_len(s) != 10) return 0;
+    if ((s[2] != '/' && s[2] != '-') || (s[5] != '/' && s[5] != '-')) return 0;
+    for (u32 i = 0; i < 10; ++i) {
+        if (i == 2 || i == 5) continue;
+        if (s[i] < '0' || s[i] > '9') return 0;
+    }
+    int mo = (s[0] - '0') * 10 + (s[1] - '0');
+    int da = (s[3] - '0') * 10 + (s[4] - '0');
+    return mo >= 1 && mo <= 12 && da >= 1 && da <= 28;
+}
+
 static void build_identity_table(void) {
     raw_reset();
-    /* Type 1: serial, UUID, SKU, family. */
+    /* Type 0 BIOS: vendor 0x04, version 0x05, release date 0x08. */
+    u8 t0[0x12];
+    mem_zero(t0, sizeof(t0));
+    t0[4] = 1; t0[5] = 2; t0[8] = 3;
+    static const char *const s0[] = { "AMI", "1.23.4", "03/26/2021" };
+    add_struct(0, 0x000, t0, sizeof(t0), s0, 3);
+
+    /* Type 1: manufacturer 0x04, product 0x05, version 0x06, serial 0x07,
+       UUID 0x08, SKU 0x19, family 0x1A. */
     u8 t1[0x1B];
     mem_zero(t1, sizeof(t1));
     t1[4] = 1; t1[5] = 2; t1[6] = 3; t1[7] = 4; t1[0x19] = 5; t1[0x1A] = 6;
@@ -62,14 +82,15 @@ static void build_identity_table(void) {
     };
     add_struct(1, 0x100, t1, sizeof(t1), s1, 6);
 
-    /* Type 2: serial + asset tag. */
+    /* Type 2: manufacturer/product/version/serial/asset. */
     u8 t2[0x0B];
     mem_zero(t2, sizeof(t2));
     t2[4] = 1; t2[5] = 2; t2[6] = 3; t2[7] = 4; t2[8] = 5;
     static const char *const s2[] = { "HP", "BoardProd", "A.1", "BOARD123", "BASSET99" };
     add_struct(2, 0x200, t2, sizeof(t2), s2, 5);
 
-    /* Type 3 Chassis: 0x05 type byte, 0x06 version, 0x07 serial, 0x08 asset tag, OEM-defined at 0x0E. */
+    /* Type 3 Chassis: manufacturer 0x04, type byte 0x05, version 0x06,
+       serial 0x07, asset tag 0x08, OEM-defined at 0x0E. */
     u8 t3[0x15];
     mem_zero(t3, sizeof(t3));
     t3[4] = 1; t3[5] = 10; t3[6] = 2; t3[7] = 3; t3[8] = 4;
@@ -77,10 +98,13 @@ static void build_identity_table(void) {
     static const char *const s3[] = { "HP", "ChassisVer", "CHASS123", "CASSET77" };
     add_struct(3, 0x300, t3, sizeof(t3), s3, 4);
 
-    /* Type 4: optional processor serial/asset/part at 0x20/0x21/0x22. */
+    /* Type 4: manufacturer 0x07, version 0x10, optional serial/asset/part at
+       0x20/0x21/0x22. Processor Family enum (0x06) and CPUID (0x08..0x0F)
+       stay hardware-backed. */
     u8 t4[0x23];
     mem_zero(t4, sizeof(t4));
-    t4[4] = 4; t4[7] = 5; t4[0x10] = 6; t4[0x20] = 1; t4[0x21] = 2; t4[0x22] = 3;
+    t4[4] = 4; t4[6] = 0xB3; t4[7] = 5; t4[0x08] = 0xAA; t4[0x0F] = 0x55;
+    t4[0x10] = 6; t4[0x20] = 1; t4[0x21] = 2; t4[0x22] = 3;
     static const char *const s4[] = {
         "P12345", "PASSET", "PPART", "CPU Socket", "GenuineIntel", "Test CPU"
     };
@@ -122,11 +146,18 @@ static void build_identity_table(void) {
 
 static void build_placeholder_table(void) {
     raw_reset();
+    u8 t0[0x12];
+    mem_zero(t0, sizeof(t0));
+    t0[4] = 1; t0[5] = 2; t0[8] = 3;
+    static const char *const s0[] = { "Default string", "Unknown", "Not Specified" };
+    add_struct(0, 0x000, t0, sizeof(t0), s0, 3);
+
     u8 t1[0x1B];
     mem_zero(t1, sizeof(t1));
     t1[4] = 1; t1[5] = 2; t1[6] = 3; t1[7] = 4; t1[0x19] = 5; t1[0x1A] = 6;
     static const char *const s1[] = {
-        "HP", "Model", "1.0", "System Serial Number", "System SKU Number", "System Family"
+        "Default string", "System Product Name", "x.x",
+        "System Serial Number", "System SKU Number", "System Family"
     };
     add_struct(1, 0x100, t1, sizeof(t1), s1, 6);
 
@@ -134,7 +165,8 @@ static void build_placeholder_table(void) {
     mem_zero(t2, sizeof(t2));
     t2[4] = 1; t2[5] = 2; t2[6] = 3; t2[7] = 4; t2[8] = 5;
     static const char *const s2[] = {
-        "HP", "Board", "A.1", "Default string", "To Be Filled By O.E.M."
+        "Default string", "To Be Filled By O.E.M.", "Unknown",
+        "Default string", "To Be Filled By O.E.M."
     };
     add_struct(2, 0x200, t2, sizeof(t2), s2, 5);
 
@@ -142,7 +174,7 @@ static void build_placeholder_table(void) {
     mem_zero(t3, sizeof(t3));
     t3[4] = 1; t3[5] = 10; t3[6] = 2; t3[7] = 3; t3[8] = 4;
     static const char *const s3[] = {
-        "HP", "Ver", "Chassis Serial Number", "Asset Tag"
+        "Default string", "Not Specified", "Chassis Serial Number", "Asset Tag"
     };
     add_struct(3, 0x300, t3, sizeof(t3), s3, 4);
 
@@ -181,20 +213,77 @@ static void build_type3_table(const char *serial, const char *asset, int oem_mod
     add_struct(127, 0xFEFF, end, sizeof(end), 0, 0);
 }
 
+static void build_multi_table(void) {
+    raw_reset();
+    static const char *const sb[] = { "HP", "BoardProd", "A.1", "BOARD123", "BASSET99" };
+    u8 tb[0x0B];
+    mem_zero(tb, sizeof(tb));
+    tb[4] = 1; tb[5] = 2; tb[6] = 3; tb[7] = 4; tb[8] = 5;
+    add_struct(2, 0x201, tb, sizeof(tb), sb, 5);
+    add_struct(2, 0x202, tb, sizeof(tb), sb, 5);
+
+    static const char *const sc[] = { "HP", "ChassisVer", "CHASS123", "CASSET77" };
+    u8 tc[0x15];
+    mem_zero(tc, sizeof(tc));
+    tc[4] = 1; tc[5] = 10; tc[6] = 2; tc[7] = 3; tc[8] = 4;
+    tc[0x0E] = 0x11; tc[0x0F] = 0x22; tc[0x10] = 0x33; tc[0x11] = 0x44;
+    add_struct(3, 0x301, tc, sizeof(tc), sc, 4);
+    add_struct(3, 0x302, tc, sizeof(tc), sc, 4);
+
+    static const char *const sp[] = {
+        "P12345", "PASSET", "PPART", "CPU Socket", "GenuineIntel", "Test CPU"
+    };
+    u8 tp[0x23];
+    mem_zero(tp, sizeof(tp));
+    tp[4] = 4; tp[6] = 0xB3; tp[7] = 5; tp[0x10] = 6;
+    tp[0x20] = 1; tp[0x21] = 2; tp[0x22] = 3;
+    add_struct(4, 0x401, tp, sizeof(tp), sp, 6);
+    add_struct(4, 0x402, tp, sizeof(tp), sp, 6);
+
+    static const char *const sbat[] = { "BAT123", "Front", "OEM", "2024-01-01", "Battery" };
+    u8 tb22[0x1A];
+    mem_zero(tb22, sizeof(tb22));
+    tb22[4] = 2; tb22[5] = 3; tb22[6] = 4; tb22[7] = 1; tb22[8] = 5;
+    add_struct(22, 0x1601, tb22, sizeof(tb22), sbat, 5);
+    add_struct(22, 0x1602, tb22, sizeof(tb22), sbat, 5);
+
+    u8 end[4];
+    mem_zero(end, sizeof(end));
+    add_struct(127, 0xFEFF, end, sizeof(end), 0, 0);
+}
+
 static void test_identity_patches(void) {
     build_identity_table();
     int pr = parse_table(g_t_raw, g_t_raw_len);
     CHECK(pr == 0, "parse identity table");
     if (pr != 0) return;
     u32 applied = 0, skipped = 0;
-    g_fields = 0xFF;
+    g_fields = 0x1FF;
     u32 dimms = apply_patches("test-seed", &applied, &skipped);
     CHECK(dimms == 1, "one populated DIMM");
 
     char val[64];
+    STRUC *t0 = find_type(0, 0);
+    CHECK(t0 != 0, "type0 present");
+    if (t0) {
+        CHECK(get_string(t0, 0x04, val, sizeof(val)) && strcmp(val, "MBG") == 0,
+              "type0 bios vendor derived");
+        CHECK(get_string(t0, 0x05, val, sizeof(val)) && strcmp(val, "8.28.5") == 0,
+              "type0 bios version derived");
+        CHECK(get_string(t0, 0x08, val, sizeof(val)) && strcmp(val, "07/25/2010") == 0 &&
+                  has_day_shape(val) && val[2] == '/' && val[5] == '/',
+              "type0 release date derived with date shape");
+    }
+
     STRUC *t1 = find_type(1, 0);
     CHECK(t1 != 0, "type1 present");
     if (t1) {
+        CHECK(get_string(t1, 0x04, val, sizeof(val)) && strcmp(val, "MW") == 0,
+              "type1 manufacturer derived");
+        CHECK(get_string(t1, 0x05, val, sizeof(val)) && strcmp(val, "FLCZ Brqr") == 0,
+              "type1 product derived");
+        CHECK(get_string(t1, 0x06, val, sizeof(val)) && strcmp(val, "2.4") == 0,
+              "type1 version derived");
         CHECK(get_string(t1, 0x07, val, sizeof(val)) && strcmp(val, "JCB41848") == 0,
               "type1 serial derived");
         CHECK(get_string(t1, 0x19, val, sizeof(val)) && strcmp(val, "CPA-269") == 0,
@@ -211,6 +300,12 @@ static void test_identity_patches(void) {
     STRUC *t2 = find_type(2, 0);
     CHECK(t2 != 0, "type2 present");
     if (t2) {
+        CHECK(get_string(t2, 0x04, val, sizeof(val)) && strcmp(val, "TS") == 0,
+              "type2 manufacturer derived");
+        CHECK(get_string(t2, 0x05, val, sizeof(val)) && strcmp(val, "LgykmSuac") == 0,
+              "type2 product derived");
+        CHECK(get_string(t2, 0x06, val, sizeof(val)) && strcmp(val, "G.5") == 0,
+              "type2 version derived");
         CHECK(get_string(t2, 0x07, val, sizeof(val)) && strcmp(val, "XUGCY729") == 0,
               "type2 serial derived");
         CHECK(get_string(t2, 0x08, val, sizeof(val)) && strcmp(val, "SQMCPX09") == 0,
@@ -220,6 +315,10 @@ static void test_identity_patches(void) {
     STRUC *t3 = find_type(3, 0);
     CHECK(t3 != 0, "type3 present");
     if (t3) {
+        CHECK(get_string(t3, 0x04, val, sizeof(val)) && strcmp(val, "GT") == 0,
+              "type3 manufacturer derived");
+        CHECK(get_string(t3, 0x06, val, sizeof(val)) && strcmp(val, "FxwsarxVst") == 0,
+              "type3 version derived");
         CHECK(get_string(t3, 0x07, val, sizeof(val)) && strcmp(val, "HOKLP690") == 0,
               "type3 serial at 0x07 derived");
         CHECK(get_string(t3, 0x08, val, sizeof(val)) && strcmp(val, "BFZJYX01") == 0,
@@ -230,6 +329,15 @@ static void test_identity_patches(void) {
     STRUC *t4 = find_type(4, 0);
     CHECK(t4 != 0, "type4 present");
     if (t4) {
+        CHECK(get_string(t4, 0x04, val, sizeof(val)) && strcmp(val, "CPU Socket") == 0,
+              "type4 socket designation kept");
+        CHECK(t4->fmt[0x06] == 0xB3, "type4 processor family enum kept");
+        CHECK(t4->fmt[0x08] == 0xAA && t4->fmt[0x0F] == 0x55,
+              "type4 CPUID bytes kept");
+        CHECK(get_string(t4, 0x07, val, sizeof(val)) && strcmp(val, "HgcfatdNghag") == 0,
+              "type4 manufacturer derived");
+        CHECK(get_string(t4, 0x10, val, sizeof(val)) && strcmp(val, "Efsl TOI") == 0,
+              "type4 version derived");
         CHECK(get_string(t4, 0x20, val, sizeof(val)) && strcmp(val, "T77462") == 0,
               "type4 serial derived");
         CHECK(get_string(t4, 0x21, val, sizeof(val)) && strcmp(val, "VCDMVL") == 0,
@@ -271,7 +379,8 @@ static void test_identity_patches(void) {
 
     static const char *const forbidden[] = {
         "SYS12345", "BOARD123", "CHASS123", "BASSET99", "CASSET77",
-        "P12345", "MEM12345", "PART-12345", "BAT123", "00112233-4455-6677-8899-AABBCCDDEEFF"
+        "P12345", "MEM12345", "PART-12345", "BAT123", "00112233-4455-6677-8899-AABBCCDDEEFF",
+        "OMEN Test", "GenuineIntel", "Test CPU", "BoardProd", "ChassisVer", "1.23.4"
     };
     for (u32 i = 0; i < sizeof(forbidden) / sizeof(forbidden[0]); ++i) {
         int found = 0;
@@ -290,14 +399,28 @@ static void test_placeholders_kept(void) {
     CHECK(pr == 0, "parse placeholder table");
     if (pr != 0) return;
     u32 applied = 0, skipped = 0;
-    g_fields = 0xFF;
+    g_fields = 0x1FF;
     apply_patches("test-seed", &applied, &skipped);
     CHECK(applied == 2, "UUID and chassis serial patched in placeholder table");
     CHECK(skipped > 0, "placeholder skips counted");
     char val[64] = { 0 };
+    STRUC *t0 = find_type(0, 0);
+    CHECK(t0 != 0, "placeholder type0 present");
+    if (t0) {
+        CHECK(get_string(t0, 0x04, val, sizeof(val)) && strcmp(val, "Default string") == 0,
+              "type0 vendor placeholder kept");
+        CHECK(get_string(t0, 0x05, val, sizeof(val)) && strcmp(val, "Unknown") == 0,
+              "type0 version placeholder kept");
+        CHECK(get_string(t0, 0x08, val, sizeof(val)) && strcmp(val, "Not Specified") == 0,
+              "type0 date placeholder kept");
+    }
     STRUC *t3 = find_type(3, 0);
     CHECK(t3 != 0, "placeholder type3 present");
     if (t3) {
+        CHECK(get_string(t3, 0x04, val, sizeof(val)) && strcmp(val, "Default string") == 0,
+              "type3 manufacturer placeholder kept");
+        CHECK(get_string(t3, 0x06, val, sizeof(val)) && strcmp(val, "Not Specified") == 0,
+              "type3 version placeholder kept");
         CHECK(get_string(t3, 0x07, val, sizeof(val)) &&
                   strcmp(val, "Hoklpuv Uxtwsk Pycull") == 0 &&
                   strcmp(val, "Chassis Serial Number") != 0,
@@ -309,16 +432,94 @@ static void test_placeholders_kept(void) {
     }
     STRUC *t2 = find_type(2, 0);
     if (t2) {
+        CHECK(get_string(t2, 0x04, val, sizeof(val)) && strcmp(val, "Default string") == 0,
+              "baseboard manufacturer placeholder kept");
+        CHECK(get_string(t2, 0x05, val, sizeof(val)) &&
+                  strcmp(val, "To Be Filled By O.E.M.") == 0,
+              "baseboard product placeholder kept");
+        CHECK(get_string(t2, 0x06, val, sizeof(val)) && strcmp(val, "Unknown") == 0,
+              "baseboard version placeholder kept");
         CHECK(get_string(t2, 0x07, val, sizeof(val)) && strcmp(val, "Default string") == 0,
               "baseboard serial placeholder kept");
-        CHECK(get_string(t2, 0x08, val, sizeof(val)) && strcmp(val, "To Be Filled By O.E.M.") == 0,
+        CHECK(get_string(t2, 0x08, val, sizeof(val)) &&
+                  strcmp(val, "To Be Filled By O.E.M.") == 0,
               "baseboard asset placeholder kept");
     }
     STRUC *t1 = find_type(1, 0);
     if (t1) {
+        CHECK(get_string(t1, 0x04, val, sizeof(val)) && strcmp(val, "Default string") == 0,
+              "system manufacturer placeholder kept");
+        CHECK(get_string(t1, 0x05, val, sizeof(val)) &&
+                  strcmp(val, "System Product Name") == 0,
+              "system product placeholder kept");
+        CHECK(get_string(t1, 0x06, val, sizeof(val)) && strcmp(val, "x.x") == 0,
+              "system version placeholder kept");
         CHECK(get_string(t1, 0x07, val, sizeof(val)) && strcmp(val, "System Serial Number") == 0,
               "system serial placeholder kept");
     }
+}
+
+static void test_empty_new_fields_kept(void) {
+    raw_reset();
+    u8 t0[0x12]; mem_zero(t0, sizeof(t0));
+    static const char *const s0[] = { "unused" };
+    add_struct(0, 0x001, t0, sizeof(t0), s0, 1);
+    u8 t1[0x1B]; mem_zero(t1, sizeof(t1));
+    static const char *const s1[] = { "unused" };
+    add_struct(1, 0x101, t1, sizeof(t1), s1, 1);
+    u8 t2[0x0B]; mem_zero(t2, sizeof(t2));
+    static const char *const s2[] = { "unused" };
+    add_struct(2, 0x201, t2, sizeof(t2), s2, 1);
+    u8 t3[0x15]; mem_zero(t3, sizeof(t3)); t3[5] = 10;
+    static const char *const s3[] = { "unused" };
+    add_struct(3, 0x301, t3, sizeof(t3), s3, 1);
+    u8 t4[0x23]; mem_zero(t4, sizeof(t4));
+    static const char *const s4[] = { "unused" };
+    add_struct(4, 0x401, t4, sizeof(t4), s4, 1);
+    u8 t22[0x1A]; mem_zero(t22, sizeof(t22));
+    static const char *const s22[] = { "unused" };
+    add_struct(22, 0x1601, t22, sizeof(t22), s22, 1);
+    u8 end[4]; mem_zero(end, sizeof(end));
+    add_struct(127, 0xFEFF, end, sizeof(end), 0, 0);
+
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "parse empty-new-fields table");
+    u32 applied = 0, skipped = 0;
+    g_fields = 0x1FD; /* all fields except Type 1 UUID (always derived) */
+    apply_patches("test-seed", &applied, &skipped);
+    CHECK(applied == 0, "empty/unset fields not patched");
+    CHECK(skipped > 0, "empty/unset fields counted skipped");
+    for (u32 i = 0; i < g_nstruc; ++i) {
+        u8 type = g_struc[i].fmt[0];
+        if (type == 0 || type == 1 || type == 2) {
+            CHECK(g_struc[i].fmt[4] == 0 && g_struc[i].fmt[5] == 0 && g_struc[i].fmt[6] == 0,
+                  "empty Type 0/1/2 string indices untouched");
+        }
+        if (type == 4) CHECK(g_struc[i].fmt[7] == 0 && g_struc[i].fmt[0x10] == 0,
+                             "empty Type 4 mfg/version indices untouched");
+        if (type == 22) CHECK(g_struc[i].fmt[7] == 0, "empty Type 22 serial index untouched");
+    }
+    CHECK(g_struc[0].fmt[8] == 0, "empty Type 0 date index untouched");
+}
+
+static void test_date_derivation_shapes(void) {
+    char a[64], b[64], c[64], other[64];
+    derive_date("test-seed", "bios-date", "03/26/2021", a);
+    CHECK(strcmp(a, "07/25/2010") == 0 && has_day_shape(a), "date MM/DD/YYYY derived");
+    derive_date("test-seed", "bios-date", "03/26/2021", b);
+    CHECK(strcmp(a, b) == 0, "date deterministic");
+    derive_date("other-seed", "bios-date", "03/26/2021", c);
+    CHECK(strcmp(a, c) != 0 && has_day_shape(c), "date seed separated");
+    derive_date("test-seed", "bios-date", "2021-03-26", b);
+    CHECK(strcmp(b, "2066-09-27") == 0 && b[4] == '-' && b[7] == '-',
+          "date YYYY-MM-DD derived with shape");
+    derive_date("test-seed", "bios-date", "03/26/21", c);
+    CHECK(strcmp(c, "07/25/10") == 0, "date MM/DD/YY derived");
+    CHECK(strlen(c) == 8 && c[2] == '/' && c[5] == '/', "date MM/DD/YY length preserved");
+    derive_date("test-seed", "bios-date", "Rev 1.0", other);
+    char expect[64];
+    derive_pattern("test-seed", "bios-date", "Rev 1.0", expect);
+    CHECK(strcmp(other, expect) == 0 && strlen(other) == strlen("Rev 1.0"),
+          "non-date falls back to format-preserving pattern");
 }
 
 static void test_chassis_serial_policy(void) {
@@ -344,8 +545,11 @@ static void test_chassis_serial_policy(void) {
                   strcmp(val, "Asset Tag") == 0,
               "unrelated chassis asset placeholder kept");
         CHECK(t3 != 0 && get_string(t3, 0x06, val, sizeof(val)) &&
-                  strcmp(val, "ChassisVer") == 0,
-              "chassis version string kept");
+                  strcmp(val, "FxwsarxVst") == 0,
+              "chassis version now derived");
+        CHECK(t3 != 0 && get_string(t3, 0x04, val, sizeof(val)) &&
+                  strcmp(val, "GT") == 0,
+              "chassis manufacturer now derived");
     }
 
     /* Repeated same-seed derivation is stable; another seed changes it. */
@@ -391,8 +595,10 @@ static void test_chassis_type3_offsets_oem(void) {
     CHECK(t3 != 0, "type3 oem-set present");
     if (t3) {
         CHECK(t3->fmt[5] == 10, "type3 chassis type byte at 0x05 kept");
-        CHECK(get_string(t3, 0x06, val, sizeof(val)) && strcmp(val, "ChassisVer") == 0,
-              "type3 version at 0x06 kept");
+        CHECK(get_string(t3, 0x04, val, sizeof(val)) && strcmp(val, "GT") == 0,
+              "type3 manufacturer at 0x04 derived");
+        CHECK(get_string(t3, 0x06, val, sizeof(val)) && strcmp(val, "FxwsarxVst") == 0,
+              "type3 version at 0x06 derived");
         CHECK(get_string(t3, 0x07, val, sizeof(val)) && strcmp(val, "HOKLP690") == 0,
               "type3 serial at 0x07 derived");
         CHECK(get_string(t3, 0x08, val, sizeof(val)) && strcmp(val, "BFZJYX01") == 0,
@@ -441,6 +647,103 @@ static void test_chassis_type3_offsets_oem(void) {
     CHECK(skipped >= 1, "type3 empty serial counted skipped");
 }
 
+static void test_multistructure_indexing(void) {
+    char val[64], exp[64];
+    build_multi_table();
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "parse multi table");
+    u32 applied = 0, skipped = 0;
+    g_fields = 0x1FF;
+    apply_patches("test-seed", &applied, &skipped);
+
+    STRUC *b0 = find_type(2, 0);
+    STRUC *b1 = find_type(2, 1);
+    CHECK(b0 && b1, "two Type 2 structures present");
+    if (b0 && b1) {
+        CHECK(get_string(b0, 0x04, val, sizeof(val)) && strcmp(val, "TS") == 0,
+              "type2[0] manufacturer legacy domain");
+        CHECK(get_string(b1, 0x04, val, sizeof(val)) && strcmp(val, "MO") == 0,
+              "type2[1] manufacturer indexed domain");
+        CHECK(get_string(b1, 0x05, val, sizeof(val)) &&
+                  strcmp(val, "LgykmSuac") != 0,
+              "type2[1] distinct from occurrence 0");
+        derive_pattern("test-seed", "baseboard-serial:1", "BOARD123", exp);
+        CHECK(get_string(b1, 0x07, val, sizeof(val)) && strcmp(val, exp) == 0,
+              "type2[1] serial indexed derivation");
+        derive_pattern("test-seed", "baseboard-asset:1", "BASSET99", exp);
+        CHECK(get_string(b1, 0x08, val, sizeof(val)) && strcmp(val, exp) == 0,
+              "type2[1] asset indexed derivation");
+    }
+
+    STRUC *c0 = find_type(3, 0);
+    STRUC *c1 = find_type(3, 1);
+    CHECK(c0 && c1, "two Type 3 structures present");
+    if (c0 && c1) {
+        CHECK(get_string(c0, 0x04, val, sizeof(val)) && strcmp(val, "GT") == 0,
+              "type3[0] manufacturer legacy domain");
+        CHECK(get_string(c1, 0x04, val, sizeof(val)) && strcmp(val, "DU") == 0,
+              "type3[1] manufacturer indexed domain");
+        derive_pattern("test-seed", "chassis-serial:1", "CHASS123", exp);
+        CHECK(get_string(c1, 0x07, val, sizeof(val)) && strcmp(val, exp) == 0,
+              "type3[1] serial indexed derivation");
+        derive_pattern("test-seed", "chassis-version:1", "ChassisVer", exp);
+        CHECK(get_string(c1, 0x06, val, sizeof(val)) && strcmp(val, exp) == 0,
+              "type3[1] version indexed derivation");
+        u8 h0[32], h1[32];
+        derive_hash("test-seed", "chassis-oem", h0);
+        derive_hash("test-seed", "chassis-oem:1", h1);
+        CHECK(mem_cmp(c0->fmt + 0x0E, h0, 4) == 0 &&
+                  mem_cmp(c1->fmt + 0x0E, h1, 4) == 0 &&
+                  mem_cmp(h0, h1, 4) != 0,
+              "type3 OEM indexed derivation");
+    }
+
+    STRUC *p0 = find_type(4, 0);
+    STRUC *p1 = find_type(4, 1);
+    CHECK(p0 && p1, "two Type 4 structures present");
+    if (p0 && p1) {
+        CHECK(get_string(p0, 0x07, val, sizeof(val)) &&
+                  strcmp(val, "HgcfatdNghag") == 0,
+              "type4[0] manufacturer legacy domain");
+        CHECK(get_string(p1, 0x07, val, sizeof(val)) &&
+                  strcmp(val, "KzknkykTagvn") == 0,
+              "type4[1] manufacturer indexed domain");
+        derive_pattern("test-seed", "processor-serial:1", "P12345", exp);
+        CHECK(get_string(p1, 0x20, val, sizeof(val)) && strcmp(val, exp) == 0,
+              "type4[1] serial indexed derivation");
+        derive_pattern("test-seed", "processor-version:1", "Test CPU", exp);
+        CHECK(get_string(p1, 0x10, val, sizeof(val)) && strcmp(val, exp) == 0,
+              "type4[1] version indexed derivation");
+    }
+
+    STRUC *bat0 = find_type(22, 0);
+    STRUC *bat1 = find_type(22, 1);
+    CHECK(bat0 && bat1, "two Type 22 structures present");
+    if (bat0 && bat1) {
+        CHECK(get_string(bat0, 0x07, val, sizeof(val)) && strcmp(val, "CPX030") == 0,
+              "type22[0] battery serial legacy domain");
+        CHECK(get_string(bat1, 0x07, val, sizeof(val)) && strcmp(val, "NCJ146") == 0,
+              "type22[1] battery serial indexed domain");
+    }
+
+    /* Deterministic same-seed and seed separation across indexed structures. */
+    char first_b1[64] = { 0 }, same_b1[64] = { 0 }, other_b1[64] = { 0 };
+    if (b1) get_string(b1, 0x07, first_b1, sizeof(first_b1));
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "reparse multi table");
+    applied = 0; skipped = 0; g_fields = 0x1FF;
+    apply_patches("test-seed", &applied, &skipped);
+    b1 = find_type(2, 1);
+    CHECK(b1 && get_string(b1, 0x07, same_b1, sizeof(same_b1)) &&
+              strcmp(first_b1, same_b1) == 0,
+          "multi-structure deterministic");
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "reparse multi table other seed");
+    applied = 0; skipped = 0; g_fields = 0x1FF;
+    apply_patches("other-seed", &applied, &skipped);
+    b1 = find_type(2, 1);
+    CHECK(b1 && get_string(b1, 0x07, other_b1, sizeof(other_b1)) &&
+              strcmp(first_b1, other_b1) != 0,
+          "multi-structure seed separated");
+}
+
 static void test_flags_and_determinism(void) {
     build_identity_table();
     CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "reparse for flags");
@@ -448,9 +751,15 @@ static void test_flags_and_determinism(void) {
     g_fields = 1; /* only Type 1 strings */
     apply_patches("test-seed", &applied, &skipped);
     STRUC *t3 = find_type(3, 0);
+    STRUC *t0 = find_type(0, 0);
     char val[64];
     CHECK(t3 && get_string(t3, 0x07, val, sizeof(val)) && strcmp(val, "CHASS123") == 0,
           "masked-off type3 left original");
+    CHECK(t0 && get_string(t0, 0x04, val, sizeof(val)) && strcmp(val, "AMI") == 0,
+          "masked-off type0 left original");
+    STRUC *t1 = find_type(1, 0);
+    CHECK(t1 && get_string(t1, 0x04, val, sizeof(val)) && strcmp(val, "MW") == 0,
+          "type1 new fields patched under bit 1");
     /* Same seed produces same first derived value; different seed changes it. */
     char a[64], b[64];
     derive_pattern("seed-a", "system-serial", "SYS12345", a);
@@ -459,8 +768,20 @@ static void test_flags_and_determinism(void) {
     derive_pattern("seed-b", "system-serial", "SYS12345", b);
     CHECK(strcmp(a, b) != 0, "seed separated derivation");
     CHECK(strlen(a) == strlen("SYS12345"), "length preserved");
-}
 
+    /* Type 0 bit 256 gates BIOS fields. */
+    build_identity_table();
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "parse for type0 bit test");
+    applied = 0; skipped = 0;
+    g_fields = 0x100; /* only Type 0 */
+    apply_patches("test-seed", &applied, &skipped);
+    t0 = find_type(0, 0);
+    t3 = find_type(3, 0);
+    CHECK(t0 && get_string(t0, 0x04, val, sizeof(val)) && strcmp(val, "MBG") == 0,
+          "type0 patched under bit 256");
+    CHECK(t3 && get_string(t3, 0x07, val, sizeof(val)) && strcmp(val, "CHASS123") == 0,
+          "type3 untouched under bit 256");
+}
 
 static void test_placeholder_parity_and_seed_contract(void) {
     static const char *const extras[] = {
@@ -503,8 +824,11 @@ static void test_placeholder_parity_and_seed_contract(void) {
 int main(void) {
     test_identity_patches();
     test_placeholders_kept();
+    test_empty_new_fields_kept();
+    test_date_derivation_shapes();
     test_chassis_serial_policy();
     test_chassis_type3_offsets_oem();
+    test_multistructure_indexing();
     test_flags_and_determinism();
     test_placeholder_parity_and_seed_contract();
     if (failures != 0) {

@@ -2984,11 +2984,12 @@ std::string DeriveGpuVbiosTextValue(const std::string& seed, const std::wstring&
 // a master seed, but rendered organically like a real OEM's catalog entry.
 struct SmbiosIdentity {
     bool ok = false;
-    bool hasType0 = false, hasType1 = false, hasType2 = false, hasType3 = false;
+    bool hasType0 = false, hasType1 = false, hasType2 = false, hasType3 = false, hasType4 = false;
     std::string serial, uuid, sku, family, product, manufacturer, version;
     std::string biosVendor, biosVersion, biosDate;
     std::string boardManufacturer, boardProduct, boardVersion, boardSerial, boardAsset;
     std::string chassisManufacturer, chassisVersion, chassisSerial, chassisAsset;
+    std::string processorManufacturer, processorVersion;
 };
 
 std::string SmbiosString(const uint8_t* p, const uint8_t* end, uint8_t idx) {
@@ -3036,6 +3037,13 @@ bool IsSmbiosPlaceholder(const std::string& s) {
     return false;
 }
 
+// Multi-instance SMBIOS types mirror lab/uefi/OemCfgUefi.c make_domain_occ():
+// occurrence 0 keeps the legacy unindexed domain; later occurrences get :<n>.
+std::string SmbiosOccurrenceDomain(const std::string& base, size_t index) {
+    if (index == 0) return base;
+    return base + ":" + std::to_string(index);
+}
+
 // Mirrors lab/uefi/OemCfgUefi.c derive_pattern()/derive_family()/derive_uuid_le()
 // so registry caches derived before reboot match the SMBIOS values Windows sees
 // after the UEFI loader patches the table.
@@ -3060,14 +3068,79 @@ std::string DeriveSmbiosPattern(const std::string& seed, const std::string& doma
     return out;
 }
 
+std::string DeriveSmbiosDate(const std::string& seed, const std::string& domain,
+                             const std::string& orig) {
+    auto sep = [](char c) { return c == '/' || c == '-'; };
+    auto digits = [](const std::string& s, size_t pos, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            if (s[pos + i] < '0' || s[pos + i] > '9') return false;
+        }
+        return true;
+    };
+    const size_t n = orig.size();
+    Hash32 h = Sha256("hwidlab/smbios/v1/" + domain + ":" + seed);
+    std::string out = orig;
+    auto put2 = [&](size_t pos, unsigned v) {
+        out[pos] = static_cast<char>('0' + (v / 10) % 10);
+        out[pos + 1] = static_cast<char>('0' + v % 10);
+    };
+    auto put4 = [&](size_t pos, unsigned v) {
+        out[pos] = static_cast<char>('0' + (v / 1000) % 10);
+        out[pos + 1] = static_cast<char>('0' + (v / 100) % 10);
+        out[pos + 2] = static_cast<char>('0' + (v / 10) % 10);
+        out[pos + 3] = static_cast<char>('0' + v % 10);
+    };
+    if (n == 10 && sep(orig[2]) && sep(orig[5]) && digits(orig, 0, 2) &&
+        digits(orig, 3, 2) && digits(orig, 6, 4)) {
+        put2(0, 1 + static_cast<unsigned>(h[0]) % 12);
+        put2(3, 1 + static_cast<unsigned>(h[1]) % 28);
+        put4(6, 2000 + static_cast<unsigned>(h[2]) % 100);
+        return out;
+    }
+    if (n == 10 && sep(orig[4]) && sep(orig[7]) && digits(orig, 0, 4) &&
+        digits(orig, 5, 2) && digits(orig, 8, 2)) {
+        put4(0, 2000 + static_cast<unsigned>(h[0]) % 100);
+        put2(5, 1 + static_cast<unsigned>(h[1]) % 12);
+        put2(8, 1 + static_cast<unsigned>(h[2]) % 28);
+        return out;
+    }
+    if (n == 8 && sep(orig[2]) && sep(orig[5]) && digits(orig, 0, 2) &&
+        digits(orig, 3, 2) && digits(orig, 6, 2)) {
+        put2(0, 1 + static_cast<unsigned>(h[0]) % 12);
+        put2(3, 1 + static_cast<unsigned>(h[1]) % 28);
+        put2(6, static_cast<unsigned>(h[2]) % 100);
+        return out;
+    }
+    return DeriveSmbiosPattern(seed, domain, orig);
+}
+
+std::string DeriveSmbiosField(const std::string& seed, const std::string& base, size_t index,
+                              const std::string& orig, bool family = false) {
+    if (orig.empty() || IsSmbiosPlaceholder(orig)) return std::string();
+    const std::string domain = SmbiosOccurrenceDomain(base, index);
+    return family ? DeriveSmbiosFamily(seed, domain, orig)
+                  : DeriveSmbiosPattern(seed, domain, orig);
+}
+
+std::string DeriveSmbiosDateField(const std::string& seed, const std::string& orig,
+                                  size_t index = 0) {
+    if (orig.empty() || IsSmbiosPlaceholder(orig)) return std::string();
+    return DeriveSmbiosDate(seed, SmbiosOccurrenceDomain("bios-date", index), orig);
+}
+
 // v4.5.18 Type 3 Chassis Serial policy: mirror OemCfgUefi.c and derive every
 // non-empty original string under the dedicated chassis-serial domain,
 // including generic firmware placeholders such as "Chassis Serial Number"
 // that Windows exposes as Win32_SystemEnclosure.SerialNumber. Empty/unset
 // stays untouched; other SMBIOS fields keep the placeholder-preserving policy.
-std::string DeriveSmbiosChassisSerial(const std::string& seed, const std::string& orig) {
+std::string DeriveSmbiosChassisSerialAt(const std::string& seed, const std::string& orig,
+                                         size_t index) {
     if (orig.empty()) return std::string();
-    return DeriveSmbiosPattern(seed, "chassis-serial", orig);
+    return DeriveSmbiosPattern(seed, SmbiosOccurrenceDomain("chassis-serial", index), orig);
+}
+
+std::string DeriveSmbiosChassisSerial(const std::string& seed, const std::string& orig) {
+    return DeriveSmbiosChassisSerialAt(seed, orig, 0);
 }
 
 std::string DeriveSmbiosFamily(const std::string& seed, const std::string& domain,
@@ -3128,12 +3201,12 @@ SmbiosIdentity ReadSmbiosIdentity() {
         while (e + 1 < end && !(e[0] == 0 && e[1] == 0)) ++e;
         if (e + 1 >= end) break;
         const uint8_t* strEnd = e + 1;
-        if (type == 0 && slen >= 0x12) {
+        if (type == 0 && !id.hasType0 && slen >= 0x12) {
             id.hasType0 = true;
             id.biosVendor = SmbiosString(s, strEnd, f[4]);
             id.biosVersion = SmbiosString(s, strEnd, f[5]);
             id.biosDate = SmbiosString(s, strEnd, f[8]);
-        } else if (type == 1 && slen >= 0x19) {
+        } else if (type == 1 && !id.hasType1 && slen >= 0x19) {
             id.hasType1 = true;
             id.manufacturer = SmbiosString(s, strEnd, f[4]);
             id.product = SmbiosString(s, strEnd, f[5]);
@@ -3152,14 +3225,14 @@ SmbiosIdentity ReadSmbiosIdentity() {
                 id.uuid = t;
             }
             id.ok = true;
-        } else if (type == 2 && slen >= 0x08) {
+        } else if (type == 2 && !id.hasType2 && slen >= 0x08) {
             id.hasType2 = true;
             id.boardManufacturer = SmbiosString(s, strEnd, f[4]);
             id.boardProduct = SmbiosString(s, strEnd, f[5]);
             id.boardVersion = SmbiosString(s, strEnd, f[6]);
             id.boardSerial = SmbiosString(s, strEnd, f[7]);
             id.boardAsset = slen > 0x08 ? SmbiosString(s, strEnd, f[8]) : std::string();
-        } else if (type == 3 && slen >= 0x08) {
+        } else if (type == 3 && !id.hasType3 && slen >= 0x08) {
             // Type 3 Chassis: 0x05 Type (byte), 0x06 Version, 0x07 Serial,
             // 0x08 Asset Tag Number.
             id.hasType3 = true;
@@ -3167,6 +3240,13 @@ SmbiosIdentity ReadSmbiosIdentity() {
             id.chassisVersion = SmbiosString(s, strEnd, f[6]);
             id.chassisSerial = SmbiosString(s, strEnd, f[7]);
             id.chassisAsset = slen > 0x08 ? SmbiosString(s, strEnd, f[8]) : std::string();
+        } else if (type == 4 && !id.hasType4 && slen >= 0x08) {
+            // Type 4 Processor: 0x07 Manufacturer, 0x10 Version strings.
+            // Processor Family enum (0x06) and CPUID (0x08..0x0F) stay hardware.
+            id.hasType4 = true;
+            id.processorManufacturer = SmbiosString(s, strEnd, f[0x07]);
+            id.processorVersion =
+                slen > 0x10 ? SmbiosString(s, strEnd, f[0x10]) : std::string();
         }
         p = e + 2;
     }
@@ -4685,16 +4765,26 @@ void AddSmbiosOemCachePlan(Plan& plan, const std::string& seedUtf8) {
     if (!id.hasType0 && !id.hasType1 && !id.hasType2 && !id.hasType3) return;
 
     auto deriveField = [&](const std::string& orig, const std::string& domain, bool family) {
-        if (orig.empty() || IsSmbiosPlaceholder(orig)) return std::string();
-        return family ? DeriveSmbiosFamily(seedUtf8, domain, orig)
-                      : DeriveSmbiosPattern(seedUtf8, domain, orig);
+        return DeriveSmbiosField(seedUtf8, domain, 0, orig, family);
     };
+    const std::string sysMfg = deriveField(id.manufacturer, "system-manufacturer", false);
+    const std::string sysProduct = deriveField(id.product, "system-product", false);
+    const std::string sysVersion = deriveField(id.version, "system-version", false);
     const std::string sysSerial = deriveField(id.serial, "system-serial", false);
     const std::string sysSku = deriveField(id.sku, "system-sku", false);
     const std::string sysFamily = deriveField(id.family, "system-family", true);
+    const std::string biosVendor = deriveField(id.biosVendor, "bios-vendor", false);
+    const std::string biosVersion = deriveField(id.biosVersion, "bios-version", false);
+    const std::string biosDate = DeriveSmbiosDateField(seedUtf8, id.biosDate, 0);
+    const std::string boardMfg = deriveField(id.boardManufacturer, "baseboard-manufacturer", false);
+    const std::string boardProduct = deriveField(id.boardProduct, "baseboard-product", false);
+    const std::string boardVersion = deriveField(id.boardVersion, "baseboard-version", false);
     const std::string boardSerial = deriveField(id.boardSerial, "baseboard-serial", false);
     const std::string boardAsset = deriveField(id.boardAsset, "baseboard-asset", false);
-    const std::string chassisSerial = DeriveSmbiosChassisSerial(seedUtf8, id.chassisSerial);
+    const std::string chassisMfg =
+        deriveField(id.chassisManufacturer, "chassis-manufacturer", false);
+    const std::string chassisVersion = deriveField(id.chassisVersion, "chassis-version", false);
+    const std::string chassisSerial = DeriveSmbiosChassisSerialAt(seedUtf8, id.chassisSerial, 0);
     const std::string chassisAsset = deriveField(id.chassisAsset, "chassis-asset", false);
     const Uuid16 sysUuid = DeriveSmbiosUuid(seedUtf8, "system-uuid");
 
@@ -4733,31 +4823,66 @@ void AddSmbiosOemCachePlan(Plan& plan, const std::string& seedUtf8) {
     };
 
     const std::wstring si = L"SYSTEM\\CurrentControlSet\\Control\\SystemInformation";
+    planCopy(si, L"SystemManufacturer", id.manufacturer, sysMfg);
+    planCopy(si, L"SystemProductName", id.product, sysProduct);
+    planCopy(si, L"SystemVersion", id.version, sysVersion);
     planCopy(si, L"SystemSerialNumber", id.serial, sysSerial);
     planCopy(si, L"SerialNumber", id.serial, sysSerial);
     planCopy(si, L"SystemSKU", id.sku, sysSku);
     planCopy(si, L"SystemFamily", id.family, sysFamily);
+    planCopy(si, L"BIOSVendor", id.biosVendor, biosVendor);
+    planCopy(si, L"BIOSVersion", id.biosVersion, biosVersion);
+    planCopy(si, L"BIOSReleaseDate", id.biosDate, biosDate);
+    planCopy(si, L"BaseBoardManufacturer", id.boardManufacturer, boardMfg);
+    planCopy(si, L"BaseBoardProduct", id.boardProduct, boardProduct);
+    planCopy(si, L"BaseBoardVersion", id.boardVersion, boardVersion);
     planCopy(si, L"BaseBoardSerialNumber", id.boardSerial, boardSerial);
     planCopy(si, L"BaseBoardAssetTag", id.boardAsset, boardAsset);
+    planCopy(si, L"ChassisManufacturer", id.chassisManufacturer, chassisMfg);
+    planCopy(si, L"ChassisVersion", id.chassisVersion, chassisVersion);
     planCopy(si, L"ChassisSerialNumber", id.chassisSerial, chassisSerial, true);
     planCopy(si, L"ChassisAssetTag", id.chassisAsset, chassisAsset);
     planUuid(si, L"SystemUUID", id.uuid);
     planUuid(si, L"UUID", id.uuid);
 
     const std::wstring hc = L"SYSTEM\\HardwareConfig\\Current";
+    planCopy(hc, L"SystemManufacturer", id.manufacturer, sysMfg);
+    planCopy(hc, L"SystemProductName", id.product, sysProduct);
+    planCopy(hc, L"SystemVersion", id.version, sysVersion);
     planCopy(hc, L"SystemSerialNumber", id.serial, sysSerial);
     planCopy(hc, L"SystemSKU", id.sku, sysSku);
     planCopy(hc, L"SystemFamily", id.family, sysFamily);
+    planCopy(hc, L"BIOSVendor", id.biosVendor, biosVendor);
+    planCopy(hc, L"BIOSVersion", id.biosVersion, biosVersion);
+    planCopy(hc, L"BIOSReleaseDate", id.biosDate, biosDate);
+    planCopy(hc, L"BaseBoardManufacturer", id.boardManufacturer, boardMfg);
+    planCopy(hc, L"BaseBoardProduct", id.boardProduct, boardProduct);
+    planCopy(hc, L"BaseBoardVersion", id.boardVersion, boardVersion);
     planCopy(hc, L"BaseBoardSerialNumber", id.boardSerial, boardSerial);
+    planCopy(hc, L"BaseBoardAssetTag", id.boardAsset, boardAsset);
+    planCopy(hc, L"ChassisManufacturer", id.chassisManufacturer, chassisMfg);
+    planCopy(hc, L"ChassisVersion", id.chassisVersion, chassisVersion);
     planCopy(hc, L"ChassisSerialNumber", id.chassisSerial, chassisSerial, true);
     planCopy(hc, L"ChassisAssetTag", id.chassisAsset, chassisAsset);
     planUuid(hc, L"SystemUUID", id.uuid);
 
     const std::wstring hb = L"HARDWARE\\DESCRIPTION\\System\\BIOS";
+    planCopy(hb, L"SystemManufacturer", id.manufacturer, sysMfg);
+    planCopy(hb, L"SystemProductName", id.product, sysProduct);
+    planCopy(hb, L"SystemVersion", id.version, sysVersion);
     planCopy(hb, L"SystemSerialNumber", id.serial, sysSerial);
     planCopy(hb, L"SystemSKU", id.sku, sysSku);
     planCopy(hb, L"SystemFamily", id.family, sysFamily);
+    planCopy(hb, L"BIOSVendor", id.biosVendor, biosVendor);
+    planCopy(hb, L"BIOSVersion", id.biosVersion, biosVersion);
+    planCopy(hb, L"BIOSReleaseDate", id.biosDate, biosDate);
+    planCopy(hb, L"BaseBoardManufacturer", id.boardManufacturer, boardMfg);
+    planCopy(hb, L"BaseBoardProduct", id.boardProduct, boardProduct);
+    planCopy(hb, L"BaseBoardVersion", id.boardVersion, boardVersion);
     planCopy(hb, L"BaseBoardSerialNumber", id.boardSerial, boardSerial);
+    planCopy(hb, L"BaseBoardAssetTag", id.boardAsset, boardAsset);
+    planCopy(hb, L"ChassisManufacturer", id.chassisManufacturer, chassisMfg);
+    planCopy(hb, L"ChassisVersion", id.chassisVersion, chassisVersion);
     planCopy(hb, L"ChassisSerialNumber", id.chassisSerial, chassisSerial, true);
     planCopy(hb, L"ChassisAssetTag", id.chassisAsset, chassisAsset);
     planUuid(hb, L"SystemUUID", id.uuid);
@@ -5771,11 +5896,14 @@ int ScrubOemCaches(bool quiet) {
             syncVal(key, L"SystemUUID", id.uuid);
             syncVal(key, L"BIOSVendor", id.biosVendor);
             syncVal(key, L"BIOSVersion", id.biosVersion);
+            syncVal(key, L"BIOSReleaseDate", id.biosDate);
             syncVal(key, L"BaseBoardManufacturer", id.boardManufacturer);
             syncVal(key, L"BaseBoardProduct", id.boardProduct);
             syncVal(key, L"BaseBoardVersion", id.boardVersion);
             syncVal(key, L"BaseBoardSerialNumber", id.boardSerial);
             syncVal(key, L"BaseBoardAssetTag", id.boardAsset);
+            syncVal(key, L"ChassisManufacturer", id.chassisManufacturer);
+            syncVal(key, L"ChassisVersion", id.chassisVersion);
             syncVal(key, L"ChassisSerialNumber", id.chassisSerial);
             syncVal(key, L"ChassisAssetTag", id.chassisAsset);
         }
@@ -6488,6 +6616,80 @@ int CmdSelftest() {
           "smbios chassis serial seed separated");
     check(DeriveSmbiosChassisSerial("test-seed", "").empty(),
           "smbios chassis serial empty kept");
+
+    // v4.5.26 SMBIOS remaining fields mirror OemCfgUefi.c (per-field domains,
+    // format-preserving strings, date shapes, indexed multi-instance types).
+    check(DeriveSmbiosPattern("test-seed", "bios-vendor", "AMI") == "MBG",
+          "smbios bios vendor vector");
+    check(DeriveSmbiosPattern("test-seed", "bios-version", "1.23.4") == "8.28.5",
+          "smbios bios version vector");
+    check(DeriveSmbiosPattern("test-seed", "system-manufacturer", "HP") == "MW" &&
+              DeriveSmbiosPattern("test-seed", "system-product", "OMEN Test") == "FLCZ Brqr" &&
+              DeriveSmbiosPattern("test-seed", "system-version", "1.0") == "2.4",
+          "smbios system manufacturer/product/version vectors");
+    check(DeriveSmbiosPattern("test-seed", "baseboard-manufacturer", "HP") == "TS" &&
+              DeriveSmbiosPattern("test-seed", "baseboard-product", "BoardProd") == "LgykmSuac" &&
+              DeriveSmbiosPattern("test-seed", "baseboard-version", "A.1") == "G.5",
+          "smbios baseboard manufacturer/product/version vectors");
+    check(DeriveSmbiosPattern("test-seed", "chassis-manufacturer", "HP") == "GT" &&
+              DeriveSmbiosPattern("test-seed", "chassis-version", "ChassisVer") == "FxwsarxVst",
+          "smbios chassis manufacturer/version vectors");
+    check(DeriveSmbiosPattern("test-seed", "processor-manufacturer", "GenuineIntel") ==
+                  "HgcfatdNghag" &&
+              DeriveSmbiosPattern("test-seed", "processor-version", "Test CPU") == "Efsl TOI",
+          "smbios processor manufacturer/version vectors");
+    check(DeriveSmbiosDate("test-seed", "bios-date", "03/26/2021") == "07/25/2010" &&
+              DeriveSmbiosDate("test-seed", "bios-date", "03/26/2021").size() == 10 &&
+              DeriveSmbiosDate("test-seed", "bios-date", "03/26/2021")[2] == '/' &&
+              DeriveSmbiosDate("test-seed", "bios-date", "03/26/2021")[5] == '/',
+          "smbios bios date MM/DD/YYYY shape vector");
+    check(DeriveSmbiosDate("other-seed", "bios-date", "03/26/2021") !=
+              DeriveSmbiosDate("test-seed", "bios-date", "03/26/2021"),
+          "smbios bios date seed separated");
+    check(DeriveSmbiosDate("test-seed", "bios-date", "2021-03-26") == "2066-09-27" &&
+              DeriveSmbiosDate("test-seed", "bios-date", "03/26/21") == "07/25/10" &&
+              DeriveSmbiosDate("test-seed", "bios-date", "03/26/21").size() == 8,
+          "smbios bios date ISO/two-digit shapes");
+    check(DeriveSmbiosDate("test-seed", "bios-date", "Rev 1.0") ==
+              DeriveSmbiosPattern("test-seed", "bios-date", "Rev 1.0") &&
+              DeriveSmbiosDate("test-seed", "bios-date", "Rev 1.0").size() == 7,
+          "smbios bios date non-date fallback");
+    check(DeriveSmbiosDateField("test-seed", "03/26/2021") == "07/25/2010" &&
+              DeriveSmbiosDateField("test-seed", "Not Specified").empty() &&
+              DeriveSmbiosDateField("test-seed", "").empty(),
+          "smbios bios date field placeholder/empty skipped");
+    check(DeriveSmbiosField("test-seed", "system-manufacturer", 0, "HP") == "MW" &&
+              DeriveSmbiosField("test-seed", "system-manufacturer", 0, "Default string").empty() &&
+              DeriveSmbiosField("test-seed", "system-manufacturer", 0, "").empty(),
+          "smbios new field placeholder/empty skipped");
+    check(DeriveSmbiosField("test-seed", "baseboard-manufacturer", 0, "HP") == "TS" &&
+              DeriveSmbiosField("test-seed", "baseboard-manufacturer", 1, "HP") == "MO" &&
+              DeriveSmbiosField("test-seed", "baseboard-manufacturer", 0, "HP") !=
+                  DeriveSmbiosField("test-seed", "baseboard-manufacturer", 1, "HP"),
+          "smbios baseboard multi-structure indexed domains");
+    check(DeriveSmbiosField("test-seed", "processor-manufacturer", 0, "GenuineIntel") ==
+                  "HgcfatdNghag" &&
+              DeriveSmbiosField("test-seed", "processor-manufacturer", 1, "GenuineIntel") ==
+                  "KzknkykTagvn" &&
+              DeriveSmbiosField("test-seed", "processor-manufacturer", 0, "GenuineIntel") !=
+                  DeriveSmbiosField("test-seed", "processor-manufacturer", 1, "GenuineIntel"),
+          "smbios processor multi-structure indexed domains");
+    check(DeriveSmbiosChassisSerialAt("test-seed", "Chassis Serial Number", 0) ==
+                  "Hoklpuv Uxtwsk Pycull" &&
+              DeriveSmbiosChassisSerialAt("test-seed", "Chassis Serial Number", 1) !=
+                  "Hoklpuv Uxtwsk Pycull" &&
+              DeriveSmbiosChassisSerialAt("test-seed", "Chassis Serial Number", 1).size() == 21 &&
+              DeriveSmbiosChassisSerialAt("test-seed", "", 1).empty(),
+          "smbios chassis serial indexed policy");
+    check(DeriveSmbiosField("test-seed", "baseboard-asset", 1, "BASSET99") !=
+              DeriveSmbiosField("test-seed", "baseboard-asset", 0, "BASSET99") &&
+              DeriveSmbiosField("test-seed", "baseboard-asset", 1, "BASSET99") ==
+                  DeriveSmbiosPattern("test-seed", "baseboard-asset:1", "BASSET99") &&
+              DeriveSmbiosField("test-seed", "baseboard-serial", 1, "BOARD123") !=
+                  DeriveSmbiosField("test-seed", "baseboard-serial", 0, "BOARD123") &&
+              DeriveSmbiosField("test-seed", "processor-version", 1, "Test CPU") ==
+                  DeriveSmbiosPattern("test-seed", "processor-version:1", "Test CPU"),
+          "smbios indexed field domain suffix vectors");
 
     // Volume serial derivation and formatting.
     const Bytes s1 = DeriveSerial("seed-a", "C:");

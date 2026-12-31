@@ -7,10 +7,15 @@
 //   probe  Dump the firmware SMBIOS entry point(s), walk the structure table,
 //          write a text report + raw table to the ESP, then chainload Windows.
 //   patch  Same, then deterministically rewrite a copy of the table from seed:
-//            Type 1  Serial Number, UUID, SKU Number, Family
-//            Type 2  Serial Number, Asset Tag  (fields present in firmware)
-//            Type 3  Serial Number, Asset Tag, 4-byte OEM-defined field
-//            Type 4  Processor Serial Number, Asset Tag, Part Number (if present)
+//            Type 0  BIOS Vendor, BIOS Version, Release Date (date-shape valid)
+//            Type 1  Manufacturer, Product Name, Version, Serial Number, UUID,
+//                    SKU Number, Family
+//            Type 2  Manufacturer, Product, Version, Serial Number, Asset Tag
+//                    (fields present in firmware)
+//            Type 3  Manufacturer, Version, Serial Number, Asset Tag,
+//                    4-byte OEM-defined field
+//            Type 4  Processor Manufacturer, Version, Serial Number, Asset
+//                    Tag, Part Number (if present; CPUID/family enum kept)
 //            Type 11 OEM Strings: only tokens matching a known original identity
 //                    string/UUID are replaced (unrelated OEM strings are kept)
 //            Type 17 Manufacturer, Serial Number, Asset Tag, Part Number,
@@ -32,7 +37,8 @@
 //   fields=<decimal bitmask>  limits what patch rewrites (1=T1 strings,
 //                             2=T1 UUID, 4=T3 strings/OEM, 8=T17, 16=T2 strings,
 //                             32=T4 strings, 64=T11 OEM token scrub,
-//                             128=T22 battery serial; default 255)
+//                             128=T22 battery serial, 256=T0 BIOS strings;
+//                             default 511)
 //   report=1                  write verbose report.txt (default 0: no report;
 //                             stale diagnostic files are deleted at boot)
 //   raw=1                     write raw-before/raw-after.bin diagnostic dumps
@@ -57,13 +63,25 @@
 //            Number" that Windows exposes via Win32_SystemEnclosure.SerialNumber;
 //            empty/unset chassis serial and all other placeholder surfaces stay
 //            unchanged.
-//   domains: system-uuid, system-serial, system-sku, system-family,
-//            baseboard-serial, baseboard-asset, chassis-serial, chassis-asset,
-//            processor-serial, processor-asset, processor-part,
+//   dates  = release date fields keep a real date-like shape (MM/DD/YYYY,
+//            YYYY-MM-DD or MM/DD/YY) with valid derived month/day/year; other
+//            text falls back to format-preserving pattern derivation.
+//   domains: bios-vendor, bios-version, bios-date,
+//            system-manufacturer, system-product, system-version,
+//            system-uuid, system-serial, system-sku, system-family,
+//            baseboard-manufacturer, baseboard-product, baseboard-version,
+//            baseboard-serial, baseboard-asset,
+//            chassis-manufacturer, chassis-version, chassis-serial,
+//            chassis-asset, chassis-oem,
+//            processor-manufacturer, processor-version, processor-serial,
+//            processor-asset, processor-part,
 //            memory-manufacturer:<n>, memory-serial:<n>, memory-asset:<n>,
 //            memory-part:<n>, memory-firmware:<n>, memory-mfg-id:<n>,
 //            memory-prod-id:<n>, memory-ctrl-mfg-id:<n>,
-//            memory-ctrl-prod-id:<n>, chassis-oem, battery-serial
+//            memory-ctrl-prod-id:<n>, battery-serial
+//            Multi-instance types (Type 2/3/4/22) use the base domain for
+//            occurrence 0 and base:<n> for occurrence n (distinct per structure,
+//            single-structure output unchanged).
 //
 // ACPI tables are intentionally not modified: no standard ACPI table carries
 // the SMBIOS Type 1 system UUID (ACPI _DSM UUIDs are static interface IDs, not
@@ -442,6 +460,76 @@ static void derive_pattern(const char *seed, const char *domain, const char *ori
     out[n] = 0;
 }
 
+static int is_date_sep(char c) { return c == '/' || c == '-'; }
+static int is_date_digits(const char *s, u32 n) {
+    for (u32 i = 0; i < n; ++i) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+    }
+    return 1;
+}
+static void put2(char *p, u32 v) {
+    p[0] = (char)('0' + (v / 10) % 10);
+    p[1] = (char)('0' + v % 10);
+}
+static void put4(char *p, u32 v) {
+    p[0] = (char)('0' + (v / 1000) % 10);
+    p[1] = (char)('0' + (v / 100) % 10);
+    p[2] = (char)('0' + (v / 10) % 10);
+    p[3] = (char)('0' + v % 10);
+}
+
+// Release-date derivation: preserve the detected date shape (MM/DD/YYYY,
+// YYYY-MM-DD, MM/DD/YY) and emit a valid calendar date. Other strings keep the
+// generic format-preserving pattern derivation.
+static void derive_date(const char *seed, const char *domain, const char *orig, char *out) {
+    u32 n = s_len(orig);
+    u8 h[32];
+    derive_hash(seed, domain, h);
+    if (n == 10 && is_date_sep(orig[2]) && is_date_sep(orig[5]) &&
+        is_date_digits(orig, 2) && is_date_digits(orig + 3, 2) &&
+        is_date_digits(orig + 6, 4)) {
+        u32 m = 1 + (u32)h[0] % 12;
+        u32 d = 1 + (u32)h[1] % 28;
+        u32 y = 2000 + (u32)h[2] % 100;
+        put2(out, m);
+        out[2] = orig[2];
+        put2(out + 3, d);
+        out[5] = orig[5];
+        put4(out + 6, y);
+        out[10] = 0;
+        return;
+    }
+    if (n == 10 && is_date_sep(orig[4]) && is_date_sep(orig[7]) &&
+        is_date_digits(orig, 4) && is_date_digits(orig + 5, 2) &&
+        is_date_digits(orig + 8, 2)) {
+        u32 y = 2000 + (u32)h[0] % 100;
+        u32 m = 1 + (u32)h[1] % 12;
+        u32 d = 1 + (u32)h[2] % 28;
+        put4(out, y);
+        out[4] = orig[4];
+        put2(out + 5, m);
+        out[7] = orig[7];
+        put2(out + 8, d);
+        out[10] = 0;
+        return;
+    }
+    if (n == 8 && is_date_sep(orig[2]) && is_date_sep(orig[5]) &&
+        is_date_digits(orig, 2) && is_date_digits(orig + 3, 2) &&
+        is_date_digits(orig + 6, 2)) {
+        u32 m = 1 + (u32)h[0] % 12;
+        u32 d = 1 + (u32)h[1] % 28;
+        u32 y = (u32)h[2] % 100;
+        put2(out, m);
+        out[2] = orig[2];
+        put2(out + 3, d);
+        out[5] = orig[5];
+        put2(out + 6, y);
+        out[8] = 0;
+        return;
+    }
+    derive_pattern(seed, domain, orig, out);
+}
+
 // Family strings like "103C_5335KV HP OMEN": derive only tokens that contain a
 // digit / '_' / '-'; keep plain words (brand / product-line names) unchanged.
 static void derive_family(const char *seed, const char *domain, const char *orig, char *out) {
@@ -485,6 +573,13 @@ static void make_domain(char *out, const char *base, u32 index) {
     while (index) { t[n++] = (char)('0' + (int)(index % 10)); index /= 10; }
     while (n > 0) out[p++] = t[--n];
     out[p] = 0;
+}
+
+// Multi-instance types keep the legacy unindexed domain for occurrence 0 so
+// single-structure outputs stay unchanged; later occurrences get base:<n>.
+static void make_domain_occ(char *out, const char *base, u32 index) {
+    if (index == 0) { s_copy(out, 64, base); return; }
+    make_domain(out, base, index);
 }
 
 // ---------------------------------------------------------------------------
@@ -938,7 +1033,7 @@ static EFI_STATUS chainload_windows(EFI_HANDLE ImageHandle) {
 // diagnostic files are deleted on every run) (one per line)
 // ---------------------------------------------------------------------------
 static u8 g_cfg_found;
-static u32 g_fields = 0xFF; // 1=T1 strings, 2=T1 UUID, 4=T3 strings/OEM, 8=T17, 16=T2 strings, 32=T4 strings, 64=T11 token scrub, 128=T22 serial
+static u32 g_fields = 0x1FF; // 1=T1 strings, 2=T1 UUID, 4=T3 strings/OEM, 8=T17, 16=T2 strings, 32=T4 strings, 64=T11 token scrub, 128=T22 serial, 256=T0 BIOS strings
 static u8 g_chain = 1;     // 0 when "chain=skip" (do not chainload Windows)
 static u8 g_report = 0;    // 1 when "report=1" (write verbose report.txt to the ESP)
 static u8 g_rawdump = 0;   // 1 when "raw=1" (write raw-before/raw-after tables to the ESP)
@@ -959,7 +1054,7 @@ static void load_config(char *mode, u32 modecap, char *seed, u32 seedcap) {
     s_copy(mode, modecap, "probe");
     if (seedcap) seed[0] = 0;
     g_cfg_found = 0;
-    g_fields = 0xFF;
+    g_fields = 0x1FF;
     g_chain = 1;
     g_report = 0;
     g_rawdump = 0;
@@ -1098,8 +1193,38 @@ static int patch_pattern_string(STRUC *s, u32 off, const char *seed, const char 
     return 0;
 }
 
+static void patch_indexed_string(STRUC *s, const char *seed, const char *base, u32 idx,
+                                 u32 off, const char *label, u32 *applied, u32 *skipped) {
+    char dom[64];
+    make_domain_occ(dom, base, idx);
+    patch_pattern_string(s, off, seed, dom, label, applied, skipped);
+}
+
+static void patch_date_string(STRUC *s, const char *seed, const char *domain, u32 off,
+                              const char *label, u32 *applied, u32 *skipped) {
+    if (off >= (u32)s->fmt[1]) {
+        r_s("patch type="); r_dec(s->fmt[0]);
+        r_s(" handle=0x"); r_hex(s->handle, 4);
+        r_s(" "); r_s(label); r_s(": (field absent at len="); r_dec(s->fmt[1]); r_s(") skipped\r\n");
+        *skipped += 1;
+        return;
+    }
+    char orig[STR_MAX + 1];
+    char val[STR_MAX + 1];
+    if (get_string(s, off, orig, sizeof(orig)) && !is_placeholder(orig)) {
+        derive_date(seed, domain, orig, val);
+        set_string_logged(s, off, val, label, applied);
+    } else {
+        r_s("patch type="); r_dec(s->fmt[0]);
+        r_s(" handle=0x"); r_hex(s->handle, 4);
+        r_s(" "); r_s(label); r_s(": placeholder/empty original kept\r\n");
+        *skipped += 1;
+    }
+}
+
 static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
     u32 mem_idx = 0;
+    u32 t2_idx = 0, t3_idx = 0, t4_idx = 0, t22_idx = 0;
     char val[STR_MAX + 1];
     char orig[STR_MAX + 1];
     g_ntokens = 0;
@@ -1107,8 +1232,21 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
     for (u32 i = 0; i < g_nstruc; ++i) {
         STRUC *s = &g_struc[i];
         u8 type = s->fmt[0];
-        if (type == 1) {
+        if (type == 0) {
+            // BIOS Information: 0x04 Vendor, 0x05 Version, 0x08 Release Date.
+            if (g_fields & 256) {
+                patch_pattern_string(s, 0x04, seed, "bios-vendor", "bios-vendor", applied, skipped);
+                patch_pattern_string(s, 0x05, seed, "bios-version", "bios-version", applied, skipped);
+                patch_date_string(s, seed, "bios-date", 0x08, "bios-date", applied, skipped);
+            }
+        } else if (type == 1) {
             if (g_fields & 1) {
+                patch_pattern_string(s, 0x04, seed, "system-manufacturer",
+                                     "system-manufacturer", applied, skipped);
+                patch_pattern_string(s, 0x05, seed, "system-product",
+                                     "system-product", applied, skipped);
+                patch_pattern_string(s, 0x06, seed, "system-version",
+                                     "system-version", applied, skipped);
                 if (get_string(s, 0x07, orig, sizeof(orig)) && !is_placeholder(orig)) {
                     derive_pattern(seed, "system-serial", orig, val);
                     set_string_logged(s, 0x07, val, "system-serial", applied);
@@ -1154,22 +1292,29 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                 }
             }
         } else if (type == 2) {
+            u32 idx = t2_idx++;
             if (g_fields & 16) {
-                if (get_string(s, 0x07, orig, sizeof(orig)) && !is_placeholder(orig)) {
-                    derive_pattern(seed, "baseboard-serial", orig, val);
-                    set_string_logged(s, 0x07, val, "baseboard-serial", applied);
-                } else {
-                    r_s("patch type=2 handle=0x"); r_hex(s->handle, 4);
-                    r_s(" baseboard-serial: placeholder/empty original kept\r\n");
-                    *skipped += 1;
-                }
-                patch_pattern_string(s, 0x08, seed, "baseboard-asset", "baseboard-asset", applied, skipped);
+                patch_indexed_string(s, seed, "baseboard-manufacturer", idx,
+                                     0x04, "baseboard-manufacturer", applied, skipped);
+                patch_indexed_string(s, seed, "baseboard-product", idx,
+                                     0x05, "baseboard-product", applied, skipped);
+                patch_indexed_string(s, seed, "baseboard-version", idx,
+                                     0x06, "baseboard-version", applied, skipped);
+                patch_indexed_string(s, seed, "baseboard-serial", idx,
+                                     0x07, "baseboard-serial", applied, skipped);
+                patch_indexed_string(s, seed, "baseboard-asset", idx,
+                                     0x08, "baseboard-asset", applied, skipped);
             }
         } else if (type == 3) {
+            u32 idx = t3_idx++;
             if (g_fields & 4) {
-                // SMBIOS Type 3 Chassis: 0x05 Type (byte), 0x06 Version string,
-                // 0x07 Serial Number string, 0x08 Asset Tag Number string,
+                // SMBIOS Type 3 Chassis: 0x04 Manufacturer, 0x05 Type (byte),
+                // 0x06 Version, 0x07 Serial, 0x08 Asset Tag,
                 // 0x0E OEM-defined DWORD (SMBIOS 2.7+).
+                patch_indexed_string(s, seed, "chassis-manufacturer", idx,
+                                     0x04, "chassis-manufacturer", applied, skipped);
+                patch_indexed_string(s, seed, "chassis-version", idx,
+                                     0x06, "chassis-version", applied, skipped);
                 if ((u32)s->fmt[1] > 0x07) {
                     // v4.5.18: derive every non-empty chassis serial, including
                     // firmware placeholders ("Chassis Serial Number") that
@@ -1177,7 +1322,13 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                     // unset stays untouched. Do not record placeholder text as
                     // a Type 11 OEM token so unrelated OEM strings are kept.
                     if (get_string(s, 0x07, orig, sizeof(orig)) && orig[0] != 0) {
-                        derive_pattern(seed, "chassis-serial", orig, val);
+                        if (idx == 0) {
+                            derive_pattern(seed, "chassis-serial", orig, val);
+                        } else {
+                            char dom[64];
+                            make_domain_occ(dom, "chassis-serial", idx);
+                            derive_pattern(seed, dom, orig, val);
+                        }
                         set_string_logged_opt(s, 0x07, val, "chassis-serial", applied,
                                               !is_placeholder(orig));
                     } else {
@@ -1187,14 +1338,8 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                     }
                 }
                 if ((u32)s->fmt[1] > 0x08) {
-                    if (get_string(s, 0x08, orig, sizeof(orig)) && !is_placeholder(orig)) {
-                        derive_pattern(seed, "chassis-asset", orig, val);
-                        set_string_logged(s, 0x08, val, "chassis-asset", applied);
-                    } else {
-                        r_s("patch type=3 handle=0x"); r_hex(s->handle, 4);
-                        r_s(" chassis-asset: placeholder/empty original kept\r\n");
-                        *skipped += 1;
-                    }
+                    patch_indexed_string(s, seed, "chassis-asset", idx,
+                                         0x08, "chassis-asset", applied, skipped);
                 }
                 if ((u32)s->fmt[1] >= 0x12) {
                     u8 oem[4];
@@ -1206,7 +1351,9 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                     if (set) {
                         u8 h[32];
                         u8 derived[4];
-                        derive_hash(seed, "chassis-oem", h);
+                        char dom[64];
+                        make_domain_occ(dom, "chassis-oem", idx);
+                        derive_hash(seed, dom, h);
                         mem_copy(derived, h, 4);
                         r_s("patch type=3 handle=0x"); r_hex(s->handle, 4);
                         r_s(" chassis-oem: "); r_hex(rd32(oem), 8);
@@ -1225,35 +1372,29 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                 }
             }
         } else if (type == 4) {
-            // Processor serial / asset / part are optional SMBIOS 2.3+ strings
-            // at 0x20/0x21/0x22. CPUID (0x08..0x0F) is hardware-backed and kept.
+            // Processor manufacturer/version are strings; Processor Family
+            // (0x06), Processor ID CPUID (0x08..0x0F) and hardware topology
+            // are left intact. Serial/asset/part are optional SMBIOS 2.3+
+            // strings at 0x20/0x21/0x22.
+            u32 idx = t4_idx++;
             if (g_fields & 32) {
-                static const u32 offs[3] = { 0x20, 0x21, 0x22 };
-                static const char *const doms[3] = { "processor-serial", "processor-asset", "processor-part" };
-                static const char *const labels[3] = { "processor-serial", "processor-asset", "processor-part" };
-                for (u32 k = 0; k < 3; ++k) {
-                    if ((u32)s->fmt[1] <= offs[k]) continue;
-                    if (get_string(s, offs[k], orig, sizeof(orig)) && !is_placeholder(orig)) {
-                        derive_pattern(seed, doms[k], orig, val);
-                        set_string_logged(s, offs[k], val, labels[k], applied);
-                    } else {
-                        r_s("patch type=4 handle=0x"); r_hex(s->handle, 4);
-                        r_s(" "); r_s(labels[k]); r_s(": placeholder/empty original kept\r\n");
-                        *skipped += 1;
-                    }
-                }
+                patch_indexed_string(s, seed, "processor-manufacturer", idx,
+                                     0x07, "processor-manufacturer", applied, skipped);
+                patch_indexed_string(s, seed, "processor-version", idx,
+                                     0x10, "processor-version", applied, skipped);
+                patch_indexed_string(s, seed, "processor-serial", idx,
+                                     0x20, "processor-serial", applied, skipped);
+                patch_indexed_string(s, seed, "processor-asset", idx,
+                                     0x21, "processor-asset", applied, skipped);
+                patch_indexed_string(s, seed, "processor-part", idx,
+                                     0x22, "processor-part", applied, skipped);
             }
         } else if (type == 22) {
             // Portable Battery: 0x07 Serial Number (optional string).
+            u32 idx = t22_idx++;
             if ((g_fields & 128) && (u32)s->fmt[1] > 0x07) {
-                if (get_string(s, 0x07, orig, sizeof(orig)) && !is_placeholder(orig)) {
-                    derive_pattern(seed, "battery-serial", orig, val);
-                    set_string_logged(s, 0x07, val, "battery-serial", applied);
-                } else {
-                    r_s("patch type=22 handle=0x"); r_hex(s->handle, 4);
-                    r_s(" battery-serial: placeholder/empty original kept\r\n");
-                    *skipped += 1;
-                }
+                patch_indexed_string(s, seed, "battery-serial", idx,
+                                     0x07, "battery-serial", applied, skipped);
             }
         } else if (type == 17) {
             // Only populated memory devices (Size at 0x0C != 0) are patched and

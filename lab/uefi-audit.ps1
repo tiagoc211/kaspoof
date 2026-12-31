@@ -155,10 +155,11 @@ public static class UefiAudit
         }
     }
 
-    // SMBIOS fields that can carry identity (T2 serial/asset, T3 serial/asset
-    // and T3 OEM-defined are derived by the UEFI loader; since v4.5.18 T3
-    // serial also derives non-empty generic placeholders such as "Chassis
-    // Serial Number"; other placeholders remain audit-only).
+    // SMBIOS fields that can carry identity (v4.5.26 adds T0 vendor/version/
+    // date, T1/T2/T3 manufacturer/product/version, and T4 manufacturer/version
+    // strings; T2/T3/T4/T22 multi-instance fields are occurrence-indexed).
+    // Since v4.5.18 T3 serial also derives non-empty generic placeholders such
+    // as "Chassis Serial Number"; other placeholders remain audit-only.
     // Returns only field hashes/lengths (never raw strings).
     public static string ExtraTypes()
     {
@@ -182,20 +183,21 @@ public static class UefiAudit
             else if (type == 2 && slen >= 0x09)
             {
                 string asset = slen > 0x08 ? Str(b, s, e, b[p + 0x08]) : "";
-                sb.Append("T2{serial=" + Sha8(Str(b, s, e, b[p + 0x07])) + ",asset=" + Sha8(asset) + "} ");
+                sb.Append("T2{mfg=" + Sha8(Str(b, s, e, b[p + 4])) + ",product=" + Sha8(Str(b, s, e, b[p + 5])) + ",ver=" + Sha8(Str(b, s, e, b[p + 6])) + ",serial=" + Sha8(Str(b, s, e, b[p + 0x07])) + ",asset=" + Sha8(asset) + "} ");
             }
             else if (type == 3 && slen >= 0x09)
             {
                 string asset = slen > 0x08 ? Str(b, s, e, b[p + 0x08]) : "";
                 string oem = slen >= 0x12 ? BitConverter.ToString(b, p + 0x0E, 4) : "";
-                sb.Append("T3{serial=" + Sha8(Str(b, s, e, b[p + 0x07])) + ",asset=" + Sha8(asset) + ",oem=" + Sha8(oem) + "} ");
+                sb.Append("T3{mfg=" + Sha8(Str(b, s, e, b[p + 4])) + ",ver=" + Sha8(Str(b, s, e, b[p + 6])) + ",serial=" + Sha8(Str(b, s, e, b[p + 0x07])) + ",asset=" + Sha8(asset) + ",oem=" + Sha8(oem) + "} ");
             }
             else if (type == 4 && slen >= 0x1A)
             {
                 string ser = slen > 0x20 ? Str(b, s, e, b[p + 0x20]) : "";
                 string asset = slen > 0x21 ? Str(b, s, e, b[p + 0x21]) : "";
                 string part = slen > 0x22 ? Str(b, s, e, b[p + 0x22]) : "";
-                sb.Append("T4{socket=" + Sha8(Str(b, s, e, b[p + 4])) + ",mfg=" + Sha8(Str(b, s, e, b[p + 7])) + ",ver=" + Sha8(Str(b, s, e, b[p + 0x10])) + ",serial=" + Sha8(ser) + ",asset=" + Sha8(asset) + ",part=" + Sha8(part) + "} ");
+                string cpuid = slen >= 0x10 ? BitConverter.ToString(b, p + 8, 8) : "";
+                sb.Append("T4{socket=" + Sha8(Str(b, s, e, b[p + 4])) + ",family=" + b[p + 6] + ",mfg=" + Sha8(Str(b, s, e, b[p + 7])) + ",ver=" + Sha8(Str(b, s, e, b[p + 0x10])) + ",cpuid=" + Sha8(cpuid) + ",serial=" + Sha8(ser) + ",asset=" + Sha8(asset) + ",part=" + Sha8(part) + "} ");
             }
             else if (type == 11)
             {
@@ -259,7 +261,7 @@ Write-Output ("smbios.extra=" + [UefiAudit]::ExtraTypes())
 
 $sm = [UefiAudit]::SmbiosSystem()
 function Sha8([string]$s) { if ($null -eq $s) { $s = '' }; $h = [System.Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($s)); return ([BitConverter]::ToString($h) -replace '-', '').Substring(0, 8).ToLower() + '/len' + $s.Length }
-Write-Output ("raw.type1 serial=" + (Sha8 $sm[0]) + " uuid=" + (Sha8 $sm[1]) + " sku=" + (Sha8 $sm[2]) + " family=" + (Sha8 $sm[3]) + " product=" + $sm[4] + " mfg=" + $sm[5])
+Write-Output ("raw.type1 serial=" + (Sha8 $sm[0]) + " uuid=" + (Sha8 $sm[1]) + " sku=" + (Sha8 $sm[2]) + " family=" + (Sha8 $sm[3]) + " product=" + (Sha8 $sm[4]) + " mfg=" + (Sha8 $sm[5]))
 
 # mssmbios cache value (registry) presence + size; not parsed (may be absent in newer builds)
 $ms = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\mssmbios\Data' -ErrorAction SilentlyContinue
