@@ -3786,9 +3786,10 @@ struct SmbiosTablePatchInfo {
 // limits/termination rules as OemCfgUefi.c parse_table(): <=192 structures,
 // <=24 strings per structure, strings <=255 bytes, Type 127 terminator.
 bool ParseSmbiosRawBlob(const Bytes& blob, std::vector<SmbiosTableStruct>& out,
-                        size_t& tableLen, std::string& reason) {
+                        size_t& tableLen, std::string& reason, size_t* usedLen = nullptr) {
     out.clear();
     tableLen = 0;
+    if (usedLen) *usedLen = 0;
     if (blob.size() < 8) { reason = "smbios_blob_short"; return false; }
     const uint32_t tlen = static_cast<uint32_t>(blob[4]) |
                           (static_cast<uint32_t>(blob[5]) << 8) |
@@ -3835,6 +3836,7 @@ bool ParseSmbiosRawBlob(const Bytes& blob, std::vector<SmbiosTableStruct>& out,
         if (type == 127) { sawEnd = true; break; }
     }
     if (!sawEnd) { reason = "smbios_end_structure_missing"; return false; }
+    if (usedLen) *usedLen = p;
     return true;
 }
 
@@ -3888,8 +3890,8 @@ bool BuildDerivedSmbiosTable(const std::string& seed, const Bytes& input, Bytes&
     SmbiosTablePatchInfo info;
     output = input;
     std::vector<SmbiosTableStruct> structs;
-    size_t tableLen = 0;
-    if (!ParseSmbiosRawBlob(input, structs, tableLen, info.reason)) {
+    size_t tableLen = 0, usedLen = 0;
+    if (!ParseSmbiosRawBlob(input, structs, tableLen, info.reason, &usedLen)) {
         if (outInfo) *outInfo = info;
         return false;
     }
@@ -4119,7 +4121,22 @@ bool BuildDerivedSmbiosTable(const std::string& seed, const Bytes& input, Bytes&
             if (changedString) info.applied++;
         }
     }
-    output = std::move(blob);
+    // Mirror the UEFI serialize_table() output shape: retain only through the
+    // Type 127 end structure and update the RawSMBIOSData Length header. This
+    // avoids a layout mismatch on tables that carry trailing padding after the
+    // end structure (immediate cache vs post-UEFI RSMB).
+    Bytes serialized(8 + usedLen, 0);
+    if (usedLen > 0 && input.size() >= 8) {
+        std::memcpy(serialized.data(), blob.data(), 8);
+        serialized[4] = static_cast<uint8_t>(usedLen & 0xFF);
+        serialized[5] = static_cast<uint8_t>((usedLen >> 8) & 0xFF);
+        serialized[6] = static_cast<uint8_t>((usedLen >> 16) & 0xFF);
+        serialized[7] = static_cast<uint8_t>((usedLen >> 24) & 0xFF);
+        std::memcpy(serialized.data() + 8, blob.data() + 8, usedLen);
+        output = std::move(serialized);
+    } else {
+        output = std::move(blob);
+    }
     info.changed = output != input;
     if (outInfo) *outInfo = info;
     return true;
@@ -6637,8 +6654,8 @@ TpmScrubResult ScrubTpmCaches() {
 // pattern/UUID derivation the UEFI loader will apply to the SMBIOS table.
 // Volatile kernel cache keys we do not understand (HKLM\HARDWARE\ACPI, Enum\ACPI)
 // are deliberately left alone; see docs/v2-roadmap.md residual.
-void AddSmbiosOemCachePlan(Plan& plan, const std::string& seedUtf8) {
-    SmbiosIdentity id = ReadSmbiosIdentity();
+void AddSmbiosOemCachePlan(Plan& plan, const std::string& seedUtf8,
+                           const SmbiosIdentity& id) {
     if (!id.hasType0 && !id.hasType1 && !id.hasType2 && !id.hasType3) return;
 
     auto deriveField = [&](const std::string& orig, const std::string& domain, bool family) {
@@ -6802,24 +6819,63 @@ bool ChooseSmbiosCacheSource(bool haveRaw, const Bytes& raw, bool cachePresent,
                              bool cacheBinary, const Bytes& cache, Bytes& source,
                              std::string& reason) {
     source.clear();
-    if (haveRaw && cachePresent && cacheBinary) {
-        if (cache != raw) {
-            reason = "raw_cache_mismatch";
-            return false;
-        }
-        source = raw;
+    // Prefer the mssmbios registry cache as the single validated source: it is
+    // the blob we rewrite/journal, and after a restore-without-reboot it still
+    // holds the original identity while live RSMB may hold the previous seed's
+    // UEFI-derived table. Raw/cache dynamic differences must not split-brain
+    // the identity used for live cache and OEM/registry caches.
+    if (cachePresent && cacheBinary && !cache.empty()) {
+        source = cache;
+        reason = haveRaw ? "cache_source" : "cache_source_no_raw";
         return true;
     }
-    if (haveRaw) {
+    if (haveRaw && !raw.empty()) {
+        source = raw;
         reason = cachePresent ? "cache_type_unsupported" : "cache_absent";
-        return false;
-    }
-    if (cachePresent && cacheBinary) {
-        source = cache;
         return true;
     }
     reason = cachePresent ? "cache_type_unsupported" : "cache_absent";
     return false;
+}
+
+struct SmbiosPlanSource {
+    bool ok = false;
+    bool cacheUsable = false;
+    Bytes blob;
+    SmbiosIdentity identity;
+    std::string reason;
+};
+
+SmbiosPlanSource ReadSmbiosPlanSource() {
+    SmbiosPlanSource res;
+    Bytes raw;
+    std::string rawReason;
+    const bool haveRaw = ReadLiveSmbiosRaw(raw, rawReason);
+    bool cachePresent = false, cacheBinary = false;
+    Bytes cache;
+    try {
+        RegValue cur = RegQueryValue(kMssmbiosDataKey, kMssmbiosDataValue);
+        if (cur.exists) {
+            cachePresent = true;
+            cacheBinary = cur.type == REG_BINARY;
+            if (cacheBinary) cache = std::move(cur.data);
+        }
+    } catch (const std::exception&) {
+        cachePresent = false;
+        cacheBinary = false;
+        cache.clear();
+    }
+    Bytes source;
+    if (!ChooseSmbiosCacheSource(haveRaw, raw, cachePresent, cacheBinary, cache, source,
+                                 res.reason)) {
+        return res;
+    }
+    res.blob = source;
+    res.identity = ParseSmbiosIdentityBlob(res.blob);
+    res.ok = true;
+    res.cacheUsable = cachePresent && cacheBinary && !cache.empty() &&
+                      RegKeyWritable(kMssmbiosDataKey);
+    return res;
 }
 
 enum class SmbiosCacheScrubAction { AlreadyDerived, WriteDerived, SkipUnrelated };
@@ -6837,31 +6893,20 @@ SmbiosCacheScrubAction DecideSmbiosCacheScrub(const Bytes& original, const Bytes
 // for reboot; journal the exact original blob (AddRegBinaryPlan) so restore
 // writes it back byte-for-byte. Malformed/unsupported/mismatched tables are a
 // safe no-op with a short diagnostic (no raw identifiers printed).
-void AddSmbiosLiveCachePlan(Plan& plan, const std::string& seedUtf8) {
-    Bytes raw;
-    std::string rawReason;
-    const bool haveRaw = ReadLiveSmbiosRaw(raw, rawReason);
-    bool cachePresent = false, cacheBinary = false;
-    Bytes cache;
+void AddSmbiosLiveCachePlan(Plan& plan, const std::string& seedUtf8, const Bytes& source) {
+    if (!RegKeyWritable(kMssmbiosDataKey)) {
+        Print(L"smbios cache: skipped (cache not writable)");
+        return;
+    }
+    RegValue cur;
     try {
-        RegValue cur = RegQueryValue(kMssmbiosDataKey, kMssmbiosDataValue);
-        if (cur.exists) {
-            cachePresent = true;
-            cacheBinary = cur.type == REG_BINARY;
-            if (cacheBinary) cache = std::move(cur.data);
-        }
+        cur = RegQueryValue(kMssmbiosDataKey, kMssmbiosDataValue);
     } catch (const std::exception&) {
         Print(L"smbios cache: skipped (cache read error)");
         return;
     }
-    Bytes source;
-    std::string reason;
-    if (!ChooseSmbiosCacheSource(haveRaw, raw, cachePresent, cacheBinary, cache, source, reason)) {
-        Print(L"smbios cache: skipped (" + Utf8ToWide(reason) + L")");
-        return;
-    }
-    if (!cachePresent || !cacheBinary || !RegKeyWritable(kMssmbiosDataKey)) {
-        Print(L"smbios cache: skipped (cache not writable)");
+    if (!cur.exists || cur.type != REG_BINARY || cur.data.empty()) {
+        Print(L"smbios cache: skipped (cache absent or not binary)");
         return;
     }
     Bytes derived;
@@ -6870,7 +6915,7 @@ void AddSmbiosLiveCachePlan(Plan& plan, const std::string& seedUtf8) {
         Print(L"smbios cache: skipped (unsupported table: " + Utf8ToWide(info.reason) + L")");
         return;
     }
-    if (!info.changed || derived == cache) {
+    if (!info.changed || derived == cur.data) {
         Print(L"smbios cache: unchanged (applied=" + std::to_wstring(info.applied) +
               L" skipped=" + std::to_wstring(info.skipped) +
               L"; firmware raw table still original until UEFI reboot)");
@@ -7045,8 +7090,19 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 }
             }
         }
-        AddSmbiosOemCachePlan(plan, seedUtf8);
-        AddSmbiosLiveCachePlan(plan, seedUtf8);
+        {
+            SmbiosPlanSource smbSrc = ReadSmbiosPlanSource();
+            if (smbSrc.ok) {
+                AddSmbiosOemCachePlan(plan, seedUtf8, smbSrc.identity);
+                if (smbSrc.cacheUsable) {
+                    AddSmbiosLiveCachePlan(plan, seedUtf8, smbSrc.blob);
+                } else {
+                    Print(L"smbios cache: skipped (cache unusable for live rewrite)");
+                }
+            } else {
+                Print(L"smbios cache: skipped (" + Utf8ToWide(smbSrc.reason) + L")");
+            }
+        }
         // Computer name (takes effect after reboot).
         const std::string newName = DerivedComputerName(seedUtf8);
         AddRegPlan(plan, L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName", L"ComputerName", newName);
@@ -9286,10 +9342,10 @@ int CmdSelftest() {
               "smbios cache scrub unrelated refresh preserved");
         Bytes chosen;
         std::string srcReason;
-        check(!ChooseSmbiosCacheSource(true, smbiosInput, true, true, smbiosDerived,
+        check(ChooseSmbiosCacheSource(true, smbiosInput, true, true, smbiosDerived,
                                        chosen, srcReason) &&
-                  srcReason == "raw_cache_mismatch" && chosen.empty(),
-              "smbios cache raw/cache mismatch skipped");
+                  chosen == smbiosDerived && srcReason == "cache_source",
+              "smbios cache raw/cache mismatch prefers cache");
         check(ChooseSmbiosCacheSource(true, smbiosInput, true, true, smbiosInput,
                                       chosen, srcReason) &&
                   chosen == smbiosInput,
@@ -9298,6 +9354,23 @@ int CmdSelftest() {
                                       chosen, srcReason) &&
                   chosen == smbiosInput,
               "smbios cache source cache fallback");
+        // UEFI serialize_table shape: Type 127 stops the table; trailing
+        // padding is dropped and the header Length is updated.
+        {
+            Bytes padded = smbiosInput;
+            padded.push_back(0xEE);
+            padded.push_back(0xDD);
+            padded[4] = static_cast<uint8_t>(padded.size() - 8);
+            padded[5] = static_cast<uint8_t>((padded.size() - 8) >> 8);
+            padded[6] = static_cast<uint8_t>((padded.size() - 8) >> 16);
+            padded[7] = static_cast<uint8_t>((padded.size() - 8) >> 24);
+            Bytes trimmed;
+            SmbiosTablePatchInfo padInfo;
+            check(BuildDerivedSmbiosTable("test-seed", padded, trimmed, &padInfo) &&
+                      trimmed.size() == smbiosDerived.size() &&
+                      trimmed == smbiosDerived,
+                  "smbios table trailing padding trimmed to UEFI shape");
+        }
         // Malformed / unsupported tables are safe no-ops (out == input).
         Bytes malOut;
         SmbiosTablePatchInfo badInfo;

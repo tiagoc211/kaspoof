@@ -78,6 +78,18 @@ function Get-InstallRegState([string]$Path, [string]$Name) {
     }
     return @{ key_existed = [bool]$keyExisted; existed = [bool]$existed; value = $val }
 }
+function Get-HvciVbsEffectiveState {
+    $r = @{ known = $false; hvci = $false; vbs = $false }
+    try {
+        $dg = Get-CimInstance -Namespace 'root\Microsoft\Windows\DeviceGuard' -ClassName Win32_DeviceGuard -ErrorAction Stop
+        if ($null -ne $dg) {
+            $r.known = $true
+            $r.hvci = (@($dg.SecurityServicesRunning) -contains 2)
+            $r.vbs = ([int]$dg.VirtualizationBasedSecurityStatus -eq 2)
+        }
+    } catch { }
+    return $r
+}
 function Test-InstallRegNonZero($Value) {
     if ($null -eq $Value) { return $false }
     $s = ([string]$Value).Trim()
@@ -221,9 +233,13 @@ if ($arch -eq 'x64') {
     try {
         $hvciKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity'
         $dgKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard'
+        $eff = Get-HvciVbsEffectiveState
         $hvciChanged = 0
         $en = Get-InstallRegState $hvciKey 'Enabled'
-        if ($en.existed -and (Test-InstallRegNonZero $en.value)) {
+        $needHvci = ($en.existed -and (Test-InstallRegNonZero $en.value)) -or
+                    (-not $en.existed -and (-not $eff.known -or $eff.hvci))
+        if ($needHvci) {
+            if (-not (Test-Path -LiteralPath $hvciKey)) { New-Item -Path $hvciKey -Force | Out-Null }
             Set-ItemProperty -Path $hvciKey -Name 'Enabled' -Value ([int]0) -Type DWord
             $hvciChanged++
         }
@@ -233,14 +249,17 @@ if ($arch -eq 'x64') {
             $hvciChanged++
         }
         $vbs = Get-InstallRegState $dgKey 'EnableVirtualizationBasedSecurity'
-        if ($vbs.existed -and (Test-InstallRegNonZero $vbs.value)) {
+        $needVbs = ($vbs.existed -and (Test-InstallRegNonZero $vbs.value)) -or
+                   (-not $vbs.existed -and (-not $eff.known -or $eff.vbs))
+        if ($needVbs) {
+            if (-not (Test-Path -LiteralPath $dgKey)) { New-Item -Path $dgKey -Force | Out-Null }
             Set-ItemProperty -Path $dgKey -Name 'EnableVirtualizationBasedSecurity' -Value ([int]0) -Type DWord
             $hvciChanged++
         }
         if ($hvciChanged -gt 0) {
             Say ('hvci_vbs=disabled_pending_restart changed=' + $hvciChanged + ' (Memory Integrity/VBS OFF after restart)')
         } else {
-            Say 'hvci_vbs=already_off'
+            Say ('hvci_vbs=already_off effective_known=' + [bool]$eff.known + ' hvci_running=' + [bool]$eff.hvci + ' vbs_running=' + [bool]$eff.vbs)
         }
     } catch { Say ('hvci_vbs_set_failed=' + $_.Exception.Message) }
     try {

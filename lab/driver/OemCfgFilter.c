@@ -1312,8 +1312,8 @@ static void OemCfgFilterPatchDescriptor(PVOID Buffer, ULONG Length)
     PSTORAGE_DEVICE_DESCRIPTOR desc;
     char *s;
     ULONG maxLen, len, w, i;
-    char orig[128];
-    char token[128];
+    char orig[256];
+    char token[256];
     OEMCFG_REVISION_CONTEXT revCtx;
 
     if (Buffer == NULL || Length < sizeof(STORAGE_DEVICE_DESCRIPTOR) || !OemCfgFilterSeedValid()) {
@@ -1355,7 +1355,8 @@ static void OemCfgFilterPatchDescriptor(PVOID Buffer, ULONG Length)
                 w = tlen;
                 if (w > len) w = len;
                 for (i = 0; i < w; ++i) s[i] = token[i];
-                s[w] = 0;
+                for (i = w; i < len; ++i) s[i] = 0;
+                s[len] = 0;
             }
         }
     }

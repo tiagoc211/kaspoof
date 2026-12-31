@@ -491,6 +491,7 @@ function Get-SiblingMacPlan([string]$seed, $entries) {
     $seenGuid = @{}
     foreach ($a in @(Get-NetAdapter -ErrorAction SilentlyContinue)) {
         if (-not $a) { continue }
+        if ([string]$a.Status -eq 'Not Present') { continue }
         $g = Normalize-NetGuid ([string]$a.InterfaceGuid)
         if ($g -and $seenGuid.ContainsKey($g)) { continue }
         $orig = Get-EffectiveOriginalMac $a $entries
@@ -1029,9 +1030,17 @@ if ($Action -eq 'apply') {
         $updated = Invoke-MacRegistryScrubApply $scrubPlan.Updates
 
         $restarted = $false
-        if (-not $NoRestart) { $restarted = Restart-Adapter $name }
+        if (-not $NoRestart) { $restarted = Restart-Adapter $restartName }
         if ($restarted) { Start-Sleep -Seconds 3 }
-        $a2 = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
+        $a2 = Get-NetAdapter -Name $restartName -ErrorAction SilentlyContinue
+        if (-not $a2) {
+            $wantGuid2 = Normalize-NetGuid ([string]$a.InterfaceGuid)
+            if ($wantGuid2) {
+                $a2 = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+                    (Normalize-NetGuid ([string]$_.InterfaceGuid)) -eq $wantGuid2
+                } | Select-Object -First 1
+            }
+        }
         $after = if ($a2) { Get-Mac12 $a2 } else { '' }
         $permAfter = Get-PermanentMac12 $a2
         $permPresent = ($permAfter.Length -eq 12)
@@ -1140,11 +1149,22 @@ if ($Action -eq 'revert') {
     # Revert only the adapters requested via -Adapter (name or wildcard); do
     # not implicitly revert other journaled adapters.
     foreach ($name in $adapterNames) {
+        $jHint = @($entries | Where-Object { $_ -and ([string]$_.name -ieq $name) } | Select-Object -First 1)
         $a = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
-        if (-not $a) { Out ("adapter=$name present=False"); continue }
+        if (-not $a -and $jHint -and $jHint.guid) {
+            $wantGuid = Normalize-NetGuid ([string]$jHint.guid)
+            if ($wantGuid) {
+                $a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+                    (Normalize-NetGuid ([string]$_.InterfaceGuid)) -eq $wantGuid
+                } | Select-Object -First 1
+            }
+        }
+        if (-not $a) { Out ("adapter=$name present=False journal_present=" + [bool]$jHint); continue }
         $ck = Find-ClassKey $a
         if (-not $ck) { Out ("adapter=$name class_key_found=False"); continue }
         $j = Get-JournalEntryForGuid $entries ([string]$a.InterfaceGuid)
+        if (-not $j -and $jHint) { $j = $jHint }
+        $restartName = [string]$a.Name
         $curMac = Get-Mac12 $a
         $removedValue = $false
         if ($null -ne $ck.Props.NetworkAddress) {

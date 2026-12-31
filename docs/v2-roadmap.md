@@ -5,7 +5,7 @@
 V5.0.0 is the post-4.5.27 release line. The build/verify scripts default to
 version `5.0.0`; no code logic changed for the version/docs update itself.
 Host-side contract/vector suites pass (`PYTHONPATH=src python3 -m pytest -q`),
-CfgCtl x64 MSVC selftest reports `314` checks PASS (VM), disk-serial prefix
+CfgCtl x64 MSVC selftest reports `315` checks PASS (VM), disk-serial prefix
 vectors pass normal + ASAN/UBSAN, and UEFI/SMBIOS vectors pass. Real-hardware
 V5 validation is **pending/not done**: the LAPTOP state was changed by the
 Sync run (hostname, `MachineGuid`, C:/D:/E: volume serials, plus `AsIO3.sys` /
@@ -26,8 +26,8 @@ pending at doc time.
   `ClassGUID`, `Driver`, `Service`, `NetCfgInstanceId`) are skipped. Values are
   journaled/restored exactly and `scrub-net` replays idempotently from
   journaled originals. `consistency-check.ps1` reports copies/counts/hashes and
-  shape/derived-v4 booleans only (no raw UUIDs); `derived_v4` is enforced only
-  while the spoof journal is active (ORIGINAL hardware UUIDs are informational).
+  shape/derived-v4 booleans only (no raw UUIDs); `derived_v4` is reported as INFO only (never false-FAIL in
+  ORIGINAL, `--skip-gpu`, or unwritable/read-only GPU keys).
   Residual: live GPU UUID queried from the graphics kernel driver / DXGI /
   NVAPI / NVML remains hardware/vendor-driver backed.
 - [x] **Permanent MAC registry copies, status, NDIS evidence and reapply**:
@@ -88,8 +88,8 @@ pending at doc time.
   CfgCtl also patches the live `mssmbios\Data\SMBiosData` cache immediately
   (same fields/format), journals the exact original blob, restores it
   byte-for-byte, and `scrub-net`/`scrub-oem` replay derived-vs-original safely;
-  raw/cache mismatch is a safe no-op and firmware raw table remains original
-  until UEFI reboot. Cached UUID registry copies are derived from the original
+  registry cache is the single validated source (raw/cache mismatch prefers the cache instead of split-brain; firmware raw table remains original
+  until UEFI reboot; Type 127 trailing padding trimmed to UEFI shape). Cached UUID registry copies are derived from the original
   UUID suffix and stale HardwareConfig UUID keys are removed. Consistency
   reports `smbios.cache_alignment`, cache/raw header validity, cache-vs-raw
   UUID/serial equality and hashes only (no raw blobs), plus GPU
@@ -109,8 +109,8 @@ pending at doc time.
   ASAN/UBSAN pass.
 - [x] **Security baseline no-op minimization and exact restore tracking**:
   installer and `kaspoof` save original security values once and merge missing
-  entries without overwriting; HVCI/VBS values are only cleared when the
-  key/value existed and was non-zero/enabled (no key creation), vulnerable
+  entries without overwriting; HVCI/VBS values are cleared when explicit value is enabled or effective state is
+  enabled/unknown (Win32_DeviceGuard); baseline restores exact values/keys, vulnerable
   driver blocklist is set to 0 only when not already 0 (`action=noop`/`set`),
   Defender exclusions are added only when missing and baseline tracks
   `preexisted` and `added` per path; restore removes only exclusions kaspoof
@@ -118,6 +118,15 @@ pending at doc time.
   and deletes the baseline only after restore succeeds; uninstall keeps the
   baseline if restore is incomplete. No Defender real-time/IOAV/behavior/
   tamper-protection changes (`Set-MpPreference`/TamperProtection absent).
+- [x] **V5 review hardening**: consistency reports Bluetooth/virtual adapters
+  that ignore `NetworkAddress` and non-v4/unwritable GPU UUIDs as INFO residual
+  instead of false-FAIL; DPID3 ProductId check is active-journal/non-empty only;
+  netcfg revert resolves renamed adapters by journal GUID; sibling MAC plan
+  skips `Not Present` ghost adapters; descriptor serial uses the same 256-byte
+  trim/derive path and zero-fills trailing bytes; SMBIOS source is the validated
+  registry cache (raw/cache mismatch no longer split-brain) and Type 127
+  trailing padding is trimmed to the UEFI table shape; HVCI/VBS effective state
+  is checked via Win32_DeviceGuard when explicit values are absent.
 - [ ] **Real-hardware validation (pending/not done)**: LAPTOP must be
   re-baselined or reimaged because the Sync run changed hostname, MachineGuid,
   C:/D:/E: volume serials, and left `AsIO3.sys`/`Asusgio3`; no V5 hardware E2E,

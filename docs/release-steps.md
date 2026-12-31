@@ -218,7 +218,7 @@ Version defaults in `lab/final/build-release.ps1` and
   existing V4.5 contract suites plus new V5 GPU-UUID, activation/licensing,
   permanent-MAC/network, SMBIOS cache, security-baseline and version/docs
   contract tests.
-- [x] CfgCtl x64 MSVC `selftest` reports **314 checks PASS** (VM).
+- [x] CfgCtl x64 MSVC `selftest` reports **315 checks PASS** (VM).
 - [x] Driver vectors pass normal and ASAN/UBSAN, including disk serial
   manufacturer-prefix realism vectors (generic <=6 alnum, NVMe OUI 8 alnum,
   entropy cap <= half alnum, placeholder/hex/short/empty handling); UEFI
@@ -239,8 +239,9 @@ pending):**
   canonical UUID/GUID values with braces/case preserved, string/multi-string/
   binary-UTF16; protected binding names skipped; exact journal/restore and
   idempotent boot `scrub-net` replay; consistency reports copies/counts/hashes
-  and shape/derived-v4 booleans only; `derived_v4` enforced only while spoof
-  journal is active. Residual: live kernel-driver/DXGI/NVAPI/NVML GPU UUID.
+  and shape/derived-v4 booleans only; `derived_v4` is INFO-only (never
+  false-FAIL in ORIGINAL, `--skip-gpu`, or read-only keys). Residual: live
+  kernel-driver/DXGI/NVAPI/NVML GPU UUID.
 - [x] **Permanent MAC registry copies/status/NDIS evidence + reapply + GUID
   normalization**: scrub class/Ndi, `Control\Network`, Tcpip/Tcpip6
   interfaces, Enum device key, driver service key and NetworkCards copies
@@ -251,10 +252,13 @@ pending):**
   `Get-NetAdapter`/`MSFT_NetAdapter.PermanentAddress` and
   `MIB_IF_ROW2.PermanentPhysicalAddress` evidence honestly. Bluetooth PAN and
   virtual adapters attempt class-key NetworkAddress/copy scrub safely or report
-  `skipped_unsupported=True`; `vwifimp`/`wanarp` services intentionally left
-  untouched; Wi-Fi/Bluetooth PAN sibling MACs stay coherent (shared 5-byte
-  prefix, preserved last-byte delta, LAA/global class rules; ordinary Ethernet
-  unchanged). Residual: live NDIS PermanentAddress and Bluetooth radio BD_ADDR.
+  `skipped_unsupported=True`; consistency reports drivers that ignore the
+  keyword as INFO residual (no false-FAIL); `vwifimp`/`wanarp` services
+  intentionally left untouched; revert resolves renamed adapters by journal
+  GUID; sibling plan skips `Not Present` ghost adapters; Wi-Fi/Bluetooth PAN
+  sibling MACs stay coherent (shared 5-byte prefix, preserved last-byte delta,
+  LAA/global class rules; ordinary Ethernet unchanged). Residual: live NDIS
+  PermanentAddress and Bluetooth radio BD_ADDR.
 - [x] **128-bit default seed**: no `-Seed` generates 16 random bytes -> 32 hex
   chars -> `master-<32hex>` = 39 printable ASCII chars inside the 1-63
   printable-ASCII seed contract; custom 1-63 printable seeds accepted
@@ -275,10 +279,11 @@ pending):**
   global netcfg v2 MAC of original UUID suffix (curated fallback for invalid/
   LAA; Wi-Fi LAA suffix one-bit edge residual); BIOS/system serial share
   `system-serial` domain; immediate `mssmbios\Data\SMBiosData` patch/restore/
-  scrub from journaled exact original (raw/cache mismatch safe no-op; firmware
-  raw table original until UEFI reboot); consistency `smbios.cache_alignment`
-  and UUID/serial cache-vs-raw equality/hashes only; GPU `derived_v4`
-  active-only.
+  scrub from journaled exact original (registry cache is the single validated
+  source; raw/cache mismatch prefers the cache and does not split-brain;
+  firmware raw table original until UEFI reboot; Type 127 trailing padding
+  trimmed to UEFI shape); consistency `smbios.cache_alignment` and UUID/serial
+  cache-vs-raw equality/hashes only; GPU `derived_v4` INFO-only.
 - [x] **Disk serial manufacturer-prefix realism**: bounded prefix preserved
   (generic <=6 alnum, NVMe OUI 8 alnum = first two 4-hex groups), entropy cap
   <= half alnum (preserve 0 when alnum < 8, minimum derivation for short
@@ -286,8 +291,9 @@ pending):**
   placeholder/all-same/empty/punctuation-only safe; same derivation across
   storage surfaces; prefix vectors normal + ASAN/UBSAN pass.
 - [x] **Security baseline no-op minimization/exact restore tracking**: HVCI/VBS
-  cleared only if key/value existed and nonzero/enabled (no key creation);
-  blocklist set to 0 only if not already 0 (`action=noop`/`set`); Defender
+  cleared when explicit value is enabled or effective state (Win32_DeviceGuard)
+  is enabled/unknown (baseline restores exact key/value deletion); blocklist
+  set to 0 only if not already 0 (`action=noop`/`set`); Defender
   exclusions added only if missing and baseline tracks `preexisted`/`added` per
   path; restore removes only added exclusions and restores/removes exact
   registry values including key-existed state; baseline removed only after
@@ -298,6 +304,11 @@ was changed by the Sync run (hostname, `MachineGuid`, C:/D:/E: volume serials,
 plus `AsIO3.sys` / `Asusgio3` service installed) and must be re-baselined or
 reimaged before V5 hardware testing. Last real-laptop validated release remains
 4.5.27; no V5.0.0 LAPTOP E2E results exist.
+
+**V5.0.0 review hardening:** consistency gates DPID3 ProductId check to active
+journal with non-empty field (ORIGINAL/empty reported as INFO), reports
+Bluetooth/virtual ignored-keyword adapters and non-v4/unwritable GPU UUIDs as
+INFO residual, and checks SMBIOS cache alignment as hashes/booleans only.
 
 **V5.0.0 cross-layer gaps/residuals:** live kernel NDIS PermanentAddress and
 Bluetooth radio BD_ADDR, firmware raw SMBIOS/ACPI/MSDM, live GPU kernel-driver/

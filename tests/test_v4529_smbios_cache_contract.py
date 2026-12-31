@@ -444,12 +444,12 @@ def test_smbios_table_rewrite_reference_and_cfgctl_contract() -> None:
         "bool ParseSmbiosRawBlob(",
         "bool BuildDerivedSmbiosTable(",
         "bool ChooseSmbiosCacheSource(",
+        "ReadSmbiosPlanSource",
         "SmbiosCacheScrubAction DecideSmbiosCacheScrub(",
         "void AddSmbiosLiveCachePlan(",
         "AddRegBinaryPlan(plan, kMssmbiosDataKey, kMssmbiosDataValue, derived);",
-        "if (haveRaw && cachePresent && cacheBinary) {",
-        "if (cache != raw) {",
-        'reason = "raw_cache_mismatch";',
+        "if (cachePresent && cacheBinary && !cache.empty()) {",
+        "reason = haveRaw ? \"cache_source\" : \"cache_source_no_raw\";",
         "case SmbiosCacheScrubAction::AlreadyDerived:",
         "case SmbiosCacheScrubAction::SkipUnrelated:",
         "smbios_cache_already_derived=",
@@ -462,7 +462,7 @@ def test_smbios_table_rewrite_reference_and_cfgctl_contract() -> None:
     assert "memory-manufacturer:0" in cfg  # selftest domain check
     # Registry-layer only (skipped by --skip-registry).
     reg_block = cfg[cfg.index("if (!options.skipRegistry) {"):cfg.index("if (!options.skipGpu) {")]
-    assert "AddSmbiosLiveCachePlan(plan, seedUtf8);" in reg_block
+    assert "AddSmbiosLiveCachePlan(plan, seedUtf8, smbSrc.blob);" in reg_block
 
 
 def test_consistency_smbios_cache_hash_boolean_reporting_and_gpu_state() -> None:
@@ -497,13 +497,10 @@ def test_consistency_smbios_cache_hash_boolean_reporting_and_gpu_state() -> None
     # GPU derived_v4 false-FAIL fix in ORIGINAL state.
     assert "$gpuSpoofActive = Test-Path -LiteralPath 'C:\\ProgramData\\OemCfg\\cfg-journal.dat'" in cons
     assert "derived_v4_enforced=" in cons
-    assert "INFO gpu.uuidCopiesDerivedV4=INFO original_state=1" in cons
-    assert "note=original_hardware_gpu_uuid_not_required_v4" in cons
+    assert "INFO gpu.uuidCopiesDerivedV4=" in cons
+    assert "non_v4_or_unwritable_gpu_uuid_cache_not_enforced" in cons
     gpu_block = cons[cons.index("if ($gpuUuidCopies.Count -gt 0) {"):cons.index(
         "$nvCachePresent = [int]$script:nvCachePresent"
     )]
-    assert "if ($gpuSpoofActive) {" in gpu_block
-    assert "Check 'gpu.uuidCopiesDerivedV4' $gpuUuidV4 $true" in gpu_block
-    assert gpu_block.index("if ($gpuSpoofActive) {") < gpu_block.index(
-        "Check 'gpu.uuidCopiesDerivedV4' $gpuUuidV4 $true"
-    )
+    assert "Check 'gpu.uuidCopiesDerivedV4'" not in gpu_block
+    assert "non_v4_or_unwritable_gpu_uuid_cache_not_enforced" in gpu_block

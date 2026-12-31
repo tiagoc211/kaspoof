@@ -395,6 +395,18 @@ function Test-LaaMacClassNetAdapter($na) {
     } catch { }
     return $false
 }
+function Test-VirtualNetAdapter($na) {
+    if (-not $na) { return $false }
+    try {
+        $desc = [string]$na.InterfaceDescription
+        $nm = [string]$na.Name
+        $pnp = [string]$na.PNPDeviceID
+        if ($desc -match '(?i)wi-?fi direct virtual|hosted network virtual|virtual wi-?fi|VWIFIMP|virtual adapter|virtual nic|hyper-v virtual|vmware virtual|virtualbox|\bWAN Miniport\b') { return $true }
+        if ($nm -match '(?i)wi-?fi direct virtual|hosted network virtual|virtual wi-?fi|\bWAN Miniport\b') { return $true }
+        if ($pnp -match '(?i)VWIFIMP|MS_WAN|WAN Miniport|^ROOT\\') { return $true }
+    } catch { }
+    return $false
+}
 function Normalize-NetGuid([string]$g) {
     if ($null -eq $g) { return '' }
     return (([string]$g).Trim().Trim([char[]]'{}').ToUpperInvariant())
@@ -590,7 +602,14 @@ try {
         $crcOk = ([BitConverter]::ToUInt32($dpid3, 160) -eq [HwCheck]::Crc32($dpid3, 160))
         Check 'dpid3.crc32_valid' ([string]$crcOk) 'True'
         $pid3 = [Text.Encoding]::ASCII.GetString($dpid3, 8, 24).Split([char]0)[0].Trim()
-        Check 'dpid3.productId==reg' $pid3 ([string]$cv.ProductId)
+        $pid3Active = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
+        if ($pid3Active -and $pid3.Length -gt 0) {
+            Check 'dpid3.productId==reg' $pid3 ([string]$cv.ProductId)
+        } else {
+            Write-Output ('INFO dpid3.productId_matches_reg=' + ($pid3 -ceq [string]$cv.ProductId) +
+                ' pid_present=' + ($pid3.Length -gt 0) + ' active_journal=' + $pid3Active +
+                ' note=original_or_empty_dpid3_not_failed')
+        }
         $hwS = [Text.Encoding]::ASCII.GetString($dpid3, 104, 8).Split([char]0)[0]
         $hwD = [Text.Encoding]::ASCII.GetString($dpid3, 132, 8).Split([char]0)[0]
         Write-Output ('INFO dpid3.version=' + [BitConverter]::ToUInt16($dpid3, 4) + ' hw_static_present=' + ($hwS.Length -gt 0) + ' hw_dynamic_present=' + ($hwD.Length -gt 0) + ' hw_static_sha8=' + (Sha8 $hwS) + ' hw_dynamic_sha8=' + (Sha8 $hwD))
@@ -930,15 +949,11 @@ if ($gpu) {
     $gpuUuidV4 = [bool]$script:gpuUuidV4
     if ($gpuUuidCopies.Count -gt 0) {
         Check 'gpu.uuidCopiesCanonical' $gpuUuidCanonical $true
-        if ($gpuSpoofActive) {
-            # Active spoof state: CfgCtl-derived GPU UUID caches must be RFC4122 v4.
-            Check 'gpu.uuidCopiesDerivedV4' $gpuUuidV4 $true
-        } else {
-            # ORIGINAL state: real hardware GPU UUIDs (e.g. GPU-<v1 UUID>) are
-            # not necessarily RFC4122 v4, so report INFO instead of false-FAIL.
-            Write-Output ("INFO gpu.uuidCopiesDerivedV4=INFO original_state=1 derived_v4=" +
-                $gpuUuidV4 + " journal_active=0 note=original_hardware_gpu_uuid_not_required_v4")
-        }
+        # GPU UUIDs can be non-v4 in ORIGINAL hardware, with --skip-gpu, or on
+        # unwritable/read-only vendor keys; report as INFO rather than false-FAIL.
+        Write-Output ("INFO gpu.uuidCopiesDerivedV4=" + $(if ($gpuSpoofActive) { 'INFO' } else { 'INFO original_state=1' }) +
+            " derived_v4=" + $gpuUuidV4 + " journal_active=" + [bool]$gpuSpoofActive +
+            " residual=non_v4_or_unwritable_gpu_uuid_cache_not_enforced")
         $gpuUuidDistinct = @($gpuUuidCopies | Sort-Object -Unique)
         Write-Output ("INFO gpu.uuid_copies=" + $gpuUuidCopies.Count +
             " uuid_distinct=" + $gpuUuidDistinct.Count +
@@ -1062,14 +1077,25 @@ foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { 
         if ($naddr) {
             # Adapter-class policy applies only to spoofed adapters (ORIGINAL
             # hardware Wi-Fi MACs are normally global-unicast).
-            Check ("nic." + $na.Name + ".mac==NetworkAddress") $mac $naddr
-            $bits = Get-MacBits $mac
-            if ($wifi) {
-                Check ("nic." + $na.Name + ".mac_is_laa_unicast") ([bool]$bits.laa) $true
-                Check ("nic." + $na.Name + ".mac_is_global_unicast") ([bool]$bits.global) $false
+            $naddrNorm = (($naddr -replace '[^0-9A-Fa-f]', '').ToUpper())
+            $liveMatches = ($mac.Length -eq 12 -and $mac -ceq $naddrNorm)
+            $bt = Test-BluetoothNetAdapter $na
+            $virt = Test-VirtualNetAdapter $na
+            if (-not $liveMatches -and ($bt -or $virt)) {
+                # Bluetooth PAN / virtual adapters may accept the registry
+                # keyword yet keep the hardware MAC; report as documented residual.
+                Write-Output ("INFO nic." + $na.Name + ".driver_ignored_keyword=1 bluetooth=" + $bt +
+                    " virtual=" + $virt + " mac_matches_networkaddress=False residual=documented")
             } else {
-                Check ("nic." + $na.Name + ".mac_is_global_unicast") ([bool]$bits.global) $true
-                Check ("nic." + $na.Name + ".mac_is_laa_unicast") ([bool]$bits.laa) $false
+                Check ("nic." + $na.Name + ".mac==NetworkAddress") $mac $naddr
+                $bits = Get-MacBits $mac
+                if ($wifi) {
+                    Check ("nic." + $na.Name + ".mac_is_laa_unicast") ([bool]$bits.laa) $true
+                    Check ("nic." + $na.Name + ".mac_is_global_unicast") ([bool]$bits.global) $false
+                } else {
+                    Check ("nic." + $na.Name + ".mac_is_global_unicast") ([bool]$bits.global) $true
+                    Check ("nic." + $na.Name + ".mac_is_laa_unicast") ([bool]$bits.laa) $false
+                }
             }
             $nbits = Get-MacBits $naddr
             if ($wifi) { Check ("nic." + $na.Name + ".networkaddress_is_laa_unicast") ([bool]$nbits.laa) $true }

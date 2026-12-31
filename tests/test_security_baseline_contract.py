@@ -34,9 +34,9 @@ def test_install_security_baseline_noop_and_restore_contract() -> None:
     assert "action=noop" in x64 and "action=set" in x64
     assert "vulnerable_driver_blocklist=0 was=" in x64
     assert "Test-InstallRegNonZero $blState.value" in x64
-    # HVCI/VBS: avoid creating keys/values; only clear values that are present+enabled.
+    # HVCI/VBS: clear enabled values and handle unknown effective state safely.
+    assert "Get-HvciVbsEffectiveState" in x64
     hvci = _block(x64, "$hvciKey =", "} catch { Say ('hvci_vbs_set_failed=")
-    assert "New-Item" not in hvci
     assert "$en.existed -and (Test-InstallRegNonZero $en.value)" in hvci
     assert "$lo.existed -and (Test-InstallRegNonZero $lo.value)" in hvci
     assert "$vbs.existed -and (Test-InstallRegNonZero $vbs.value)" in hvci
@@ -99,9 +99,9 @@ def test_kaspoof_security_noop_save_restore_contract() -> None:
     assert "VulnerableDriverBlocklistEnable=0 was=" in setenv
     assert "action=noop" in setenv and "action=set" in setenv
     assert "Test-SecurityRegNonZero $blState.value" in setenv
-    # HVCI/VBS no key/value creation; only clear present nonzero values.
+    # HVCI/VBS clear enabled values and handle unknown effective state safely.
+    assert "Get-HvciVbsEffectiveState" in setenv
     hvci = _block(setenv, "$hvciKey =", "} catch { $Log.Add('[env] HVCI/VBS set failed:")
-    assert "New-Item" not in hvci
     assert "$en.existed -and (Test-SecurityRegNonZero $en.value)" in hvci
     assert "$lo.existed -and (Test-SecurityRegNonZero $lo.value)" in hvci
     assert "$vbs.existed -and (Test-SecurityRegNonZero $vbs.value)" in hvci

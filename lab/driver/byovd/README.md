@@ -322,7 +322,7 @@ mode/seed — unavoidable for an unsigned UEFI boot application.
 Version defaults in `lab/final/build-release.ps1` and
 `lab/final/verify-reproducible-build.ps1` are `5.0.0`. V5 adds registry/cache
 layers on top of the validated 4.5.27 surfaces; host contract/vector tests pass
-(full `PYTHONPATH=src python3 -m pytest -q`, CfgCtl x64 MSVC selftest 314 checks
+(full `PYTHONPATH=src python3 -m pytest -q`, CfgCtl x64 MSVC selftest 315 checks
 PASS on the VM, driver normal + ASAN/UBSAN vectors, UEFI/SMBIOS vectors). V5
 real-hardware validation is pending/not done: the LAPTOP was left changed by the
 Sync run (hostname, `MachineGuid`, C:/D:/E: volume serials, `AsIO3.sys` /
@@ -341,8 +341,8 @@ binary-UTF16 values while skipping protected binding names (`ContainerID`,
 `ParentIdPrefix`, `ClassGUID`, `Driver`, `Service`, `NetCfgInstanceId`). Exact
 originals are journaled/restored and `scrub-net` replays idempotently from
 journal originals. `consistency-check.ps1` reports counts, hashes and
-shape/derived-v4 booleans only (no raw UUIDs); `derived_v4` is enforced only
-while the spoof journal is active, so ORIGINAL hardware UUIDs are informational.
+shape/derived-v4 booleans only (no raw UUIDs); `derived_v4` is INFO-only (never false-FAIL in ORIGINAL, `--skip-gpu`, or read-only
+keys), so original hardware UUIDs are informational.
 Residual: the live GPU UUID returned by the graphics kernel driver, DXGI,
 NVAPI/NVML/NV-SMI and board serial remain hardware/vendor-driver backed.
 
@@ -364,7 +364,9 @@ virtual adapters (Wi-Fi Direct/VWIFIMP, WAN Miniport, virtual/ROOT) classify
 separately, attempt class-key NetworkAddress + copy scrub where reachable, and
 report `skipped_unsupported=True` without failing apply when no class key is
 available; a driver that ignores the keyword is reported honestly
-(`driver_honors_keyword=False`/`mac_equals_spoof=False`). `vwifimp`/`wanarp`
+(`driver_honors_keyword=False`/`mac_equals_spoof=False`) and consistency emits
+INFO residual instead of FAIL; revert resolves renamed adapters by journal GUID;
+sibling plan skips `Not Present` ghost adapters. `vwifimp`/`wanarp`
 shared services are intentionally left untouched (no stop/restart/service-state
 mutation). Wi-Fi/Bluetooth PAN sibling adapters sharing the original first 5
 bytes derive a coherent shared prefix with preserved last-byte delta and
@@ -404,11 +406,11 @@ differs by the LAA bit and stays a documented edge residual. Type 1 system
 serial/BIOS serial share the `system-serial` content-keyed domain. CfgCtl
 patches the live `mssmbios\Data\SMBiosData` cache immediately with the same
 field derivation, journals/restores the exact original blob and `scrub-net`/
-`scrub-oem` replay derived-vs-original safely; raw/cache mismatch is a safe
-no-op and the firmware raw table remains original until UEFI reboot.
+`scrub-oem` replay derived-vs-original safely; registry cache is the single validated source (raw/cache mismatch prefers the cache, not split-brain; firmware raw table remains original until UEFI reboot; Type 127 trailing padding trimmed to UEFI shape).
 Consistency reports `smbios.cache_alignment`, header validity, cache-vs-raw
-UUID/serial booleans and hashes only (no raw blobs), and GPU `derived_v4`
-enforcement is active-only. Residual: firmware raw SMBIOS/ACPI/MSDM/SLIC,
+UUID/serial booleans and hashes only (no raw blobs), and GPU `derived_v4` is
+INFO-only (no false-FAIL in ORIGINAL/`--skip-gpu`/read-only keys). Residual:
+firmware raw SMBIOS/ACPI/MSDM/SLIC,
 non-primary structure caches, and the pre-reboot window where only the Windows
 cache is patched.
 
@@ -425,8 +427,9 @@ vectors cover it.
 
 **Security baseline no-op minimization and exact restore tracking.** Installer
 and `kaspoof` save original security values once and merge missing entries
-without overwriting; HVCI/VBS values are only cleared when the key/value existed
-and was enabled (no key creation), blocklist is set to 0 only when not already 0
+without overwriting; HVCI/VBS values are cleared when the explicit value is
+enabled or effective state (Win32_DeviceGuard) is enabled/unknown (baseline
+restores exact key/value deletion), blocklist is set to 0 only when not already 0
 (`action=noop`/`set`), Defender exclusions are added only when missing and the
 baseline tracks `preexisted`/`added` per path. Restore removes only exclusions
 kaspoof added, restores/removes exact registry values including key-existed
