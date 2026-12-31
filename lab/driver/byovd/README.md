@@ -326,9 +326,11 @@ layers on top of the validated 4.5.27 surfaces; host contract/vector tests pass
 PASS on the VM, driver normal + ASAN/UBSAN vectors, UEFI/SMBIOS vectors). V5
 real-hardware validation is pending/not done: the LAPTOP was left changed by the
 Sync run (hostname, `MachineGuid`, C:/D:/E: volume serials, `AsIO3.sys` /
-`Asusgio3` service) and must be re-baselined or reimaged; V5.0.0 build and
-reproducibility check are pending at doc time. Last validated hardware release
-remains 4.5.27.
+`Asusgio3` service) and must be re-baselined or reimaged. V5.0.0 x64/arm64
+builds and `verify-reproducible-build.ps1` checks completed with
+`reproducible=True` for both architectures; local artifacts/hashes are recorded
+in `runs/release-5.0.0/SHA256SUMS.txt` (not pushed). Last validated hardware
+release remains 4.5.27.
 
 **GPU UUID cache layer.** CfgCtl derives reachable GPU UUID registry/cache copies
 from the seed (`hwidlab/gpu-uuid/v1/`, RFC4122 v4 shape): display

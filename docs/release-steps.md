@@ -224,10 +224,12 @@ Version defaults in `lab/final/build-release.ps1` and
   entropy cap <= half alnum, placeholder/hex/short/empty handling); UEFI
   SMBIOS/vector binaries pass (including MAC-coherent UUID golden vectors and
   serial relation vectors).
-- [ ] V5.0.0 Windows x64/arm64 `build-release.ps1` + package hashes: **pending
-  at doc time** (not built for 5.0.0 in this update).
-- [ ] V5.0.0 `verify-reproducible-build.ps1` double-build: **pending at doc
-  time**.
+- [x] V5.0.0 Windows x64/arm64 `build-release.ps1` + package hashes: final
+  x64 and arm64 builds succeeded; local artifacts and hashes are recorded in
+  `runs/release-5.0.0/SHA256SUMS.txt` (not pushed; `kaspoof-5.0.0.zip`,
+  `kaspoof-5.0.0-arm64.zip`, Setup EXEs).
+- [x] V5.0.0 `verify-reproducible-build.ps1` double-build: `reproducible=True`
+  for x64 and arm64 (final docs/package build).
 
 **V5.0.0 layer checklists (implemented + host-tested; real-hardware validation
 pending):**

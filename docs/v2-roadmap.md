@@ -10,9 +10,10 @@ vectors pass normal + ASAN/UBSAN, and UEFI/SMBIOS vectors pass. Real-hardware
 V5 validation is **pending/not done**: the LAPTOP state was changed by the
 Sync run (hostname, `MachineGuid`, C:/D:/E: volume serials, plus `AsIO3.sys` /
 `Asusgio3` service) and must be re-baselined or reimaged before any V5
-hardware run; V4.5.27 remains the last real-laptop validated release. A
-V5.0.0 Windows x64/arm64 build and `verify-reproducible-build.ps1` check are
-pending at doc time.
+hardware run; V4.5.27 remains the last real-laptop validated release. V5.0.0
+Windows x64/arm64 builds and `verify-reproducible-build.ps1` double-builds
+completed with `reproducible=True` for both architectures; local package hashes
+are recorded in `runs/release-5.0.0/SHA256SUMS.txt` (not pushed).
 
 - [x] **GPU UUID cache layer**: CfgCtl derives reachable registry/cache GPU
   UUID copies from the seed with versioned `hwidlab/gpu-uuid/v1/` domain
@@ -129,8 +130,9 @@ pending at doc time.
   is checked via Win32_DeviceGuard when explicit values are absent.
 - [ ] **Real-hardware validation (pending/not done)**: LAPTOP must be
   re-baselined or reimaged because the Sync run changed hostname, MachineGuid,
-  C:/D:/E: volume serials, and left `AsIO3.sys`/`Asusgio3`; no V5 hardware E2E,
-  V5.0.0 x64/arm64 build or reproducibility run was performed at doc time.
+  C:/D:/E: volume serials, and left `AsIO3.sys`/`Asusgio3`; no V5 hardware E2E
+  was performed. V5.0.0 x64/arm64 builds and reproducibility checks completed
+  (`reproducible=True` both); artifacts/hashes in `runs/release-5.0.0/`.
 - [ ] **Cross-layer coherence gaps/residuals**: live kernel NDIS PermanentAddress
   and Bluetooth radio MAC, firmware raw SMBIOS/ACPI/MSDM, live GPU
   driver/DXGI/NVAPI/NVML UUIDs, live activation/SPP WMI state and product-key
