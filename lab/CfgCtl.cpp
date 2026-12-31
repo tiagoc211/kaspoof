@@ -1764,7 +1764,7 @@ void RestoreVolumeBackupSerial(const std::wstring& drive, uint64_t backupSectorO
 }
 
 // ---------------------------------------------------------------------------
-// Network helpers: default route + IPv4 neighbor table
+// Network helpers: default route + IPv4/IPv6 neighbor table
 // ---------------------------------------------------------------------------
 
 uint32_t IpToNetwork(const std::wstring& ip) {
@@ -1783,31 +1783,73 @@ std::wstring NetworkToIp(uint32_t networkOrder) {
     return std::wstring(buf);
 }
 
+std::wstring NetworkToIp6(const in6_addr& addr) {
+    wchar_t buf[96] = {};
+    if (InetNtopW(AF_INET6, &addr, buf, std::size(buf)) == nullptr) {
+        throw AppError("InetNtopW IPv6 failed", 1);
+    }
+    return std::wstring(buf);
+}
+
+uint16_t GatewayFamilyFromText(const std::wstring& gateway) {
+    return gateway.find(L':') != std::wstring::npos ? AF_INET6 : AF_INET;
+}
+
+bool ValidateGatewayAddress(uint16_t family, const std::wstring& gateway) {
+    if (family == AF_INET) {
+        in_addr addr{};
+        return InetPtonW(AF_INET, gateway.c_str(), &addr) == 1;
+    }
+    if (family == AF_INET6) {
+        in6_addr addr{};
+        return InetPtonW(AF_INET6, gateway.c_str(), &addr) == 1;
+    }
+    return false;
+}
+
+bool IsUnspecifiedIn6(const in6_addr& addr) {
+    for (size_t i = 0; i < sizeof(addr); ++i) {
+        if (reinterpret_cast<const uint8_t*>(&addr)[i] != 0) return false;
+    }
+    return true;
+}
+
 struct RouteInfo {
     bool found = false;
+    uint16_t family = AF_INET;
     uint32_t ifIndex = 0;
     std::wstring gateway;
     ULONG metric = 0;
 };
 
-RouteInfo FindDefaultRoute() {
+RouteInfo FindDefaultRoute(uint16_t family = AF_INET) {
     RouteInfo best;
+    best.family = family;
     PMIB_IPFORWARD_TABLE2 table = nullptr;
-    DWORD rc = GetIpForwardTable2(AF_INET, &table);
+    DWORD rc = GetIpForwardTable2(family, &table);
     if (rc != NO_ERROR) {
         throw AppError(WideToUtf8(Win32ErrorText(L"GetIpForwardTable2", rc)));
     }
     for (ULONG i = 0; i < table->NumEntries; ++i) {
         const MIB_IPFORWARD_ROW2& row = table->Table[i];
-        if (row.DestinationPrefix.Prefix.si_family != AF_INET) continue;
-        if (row.NextHop.si_family != AF_INET) continue;
+        if (row.DestinationPrefix.Prefix.si_family != family) continue;
+        if (row.NextHop.si_family != family) continue;
         if (row.DestinationPrefix.PrefixLength != 0) continue;
         if (row.InterfaceIndex == 0) continue;
-        if (row.NextHop.Ipv4.sin_addr.S_un.S_addr == 0) continue;
+        std::wstring gateway;
+        if (family == AF_INET) {
+            if (row.NextHop.Ipv4.sin_addr.S_un.S_addr == 0) continue;
+            gateway = NetworkToIp(row.NextHop.Ipv4.sin_addr.S_un.S_addr);
+        } else if (family == AF_INET6) {
+            if (IsUnspecifiedIn6(row.NextHop.Ipv6.sin6_addr)) continue;
+            gateway = NetworkToIp6(row.NextHop.Ipv6.sin6_addr);
+        } else {
+            continue;
+        }
         if (!best.found || row.Metric < best.metric) {
             best.found = true;
             best.ifIndex = static_cast<uint32_t>(row.InterfaceIndex);
-            best.gateway = NetworkToIp(row.NextHop.Ipv4.sin_addr.S_un.S_addr);
+            best.gateway = gateway;
             best.metric = row.Metric;
         }
     }
@@ -1821,17 +1863,31 @@ struct NeighborInfo {
     Mac6 mac{};
 };
 
-NeighborInfo QueryNeighbor(uint32_t ifIndex, const std::wstring& ip) {
+NeighborInfo QueryNeighbor(uint32_t ifIndex, const std::wstring& ip, uint16_t family = AF_INET) {
     NeighborInfo out;
-    const uint32_t target = IpToNetwork(ip);
+    in_addr target4{};
+    in6_addr target6{};
+    if (family == AF_INET) {
+        target4.S_un.S_addr = IpToNetwork(ip);
+    } else if (family == AF_INET6) {
+        if (InetPtonW(AF_INET6, ip.c_str(), &target6) != 1) {
+            throw AppError("invalid IPv6 address", 1);
+        }
+    } else {
+        throw AppError("unsupported address family", 1);
+    }
     PMIB_IPNET_TABLE2 table = nullptr;
-    DWORD rc = GetIpNetTable2(AF_INET, &table);
+    DWORD rc = GetIpNetTable2(family, &table);
     if (rc != NO_ERROR) throw AppError(WideToUtf8(Win32ErrorText(L"GetIpNetTable2", rc)));
     for (ULONG i = 0; i < table->NumEntries; ++i) {
         const MIB_IPNET_ROW2& row = table->Table[i];
-        if (row.Address.si_family != AF_INET) continue;
+        if (row.Address.si_family != family) continue;
         if (static_cast<uint32_t>(row.InterfaceIndex) != ifIndex) continue;
-        if (row.Address.Ipv4.sin_addr.S_un.S_addr != target) continue;
+        if (family == AF_INET) {
+            if (row.Address.Ipv4.sin_addr.S_un.S_addr != target4.S_un.S_addr) continue;
+        } else {
+            if (std::memcmp(&row.Address.Ipv6.sin6_addr, &target6, sizeof(target6)) != 0) continue;
+        }
         if (row.PhysicalAddressLength != 6) continue;
         out.found = true;
         out.state = row.State;
@@ -1855,11 +1911,23 @@ std::wstring NeighborStateName(NL_NEIGHBOR_STATE state) {
     }
 }
 
-MIB_IPNET_ROW2 MakeNeighborRow(uint32_t ifIndex, const std::wstring& ip, const Mac6& mac) {
+MIB_IPNET_ROW2 MakeNeighborRow(uint32_t ifIndex, const std::wstring& ip, const Mac6& mac,
+                               uint16_t family = AF_INET) {
     MIB_IPNET_ROW2 row{};
-    row.Address.si_family = AF_INET;
-    row.Address.Ipv4.sin_family = AF_INET;
-    row.Address.Ipv4.sin_addr.S_un.S_addr = IpToNetwork(ip);
+    if (family == AF_INET) {
+        row.Address.si_family = AF_INET;
+        row.Address.Ipv4.sin_family = AF_INET;
+        row.Address.Ipv4.sin_addr.S_un.S_addr = IpToNetwork(ip);
+    } else if (family == AF_INET6) {
+        row.Address.si_family = AF_INET6;
+        row.Address.Ipv6.sin6_family = AF_INET6;
+        row.Address.Ipv6.sin6_scope_id = static_cast<ULONG>(ifIndex);
+        if (InetPtonW(AF_INET6, ip.c_str(), &row.Address.Ipv6.sin6_addr) != 1) {
+            throw AppError("invalid IPv6 address", 1);
+        }
+    } else {
+        throw AppError("unsupported address family", 1);
+    }
     row.InterfaceIndex = static_cast<NET_IFINDEX>(ifIndex);
     row.PhysicalAddressLength = 6;
     std::memcpy(row.PhysicalAddress, mac.data(), 6);
@@ -1882,47 +1950,73 @@ bool TriggerGatewayArp(uint32_t ifIndex, const std::wstring& gateway, Mac6* reso
     return false;
 }
 
+bool TriggerGatewayNeighbor(uint16_t family, uint32_t ifIndex, const std::wstring& gateway,
+                            Mac6* resolved) {
+    if (family == AF_INET) return TriggerGatewayArp(ifIndex, gateway, resolved);
+    if (family != AF_INET6) return false;
+    try {
+        MIB_IPNET_ROW2 row = MakeNeighborRow(ifIndex, gateway, Mac6{}, family);
+        row.PhysicalAddressLength = 0;
+        row.State = NlnsUnreachable;
+        const DWORD rc = ResolveIpNetEntry2(&row, nullptr);
+        if (rc != NO_ERROR) return false;
+        NeighborInfo n = QueryNeighbor(ifIndex, gateway, family);
+        if (n.found) {
+            if (resolved != nullptr) *resolved = n.mac;
+            return true;
+        }
+        if (row.PhysicalAddressLength == 6) {
+            if (resolved != nullptr) std::memcpy(resolved->data(), row.PhysicalAddress, 6);
+            return true;
+        }
+    } catch (const std::exception&) {
+    }
+    return false;
+}
+
 // Delete only the gateway neighbor entry (never flush the whole interface
-// neighbor cache, which can disrupt active connections). Falls back to an ARP
-// probe so a failed replace leaves a working dynamic entry behind.
-bool DeleteGatewayNeighborEntry(uint32_t ifIndex, const std::wstring& gateway, const Mac6& mac) {
-    MIB_IPNET_ROW2 row = MakeNeighborRow(ifIndex, gateway, mac);
+// neighbor cache, which can disrupt active connections). Falls back to a
+// neighbor resolution probe so a failed replace leaves a dynamic entry behind.
+bool DeleteGatewayNeighborEntry(uint32_t ifIndex, const std::wstring& gateway, const Mac6& mac,
+                                uint16_t family = AF_INET) {
+    MIB_IPNET_ROW2 row = MakeNeighborRow(ifIndex, gateway, mac, family);
     DWORD del = DeleteIpNetEntry2(&row);
     return del == NO_ERROR || del == ERROR_NOT_FOUND || del == ERROR_FILE_NOT_FOUND;
 }
 
-void AddStaticGatewayNeighbor(uint32_t ifIndex, const std::wstring& gateway, const Mac6& mac) {
+void AddStaticGatewayNeighbor(uint32_t ifIndex, const std::wstring& gateway, const Mac6& mac,
+                              uint16_t family = AF_INET) {
     // Safe replace: remove only the gateway row if present, then create the
     // permanent spoofed row. No whole-table flush / adapter reset is issued.
-    NeighborInfo cur = QueryNeighbor(ifIndex, gateway);
+    NeighborInfo cur = QueryNeighbor(ifIndex, gateway, family);
     if (cur.found) {
-        (void)DeleteGatewayNeighborEntry(ifIndex, gateway, cur.mac);
+        (void)DeleteGatewayNeighborEntry(ifIndex, gateway, cur.mac, family);
     }
-    MIB_IPNET_ROW2 row = MakeNeighborRow(ifIndex, gateway, mac);
+    MIB_IPNET_ROW2 row = MakeNeighborRow(ifIndex, gateway, mac, family);
     DWORD rc = CreateIpNetEntry2(&row);
     if (rc == ERROR_OBJECT_ALREADY_EXISTS || rc == ERROR_FILE_EXISTS) {
-        NeighborInfo again = QueryNeighbor(ifIndex, gateway);
-        if (again.found) (void)DeleteGatewayNeighborEntry(ifIndex, gateway, again.mac);
+        NeighborInfo again = QueryNeighbor(ifIndex, gateway, family);
+        if (again.found) (void)DeleteGatewayNeighborEntry(ifIndex, gateway, again.mac, family);
         rc = CreateIpNetEntry2(&row);
     }
     if (rc != NO_ERROR) {
-        // Safe fallback: restore a dynamic gateway entry by ARP probing.
-        (void)TriggerGatewayArp(ifIndex, gateway, nullptr);
+        // Safe fallback: restore a dynamic gateway entry by neighbor probing.
+        (void)TriggerGatewayNeighbor(family, ifIndex, gateway, nullptr);
         throw AppError(WideToUtf8(Win32ErrorText(L"CreateIpNetEntry2", rc)));
     }
 }
 
-// Remove our static spoofed entry (if present), then trigger ARP resolution of
-// the real gateway so a dynamic entry comes back. Only deletes when the cached
-// entry is actually our permanent spoof (never deletes an unrelated entry or
-// flushes the whole neighbor table).
+// Remove our static spoofed entry (if present), then trigger neighbor
+// resolution of the real gateway so a dynamic entry comes back. Only deletes
+// when the cached entry is actually our permanent spoof (never deletes an
+// unrelated entry or flushes the whole neighbor table).
 void RemoveStaticGatewayNeighbor(uint32_t ifIndex, const std::wstring& gateway, const Mac6& mac,
-                                 std::wstring* note) {
-    NeighborInfo cur = QueryNeighbor(ifIndex, gateway);
+                                 std::wstring* note, uint16_t family = AF_INET) {
+    NeighborInfo cur = QueryNeighbor(ifIndex, gateway, family);
     // Only delete our exact permanent spoof row; never remove an unrelated
     // dynamic/static gateway entry if apply was skipped or nobody installed it.
     if (cur.found && cur.state == NlnsPermanent && cur.mac == mac) {
-        MIB_IPNET_ROW2 delRow = MakeNeighborRow(ifIndex, gateway, mac);
+        MIB_IPNET_ROW2 delRow = MakeNeighborRow(ifIndex, gateway, mac, family);
         DWORD del = DeleteIpNetEntry2(&delRow);
         if (del != NO_ERROR && del != ERROR_NOT_FOUND && del != ERROR_FILE_NOT_FOUND) {
             if (note != nullptr) {
@@ -1932,22 +2026,22 @@ void RemoveStaticGatewayNeighbor(uint32_t ifIndex, const std::wstring& gateway, 
     } else {
         if (note != nullptr) *note += L" spoof_entry_not_present=True;";
     }
-    if (TriggerGatewayArp(ifIndex, gateway, nullptr)) {
-        if (note != nullptr) *note += L" gateway_arp_reresolved=True;";
+    if (TriggerGatewayNeighbor(family, ifIndex, gateway, nullptr)) {
+        if (note != nullptr) *note += L" gateway_neighbor_reresolved=True;";
     } else if (note != nullptr) {
-        *note += L" gateway_arp_reresolved=False (entry re-resolves on traffic);";
+        *note += L" gateway_neighbor_reresolved=False (entry re-resolves on traffic);";
     }
 }
 
 // Restore an original permanent neighbor entry exactly when apply captured one.
 bool RestoreStaticGatewayNeighbor(uint32_t ifIndex, const std::wstring& gateway, const Mac6& mac,
-                                  std::wstring* note) {
-    NeighborInfo cur = QueryNeighbor(ifIndex, gateway);
-    if (cur.found) (void)DeleteGatewayNeighborEntry(ifIndex, gateway, cur.mac);
-    MIB_IPNET_ROW2 row = MakeNeighborRow(ifIndex, gateway, mac);
+                                  std::wstring* note, uint16_t family = AF_INET) {
+    NeighborInfo cur = QueryNeighbor(ifIndex, gateway, family);
+    if (cur.found) (void)DeleteGatewayNeighborEntry(ifIndex, gateway, cur.mac, family);
+    MIB_IPNET_ROW2 row = MakeNeighborRow(ifIndex, gateway, mac, family);
     DWORD rc = CreateIpNetEntry2(&row);
     if (rc != NO_ERROR) {
-        (void)TriggerGatewayArp(ifIndex, gateway, nullptr);
+        (void)TriggerGatewayNeighbor(family, ifIndex, gateway, nullptr);
         if (note != nullptr) *note += L" original_static_restore=" + Win32Message(rc) + L";";
         return false;
     }
@@ -2667,6 +2761,7 @@ std::vector<std::wstring> EnumerateFixedNtfsDrives() {
 
 struct ArpChange {
     bool enabled = false;
+    uint16_t family = AF_INET;
     uint32_t ifIndex = 0;
     std::wstring gateway;
     bool oldFound = false;
@@ -6392,6 +6487,7 @@ struct Plan {
     std::vector<VolumeChange> volumes;
     std::vector<FileChange> files;
     ArpChange arp;
+    ArpChange arp6;
     std::wstring arpSkipReason;
     int tpmEkCertEntries = 0;
     bool tpmEkPubPlanned = false;
@@ -9981,30 +10077,41 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
     }
 
     if (!options.skipArp) {
-        // Default-safe ARP: derive and stage the gateway neighbor entry when a
-        // live IPv4 default route exists, otherwise skip without failing the
-        // rest of apply. The mutation itself is verified/fallback-guarded in
-        // CmdApply and re-applied by scrub-net after reboot.
-        try {
-            RouteInfo route = FindDefaultRoute();
-            if (!route.found) {
-                plan.arpSkipReason = L"no_default_route";
-            } else {
-                (void)IpToNetwork(route.gateway);
-                NeighborInfo current = QueryNeighbor(route.ifIndex, route.gateway);
-                plan.arp.enabled = true;
-                plan.arp.ifIndex = route.ifIndex;
-                plan.arp.gateway = route.gateway;
-                plan.arp.oldFound = current.found;
-                if (current.found) {
-                    plan.arp.oldState = current.state;
-                    plan.arp.oldMac = current.mac;
+        // Default-safe IPv4 + IPv6 neighbor spoof: derive and stage the gateway
+        // neighbor entry per family when a live default route exists, otherwise
+        // skip that family (or all) without failing the rest of apply. The
+        // mutation itself is verified/fallback-guarded in CmdApply and
+        // re-applied by scrub-net after reboot.
+        bool anyPlanned = false;
+        bool queryFailed = false;
+        for (uint16_t family : {static_cast<uint16_t>(AF_INET), static_cast<uint16_t>(AF_INET6)}) {
+            ArpChange* target = (family == AF_INET) ? &plan.arp : &plan.arp6;
+            try {
+                RouteInfo route = FindDefaultRoute(family);
+                if (!route.found) continue;
+                if (!ValidateGatewayAddress(family, route.gateway)) {
+                    queryFailed = true;
+                    continue;
                 }
-                plan.arp.newMac = arpSpoofMac;
+                NeighborInfo current = QueryNeighbor(route.ifIndex, route.gateway, family);
+                target->enabled = true;
+                target->family = family;
+                target->ifIndex = route.ifIndex;
+                target->gateway = route.gateway;
+                target->oldFound = current.found;
+                if (current.found) {
+                    target->oldState = current.state;
+                    target->oldMac = current.mac;
+                }
+                target->newMac = arpSpoofMac;
+                anyPlanned = true;
+            } catch (const std::exception&) {
+                *target = ArpChange();
+                queryFailed = true;
             }
-        } catch (const std::exception&) {
-            plan.arp = ArpChange();
-            plan.arpSkipReason = L"net_query_failed";
+        }
+        if (!anyPlanned) {
+            plan.arpSkipReason = queryFailed ? L"net_query_failed" : L"no_default_route";
         }
     }
     return plan;
@@ -10093,6 +10200,15 @@ std::vector<JournalRec> PlanToRecords(const Plan& plan) {
         rec.b = plan.arp.gateway;
         rec.c = FormatMac(plan.arp.newMac);
         rec.data = EncodeArpOriginal(plan.arp.oldFound, plan.arp.oldState, plan.arp.oldMac);
+        recs.push_back(std::move(rec));
+    }
+    if (plan.arp6.enabled) {
+        JournalRec rec;
+        rec.kind = RecKind::Arp;
+        rec.a = std::to_wstring(plan.arp6.ifIndex);
+        rec.b = plan.arp6.gateway;
+        rec.c = FormatMac(plan.arp6.newMac);
+        rec.data = EncodeArpOriginal(plan.arp6.oldFound, plan.arp6.oldState, plan.arp6.oldMac);
         recs.push_back(std::move(rec));
     }
     return recs;
@@ -10223,13 +10339,17 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                 NL_NEIGHBOR_STATE oldState = NlnsUnreachable;
                 Mac6 oldMac{};
                 DecodeArpOriginal(rec.data, oldFound, oldState, oldMac);
+                const uint16_t family = GatewayFamilyFromText(rec.b);
                 std::wstring note;
                 if (oldFound && oldState == NlnsPermanent) {
-                    RestoreStaticGatewayNeighbor(static_cast<uint32_t>(ifIndex), rec.b, oldMac, &note);
+                    RestoreStaticGatewayNeighbor(static_cast<uint32_t>(ifIndex), rec.b, oldMac, &note,
+                                                 family);
                 } else {
-                    RemoveStaticGatewayNeighbor(static_cast<uint32_t>(ifIndex), rec.b, mac, &note);
+                    RemoveStaticGatewayNeighbor(static_cast<uint32_t>(ifIndex), rec.b, mac, &note,
+                                                family);
                 }
                 Print(L"restore arp: ifIndex " + rec.a +
+                      L" family=" + std::wstring(family == AF_INET6 ? L"ipv6" : L"ipv4") +
                       L" spoof_entry_removed=True;" + note);
             }
         } catch (const std::exception& exc) {
@@ -10450,27 +10570,33 @@ int CmdApply(const ApplyOptions& options) {
                   FormatSerial64(volume.newSerial) + L" (both verified; takes effect after reboot; original hidden)");
             tick();
         }
-        if (plan.arp.enabled) {
+        for (const ArpChange* arpChange : {&plan.arp, &plan.arp6}) {
+            if (!arpChange->enabled) continue;
+            const wchar_t* familyName = arpChange->family == AF_INET6 ? L"ipv6" : L"ipv4";
             bool arpOk = false;
             std::wstring arpReason;
             try {
                 // Re-check the route immediately before mutating: if it moved
                 // between planning and apply, or create/verify fails, skip with
                 // a safe dynamic fallback instead of failing the whole layer.
-                RouteInfo now = FindDefaultRoute();
-                if (!now.found || now.ifIndex != plan.arp.ifIndex ||
-                    now.gateway != plan.arp.gateway) {
+                RouteInfo now = FindDefaultRoute(arpChange->family);
+                if (!now.found || now.ifIndex != arpChange->ifIndex ||
+                    now.gateway != arpChange->gateway) {
                     arpReason = L"route_changed";
                 } else {
-                    AddStaticGatewayNeighbor(plan.arp.ifIndex, plan.arp.gateway, plan.arp.newMac);
-                    NeighborInfo check = QueryNeighbor(plan.arp.ifIndex, plan.arp.gateway);
-                    if (check.found && check.state == NlnsPermanent && check.mac == plan.arp.newMac) {
+                    AddStaticGatewayNeighbor(arpChange->ifIndex, arpChange->gateway,
+                                             arpChange->newMac, arpChange->family);
+                    NeighborInfo check =
+                        QueryNeighbor(arpChange->ifIndex, arpChange->gateway, arpChange->family);
+                    if (check.found && check.state == NlnsPermanent &&
+                        check.mac == arpChange->newMac) {
                         arpOk = true;
                     } else {
                         arpReason = L"verify_failed";
                         try {
-                            RemoveStaticGatewayNeighbor(plan.arp.ifIndex, plan.arp.gateway,
-                                                        plan.arp.newMac, nullptr);
+                            RemoveStaticGatewayNeighbor(arpChange->ifIndex, arpChange->gateway,
+                                                        arpChange->newMac, nullptr,
+                                                        arpChange->family);
                         } catch (const std::exception&) {
                         }
                     }
@@ -10478,18 +10604,21 @@ int CmdApply(const ApplyOptions& options) {
             } catch (const std::exception&) {
                 arpReason = L"apply_failed";
                 try {
-                    RemoveStaticGatewayNeighbor(plan.arp.ifIndex, plan.arp.gateway,
-                                                plan.arp.newMac, nullptr);
+                    RemoveStaticGatewayNeighbor(arpChange->ifIndex, arpChange->gateway,
+                                                arpChange->newMac, nullptr,
+                                                arpChange->family);
                 } catch (const std::exception&) {
                 }
             }
             if (arpOk) {
-                Print(L"arp: ifIndex " + std::to_wstring(plan.arp.ifIndex) +
+                Print(L"arp: family=" + std::wstring(familyName) + L" ifIndex " +
+                      std::to_wstring(arpChange->ifIndex) +
                       L" static_gateway_entry=set permanent=True old_state=" +
-                      NeighborStateName(plan.arp.oldState) +
+                      NeighborStateName(arpChange->oldState) +
                       L" (per-boot; scrub-net reapplies it)");
             } else {
-                Print(L"arp: skipped (safe fallback: " + arpReason + L")");
+                Print(L"arp: family=" + std::wstring(familyName) +
+                      L" skipped (safe fallback: " + arpReason + L")");
             }
             tick();
         }
@@ -11817,48 +11946,61 @@ int CmdScrubNet(bool quiet) {
     // Re-apply the journaled static gateway neighbor after reboot (neighbor
     // cache is volatile). Only when the current default route still matches
     // the journaled ifIndex+gateway; otherwise skip safely (no disruption).
-    int arpReapplied = 0, arpAlready = 0, arpSkipped = 0;
+    int arpReapplied = 0, arp6Reapplied = 0, arpAlready = 0, arpSkipped = 0;
     if (haveJournal) {
-        RouteInfo route;
-        bool routeOk = false;
-        try {
-            route = FindDefaultRoute();
-            routeOk = route.found;
-        } catch (const std::exception&) {
-            routeOk = false;
-        }
+        std::map<uint16_t, RouteInfo> routes;
+        std::map<uint16_t, bool> routeOk;
         for (const JournalRec& rec : journal.recs) {
             if (rec.kind != RecKind::Arp) continue;
+            const uint16_t family = GatewayFamilyFromText(rec.b);
+            if (routeOk.find(family) == routeOk.end()) {
+                RouteInfo r;
+                bool ok = false;
+                try {
+                    r = FindDefaultRoute(family);
+                    ok = r.found;
+                } catch (const std::exception&) {
+                    ok = false;
+                }
+                routes[family] = r;
+                routeOk[family] = ok;
+            }
+            const RouteInfo& route = routes[family];
             uint64_t recIf = 0;
             bool parsable = true;
             try { recIf = ParseUint64(rec.a); } catch (const std::exception&) { parsable = false; }
             Mac6 spoof{};
             if (!parsable || recIf > 0xFFFFFFFFULL) { arpSkipped++; continue; }
             try { spoof = ParseMac(rec.c); } catch (const std::exception&) { arpSkipped++; continue; }
-            if (!routeOk || route.ifIndex != static_cast<uint32_t>(recIf) ||
+            if (!routeOk[family] || route.ifIndex != static_cast<uint32_t>(recIf) ||
                 route.gateway != rec.b) {
                 arpSkipped++;
                 continue;
             }
             try {
-                NeighborInfo cur = QueryNeighbor(route.ifIndex, route.gateway);
+                NeighborInfo cur = QueryNeighbor(route.ifIndex, route.gateway, family);
                 if (cur.found && cur.state == NlnsPermanent && cur.mac == spoof) {
                     arpAlready++;
                     continue;
                 }
-                AddStaticGatewayNeighbor(route.ifIndex, route.gateway, spoof);
-                NeighborInfo check = QueryNeighbor(route.ifIndex, route.gateway);
+                AddStaticGatewayNeighbor(route.ifIndex, route.gateway, spoof, family);
+                NeighborInfo check = QueryNeighbor(route.ifIndex, route.gateway, family);
                 if (check.found && check.state == NlnsPermanent && check.mac == spoof) {
                     arpReapplied++;
+                    if (family == AF_INET6) arp6Reapplied++;
                 } else {
                     arpSkipped++;
-                    try { RemoveStaticGatewayNeighbor(route.ifIndex, route.gateway, spoof, nullptr); }
-                    catch (const std::exception&) {}
+                    try {
+                        RemoveStaticGatewayNeighbor(route.ifIndex, route.gateway, spoof, nullptr,
+                                                    family);
+                    } catch (const std::exception&) {}
                 }
             } catch (const std::exception&) {
                 arpSkipped++;
-                try { RemoveStaticGatewayNeighbor(route.ifIndex, route.gateway, spoof, nullptr); }
-                catch (const std::exception&) {}
+                try {
+                    RemoveStaticGatewayNeighbor(route.ifIndex, route.gateway, spoof, nullptr,
+                                                family);
+                } catch (const std::exception&) {}
             }
         }
     }
@@ -12241,6 +12383,7 @@ int CmdScrubNet(bool quiet) {
               L" nic_default_updated=" + std::to_wstring(nicDefaultUpdated) +
               L" duid_updated=" + std::to_wstring(duidUpdated) +
               L" arp_reapplied=" + std::to_wstring(arpReapplied) +
+              L" arp6_reapplied=" + std::to_wstring(arp6Reapplied) +
               L" arp_already_ok=" + std::to_wstring(arpAlready) +
               L" arp_skipped=" + std::to_wstring(arpSkipped) +
               L" sig_gw_updated=" + std::to_wstring(sigGwUpdated) +
@@ -13305,6 +13448,14 @@ int CmdSelftest() {
                   !DecodeArpOriginal(Bytes{}, arpFound, arpState, arpDecoded) && !arpFound &&
                   !DecodeArpOriginal(Bytes{1, 2}, arpFound, arpState, arpDecoded),
               "arp journal original absent/legacy safe");
+        check(GatewayFamilyFromText(L"192.168.1.1") == AF_INET &&
+                  GatewayFamilyFromText(L"2001:db8::1") == AF_INET6,
+              "arp family inference ipv4/ipv6");
+        check(ValidateGatewayAddress(AF_INET, L"192.168.1.1") &&
+                  ValidateGatewayAddress(AF_INET6, L"2001:db8::1") &&
+                  !ValidateGatewayAddress(AF_INET, L"2001:db8::1") &&
+                  !ValidateGatewayAddress(AF_INET6, L"not-an-ip"),
+              "arp gateway validation family aware");
         JournalFile arpJournal;
         JournalRec arpRec;
         arpRec.kind = RecKind::Arp;
@@ -14699,7 +14850,7 @@ void PrintHelp() {
     Print(L"      Read-only report of current identifiers, journal, gateway neighbor and");
     Print(L"      NDIS cached PermanentAddress residual counts/booleans (never raw MACs).");
     Print(L"  CfgCtl.exe scrub-net [--quiet]");
-    Print(L"      Idempotently align ARP gateway neighbor (route-matched), DHCP gateway");
+    Print(L"      Idempotently align IPv4/IPv6 ARP gateway neighbors (route-matched), DHCP gateway");
     Print(L"      MAC/DNS cache, static DNS Domain/SearchList, OneSettings deviceid,");
     Print(L"      NDI NetworkAddress default, DHCPv6 DUID, NetworkList signature MAC/");
     Print(L"      DNS suffix, NIC PnP, GPU VBIOS/registry, CPU, activation/licensing");

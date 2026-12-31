@@ -528,8 +528,10 @@ The post-5.0.1 follow-up covers remaining safe locally-spoofable network and
 monitor residuals without changing the version defaults (`5.0.1`) or claiming
 new hardware validation:
 
-- **ARP/gateway default**: kaspoof apply/repair no longer pass `--skip-arp`.
-  CfgCtl safely plans/skips when no IPv4 default route exists, replaces only
+- **ARP/gateway default (IPv4 + IPv6)**: kaspoof apply/repair no longer pass
+  `--skip-arp`. CfgCtl handles v4 and v6 default-gateway neighbors safely
+  (per-family route check, `ResolveIpNetEntry2` IPv6 fallback, journaled
+  restore, `scrub-net` reapply; consistency checks `arp.*`/`arp6.*`). It plans/skips when no default route exists, replaces only
   the gateway neighbor row (no full interface cache flush), verifies the
   static spoof, falls back to dynamic ARP on failure, and journals original
   neighbor state/MAC so restore restores an original permanent row or removes
@@ -552,8 +554,10 @@ new hardware validation:
   `Domain`/`SearchList` (Tcpip/Tcpip6 global+interfaces) are journaled+derived
   at apply; scrub-net re-derives them, all reachable OneSettings `deviceid`
   copies (native+WOW6432Node), DUID copies, newly created NetworkList
-  profiles (derived UUID/name/date + signature ProfileGuid/Description/
-  FirstNetwork repoint) and signature `DnsSuffix`/active gateway MAC. New
+  saved profiles (derived UUID/name/date + signature ProfileGuid/Description/
+  FirstNetwork repoint) and signature `DnsSuffix`/active gateway MAC;
+  consistency checks active profile GUID v4/derived name, signature gateway
+  global-unicast/derived suffix. Interface GUID remains binding residual. New
   persistent boot-scrub values
   are write-ahead journaled (original or ABSENT) before mutation; volatile
   DHCP caches keep idempotent alignment.
@@ -571,15 +575,25 @@ new hardware validation:
   `BD_ADDR`/NDIS permanent MAC remain hardware/firmware residuals.
 - **Monitor EDID/display-miniport/kernel PnP + Name/Serial descriptors**:
   all block-0 0xFC Name / 0xFF Serial descriptors are collected and replaced;
-  journal stores original names/serials/serial text; `reapply` re-applies
+  plausibility requires registered PNP code, valid non-zero/non-FFFF product,
+  numeric+text serial changed together (text derives from new numeric serial),
+  allowed week/year and valid checksum; journal stores original
+  names/serials/serial text; `reapply` re-applies
   EDID/EDID_OVERRIDE from the journal when PnP resets them (skipping a changed
   monitor), and status/apply/preview print hashes/booleans only. Consistency
-  verifies journal-derived EDID equality, Name descriptor matches derived
-  hwid, Serial descriptor matches journal text, and no original
+  verifies live EDID plausibility (registered mfg/product/week/year/checksum),
+  journal-derived EDID equality, numeric+text serial changed together, Name
+  descriptor matches derived hwid, Serial descriptor matches journal text, and no original
   hwid/name/serial tokens remain in active Enum\DISPLAY/Device Parameters/
   monitor class keys. Live display-miniport/kernel `PNPDeviceID`, active
   `Enum\DISPLAY\<hwid>\<instance>` key paths, EDID extension blocks and other
   descriptor tags remain documented residuals.
+- **FACEIT/HWID-Privacy alignment**: IPv4+IPv6 neighbor entries, saved-network
+  profile GUID + gateway MAC, profile/interface-adjacent GUID copies, NIC
+  descriptive/current MAC surfaces, DUID, OneSettings and live EDID
+  plausibility/Name/Serial are covered; live NDIS OID/permanent MAC, interface
+  GUID rotation, Bluetooth radio BD_ADDR and display-miniport/kernel PnP IDs
+  remain hardware/firmware/bus residuals with exact reasons documented.
 - **Host tests**: `PYTHONPATH=src python3 -m pytest -q` passes (including the
   new `tests/test_network_monitor_residual_contract.py` and CfgCtl selftest
   source vectors). Real-hardware validation of this follow-up is pending/not

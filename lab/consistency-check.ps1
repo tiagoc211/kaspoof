@@ -817,6 +817,7 @@ function Normalize-NetGuid([string]$g) {
 function Test-DerivedDnsSuffix([string]$s) {
     return ([string]$s -match '^home-[0-9a-f]{6}\.lan$')
 }
+$script:EdidVendors = @('AUO', 'BOE', 'LGD', 'CMN', 'IVO', 'CSO', 'SHP', 'SDC', 'HWP', 'LEN', 'DEL', 'ACR', 'ACI', 'AUS', 'PAN', 'HKC', 'TCL', 'XMI', 'VSC', 'MSI')
 function Get-EdidDescriptors([byte[]]$b, [int]$tag) {
     $list = @()
     if ($null -eq $b -or $b.Length -lt 128) { return @() }
@@ -1795,11 +1796,25 @@ try {
             $prod = [int]$edid[10] -bor ([int]$edid[11] -shl 8)
             $expHwid = $mfg + ('{0:X4}' -f $prod)
             $week = [int]$edid[16]; $year = 1990 + [int]$edid[17]
+            $weekOk = ($week -eq 0 -or ($week -ge 1 -and $week -le 54) -or $week -eq 0xFF)
+            $yearOk = ($year -ge 1990 -and $year -le 2100)
             $dateOk = ($week -le 54 -and $year -ge 2000 -and $year -le 2100)
+            $mfgRegistered = ($script:EdidVendors -contains $mfg)
+            $prodValid = ($prod -ne 0 -and $prod -ne 0xFFFF)
+            $serNow = [uint64]$edid[12] -bor ([uint64]$edid[13] -shl 8) -bor ([uint64]$edid[14] -shl 16) -bor ([uint64]$edid[15] -shl 24)
             Check ("monitor[" + $monIndex + "].edid.header") $hdrOk $true
             Check ("monitor[" + $monIndex + "].edid.checksum") $chkOk $true
             Check ("monitor[" + $monIndex + "].edid.mfgValid") $mfgOk $true
             Check ("monitor[" + $monIndex + "].edid.dateValid") $dateOk $true
+            if ($hasEdidJournal) {
+                Check ("monitor[" + $monIndex + "].edid.mfgRegistered") $mfgRegistered $true
+                Check ("monitor[" + $monIndex + "].edid.productValid") $prodValid $true
+                Check ("monitor[" + $monIndex + "].edid.weekValid") $weekOk $true
+                Check ("monitor[" + $monIndex + "].edid.yearValid") $yearOk $true
+            } else {
+                Write-Output ("INFO monitor[" + $monIndex + "].edid.plausibility mfg_registered=" + $mfgRegistered +
+                    " product_valid=" + $prodValid + " week_valid=" + $weekOk + " year_valid=" + $yearOk)
+            }
             # v4.5.12: scrubbed Enum\DISPLAY/class string values must agree with the
             # EDID-derived monitor hardware ID (no original id left in values).
             $pnpIds = @()
@@ -1865,6 +1880,9 @@ try {
                     }
                     if ($edMatch) { $monDerivedMatched++ }
                     Check ("monitor[" + $monIndex + "].edid.matchesJournalDerived") $edMatch $true
+                    if ($hasEdidJournal) {
+                        Check ("monitor[" + $monIndex + "].edid.serialNonZero") ($serNow -ne 0) $true
+                    }
                     $derNames = if ($derBlock) { @(Get-EdidDescriptors ([byte[]]$derBlock) 0xFC) } else { @() }
                     $derSerials = if ($derBlock) { @(Get-EdidDescriptors ([byte[]]$derBlock) 0xFF) } else { @() }
                     if ($derNames.Count -gt 0) {
@@ -1894,6 +1912,14 @@ try {
                                 ('{0:X4}' -f ([int]$ob[10] -bor ([int]$ob[11] -shl 8)))
                             $origNames = @(Get-EdidDescriptors ([byte[]]$ob) 0xFC)
                             $origSerials = @(Get-EdidDescriptors ([byte[]]$ob) 0xFF)
+                            $origSer = [uint64]$ob[12] -bor ([uint64]$ob[13] -shl 8) -bor ([uint64]$ob[14] -shl 16) -bor ([uint64]$ob[15] -shl 24)
+                            Check ("monitor[" + $monIndex + "].edid.serialChangedNumeric") ($serNow -ne 0 -and $serNow -ne $origSer) $true
+                            $serialTextChanged = $true
+                            foreach ($cs in @($curSerials)) {
+                                foreach ($os0 in @($origSerials)) { if ([string]$cs -ieq [string]$os0) { $serialTextChanged = $false } }
+                            }
+                            if ($origSerials.Count -gt 0 -and $curSerials.Count -eq 0) { $serialTextChanged = $false }
+                            Check ("monitor[" + $monIndex + "].edid.serialChangedText") $serialTextChanged $true
                             $keyPaths = @(
                                 'SYSTEM\CurrentControlSet\Enum\DISPLAY\' + $rel,
                                 'SYSTEM\CurrentControlSet\Enum\DISPLAY\' + [string]$dk.PSChildName,
@@ -1975,28 +2001,33 @@ foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { 
 # intentionally not attempted: renaming the binding GUID breaks miniport add.
 try {
     $cfgJournalActive = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
-    $defRoutes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-        Where-Object { $_.NextHop -and $_.NextHop -ne '0.0.0.0' } | Sort-Object RouteMetric, InterfaceMetric)
-    if ($defRoutes.Count -gt 0) {
-        $r0 = $defRoutes[0]
-        $nb = @(Get-NetNeighbor -AddressFamily IPv4 -IPAddress $r0.NextHop -InterfaceIndex $r0.ifIndex -ErrorAction SilentlyContinue | Select-Object -First 1)
-        if ($nb.Count -gt 0) {
-            $nbState = [string]$nb[0].State
-            $nbBits = Get-MacBits ([string]$nb[0].LinkLayerAddress)
-            Write-Output ("INFO arp.gateway_neighbor state=" + $nbState + " static=" + ($nbState -eq 'Permanent') +
-                " valid_unicast=" + [bool]($nbBits.global -or $nbBits.laa) + " global_unicast=" + $nbBits.global +
-                " active_journal=" + $cfgJournalActive)
-            if ($cfgJournalActive) {
-                Check 'arp.gateway_neighbor_static' ($nbState -eq 'Permanent') $true
-                Check 'arp.gateway_neighbor_unicast' ([bool]($nbBits.global -or $nbBits.laa)) $true
-                Check 'arp.gateway_neighbor_global_class' ([bool]$nbBits.global) $true
+    foreach ($fam in @('IPv4', 'IPv6')) {
+        $tag = if ($fam -eq 'IPv6') { 'arp6' } else { 'arp' }
+        $prefix = if ($fam -eq 'IPv6') { '::/0' } else { '0.0.0.0/0' }
+        $unspec = if ($fam -eq 'IPv6') { '::' } else { '0.0.0.0' }
+        $defRoutes = @(Get-NetRoute -AddressFamily $fam -DestinationPrefix $prefix -ErrorAction SilentlyContinue |
+            Where-Object { $_.NextHop -and $_.NextHop -ne $unspec } | Sort-Object RouteMetric, InterfaceMetric)
+        if ($defRoutes.Count -gt 0) {
+            $r0 = $defRoutes[0]
+            $nb = @(Get-NetNeighbor -AddressFamily $fam -IPAddress $r0.NextHop -InterfaceIndex $r0.ifIndex -ErrorAction SilentlyContinue | Select-Object -First 1)
+            if ($nb.Count -gt 0) {
+                $nbState = [string]$nb[0].State
+                $nbBits = Get-MacBits ([string]$nb[0].LinkLayerAddress)
+                Write-Output ("INFO " + $tag + ".gateway_neighbor state=" + $nbState + " static=" + ($nbState -eq 'Permanent') +
+                    " valid_unicast=" + [bool]($nbBits.global -or $nbBits.laa) + " global_unicast=" + $nbBits.global +
+                    " active_journal=" + $cfgJournalActive)
+                if ($cfgJournalActive) {
+                    Check ($tag + '.gateway_neighbor_static') ($nbState -eq 'Permanent') $true
+                    Check ($tag + '.gateway_neighbor_unicast') ([bool]($nbBits.global -or $nbBits.laa)) $true
+                    Check ($tag + '.gateway_neighbor_global_class') ([bool]$nbBits.global) $true
+                }
+            } elseif ($cfgJournalActive) {
+                Write-Output ("INFO " + $tag + ".gateway_neighbor state=absent active_journal=" + $cfgJournalActive)
+                Check ($tag + '.gateway_neighbor_present_when_active') $false $true
             }
-        } elseif ($cfgJournalActive) {
-            Write-Output ("INFO arp.gateway_neighbor state=absent active_journal=" + $cfgJournalActive)
-            Check 'arp.gateway_neighbor_present_when_active' $false $true
+        } else {
+            Write-Output ("INFO " + $tag + ".gateway_neighbor route=False active_journal=" + $cfgJournalActive)
         }
-    } else {
-        Write-Output ("INFO arp.gateway_neighbor route=False active_journal=" + $cfgJournalActive)
     }
     $guidRotated = $false
     foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Present' })) {
@@ -2039,6 +2070,7 @@ try {
 # ---------- NetworkList profiles / signatures ----------
 try {
     $nlBase = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList'
+    $nlActive = Test-Path -LiteralPath 'C:\ProgramData\OemCfg\cfg-journal.dat'
     $profiles = @{}
     $profileList = @()
     foreach ($pk in @(Get-ChildItem (Join-Path $nlBase 'Profiles') -ErrorAction SilentlyContinue | Sort-Object PSChildName)) {
@@ -2048,8 +2080,14 @@ try {
         $name = [string]$p.ProfileName
         $profiles[$key.ToLower()] = $p
         $profileList += $p
-        CheckBaseline ("netprof.profile[" + $profiles.Count + "].guidFormat") ($key -match '^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$') $true
-        if ($null -ne $p.Description) { CheckBaseline ("netprof.profile[" + $profiles.Count + "].name==desc") $name ([string]$p.Description) }
+        Check ("netprof.profile[" + $profiles.Count + "].guidFormat") ($key -match '^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$') $true
+        $keyCore = $key.Trim('{', '}')
+        $guidV4 = ($keyCore.Length -eq 36 -and $keyCore[14] -eq '4')
+        if ($nlActive) {
+            Check ("netprof.profile[" + $profiles.Count + "].guidVersion4") $guidV4 $true
+            Check ("netprof.profile[" + $profiles.Count + "].derivedName") ($name -match '^Network-[0-9A-F]{6}$') $true
+        }
+        if ($null -ne $p.Description) { Check ("netprof.profile[" + $profiles.Count + "].name==desc") $name ([string]$p.Description) }
         $createdOk = $false; $lastOk = $false; $orderOk = $false
         if ($p.DateCreated -is [byte[]] -and $p.DateCreated.Length -eq 16) {
             $cy = [BitConverter]::ToUInt16($p.DateCreated, 0); $cm = [BitConverter]::ToUInt16($p.DateCreated, 2); $cd = [BitConverter]::ToUInt16($p.DateCreated, 6)
@@ -2083,10 +2121,19 @@ try {
                 if ($null -ne $sp.FirstNetwork) { CheckBaseline ("netprof.sig[" + $sigIndex + "].firstNetwork==profileName") ([string]$sp.FirstNetwork) ([string]$linked.ProfileName) }
             }
             if ($sp.DefaultGatewayMac -is [byte[]] -and $sp.DefaultGatewayMac.Length -eq 6) {
-                $sigGateMacs += (($sp.DefaultGatewayMac | ForEach-Object { $_.ToString('x2') }) -join '')
+                $gwHexSig = (($sp.DefaultGatewayMac | ForEach-Object { $_.ToString('x2') }) -join '')
+                $sigGateMacs += $gwHexSig
+                if ($nlActive) {
+                    $sigGwBits = Get-MacBits $gwHexSig
+                    Check ("netprof.sig[" + $sigIndex + "].gatewayGlobalUnicast") ([bool]$sigGwBits.global) $true
+                }
             }
             if ($null -ne $sp.DnsSuffix -and ([string]$sp.DnsSuffix).Length -gt 0) {
-                $sigSuffixes += ([string]$sp.DnsSuffix).ToLower()
+                $sufLow = ([string]$sp.DnsSuffix).ToLower()
+                $sigSuffixes += $sufLow
+                if ($nlActive) {
+                    Check ("netprof.sig[" + $sigIndex + "].dnsSuffixDerived") (Test-DerivedDnsSuffix $sufLow) $true
+                }
             }
         }
     }

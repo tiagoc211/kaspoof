@@ -62,23 +62,43 @@ def test_arp_gateway_default_safe_apply_restore_and_scrub_contract() -> None:
     assert "DecodeArpOriginal(rec.data, oldFound, oldState, oldMac)" in cfg
     assert "RestoreStaticGatewayNeighbor" in cfg
     assert "RemoveStaticGatewayNeighbor" in cfg
-    # Scrub-net re-applies the volatile static entry only when route matches.
+    # IPv6 neighbor/ARP uses the same safe replace/verify/rollback journal path.
+    assert "GatewayFamilyFromText" in cfg
+    assert "ValidateGatewayAddress" in cfg
+    assert "FindDefaultRoute(uint16_t family = AF_INET)" in cfg
+    assert "QueryNeighbor(uint32_t ifIndex, const std::wstring& ip, uint16_t family = AF_INET)" in cfg
+    assert "ResolveIpNetEntry2" in cfg
+    assert "TriggerGatewayNeighbor" in cfg
+    assert "ArpChange arp6;" in cfg
+    assert "if (plan.arp6.enabled)" in cfg
+    assert "static_cast<uint16_t>(AF_INET6)" in cfg
+    assert "arp6_reapplied=" in cfg
+    # Scrub-net re-applies each volatile static entry only when its route matches.
     scrub = _block(cfg, "int CmdScrubNet(bool quiet)", "// ---------------------------------------------------------------------------\n// status (read-only)")
     assert "RecKind::Arp" in scrub
+    assert "GatewayFamilyFromText(rec.b)" in scrub
+    assert "FindDefaultRoute(family)" in scrub
     assert "route.ifIndex != static_cast<uint32_t>(recIf)" in scrub
     assert "route.gateway != rec.b" in scrub
-    assert "arpReapplied" in scrub and "arpSkipped" in scrub
-    assert "arp_reapplied=" in cfg and "arp_already_ok=" in cfg and "arp_skipped=" in cfg
+    assert "arpReapplied" in scrub and "arp6Reapplied" in scrub and "arpSkipped" in scrub
+    assert "arp_reapplied=" in cfg and "arp6_reapplied=" in cfg and "arp_already_ok=" in cfg and "arp_skipped=" in cfg
     # ARP output never prints raw gateway/MAC identifiers.
-    assert "FormatMac(plan.arp.newMac)" not in cfg[
-        cfg.index("if (plan.arp.enabled) {\n            bool arpOk") : cfg.index("if (failed) {")
-    ]
+    arp_out = cfg[cfg.index("for (const ArpChange* arpChange"):cfg.index("if (failed) {")]
+    assert "FormatMac(" not in arp_out
+    assert "arpChange->gateway" not in arp_out or "static_gateway_entry=set" in arp_out
     for label in (
         "arp journal original state roundtrip",
         "arp journal original absent/legacy safe",
         "journal reg record lookup ignores arp/keytree",
+        "arp family inference ipv4/ipv6",
+        "arp gateway validation family aware",
     ):
         assert label in cfg, label
+    cons = _read("lab/consistency-check.ps1")
+    assert "foreach ($fam in @('IPv4', 'IPv6'))" in cons
+    assert "'arp6.gateway_neighbor_static'" in cons or "($tag + '.gateway_neighbor_static')" in cons
+    assert "Get-NetRoute -AddressFamily $fam" in cons
+    assert "Get-NetNeighbor -AddressFamily $fam" in cons
 
 
 def test_dhcp_duid_networklist_dns_onesettings_race_contract() -> None:
@@ -99,6 +119,7 @@ def test_dhcp_duid_networklist_dns_onesettings_race_contract() -> None:
         "onesettings_updated=",
         "netprofiles_scrubbed=",
         "JournalHasKeyTreePath",
+        "writePersistent(sigPath, L\"ProfileGuid\"",
         "dns_updated=",
         "duid_updated=",
         "sig_suffix_updated=",
@@ -139,6 +160,11 @@ def test_dhcp_duid_networklist_dns_onesettings_race_contract() -> None:
         "network.onesettings",
         "network.onesettings.deviceId==telemetry",
         "Test-DerivedDnsSuffix",
+        "telemetry.sqm==onesettings",
+        "netprof.profile[\" + $profiles.Count + \"].guidVersion4",
+        "netprof.profile[\" + $profiles.Count + \"].derivedName",
+        "netprof.sig[\" + $sigIndex + \"].gatewayGlobalUnicast",
+        "netprof.sig[\" + $sigIndex + \"].dnsSuffixDerived",
     ):
         assert token in cons, token
 
@@ -221,6 +247,14 @@ def test_monitor_edid_descriptors_reapply_and_live_surface_contract() -> None:
         "origNames = @(Get-EdidTextDescriptors $origBlock 0xFC)",
         "origSerials = @(Get-EdidTextDescriptors $origBlock 0xFF)",
         "serialText = $der.serialText",
+        "mfg_registered=",
+        "product_valid=",
+        "week_valid=",
+        "year_valid=",
+        "serial_nonzero=",
+        "serialtext:$seed`:$($ser.ToString('x8'))",
+        "serialDescOrig",
+        "serialDescMissing",
         "edid_updated=",
         "override_updated=",
         "skipped_changed=",
@@ -250,6 +284,12 @@ def test_monitor_edid_descriptors_reapply_and_live_surface_contract() -> None:
         "Read-EdidJournalForCheck",
         "Get-EdidDescriptors",
         "monitor[\" + $monIndex + \"].edid.matchesJournalDerived",
+        "monitor[\" + $monIndex + \"].edid.mfgRegistered",
+        "monitor[\" + $monIndex + \"].edid.productValid",
+        "monitor[\" + $monIndex + \"].edid.weekValid",
+        "monitor[\" + $monIndex + \"].edid.yearValid",
+        "monitor[\" + $monIndex + \"].edid.serialChangedNumeric",
+        "monitor[\" + $monIndex + \"].edid.serialChangedText",
         "monitor[\" + $monIndex + \"].nameDescriptorMatchesHwid",
         "monitor[\" + $monIndex + \"].serialDescriptorMatchesJournal",
         "monitor[\" + $monIndex + \"].pnp.noOriginalTokens",
@@ -272,6 +312,7 @@ def test_docs_record_network_monitor_layer_and_residuals() -> None:
         assert "post-5.0.1" in low or "network/monitor" in low, name
         for token in (
             "arp",
+            "ipv6",
             "gateway",
             "interfaceguid",
             "netcfginstanceid",

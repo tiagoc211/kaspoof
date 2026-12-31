@@ -394,19 +394,22 @@ and monitor residual surfaces while keeping the two-phase manual flow, journal/
 restore/idempotent scrub and host-side validation only (no hardware/V5
 validation claim yet):
 
-- **ARP/gateway neighbor by default**: kaspoof apply/repair/plan no longer pass
-  `--skip-arp`. CfgCtl plans the gateway neighbor only when a live IPv4 default
-  route exists; no-route/query failures become a safe no-route fallback rather
-  than failing the whole layer. Apply replaces only the gateway neighbor row
-  (no whole-interface flush, no adapter reset), rechecks the current route,
-  verifies the permanent spoofed entry, and rolls back to a dynamic ARP probe
-  on create/verify failure. The journal records the original neighbor state/MAC
-  (opaque `ARP` record data) so restore either restores an original permanent
-  entry exactly or deletes only our spoofed permanent entry and re-resolves the
-  real gateway by ARP. `scrub-net`/`OemCfgNetScrub` re-applies the volatile
-  static entry after reboot only when the current default route ifIndex+gateway
-  still match the journal (otherwise safe skip). Output prints booleans/states
-  only, never raw gateway/MAC values.
+- **ARP/gateway neighbor by default (IPv4 + IPv6)**: kaspoof apply/repair/plan no longer pass
+  `--skip-arp`. CfgCtl plans IPv4 and IPv6 default-gateway neighbor entries when
+  a live default route exists per family; no-route/query failures become a safe
+  per-family fallback rather than failing the whole layer. IPv6 uses
+  `ResolveIpNetEntry2` fallback and the same journaled original-state/restore
+  path; consistency validates both families (`arp.*`, `arp6.*`). Apply replaces
+  only the gateway neighbor row (no whole-interface flush, no adapter reset),
+  rechecks the current route, verifies the permanent spoofed entry, and rolls
+  back to a dynamic ARP/neighbor probe on create/verify failure. The journal
+  records the original neighbor state/MAC (opaque `ARP` record data) so restore
+  either restores an original permanent entry exactly or deletes only our
+  spoofed permanent entry and re-resolves the real gateway. `scrub-net`/
+  `OemCfgNetScrub` re-applies each volatile static entry after reboot only when
+  the current default route for that family still matches the journaled
+  ifIndex+gateway (otherwise safe skip). Output prints booleans/states only,
+  never raw gateway/MAC values.
 - **Adapter InterfaceGuid/NetCfgInstanceId**: safe rotation remains NOT
   attempted. Renaming the binding GUID/class `NetCfgInstanceId` requires a full
   PnP reference sweep and breaks NDIS miniport add after reboot (adapter
@@ -425,9 +428,12 @@ validation claim yet):
   journals and derives static DNS `Domain`/`SearchList` values (global and
   per-interface Tcpip/Tcpip6) alongside DUID and OneSettings; `scrub-net`
   re-derives static DNS, all reachable OneSettings `deviceid` copies (including
-  WOW6432Node), DUID global/per-interface copies, and any newly created
+  WOW6432Node), DUID global/per-interface copies, and any newly created saved
   NetworkList profiles (derived UUID/name/date + signature ProfileGuid/Description/
-  FirstNetwork repoint) and signature `DnsSuffix`/active gateway `DefaultGatewayMac`.
+  FirstNetwork repoint) and signature `DnsSuffix`/active gateway
+  `DefaultGatewayMac`; active consistency checks profile GUID version 4/derived
+  name, signature gateway global-unicast and derived DNS suffix. Interface GUID
+  remains binding-protected residual (profile GUIDs/MAC/DHCP/DNS are spoofed).
   Boot-time persistent mutations discovered after apply are write-ahead
   appended to the DPAPI journal before the first write so restore still
   recovers the exact original/absent state; volatile DHCP caches remain
@@ -452,17 +458,28 @@ validation claim yet):
   residual (Bluetooth radio BD_ADDR/permanent NDIS MAC are hardware backed).
 - **Monitor EDID/display-miniport/kernel PnP + Name/Serial descriptors**:
   `edid-override.ps1` collects all block-0 0xFC Name and 0xFF Serial
-  descriptors (replacing every one, not just the first), journals original
+  descriptors (replacing every one, not just the first), enforces EDID
+  plausibility (registered PNP code, valid non-zero/non-FFFF product code,
+  numeric and 0xFF text serial changed together from the new numeric serial,
+  week in 0/1..54/0xFF, valid year, recomputed checksum), journals original
   names/serials plus derived serial text, and `reapply` now idempotently
   restores EDID/EDID_OVERRIDE from the journal when Windows/PnP resets them,
   while leaving a mismatched/changed monitor EDID untouched. Status/apply/
   preview emit hashes, lengths and booleans instead of raw monitor identifiers.
-  Consistency checks journal-derived EDID equality, Name descriptor matches
-  derived hwid, Serial descriptor matches journal, and absence of original
-  hwid/name/serial tokens in active Enum\DISPLAY/Device Parameters/monitor class
-  keys. Live display-miniport/kernel `PNPDeviceID` and active
+  Consistency checks live EDID plausibility (registered mfg/product/week/year/
+  checksum), journal-derived EDID equality, numeric+text serial changed
+  together, Name descriptor matches derived hwid, Serial descriptor matches
+  journal, and absence of original hwid/name/serial tokens in active
+  Enum\DISPLAY/Device Parameters/monitor class keys. Live display-miniport/kernel `PNPDeviceID` and active
   `Enum\DISPLAY\<hwid>\<instance>` key paths remain hardware/bus-enumerated
   residuals; EDID extension blocks and other descriptor tags stay untouched.
+- **FACEIT/HWID-Privacy surface alignment**: covers IPv4+IPv6 neighbor
+  entries, saved-network profile GUID + gateway MAC, profile/interface-adjacent
+  registry GUID copies, NIC descriptive/current MAC names and registry ID
+  copies, DHCPv6 DUID, OneSettings, and live EDID plausibility/Name/Serial
+  descriptors. Live NDIS OID/permanent MAC corroboration, interface GUID
+  rotation, Bluetooth radio BD_ADDR and display-miniport/kernel PnP IDs remain
+  hardware/firmware/bus-backed residuals with exact reasons documented.
 - **Host tests**: `tests/test_network_monitor_residual_contract.py` plus
   existing contract suites pass; no real-machine identifiers are printed in
   output/logs/tests. Hardware validation of this follow-up remains pending.

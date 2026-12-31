@@ -17,7 +17,7 @@
 #   hwidlab/edid/v1/product:<seed>:<orig product hex4>:<i>
 #   hwidlab/edid/v1/serial:<seed>:<orig serial hex8>:<i>
 #   hwidlab/edid/v1/date:<seed>
-#   hwidlab/edid/v1/serialtext:<seed>:<orig serial hex8>
+#   hwidlab/edid/v1/serialtext:<seed>:<new serial hex8>[:<try>]
 #
 # Writes (block 0 = value "0", REG_BINARY 128 bytes):
 #   Control\Class\{4d36e96e-...}\<NNNN>\EDID_OVERRIDE      (HKR = the device's driver/hardware key,
@@ -60,6 +60,11 @@
 #     journal when PnP resets them (skips a changed/replaced monitor EDID), so
 #     the live display path recovers after boot. Status/apply/preview emit
 #     hashes/lengths/booleans only (never raw mfg/product/serial/name text).
+#     Plausibility enforced: vendor is a registered PNP code and differs from
+#     original, product code is non-zero/non-FFFF and differs, numeric serial
+#     is non-zero/changed, numeric and 0xFF text serial are derived/changed
+#     together (text derives from the NEW numeric serial and avoids original
+#     text), week is in 0/1..54/0xFF, year is valid, and checksum is recomputed.
 #     Live display-miniport/kernel PNPDeviceID, active Enum\DISPLAY key path,
 #     extension blocks and other descriptor tags remain residual.
 #
@@ -595,27 +600,36 @@ function New-DerivedBlock([byte[]]$orig, [string]$seed) {
     $omfg = ConvertFrom-Pnp $orig[8] $orig[9]
     $oprod = [int]$orig[10] -bor ([int]$orig[11] -shl 8)
     $oser = [uint64]$orig[12] -bor ([uint64]$orig[13] -shl 8) -bor ([uint64]$orig[14] -shl 16) -bor ([uint64]$orig[15] -shl 24)
-    # vendor
+    $origSerialTexts = @(Get-EdidTextDescriptors $orig 0xFF)
+    # vendor: only registered PNP codes, always different from original
     $vi = [int]((Get-U32 (Get-Sha ("hwidlab/edid/v1/vendor:$seed`:$omfg"))) % $Vendors.Count)
     if ($Vendors[$vi] -eq $omfg) { $vi = ($vi + 1) % $Vendors.Count }
     $mfg = $Vendors[$vi]
     $m = ConvertTo-Pnp $mfg
     $b[8] = [byte](($m -shr 8) -band 0xFF); $b[9] = [byte]($m -band 0xFF)
-    # product code
+    # product code: valid non-zero/non-FFFF and always different from original
     $prod = 0
     for ($i = 0; $i -lt 64; $i++) {
         $prod = [int]((Get-U32 (Get-Sha ("hwidlab/edid/v1/product:$seed`:$($oprod.ToString('x4'))`:$i"))) -band 0xFFFF)
         if ($prod -ne 0 -and $prod -ne 0xFFFF -and $prod -ne $oprod) { break }
     }
+    if ($prod -eq 0 -or $prod -eq 0xFFFF -or $prod -eq $oprod) {
+        $prod = 1
+        while ($prod -eq $oprod -or $prod -eq 0xFFFF -or $prod -eq 0) { $prod = ($prod + 1) -band 0xFFFF }
+    }
     $b[10] = [byte]($prod -band 0xFF); $b[11] = [byte](($prod -shr 8) -band 0xFF)
-    # serial number
+    # numeric serial: non-zero and always different from original
     $ser = [uint64]0
     for ($i = 0; $i -lt 64; $i++) {
         $ser = Get-U32 (Get-Sha ("hwidlab/edid/v1/serial:$seed`:$($oser.ToString('x8'))`:$i"))
         if ($ser -ne 0 -and $ser -ne $oser) { break }
     }
+    if ($ser -eq 0 -or $ser -eq $oser) {
+        $ser = 1
+        while ($ser -eq $oser -or $ser -eq 0) { $ser = ($ser + 1) -band 0xFFFFFFFF }
+    }
     $b[12] = [byte]($ser -band 0xFF); $b[13] = [byte](($ser -shr 8) -band 0xFF); $b[14] = [byte](($ser -shr 16) -band 0xFF); $b[15] = [byte](($ser -shr 24) -band 0xFF)
-    # week / year
+    # week 1..52 (valid set: 0, 1..54, 0xFF) / year 2019..2023
     $hd = Get-Sha ("hwidlab/edid/v1/date:$seed")
     $b[16] = [byte](1 + ([int]$hd[0] % 52))
     $b[17] = [byte]((2019 + ([int]$hd[1] % 5)) - 1990)
@@ -623,9 +637,21 @@ function New-DerivedBlock([byte[]]$orig, [string]$seed) {
     # only use empty (all-zero) or unknown-tag descriptor slots
     $slots = Get-SlotInfo $orig
     $nameText = $mfg + $prod.ToString('X4')
-    $hs = Get-Sha ("hwidlab/edid/v1/serialtext:$seed`:$($oser.ToString('x8'))")
+    # text serial is derived from the NEW numeric serial (changed together) and
+    # retries until it differs from every original 0xFF descriptor.
     $serText = ''
-    for ($i = 0; $i -lt 10; $i++) { $serText += $SerialAlphabet[[int]($hs[$i] % $SerialAlphabet.Length)] }
+    for ($attempt = 0; $attempt -lt 64; $attempt++) {
+        $dom = "hwidlab/edid/v1/serialtext:$seed`:$($ser.ToString('x8'))"
+        if ($attempt -gt 0) { $dom += ":$attempt" }
+        $hs = Get-Sha $dom
+        $cand = ''
+        for ($i = 0; $i -lt 10; $i++) { $cand += $SerialAlphabet[[int]($hs[$i] % $SerialAlphabet.Length)] }
+        if ($origSerialTexts -notcontains $cand) { $serText = $cand; break }
+    }
+    if (-not $serText) {
+        $serText = 'X' + (($ser.ToString('X8')) + '00000000').Substring(0, 9)
+        if ($origSerialTexts -contains $serText) { $serText = 'Z' + $serText.Substring(1) }
+    }
     $nameDesc = New-TextDescriptor 0xFC $nameText
     $serDesc = New-TextDescriptor 0xFF $serText
     $nameDone = $false; $serDone = $false
@@ -651,6 +677,36 @@ function Test-DerivedBlock([byte[]]$orig, [byte[]]$b) {
     $sum = 0; for ($i = 0; $i -lt 128; $i++) { $sum += $b[$i] }
     if (($sum % 256) -ne 0) { $errs += 'checksum' }
     for ($i = 0; $i -lt 8; $i++) { if ($b[$i] -ne $orig[$i]) { $errs += 'header'; break } }
+    # Identity plausibility: registered PNP code, valid non-zero product,
+    # changed numeric serial, valid week/year, and changed text serial together.
+    $omfg = ConvertFrom-Pnp $orig[8] $orig[9]
+    $dmfg = ConvertFrom-Pnp $b[8] $b[9]
+    if (($Vendors -notcontains $dmfg) -or $dmfg -eq $omfg) { $errs += 'mfg' }
+    $oprod = [int]$orig[10] -bor ([int]$orig[11] -shl 8)
+    $dprod = [int]$b[10] -bor ([int]$b[11] -shl 8)
+    if ($dprod -eq 0 -or $dprod -eq 0xFFFF -or $dprod -eq $oprod) { $errs += 'product' }
+    $oser = [uint64]$orig[12] -bor ([uint64]$orig[13] -shl 8) -bor ([uint64]$orig[14] -shl 16) -bor ([uint64]$orig[15] -shl 24)
+    $dser = [uint64]$b[12] -bor ([uint64]$b[13] -shl 8) -bor ([uint64]$b[14] -shl 16) -bor ([uint64]$b[15] -shl 24)
+    if ($dser -eq 0 -or $dser -eq $oser) { $errs += 'serial' }
+    $wk = [int]$b[16]; $yr = 1990 + [int]$b[17]
+    if (-not ($wk -eq 0 -or ($wk -ge 1 -and $wk -le 54) -or $wk -eq 0xFF)) { $errs += 'week' }
+    if ($yr -lt 1990 -or $yr -gt 2100) { $errs += 'year' }
+    $origSerialTexts = @(Get-EdidTextDescriptors $orig 0xFF)
+    $derNames = @(Get-EdidTextDescriptors $b 0xFC)
+    $derSerials = @(Get-EdidTextDescriptors $b 0xFF)
+    if ($derNames.Count -gt 0) {
+        $wantName = $dmfg + $dprod.ToString('X4')
+        foreach ($dn in $derNames) { if ([string]$dn -ine $wantName) { $errs += 'nameDesc'; break } }
+    }
+    if ($derSerials.Count -gt 0) {
+        $first = [string]$derSerials[0]
+        foreach ($ds in $derSerials) {
+            if ([string]$ds -ne $first) { $errs += 'serialDescDup'; break }
+            if ($origSerialTexts -contains [string]$ds) { $errs += 'serialDescOrig'; break }
+        }
+    } elseif ($origSerialTexts.Count -gt 0) {
+        $errs += 'serialDescMissing'
+    }
     # every non-identity byte must be either unchanged or part of an allowed text descriptor slot
     $slots = Get-SlotInfo $orig
     for ($s = 0; $s -lt 4; $s++) {
@@ -867,8 +923,13 @@ if ($Action -eq 'status') {
         foreach ($cn in @($curNames)) { if ([string]$cn -ieq $expHwid) { $nameMatches = $true } }
         $serVal = [uint64]$e[12] -bor ([uint64]$e[13] -shl 8) -bor ([uint64]$e[14] -shl 16) -bor ([uint64]$e[15] -shl 24)
         $serLen = if ($serVal -eq 0) { 0 } else { 8 }
+        $weekVal = [int]$e[16]; $yearVal = 1990 + [int]$e[17]
+        $weekOk = ($weekVal -eq 0 -or ($weekVal -ge 1 -and $weekVal -le 54) -or $weekVal -eq 0xFF)
+        $yearOk = ($yearVal -ge 1990 -and $yearVal -le 2100)
+        $mfgReg = ($Vendors -contains $curMfg)
+        $prodValid = ($curProd -ne 0 -and $curProd -ne 0xFFFF)
         $edSha8 = ([BitConverter]::ToString((Get-ShaBytes ([byte[]]$e[0..127]))).Replace('-', '').ToLower()).Substring(0, 8)
-        Write-Output ("monitor: id_sha8=" + (([BitConverter]::ToString((Get-Sha $m.InstPath)).Replace('-', '').ToLower()).Substring(0, 8)) + " edid_len=" + $e.Length + " edid_sha8=" + $edSha8 + " override_hkr=" + $st.DriverOverride + " override_enum=" + $st.EnumOverride + " override_dp=" + $st.DpOverride + " override_blk_len=" + $st.DpLen + " override_checksum_ok=" + $overrideChecksumOk + " edid_is_derived=" + $eqDerived + " name_desc_count=" + $curNames.Count + " name_desc_matches_hwid=" + $nameMatches + " serial_desc_count=" + $curSerials.Count + " serial_len=" + $serLen + " pnp_hwid_matches_edid=" + $hwField + " pnp_orig_in_values=" + ([string]$origInVals) + " pnp_keypath_matches_edid=" + $keyPathMatches)
+        Write-Output ("monitor: id_sha8=" + (([BitConverter]::ToString((Get-Sha $m.InstPath)).Replace('-', '').ToLower()).Substring(0, 8)) + " edid_len=" + $e.Length + " edid_sha8=" + $edSha8 + " override_hkr=" + $st.DriverOverride + " override_enum=" + $st.EnumOverride + " override_dp=" + $st.DpOverride + " override_blk_len=" + $st.DpLen + " override_checksum_ok=" + $overrideChecksumOk + " edid_is_derived=" + $eqDerived + " mfg_registered=" + $mfgReg + " product_valid=" + $prodValid + " week_valid=" + $weekOk + " year_valid=" + $yearOk + " name_desc_count=" + $curNames.Count + " name_desc_matches_hwid=" + $nameMatches + " serial_desc_count=" + $curSerials.Count + " serial_len=" + $serLen + " serial_nonzero=" + ($serVal -ne 0) + " pnp_hwid_matches_edid=" + $hwField + " pnp_orig_in_values=" + ([string]$origInVals) + " pnp_keypath_matches_edid=" + $keyPathMatches)
     }
     exit 0
 }
