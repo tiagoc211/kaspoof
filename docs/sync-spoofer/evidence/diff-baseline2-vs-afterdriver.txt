@@ -1,0 +1,76 @@
+﻿=== DIFF baseline2.json (2026-12-31T02:46:01.8115451+00:00) -> after_driver.json (2026-12-31T02:53:29.1169198+00:00) ===
+  same    MachineGuid : f73ef84f-729a-4937-b0b4-55e1b5f8b797
+  same    MachineId : {28F81F78-4E99-4B72-84EA-87DF33921E35}
+  same    SecureBoot : False
+  same    FirmwareType : UEFI
+  same    BootMode : Normal boot
+
+--- DISKS Win32_DiskDrive ---
+  CHANGED [\\.\PHYSICALDRIVE0] SerialNumber: '      JR1000BNKPDMVE' -> '      JR1000BADACDDD'
+  CHANGED [\\.\PHYSICALDRIVE1] SerialNumber: '0025_38B9_81B0_39F8.' -> '0025_38B9_74A0_23A3.'
+  (before=2 after=2 added=0 removed=0 changed=2)
+
+--- Get-Disk ---
+  CHANGED [1] SerialNumber: '0025_38B9_81B0_39F8.' -> '0025_38B9_74A0_23A3.'; UniqueId: 'eui.002538B981B039F8' -> 'eui.002538B974A023A3'
+  CHANGED [0] SerialNumber: '      JR1000BNKPDMVE' -> '      JR1000BADACDDD'; UniqueId: '5000CCA8E6F401C1' -> '5000CCAD19EADDCA'
+  (before=2 after=2 added=0 removed=0 changed=2)
+
+--- PhysicalDisk ---
+  CHANGED [1] SerialNumber: '0025_38B9_81B0_39F8.' -> '0025_38B9_74A0_23A3.'; UniqueId: 'eui.002538B981B039F8' -> 'eui.002538B974A023A3'
+  CHANGED [0] SerialNumber: 'JR1000BNKPDMVE' -> 'JR1000BADACDDD'; UniqueId: '5000CCA8E6F401C1' -> '5000CCAD19EADDCA'
+  (before=2 after=2 added=0 removed=0 changed=2)
+
+--- VOLUMES Win32_LogicalDisk ---
+  CHANGED [C:] FreeSpace: '121614254080' -> '120943783936'
+  (before=3 after=3 added=0 removed=0 changed=1)
+
+--- VOLUMES Get-Volume ---
+  CHANGED [\\?\Volume{44a724ea-8e98-4786-9912-88542347a60b}\] SizeRemaining: '121614254080' -> '120932855808'
+  (before=5 after=5 added=0 removed=0 changed=1)
+
+--- Win32_BIOS ---
+  ADDED   [2IL0531PRF] Manufacturer=AMI | SMBIOSBIOSVersion=F.09 | SerialNumber=2IL0531PRF | Version=HPQOEM - 1072009 | ReleaseDate=06/11/2019 01:00:00
+  REMOVED [5CD8477DFQ] Manufacturer=AMI | SMBIOSBIOSVersion=F.09 | SerialNumber=5CD8477DFQ | Version=HPQOEM - 1072009 | ReleaseDate=06/11/2019 00:00:00
+  (before=1 after=1 added=1 removed=1 changed=0)
+
+--- Win32_BaseBoard ---
+  ADDED   [PFQSB616WIM210] Manufacturer=HP | Product=84DB | SerialNumber=PFQSB616WIM210 | Version=93.22 | SKU=
+  REMOVED [PHNNA028JBL012] Manufacturer=HP | Product=84DB | SerialNumber=PHNNA028JBL012 | Version=93.22 | SKU=
+  (before=1 after=1 added=1 removed=1 changed=0)
+
+--- Win32_ComputerSystemProduct ---
+  ADDED   [38444335-3734-4437-4651-E6E749C6D601] Vendor=HP | Name=OMEN by HP Laptop 15-dc0xxx | Version=  | IdentifyingNumber=2IL0531PRF | UUID=38444335-3734-4437-4651-E6E749C6D601 | SKUNumber=
+  REMOVED [38444335-3734-4437-4651-E4E74934997A] Vendor=HP | Name=OMEN by HP Laptop 15-dc0xxx | Version=  | IdentifyingNumber=5CD8477DFQ | UUID=38444335-3734-4437-4651-E4E74934997A | SKUNumber=
+  (before=1 after=1 added=1 removed=1 changed=0)
+
+--- Win32_ComputerSystem ---
+  (before=1 after=1 added=0 removed=0 changed=0)
+
+--- Get-NetAdapter ---
+  CHANGED [Wi-Fi 2] MacAddress: '18-56-80-F8-11-69' -> '92-C6-1C-D9-FC-9B'
+  CHANGED [Ligação de Rede Bluetooth 2] MacAddress: '18-56-80-F8-11-6D' -> '92-C6-1C-D9-FC-9F'
+  (before=3 after=3 added=0 removed=0 changed=2)
+
+--- Win32_NetworkAdapter ---
+  CHANGED [Bluetooth Device (Personal Area Network) #2] MACAddress: '18:56:80:F8:11:6D' -> '92:C6:1C:D9:FC:9F'
+  CHANGED [Intel(R) Wireless-AC 9560 160MHz] MACAddress: '18:56:80:F8:11:69' -> '92:C6:1C:D9:FC:9B'
+  REMOVED [WAN Miniport (PPPOE)] MACAddress= | NetConnectionID= | PNPDeviceID= | GUID= | Index=10
+  REMOVED [Microsoft Wi-Fi Direct Virtual Adapter] MACAddress= | NetConnectionID= | PNPDeviceID= | GUID= | Index=5
+  REMOVED [WAN Miniport (Network Monitor)] MACAddress= | NetConnectionID= | PNPDeviceID= | GUID= | Index=13
+  REMOVED [WAN Miniport (L2TP)] MACAddress= | NetConnectionID= | PNPDeviceID= | GUID= | Index=8
+  REMOVED [WAN Miniport (IKEv2)] MACAddress= | NetConnectionID= | PNPDeviceID= | GUID= | Index=7
+  REMOVED [WAN Miniport (SSTP)] MACAddress= | NetConnectionID= | PNPDeviceID= | GUID= | Index=6
+  REMOVED [WAN Miniport (IPv6)] MACAddress= | NetConnectionID= | PNPDeviceID= | GUID= | Index=12
+  REMOVED [WAN Miniport (IP)] MACAddress= | NetConnectionID= | PNPDeviceID= | GUID= | Index=11
+  REMOVED [Microsoft Wi-Fi Direct Virtual Adapter #5] MACAddress=18:56:80:F8:11:6A | NetConnectionID= | PNPDeviceID={5D624F94-8850-40C3-A3FA-A4FD2080BAF3}\VWIFIMP_WFD\4&B8EADEB&0&13 | GUID= | Index=14
+  REMOVED [WAN Miniport (PPTP)] MACAddress= | NetConnectionID= | PNPDeviceID= | GUID= | Index=9
+  (before=15 after=4 added=0 removed=10 changed=2)
+
+--- Win32_VideoController ---
+  (before=1 after=1 added=0 removed=0 changed=0)
+
+--- WmiMonitorID ---
+  (before=1 after=1 added=0 removed=0 changed=0)
+
+GetTpm before: {"TpmPresent":false,"TpmReady":false,"TpmEnabled":false,"TpmActivated":false,"TpmOwned":false,"ManagedAuthLevel":4,"LockedOut":false,"ManufacturerId":0,"ManufacturerIdTxt":null,"ManufacturerVersion":null,"ManufacturerVersionFull20":null,"SpecVersion":null,"LockoutCount":null,"LockoutHealTime":null,"LockoutMax":null,"OwnerAuth":null,"StorageRootKey":null}
+GetTpm after : {"TpmPresent":false,"TpmReady":false,"TpmEnabled":false,"TpmActivated":false,"TpmOwned":false,"ManagedAuthLevel":4,"LockedOut":false,"ManufacturerId":0,"ManufacturerIdTxt":null,"ManufacturerVersion":null,"ManufacturerVersionFull20":null,"SpecVersion":null,"LockoutCount":null,"LockoutHealTime":null,"LockoutMax":null,"OwnerAuth":null,"StorageRootKey":null}
