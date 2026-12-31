@@ -293,8 +293,8 @@ static void test_identity_patches(void) {
               "type1 family derived (brand words kept)");
         char uuid[40];
         format_uuid_le_text(t1->fmt + 8, uuid, 1, 0, 1);
-        CHECK(strcmp(uuid, "AAAB674C-5F50-4900-92D3-20DEC781653D") == 0,
-              "type1 uuid derived");
+        CHECK(strcmp(uuid, "AAAB674C-5F50-4900-92D3-001018BE66B6") == 0,
+              "type1 uuid derived (first 10 bytes hash, last 6 netcfg MAC)");
     }
 
     STRUC *t2 = find_type(2, 0);
@@ -367,7 +367,7 @@ static void test_identity_patches(void) {
     if (t11) {
         static const char *const exp[] = {
             "OEM-FUNCTIONAL", "JCB41848", "prefix JCB41848 suffix",
-            "XUGCY729", "HOKLP690", "AAAB674C-5F50-4900-92D3-20DEC781653D", "T77462"
+            "XUGCY729", "HOKLP690", "AAAB674C-5F50-4900-92D3-001018BE66B6", "T77462"
         };
         for (u32 i = 0; i < 7 && i < (u32)t11->nstr; ++i) {
             CHECK(strcmp(t11->strs[i], exp[i]) == 0, "type11 token scrubbed");
@@ -783,6 +783,176 @@ static void test_flags_and_determinism(void) {
           "type3 untouched under bit 256");
 }
 
+static int test_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void uuid_text_to_le_raw(const char *txt, u8 raw[16]) {
+    u8 b[16];
+    u32 p = 0;
+    for (const char *s = txt; *s; ++s) {
+        if (*s == '-') continue;
+        int hi = test_hex_nibble(*s);
+        int lo = test_hex_nibble(*++s);
+        if (hi < 0 || lo < 0 || p >= 16) return;
+        b[p++] = (u8)((hi << 4) | lo);
+    }
+    raw[0] = b[3]; raw[1] = b[2]; raw[2] = b[1]; raw[3] = b[0];
+    raw[4] = b[5]; raw[5] = b[4];
+    raw[6] = b[7]; raw[7] = b[6];
+    for (u32 i = 8; i < 16; ++i) raw[i] = b[i];
+}
+
+static void bytes_to_hex_lower(const u8 *in, u32 n, char *out) {
+    static const char H[] = "0123456789abcdef";
+    for (u32 i = 0; i < n; ++i) {
+        out[i * 2] = H[in[i] >> 4];
+        out[i * 2 + 1] = H[in[i] & 0x0F];
+    }
+    out[n * 2] = 0;
+}
+
+static void test_uuid_mac_coherence(void) {
+    /* Golden netcfg v2 ethernet/global vectors (seed "test-seed"). */
+    static const struct { const char *orig; const char *want; } mac_vecs[] = {
+        { "001b21aabbcc", "001b2164a8de" }, /* global unicast: OUI 00:1b:21 kept */
+        { "020000000099", "00e04c4ab516" }, /* LAA original: curated fallback */
+        { "01005e000001", "2cf05dcc5be8" }, /* multicast original: fallback */
+        { "000000000000", "3c528221da63" }, /* all-zero invalid: fallback */
+        { "ffffffffffff", "00e04c10ff96" }, /* all-FF invalid: fallback */
+        { "000000aabbcc", "00101806888c" }, /* OUI 000000 invalid: fallback */
+        { "b42e99aabbcc", "b42e99fce311" }, /* global unicast: OUI b4:2e:99 kept */
+        { "e4e74934997a", "e4e74987fccd" }, /* target-laptop-shaped global suffix */
+    };
+    char got[13];
+    for (u32 i = 0; i < sizeof(mac_vecs) / sizeof(mac_vecs[0]); ++i) {
+        u8 m[6];
+        derive_net_mac_v2("test-seed", mac_vecs[i].orig, m);
+        bytes_to_hex_lower(m, 6, got);
+        CHECK(strcmp(got, mac_vecs[i].want) == 0, "netcfg v2 MAC golden vector");
+    }
+    u8 m2[6];
+    derive_net_mac_v2("other-seed", "001b21aabbcc", m2);
+    bytes_to_hex_lower(m2, 6, got);
+    CHECK(strcmp(got, "001b2164a8de") != 0, "MAC derivation seed separated");
+
+    /* UUID golden vector whose original last 6 bytes match MAC 001b21aabbcc. */
+    u8 orig_raw[16], out_raw[16];
+    uuid_text_to_le_raw("11111111-2222-4333-8444-001b21aabbcc", orig_raw);
+    derive_uuid_le("test-seed", "system-uuid", orig_raw, out_raw);
+    char txt[48];
+    format_uuid_le_text(out_raw, txt, 1, 0, 1);
+    CHECK(strcmp(txt, "AAAB674C-5F50-4900-92D3-001B2164A8DE") == 0,
+          "UUID golden vector with MAC-shaped suffix");
+    static const u8 want_mac[6] = { 0x00, 0x1b, 0x21, 0x64, 0xa8, 0xde };
+    CHECK(mem_cmp(out_raw + 10, want_mac, 6) == 0,
+          "UUID raw bytes 10..15 equal derived MAC (display suffix layout)");
+    /* First 10 standard UUID bytes still come from the existing hash domain. */
+    u8 h[32], sb[16];
+    derive_hash("test-seed", "system-uuid", h);
+    h[6] = (u8)((h[6] & 0x0F) | 0x40);
+    h[8] = (u8)((h[8] & 0x3F) | 0x80);
+    sb[0] = out_raw[3]; sb[1] = out_raw[2]; sb[2] = out_raw[1]; sb[3] = out_raw[0];
+    sb[4] = out_raw[5]; sb[5] = out_raw[4];
+    sb[6] = out_raw[7]; sb[7] = out_raw[6];
+    for (u32 i = 8; i < 16; ++i) sb[i] = out_raw[i];
+    CHECK(mem_cmp(sb, h, 10) == 0, "UUID first 10 bytes from system-uuid hash");
+    CHECK((sb[6] & 0xF0) == 0x40 && (sb[8] & 0xC0) == 0x80,
+          "UUID version/variant bits preserved");
+    CHECK(mem_cmp(sb + 10, want_mac, 6) == 0 && mem_cmp(sb, h, 10) == 0,
+          "UUID standard value layouts coherent");
+
+    /* Another original suffix changes only the MAC tail, not the hash prefix. */
+    u8 orig2_raw[16], out2_raw[16], sb2[16];
+    uuid_text_to_le_raw("11111111-2222-4333-8444-aabbccddeeff", orig2_raw);
+    derive_uuid_le("test-seed", "system-uuid", orig2_raw, out2_raw);
+    sb2[0] = out2_raw[3]; sb2[1] = out2_raw[2]; sb2[2] = out2_raw[1]; sb2[3] = out2_raw[0];
+    sb2[4] = out2_raw[5]; sb2[5] = out2_raw[4];
+    sb2[6] = out2_raw[7]; sb2[7] = out2_raw[6];
+    for (u32 i = 8; i < 16; ++i) sb2[i] = out2_raw[i];
+    CHECK(mem_cmp(sb2, sb, 10) == 0, "UUID prefix seed/domain stable across suffix");
+    CHECK(mem_cmp(sb2 + 10, sb + 10, 6) != 0, "UUID suffix follows original MAC");
+    format_uuid_le_text(out2_raw, txt, 1, 0, 1);
+    CHECK(strcmp(txt, "AAAB674C-5F50-4900-92D3-001018BE66B6") == 0,
+          "UUID fallback golden vector for LAA original suffix");
+
+    /* Target-laptop-shaped suffix: global OUI preserved, tail derived. */
+    u8 orig3_raw[16], out3_raw[16];
+    uuid_text_to_le_raw("38444335-3734-4437-4651-e4e74934997a", orig3_raw);
+    derive_uuid_le("test-seed", "system-uuid", orig3_raw, out3_raw);
+    format_uuid_le_text(out3_raw, txt, 1, 0, 1);
+    CHECK(strcmp(txt, "AAAB674C-5F50-4900-92D3-E4E74987FCCD") == 0,
+          "UUID global-OUI suffix golden vector");
+    CHECK(strncmp(txt + 24, "E4E749", 6) == 0, "UUID keeps global original OUI");
+}
+
+static void build_serial_table(const char *serial) {
+    raw_reset();
+    u8 t0[0x12];
+    mem_zero(t0, sizeof(t0));
+    t0[4] = 1; t0[5] = 2; t0[8] = 3;
+    static const char *const s0[] = { "AMI", "1.0", "01/02/2020" };
+    add_struct(0, 0x000, t0, sizeof(t0), s0, 3);
+    u8 t1[0x1B];
+    mem_zero(t1, sizeof(t1));
+    t1[4] = 1; t1[5] = 2; t1[6] = 3; t1[7] = 4;
+    static const char *const s1[] = { "HP", "Prod", "1.0" };
+    const char *const strs[4] = { s1[0], s1[1], s1[2], serial };
+    add_struct(1, 0x100, t1, sizeof(t1), strs, 4);
+    u8 end[4];
+    mem_zero(end, sizeof(end));
+    add_struct(127, 0xFEFF, end, sizeof(end), 0, 0);
+}
+
+static void test_serial_relation_coherence(void) {
+    /* SMBIOS Type 0 has no serial field; Win32_BIOS.SerialNumber and
+       CSProduct.IdentifyingNumber both surface Type 1 0x07. Equal originals
+       must derive identically through the shared system-serial domain. */
+    char a[STR_MAX + 1], b[STR_MAX + 1], c[STR_MAX + 1], exp[STR_MAX + 1];
+    derive_system_serial("test-seed", "SYS12345", a);
+    derive_system_serial("test-seed", "SYS12345", b);
+    CHECK(strcmp(a, "JCB41848") == 0, "shared system-serial golden vector");
+    CHECK(strcmp(a, b) == 0, "equal originals derive equal values");
+    derive_pattern("test-seed", "system-serial", "SYS12345", exp);
+    CHECK(strcmp(a, exp) == 0, "shared domain/content key parity");
+
+    build_serial_table("SYS12345");
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "parse serial relation table A");
+    u32 applied = 0, skipped = 0;
+    g_fields = 0x1FF;
+    apply_patches("test-seed", &applied, &skipped);
+    STRUC *t0 = find_type(0, 0);
+    STRUC *t1 = find_type(1, 0);
+    CHECK(t0 != 0 && t1 != 0, "serial relation structures present");
+    if (t0) {
+        CHECK(t0->fmt[1] == 0x12 && t0->nstr == 3,
+              "Type 0 has no serial field/string added");
+    }
+    if (t1) {
+        char got[STR_MAX + 1];
+        CHECK(get_string(t1, 0x07, got, sizeof(got)) && strcmp(got, a) == 0,
+              "Type 1 0x07 derives shared serial value");
+    }
+
+    /* A different original serial derives a different value (distinct shape). */
+    derive_system_serial("test-seed", "BIOS-SER-42", c);
+    CHECK(strcmp(c, a) != 0, "differing originals derive different values");
+    build_serial_table("BIOS-SER-42");
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "parse serial relation table B");
+    applied = 0; skipped = 0; g_fields = 0x1FF;
+    apply_patches("test-seed", &applied, &skipped);
+    t1 = find_type(1, 0);
+    if (t1) {
+        char got[STR_MAX + 1];
+        CHECK(get_string(t1, 0x07, got, sizeof(got)) && strcmp(got, c) == 0 &&
+                  strcmp(got, a) != 0,
+              "serial relation remains different for differing originals");
+    }
+}
+
 static void test_placeholder_parity_and_seed_contract(void) {
     static const char *const extras[] = {
         "System Asset Tag", "Asset-1234567890", "OEM Asset Tag",
@@ -830,6 +1000,8 @@ int main(void) {
     test_chassis_type3_offsets_oem();
     test_multistructure_indexing();
     test_flags_and_determinism();
+    test_uuid_mac_coherence();
+    test_serial_relation_coherence();
     test_placeholder_parity_and_seed_contract();
     if (failures != 0) {
         fprintf(stderr, "%d failure(s)\n", failures);

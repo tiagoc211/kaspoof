@@ -46,8 +46,35 @@
 //                             chainloading Windows//
 // Derivation (mirrors CfgCtl.cpp conventions):
 //   hash   = SHA-256("hwidlab/smbios/v1/" + domain + ":" + seed)
-//   UUID   = first 16 hash bytes, RFC 4122 version 4 / variant bits, stored
-//            in SMBIOS little-endian layout (so WMI shows the standard string)
+//   UUID   = standard 16-byte value: first 10 bytes from the existing
+//            SHA-256("hwidlab/smbios/v1/system-uuid:" + seed) with RFC 4122
+//            version 4 / variant bits; last 6 bytes = canonical netcfg v2
+//            Ethernet/global MAC derivation from the ORIGINAL UUID's last 6
+//            display bytes (raw Type 1 bytes 10..15, all 6 bytes are displayed
+//            as-is after the three bytes_le field swaps) with the same seed.
+//            Stored in SMBIOS little-endian layout (so WMI shows the standard
+//            string). MAC mirror: valid global-unicast original keeps its OUI
+//            and sets tail = SHA-256("hwidlab/net/v2/" + seed + ":" +
+//            orig12lower [+ ":" + attempt])[0:3], 32 attempts, retrying on
+//            collision with the original; invalid/LAA/multicast original uses
+//            SHA-256("hwidlab/net/v2/fallback/" + seed + ":" + orig12lower
+//            [+ ":" + attempt]) with OUI = curated[h[0] % 8] and tail =
+//            h[1:4] (curated 00:1b:21, 00:e0:4c, 00:10:18, 3c:52:82, 50:eb:71,
+//            b4:2e:99, f4:8e:38, 2c:f0:5d; after 32 fallback collisions flip
+//            the low bit of the last byte). This always uses the Ethernet/
+//            global variant: a Wi-Fi adapter's netcfg result additionally has
+//            the LAA bit 0x02 set, so an original suffix matching a Wi-Fi MAC
+//            differs from its netcfg MAC in that one bit (documented residual;
+//            the target laptop suffix matches Ethernet).
+//            Golden host vectors (seed "test-seed") live in
+//            tests/test_uefi_vectors.c and tests/test_uefi_smbios.py so the
+//            CfgCtl mirror can be aligned in the next wave.
+//   serial = SMBIOS Type 0 (BIOS Information) defines no serial field;
+//            Windows exposes Win32_BIOS.SerialNumber and CSProduct.
+//            IdentifyingNumber from the single Type 1 System Serial Number
+//            (0x07). Both use one content-keyed system-serial derivation so
+//            equal originals stay equal (and the derived value is what Type
+//            11 OEM token scrubbing replaces).
 //   strings = format-preserving pattern derivation from the ORIGINAL string:
 //            digits -> derived digit, A-Z -> derived upper letter, a-z -> derived
 //            lower letter, punctuation/spaces kept. Length and OEM grammar stay
@@ -395,13 +422,143 @@ static void derive_hash(const char *seed, const char *domain, u8 out[32]) {
     sha256((const u8 *)msg, p, out);
 }
 
+// ---------------------------------------------------------------------------
+// netcfg v2 MAC mirror (Ethernet/global variant) + UUID MAC coherence
+// ---------------------------------------------------------------------------
+// Curated globally-administered OUI prefixes, identical to
+// $script:NetMacV2FallbackOuis in lab/netcfg.ps1.
+static const u8 kNetFallbackOuis[8][3] = {
+    {0x00, 0x1B, 0x21}, {0x00, 0xE0, 0x4C}, {0x00, 0x10, 0x18}, {0x3C, 0x52, 0x82},
+    {0x50, 0xEB, 0x71}, {0xB4, 0x2E, 0x99}, {0xF4, 0x8E, 0x38}, {0x2C, 0xF0, 0x5D}
+};
+
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+static char hex_lower_digit(u32 v) { return (char)(v < 10 ? ('0' + v) : ('a' + (v - 10))); }
+
+static u32 append_str(char *dst, u32 p, const char *s) {
+    while (*s) dst[p++] = *s++;
+    return p;
+}
+
+static u32 append_dec(char *dst, u32 p, u32 v) {
+    char t[10];
+    u32 n = 0;
+    if (v == 0) { dst[p++] = '0'; return p; }
+    while (v) { t[n++] = (char)('0' + (v % 10)); v /= 10; }
+    while (n > 0) dst[p++] = t[--n];
+    return p;
+}
+
+// Mirrors Test-GlobalUnicastMac12: reject all-zero/all-FF, OUI 000000/ffffff,
+// and multicast/LAA (first octet bits 0x03 non-zero).
+static int net_mac_is_global_unicast(const u8 b[6]) {
+    if ((b[0] | b[1] | b[2] | b[3] | b[4] | b[5]) == 0) return 0;
+    if ((b[0] & b[1] & b[2] & b[3] & b[4] & b[5]) == 0xFF) return 0;
+    if (b[0] == 0 && b[1] == 0 && b[2] == 0) return 0;
+    if (b[0] == 0xFF && b[1] == 0xFF && b[2] == 0xFF) return 0;
+    return (b[0] & 0x03) == 0;
+}
+
+// One SHA-256 domain for the netcfg v2 global or fallback path. Key is the
+// lowercased 12-hex original (or "invalid:"+lower for non-hex fallback).
+static void net_mac_hash(const char *seed, const char *key, u32 attempt, int fallback, u8 h[32]) {
+    char msg[160];
+    u32 p = 0;
+    p = append_str(msg, p, fallback ? "hwidlab/net/v2/fallback/" : "hwidlab/net/v2/");
+    p = append_str(msg, p, seed);
+    msg[p++] = ':';
+    p = append_str(msg, p, key);
+    if (attempt > 0) { msg[p++] = ':'; p = append_dec(msg, p, attempt); }
+    sha256((const u8 *)msg, p, h);
+}
+
+// Canonical netcfg v2 Ethernet/global MAC derivation from a 12-hex original.
+// Exact mirror of Get-DerivedMac in lab/netcfg.ps1 with -Wireless not set:
+// valid global-unicast originals keep their OUI and tail = SHA-256(domain)
+// [0:3] with :attempt retry; invalid/LAA/multicast originals use the curated
+// fallback list. On 32 fallback collisions the last byte's low bit is flipped.
+static void derive_net_mac_v2(const char *seed, const char *orig12, u8 out[6]) {
+    char norm[13];
+    u8 ob[6];
+    int is_hex = (s_len(orig12) == 12);
+    mem_zero(ob, 6);
+    for (u32 i = 0; i < 12; ++i) {
+        int v = is_hex ? hex_nibble(orig12[i]) : -1;
+        if (v < 0) {
+            is_hex = 0;
+            char c = orig12[i];
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+            norm[i] = c;
+        } else {
+            norm[i] = hex_lower_digit((u32)v);
+            if ((i & 1) == 0) ob[i / 2] = (u8)(v << 4);
+            else ob[i / 2] = (u8)(ob[i / 2] | (u8)v);
+        }
+    }
+    norm[12] = 0;
+    u8 h[32];
+    if (is_hex && net_mac_is_global_unicast(ob)) {
+        for (u32 attempt = 0; attempt < 32; ++attempt) {
+            net_mac_hash(seed, norm, attempt, 0, h);
+            u8 cand[6];
+            mem_copy(cand, ob, 3);
+            mem_copy(cand + 3, h, 3);
+            if (mem_cmp(h, ob + 3, 3) != 0 && mem_cmp(cand, ob, 6) != 0) {
+                mem_copy(out, cand, 6);
+                return;
+            }
+        }
+    }
+    char key[24];
+    u32 kp = 0;
+    if (!is_hex) kp = append_str(key, kp, "invalid:");
+    mem_copy(key + kp, norm, 12);
+    key[kp + 12] = 0;
+    u8 last[6];
+    mem_zero(last, 6);
+    for (u32 attempt = 0; attempt < 32; ++attempt) {
+        net_mac_hash(seed, key, attempt, 1, h);
+        u8 cand[6];
+        u32 idx = (u32)h[0] % 8;
+        mem_copy(cand, kNetFallbackOuis[idx], 3);
+        mem_copy(cand + 3, h + 1, 3);
+        mem_copy(last, cand, 6);
+        if (!is_hex || mem_cmp(cand, ob, 6) != 0) {
+            mem_copy(out, cand, 6);
+            return;
+        }
+    }
+    if (is_hex && mem_cmp(last, ob, 6) == 0) last[5] ^= 1;
+    mem_copy(out, last, 6);
+}
+
 // SMBIOS UUID raw layout (bytes_le): the standard UUID value b[0..15] is stored
 // as b3 b2 b1 b0 b5 b4 b7 b6 b8..b15. Version/variant bits are set on the value.
-static void derive_uuid_le(const char *seed, const char *domain, u8 raw[16]) {
+// First 10 standard bytes stay the existing system-uuid hash; last 6 bytes are
+// the netcfg v2 MAC derived from the original raw bytes 10..15 (the bytes that
+// display as the UUID's last 6 bytes / 12 hex chars).
+static void derive_uuid_le(const char *seed, const char *domain,
+                           const u8 orig_raw[16], u8 raw[16]) {
     u8 h[32];
     derive_hash(seed, domain, h);
     h[6] = (u8)((h[6] & 0x0F) | 0x40);
     h[8] = (u8)((h[8] & 0x3F) | 0x80);
+    char orig12[13];
+    for (u32 i = 0; i < 6; ++i) {
+        u8 b = orig_raw[10 + i];
+        orig12[i * 2] = hex_lower_digit((u32)(b >> 4));
+        orig12[i * 2 + 1] = hex_lower_digit((u32)(b & 0x0F));
+    }
+    orig12[12] = 0;
+    u8 mac[6];
+    derive_net_mac_v2(seed, orig12, mac);
+    mem_copy(h + 10, mac, 6);
     raw[0] = h[3]; raw[1] = h[2]; raw[2] = h[1]; raw[3] = h[0];
     raw[4] = h[5]; raw[5] = h[4];
     raw[6] = h[7]; raw[7] = h[6];
@@ -458,6 +615,19 @@ static void derive_pattern(const char *seed, const char *domain, const char *ori
         }
     }
     out[n] = 0;
+}
+
+// Serial relation coherence: SMBIOS Type 0 (BIOS Information) has no serial
+// field; Windows reports Win32_BIOS.SerialNumber and CSProduct.
+// IdentifyingNumber from the single Type 1 System Serial Number (0x07). Keep
+// one shared derivation (domain "system-serial", original string input) for
+// that field so equal originals derive equal values and differing originals
+// are derived independently rather than collapsed to one constant. Same-shape
+// pattern collisions are a pre-existing property of the shared pattern domain
+// (kept for CfgCtl parity); the Type 0/1 views share this one field, so the
+// original-equality relation always holds.
+static void derive_system_serial(const char *seed, const char *orig, char *out) {
+    derive_pattern(seed, "system-serial", orig, out);
 }
 
 static int is_date_sep(char c) { return c == '/' || c == '-'; }
@@ -1248,7 +1418,7 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                 patch_pattern_string(s, 0x06, seed, "system-version",
                                      "system-version", applied, skipped);
                 if (get_string(s, 0x07, orig, sizeof(orig)) && !is_placeholder(orig)) {
-                    derive_pattern(seed, "system-serial", orig, val);
+                    derive_system_serial(seed, orig, val);
                     set_string_logged(s, 0x07, val, "system-serial", applied);
                 } else {
                     r_s("patch type=1 handle=0x"); r_hex(s->handle, 4);
@@ -1259,8 +1429,8 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
             if (g_fields & 2) {
                 if ((u32)s->fmt[1] >= 0x18) {
                     u8 raw16[16], old16[16];
-                    derive_uuid_le(seed, "system-uuid", raw16);
                     mem_copy(old16, s->fmt + 0x08, 16);
+                    derive_uuid_le(seed, "system-uuid", old16, raw16);
                     r_s("patch type=1 handle=0x"); r_hex(s->handle, 4);
                     r_s(" system-uuid: "); r_uuid_le(s->fmt + 0x08);
                     r_s(" -> "); r_uuid_le(raw16); r_s("\r\n");
