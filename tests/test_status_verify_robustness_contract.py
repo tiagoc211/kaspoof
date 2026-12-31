@@ -383,3 +383,149 @@ def test_version_defaults_are_consistent_across_components_and_docs() -> None:
             assert token in low, (text is release, token)
     # No fabricated hardware validation claim for this layer.
     assert not re.search(r"V5\.0\.1 status/verify.*validated on (LAPTOP|DESKTOP)", release, re.I)
+
+
+def test_anticheat_posture_reporting_and_honest_warnings() -> None:
+    kas = _read("lab/final/kaspoof.ps1")
+    assert "'posture'" in kas
+    assert "function Get-SecurityPostureState" in kas
+    assert "function Format-PostureReport" in kas
+    posture = _block(kas, "function Get-SecurityPostureState", "function Test-MacLayerExpected")
+    for token in (
+        "Confirm-SecureBootUEFI",
+        "Get-TpmStateInfo",
+        "Get-TestsigningState",
+        "VulnerableDriverBlocklistEnable",
+        "HypervisorEnforcedCodeIntegrity",
+        "EnableVirtualizationBasedSecurity",
+        "Win32_DeviceGuard",
+        "AvailableSecurityProperties",
+        "kernel_dma_protection",
+        "KernelDmaProtection",
+        "CodeIntegrityPolicyEnforcementStatus",
+        "UsermodeCodeIntegrityPolicyEnforcementStatus",
+        "VirtualizationBasedSecurityStatus",
+        "memory_encryption_msr = 'unknown_user_mode_residual'",
+        "secure_boot_off_required_by_unsigned_uefi_loader",
+        "tpm2_not_ready_or_disabled",
+        "testsigning_or_nointegritychecks_enabled",
+        "hvci_not_running",
+        "vbs_not_running",
+        "vulnerable_driver_blocklist_disabled_for_byovd",
+        "byovd_vulnerable_driver_loader_staged_detectable",
+        "disabled_security_features_or_byovd_are_detectable_statistical_anomaly_risk",
+        "ac_compatible",
+    ):
+        assert token in posture, token
+    fmt = _block(kas, "function Format-PostureReport", "function Test-MacLayerExpected")
+    for token in (
+        "posture_secure_boot=",
+        "posture_tpm2_ready=",
+        "posture_testsigning=",
+        "posture_hvci_registry=",
+        "posture_blocklist=",
+        "posture_dma_protection_capability=",
+        "posture_kernel_dma_protection=",
+        "posture_ci_policy_enforcement=",
+        "posture_virtualization_level=",
+        "posture_memory_encryption_msr=",
+        "posture_ac_compatible=",
+        "posture_warnings=",
+        "modern_ac_eac_rust_faceit_ricochet_ace_ea_vanguard",
+        "no_fake_compliance",
+    ):
+        assert token in fmt, token
+    # Preflight/status/JSON expose posture, and the CLI mode prints it.
+    pre = _block(kas, "function Invoke-Preflight", "function Invoke-Repair")
+    assert "Format-PostureReport $posture" in pre
+    assert "if ($Mode -eq 'posture')" in kas
+    status = _block(kas, "function Get-StatusReport", "function Invoke-Logged")
+    assert "posture  : ac_compatible=" in status
+    js = _block(kas, "function Get-StatusJson", "function Invoke-Verify")
+    assert "posture = @{" in js and "ac_compatible = $postSt.ac_compatible" in js
+    assert "memory_encryption_msr = $postSt.memory_encryption_msr" in js
+
+
+def test_eac_ace_registry_paths_coverage_and_consistency() -> None:
+    cfg = _read("lab/CfgCtl.cpp")
+    for token in (
+        "kActivationWatStoreKey",
+        "L\"SOFTWARE\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Windows Activation Technologies\\\\AdminObject\\\\Store\"",
+        "kActivationWatStoreWowKey",
+        "\"wat-machine-id\"",
+        "kDeviceMapScsiKey",
+        "L\"HARDWARE\\\\DeviceMap\\\\Scsi\"",
+        "std::string DerivedDiskSerial",
+        "void AddDeviceMapScsiPlan",
+        "int ScrubDeviceMapScsiFromJournal",
+        "AddDeviceMapScsiPlan(plan, seedUtf8);",
+        "devicemap_scsi_updated=",
+        "SusClientIdValidation",
+        "wat machine id derived format preserving",
+        "devicemap scsi disk serial derived prefix",
+        "devicemap scsi serial nvme/hex/short vectors",
+        "devicemap scsi identifier shares disk model token",
+    ):
+        assert token in cfg, token
+    wu_block = cfg[cfg.index("const std::wstring wu ="):cfg.index("// Per-user Advertising ID")]
+    assert "SusClientId" in wu_block and "SusClientIdValidation" in wu_block
+    assert "kActivationWatStoreKey" in wu_block and "wat-machine-id" in wu_block
+    scrub = _block(cfg, "int ScrubActivationLicensing", "bool IsHexWchar")
+    assert "watLower" in scrub and "watWowLower" in scrub and "wat-machine-id" in scrub
+    dm = _block(cfg, "int ScrubDeviceMapScsiFromJournal", "int CmdScrubNet") if "int ScrubDeviceMapScsiFromJournal" in cfg and "int CmdScrubNet" in cfg else cfg
+    # Function is defined after ScrubActivationLicensing; ensure wiring in scrub-net.
+    net = _block(cfg, "int CmdScrubNet", "// ---------------------------------------------------------------------------\n// status")
+    assert "ScrubDeviceMapScsiFromJournal(seedUtf8, journalRecs)" in net
+    assert "devicemap_scsi_updated=" in net
+
+    cons = _read("lab/consistency-check.ps1")
+    for token in (
+        "public static byte[] KuserProcessorFeatures",
+        "0x7FFE0274L",
+        "eac.wu.",
+        "SusClientId",
+        "SusClientIdValidation",
+        "eac.wat.",
+        "Windows Activation Technologies\\AdminObject\\Store",
+        "eac.devicemap_scsi",
+        "HARDWARE\\DeviceMap\\Scsi",
+        "identifiersMatchDiskModels",
+        "serialsMatchDiskSerials",
+        "eac.sharedUserData.processor_features_present",
+        "read_only_kernel_shared_page_not_spoofable",
+        "INFO posture.secure_boot=",
+        "INFO posture.ac_compatible=",
+        "memory_encryption_msr=unknown_user_mode_residual",
+        "kernel_dma_protection=",
+        "ci_policy_enforcement=",
+        "virtualization_level=",
+        "modern_ac_may_require_secure_boot_tpm2_iommu_dma_guard_vbs_hvci",
+        "no_fake_compliance",
+        "Wu or Wu" if False else "eac.wu.",
+    ):
+        assert token in cons, token
+    # Consistency reports hashes/lengths/booleans only for these paths.
+    eac = _block(cons, "# ---------- EAC/ACE-facing registry paths", "# ---------- security / anti-cheat posture")
+    for token in ("sha8=", "guid_shape=", "printable_shape=", "identifier_model_matches=", "serial_matches="):
+        assert token in eac, token
+    assert "Write-Output ('INFO eac.wu." in eac
+    assert "INFO eac.wat." in eac
+    # Posture reporting in docs/notes.
+    build = _read("lab/final/build-release.ps1")
+    for token in ("anti-cheat posture", "WAT", "DeviceMap\\Scsi", "SharedUserData"):
+        assert token in build, token
+    for rel in ("docs/v2-roadmap.md", "docs/release-steps.md"):
+        low = _read(rel).lower()
+        for token in (
+            "-mode posture",
+            "ac_compatible",
+            "wat",
+            "devicemap\\scsi",
+            "shareduserdata",
+            "memory_encryption_msr",
+            "no fake compliance" if rel.endswith("roadmap.md") else "no_fake_compliance" if False else "never fake compliance",
+        ):
+            if token == "never fake compliance":
+                assert ("fake compliance" in low), (rel, token)
+            else:
+                assert token in low, (rel, token)

@@ -18,7 +18,7 @@
 #                  Two-phase: apply -> restart -> Load disk driver (Phase 2).
 #
 # Modes: -Mode gui (default) | status | verify | audit | new-identity | restore |
-#        uninstall | deep-clean | preflight | repair | load-driver | unload-driver |
+#        uninstall | deep-clean | preflight | posture | repair | load-driver | unload-driver |
 #        backup-seed | restore-seed |
 #        profile-save | profile-list | profile-apply | profile-delete
 #        -Seed <hex> for new-identity (default: 128-bit random 16-byte hex,
@@ -33,7 +33,7 @@
 #        -HideTpm (with new-identity: opt-in UEFI ACPI TPM2/TCPA + SMBIOS Type 43 hiding;
 #        refused while BitLocker protection is On; restore/probe boot restores TPM visibility)
 param(
-    [ValidateSet('gui', 'status', 'verify', 'audit', 'new-identity', 'restore', 'uninstall', 'deep-clean', 'preflight', 'repair', 'load-driver', 'unload-driver', 'backup-seed', 'restore-seed', 'profile-save', 'profile-list', 'profile-apply', 'profile-delete')]
+    [ValidateSet('gui', 'status', 'verify', 'audit', 'new-identity', 'restore', 'uninstall', 'deep-clean', 'preflight', 'posture', 'repair', 'load-driver', 'unload-driver', 'backup-seed', 'restore-seed', 'profile-save', 'profile-list', 'profile-apply', 'profile-delete')]
     [string]$Mode = 'gui',
     [string]$Seed = '',
     [string]$Path = '',
@@ -1110,6 +1110,108 @@ function Get-TpmCacheInfo {
     return $r
 }
 
+function Get-SecurityPostureState {
+    # Honest anti-cheat/security posture telemetry. Modern AC (EAC/Rust/FACEIT/
+    # Ricochet/ACE/EA/Vanguard) may require Secure Boot, TPM 2.0, IOMMU/DMA
+    # Guard, VBS/HVCI and may flag disabled security features or the BYOVD /
+    # unsigned-UEFI flow. This function only reports observed state and warns;
+    # it never fakes compliance or mutates security settings.
+    $r = @{
+        secure_boot_known = $false; secure_boot = $false
+        tpm_present = $false; tpm_ready = $false; tpm_enabled = $false; tpm_activated = $false; tpm_off = $true
+        testsigning = 'not_set'; nointegritychecks = 'not_set'; dse_enabled = $true
+        hvci_registry = 'unset'; hvci_locked = 'unset'; vbs_registry = 'unset'
+        hvci_running = $false; vbs_running = $false; vbs_status = 0; vbs_status_known = $false
+        blocklist = 'unset'; blocklist_disabled = $false
+        dma_protection_capability = $false; dma_available_properties = ''
+        kernel_dma_protection = 'unknown'; ci_policy_enforcement = 'unknown'; usermode_ci_policy_enforcement = 'unknown'
+        virtualization_firmware = $false; vm_monitor_extensions = $false; slat = $false; iommu_vmm = 'unknown'
+        memory_encryption_msr = 'unknown_user_mode_residual'
+        ac_compatible = $false; warnings = @()
+    }
+    try { $r.secure_boot = [bool](Confirm-SecureBootUEFI -ErrorAction Stop); $r.secure_boot_known = $true } catch { }
+    $tpm = Get-TpmStateInfo
+    $r.tpm_present = [bool]$tpm.present; $r.tpm_ready = [bool]$tpm.ready
+    $r.tpm_enabled = [bool]$tpm.enabled; $r.tpm_activated = [bool]$tpm.activated; $r.tpm_off = [bool]$tpm.off
+    $ts = Get-TestsigningState
+    $r.testsigning = $ts.testsigning; $r.nointegritychecks = $ts.nointegritychecks; $r.dse_enabled = [bool]$ts.dse_enabled
+    $blState = Get-SecurityRegState 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' 'VulnerableDriverBlocklistEnable'
+    $r.blocklist = if ($blState.existed) { [string]$blState.value } else { 'unset' }
+    $r.blocklist_disabled = ($blState.existed -and -not (Test-SecurityRegNonZero $blState.value))
+    $hvciKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity'
+    $hvciEn = Get-SecurityRegState $hvciKey 'Enabled'
+    $hvciLo = Get-SecurityRegState $hvciKey 'Locked'
+    $vbsEn = Get-SecurityRegState 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard' 'EnableVirtualizationBasedSecurity'
+    $r.hvci_registry = if ($hvciEn.existed) { [string]$hvciEn.value } else { 'unset' }
+    $r.hvci_locked = if ($hvciLo.existed) { [string]$hvciLo.value } else { 'unset' }
+    $r.vbs_registry = if ($vbsEn.existed) { [string]$vbsEn.value } else { 'unset' }
+    $eff = Get-HvciVbsEffectiveState
+    $r.hvci_running = [bool]$eff.hvci; $r.vbs_running = [bool]$eff.vbs
+    try {
+        $dg = Get-CimInstance -Namespace 'root\Microsoft\Windows\DeviceGuard' -ClassName Win32_DeviceGuard -ErrorAction Stop
+        if ($null -ne $dg) {
+            try { $r.vbs_status = [int]$dg.VirtualizationBasedSecurityStatus; $r.vbs_status_known = $true } catch { }
+            try {
+                $avail = @($dg.AvailableSecurityProperties)
+                $r.dma_available_properties = (($avail | ForEach-Object { [string]$_ }) -join ',')
+                $r.dma_protection_capability = ($avail -contains 3)
+            } catch { }
+            try { if ($null -ne $dg.PSObject.Properties['CodeIntegrityPolicyEnforcementStatus']) { $r.ci_policy_enforcement = [string]$dg.CodeIntegrityPolicyEnforcementStatus } } catch { }
+            try { if ($null -ne $dg.PSObject.Properties['UsermodeCodeIntegrityPolicyEnforcementStatus']) { $r.usermode_ci_policy_enforcement = [string]$dg.UsermodeCodeIntegrityPolicyEnforcementStatus } } catch { }
+        }
+    } catch { }
+    try {
+        $kdp = Get-SecurityRegState 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\KernelDmaProtection' 'Enabled'
+        if ($kdp.existed) { $r.kernel_dma_protection = if ((Test-SecurityRegNonZero $kdp.value)) { 'on' } else { 'off' } }
+    } catch { }
+    try {
+        $proc = Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1
+        if ($null -ne $proc) {
+            try { $r.virtualization_firmware = [bool]$proc.VirtualizationFirmwareEnabled } catch { }
+            try { $r.vm_monitor_extensions = [bool]$proc.VMMonitorModeExtensions } catch { }
+            try { $r.slat = [bool]$proc.SecondLevelAddressTranslationExtensions } catch { }
+        }
+    } catch { }
+    $warnings = @()
+    if ($r.secure_boot_known -and -not $r.secure_boot) { $warnings += 'secure_boot_off_required_by_unsigned_uefi_loader' }
+    if (-not $r.secure_boot_known) { $warnings += 'secure_boot_unknown' }
+    if (-not $r.tpm_ready) { $warnings += 'tpm2_not_ready_or_disabled' }
+    if (-not $r.dse_enabled) { $warnings += 'testsigning_or_nointegritychecks_enabled' }
+    if (-not $r.hvci_running) { $warnings += 'hvci_not_running' }
+    if (-not $r.vbs_running) { $warnings += 'vbs_not_running' }
+    if ($r.blocklist_disabled) { $warnings += 'vulnerable_driver_blocklist_disabled_for_byovd' }
+    if (Test-Path -LiteralPath $DiskLoader) { $warnings += 'byovd_vulnerable_driver_loader_staged_detectable' }
+    if (-not $r.dma_protection_capability) { $warnings += 'dma_protection_capability_not_reported' }
+    if ($r.kernel_dma_protection -ne 'on') { $warnings += 'kernel_dma_protection_not_confirmed_on' }
+    $warnings += 'memory_encryption_msr_not_readable_in_user_mode'
+    $warnings += 'disabled_security_features_or_byovd_are_detectable_statistical_anomaly_risk'
+    $r.warnings = @($warnings | Sort-Object -Unique)
+    $r.ac_compatible = [bool]($r.secure_boot -and $r.tpm_ready -and $r.dse_enabled -and $r.hvci_running -and $r.vbs_running -and
+        (-not $r.blocklist_disabled) -and (-not (Test-Path -LiteralPath $DiskLoader)))
+    return $r
+}
+function Format-PostureReport($p) {
+    $L = New-Object System.Collections.Generic.List[string]
+    $L.Add('posture_secure_boot=' + [bool]$p.secure_boot + ' secure_boot_known=' + [bool]$p.secure_boot_known)
+    $L.Add('posture_tpm2_ready=' + [bool]$p.tpm_ready + ' tpm_present=' + [bool]$p.tpm_present + ' tpm_off=' + [bool]$p.tpm_off)
+    $L.Add('posture_testsigning=' + $p.testsigning + ' nointegritychecks=' + $p.nointegritychecks + ' dse_enabled=' + [bool]$p.dse_enabled)
+    $L.Add('posture_hvci_registry=' + $p.hvci_registry + ' hvci_locked=' + $p.hvci_locked + ' vbs_registry=' + $p.vbs_registry +
+        ' hvci_running=' + [bool]$p.hvci_running + ' vbs_running=' + [bool]$p.vbs_running +
+        ' vbs_status=' + $p.vbs_status + ' vbs_status_known=' + [bool]$p.vbs_status_known)
+    $L.Add('posture_blocklist=' + $p.blocklist + ' blocklist_disabled=' + [bool]$p.blocklist_disabled)
+    $L.Add('posture_dma_protection_capability=' + [bool]$p.dma_protection_capability +
+        ' dma_available_properties=' + $(if ($p.dma_available_properties) { $p.dma_available_properties } else { 'unknown' }) +
+        ' posture_kernel_dma_protection=' + $p.kernel_dma_protection)
+    $L.Add('posture_ci_policy_enforcement=' + $p.ci_policy_enforcement + ' usermode_ci_policy_enforcement=' + $p.usermode_ci_policy_enforcement +
+        ' virtualization_firmware=' + [bool]$p.virtualization_firmware + ' vm_monitor_extensions=' + [bool]$p.vm_monitor_extensions +
+        ' slat=' + [bool]$p.slat)
+    $L.Add('posture_virtualization_level=' + $p.vbs_status + ' posture_memory_encryption_msr=' + $p.memory_encryption_msr)
+    $L.Add('posture_ac_compatible=' + [bool]$p.ac_compatible)
+    $L.Add('posture_warnings=' + $(if (@($p.warnings).Count -gt 0) { (@($p.warnings) -join ',') } else { 'none' }))
+    $L.Add('posture_note=modern_ac_eac_rust_faceit_ricochet_ace_ea_vanguard_may_require_secure_boot_tpm2_iommu_dma_guard_vbs_hvci_and_flag_disabled_security_features; this_flow_requires_secure_boot_off_tpm_off_hvci_vbs_off_blocklist_0_unsigned_uefi_and_byovd_on_x64; no_fake_compliance')
+    return @($L.ToArray())
+}
+
 function Test-MacLayerExpected {
     if ((Get-MacJournalState).valid) { return $true }
     if (-not (Test-Path -LiteralPath $MacSpoof)) { return $false }
@@ -1156,6 +1258,7 @@ function Get-StatusReport {
     $staleProbeEntry = ((-not $smbActive) -and (
         ($fwState.entryIds.Count -gt 0) -or $fwState.oursInOrder -or $fwState.oursFirst -or $fwState.bootSeqIsOurs))
     $verState = Get-VersionState
+    $postureState = Get-SecurityPostureState
     $seedList = @(@($smbSeed, $ctlSeed, $macSeed, $edidSeed) | Where-Object { $_ -ne '' })
     if ($diskInfo.loaded -and $diskInfo.seed) { $seedList += [string]$diskInfo.seed }
     $seeds = @($seedList)
@@ -1194,6 +1297,7 @@ function Get-StatusReport {
     $L.Add('version  : app=' + $verState.app + ' repo=' + $(if ($verState.repo_present) { $verState.repo_version } else { 'missing' }) +
            ' data=' + $(if ($verState.data_present) { $verState.data_version } else { 'missing' }) +
            ' mixed=' + [bool]$verState.mixed + ' stamps_present=' + [bool]$verState.stamps_present)
+    $L.Add('posture  : ac_compatible=' + [bool]$postureState.ac_compatible + ' warnings=' + (@($postureState.warnings) -join ',') + ' (honest; no fake compliance)')
     $L.Add('unified  : ' + $(if ($unified) { 'YES' } else { 'NO' }))
     $L.Add('missing  : ' + $(if ($missingReport.Count -gt 0) { ($missingReport -join ',') } else { 'none' }))
     if ($macState.exists -and -not $macState.valid) { $L.Add('warnings : mac_journal=' + $(if ($macState.empty) { 'empty' } else { 'corrupt' }) + ' ignored=True (not an active layer)') }
@@ -2314,6 +2418,8 @@ function Invoke-Preflight {
     $L.Add('prereq_failures=' + $(if ($prereqFailures.Count -gt 0) { $prereqFailures -join ',' } else { 'none' }))
     $L.Add('prereq_warnings=' + $(if ($prereqWarnings.Count -gt 0) { $prereqWarnings -join ',' } else { 'none' }))
     $L.Add('prereq_ready=' + ($prereqFailures.Count -eq 0))
+    $posture = Get-SecurityPostureState
+    foreach ($pl in @(Format-PostureReport $posture)) { $L.Add($pl) }
     $bg = Test-BootReadiness
     $L.Add('boot_ready=' + $bg.ok + ' failures=' + ($bg.failures -join ','))
     return ($L -join [Environment]::NewLine)
@@ -2508,6 +2614,7 @@ function Get-StatusJson {
     $macSt = Get-MacJournalState
     $fwSt = Get-FwBootState
     $verSt = Get-VersionState
+    $postSt = Get-SecurityPostureState
     $staleProbe = Test-StaleUefiProbeEntry $fwSt $smb
     $macStateName = if (-not $macSt.exists) { 'absent' } elseif ($macSt.valid) { 'valid' } elseif ($macSt.empty) { 'empty' } else { 'corrupt' }
     $ctlStateName = if (-not $ctlSt.exists) { 'absent' } elseif ($ctlSt.parsed) { 'valid' } else { 'unreadable' }
@@ -2527,6 +2634,7 @@ function Get-StatusJson {
         edid = @{ journal = (Test-Path -LiteralPath $EdidJournal); seed = (Get-EdidSeed) }
         uefi = @{ entry_present = [bool]$fwSt.entryId; entry_path_ok = [bool]($fwSt.entryId -and ($fwSt.entryPath -ieq $UefiEntryPath)); in_order = $fwSt.oursInOrder; first = $fwSt.oursFirst; entries = $fwSt.entryIds.Count; duplicates = $fwSt.duplicates; bootsequence_armed = $fwSt.bootSeqIsOurs; stale_bootsequence = $fwSt.staleBootSeq; stale_probe_entry = $staleProbe }
         version = @{ app = $verSt.app; repo = $verSt.repo_version; repo_present = $verSt.repo_present; data = $verSt.data_version; data_present = $verSt.data_present; mixed = $verSt.mixed; mismatch = @($verSt.mismatch) }
+        posture = @{ secure_boot = $postSt.secure_boot; secure_boot_known = $postSt.secure_boot_known; tpm2_ready = $postSt.tpm_ready; tpm_off = $postSt.tpm_off; testsigning = $postSt.testsigning; nointegritychecks = $postSt.nointegritychecks; dse_enabled = $postSt.dse_enabled; hvci_running = $postSt.hvci_running; vbs_running = $postSt.vbs_running; vbs_status = $postSt.vbs_status; blocklist = $postSt.blocklist; blocklist_disabled = $postSt.blocklist_disabled; dma_protection_capability = $postSt.dma_protection_capability; kernel_dma_protection = $postSt.kernel_dma_protection; ci_policy_enforcement = $postSt.ci_policy_enforcement; virtualization_level = $postSt.vbs_status; memory_encryption_msr = $postSt.memory_encryption_msr; ac_compatible = $postSt.ac_compatible; warnings = @($postSt.warnings) }
         security = @{ baseline_present = (Test-Path -LiteralPath $SecurityBaseline); blocklist_enable = [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' -Name VulnerableDriverBlocklistEnable -ErrorAction SilentlyContinue).VulnerableDriverBlocklistEnable; hvci_registry_enable = [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' -Name Enabled -ErrorAction SilentlyContinue).Enabled }
         verify = (Get-LastVerifySummary)
         leak_audit = (Get-LeakAuditSummary)
@@ -2750,6 +2858,10 @@ if ($Mode -eq 'uninstall') {
 }
 if ($Mode -eq 'preflight') {
     try { Write-Output (Invoke-Preflight) } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
+    exit 0
+}
+if ($Mode -eq 'posture') {
+    try { Write-Output (Format-PostureReport (Get-SecurityPostureState)) } catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
     exit 0
 }
 if ($Mode -eq 'repair') {

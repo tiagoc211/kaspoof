@@ -497,6 +497,21 @@ public static class HwCheck
                       var == 'A' || var == 'B');
         return verOk && varOk;
     }
+
+    // KUSER_SHARED_DATA + 0x274: 64-byte ProcessorFeatures block hashed by
+    // EAC (HWID_HashProcessorFeatures). Read-only kernel/user shared page; a
+    // user-mode spoofer cannot rewrite it (explicit residual).
+    public static byte[] KuserProcessorFeatures()
+    {
+        try
+        {
+            IntPtr p = new IntPtr(0x7FFE0274L);
+            byte[] b = new byte[64];
+            Marshal.Copy(p, b, 0, 64);
+            return b;
+        }
+        catch { return null; }
+    }
 }
 '@
 Add-Type -TypeDefinition $src -Language CSharp
@@ -1503,12 +1518,202 @@ try {
     Write-Output ("netprof.check.error=" + $_.Exception.Message)
 }
 
-# ---------- TPM state / registry + measured-boot cache diagnostics (booleans/counts/hashes only) ----------
-# Hardware EK/TPM2/TBS identity remains residual while TPM is enabled unless the
-# opt-in UEFI tpm=hide ACPI strip removes the device. Registry EK/Admin caches
-# and measured-boot logs are scrubbed by CfgCtl apply and re-scrubbed after boot
-# by scrub-net; when the TPM layer is active (journal marker), stale caches/logs
-# are a FAIL even if TPM is disabled.
+# ---------- EAC/ACE-facing registry paths (hashes/shapes/booleans only) ----------
+# Supplemental research findings: EAC reads SusClientId (WindowsUpdate), WAT
+# AdminObject\Store MachineId, Hardware\DeviceMap\Scsi Identifier/SerialNumber
+# and KUSER_SHARED_DATA ProcessorFeatures. Report shape/consistency without
+# printing raw identifiers; read-only shared-page features remain residual.
+try {
+    $wuPaths = @(
+        @{ Label = 'native'; Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate' },
+        @{ Label = 'wow'; Path = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\WindowsUpdate' }
+    )
+    foreach ($wp in $wuPaths) {
+        $wv = Get-ItemProperty -LiteralPath $wp.Path -ErrorAction SilentlyContinue
+        if ($null -eq $wv) { Write-Output ('INFO eac.wu.' + $wp.Label + ' present=False'); continue }
+        $susProp = $wv.PSObject.Properties['SusClientId']
+        $susVal = $null
+        if ($null -ne $susProp -and $null -ne $susProp.Value) { $susVal = [string]$susProp.Value }
+        if ($susVal) {
+            $susShape = [HwCheck]::IsCanonicalUuidText($susVal, $true)
+            Write-Output ('INFO eac.wu.' + $wp.Label + '.susClientId_present=True len=' + $susVal.Length +
+                ' sha8=' + (Sha8 $susVal) + ' guid_shape=' + [bool]$susShape +
+                ' active_journal=' + [bool]$script:spoofActive + ' handled_by_cfgctl=True')
+            CheckBaseline ('wu.' + $wp.Label + '.susClientId_shape') ([string]$susShape) 'True' 'wu_identifier_baseline_variance'
+        } else {
+            Write-Output ('INFO eac.wu.' + $wp.Label + '.susClientId_present=False')
+        }
+        $vProp = $wv.PSObject.Properties['SusClientIdValidation']
+        if ($null -ne $vProp -and $null -ne $vProp.Value) {
+            $vv = $vProp.Value
+            $vlen = if ($vv -is [byte[]]) { $vv.Length } elseif ($vv -is [string]) { $vv.Length } else { 0 }
+            $vhash = if ($vv -is [byte[]]) { Sha8Bytes $vv } elseif ($vv -is [string]) { Sha8 $vv } else { '-' }
+            Write-Output ('INFO eac.wu.' + $wp.Label + '.susClientIdValidation_present=True len=' + $vlen +
+                ' sha8=' + $vhash + ' active_journal=' + [bool]$script:spoofActive +
+                ' note=deleted_journaled_on_apply_windows_may_regenerate_after_boot')
+        } else {
+            Write-Output ('INFO eac.wu.' + $wp.Label + '.susClientIdValidation_present=False')
+        }
+    }
+} catch { Write-Output ('INFO eac.wu.check_error=' + $_.Exception.Message) }
+try {
+    $watPaths = @(
+        @{ Label = 'native'; Path = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows Activation Technologies\AdminObject\Store' },
+        @{ Label = 'wow'; Path = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows Activation Technologies\AdminObject\Store' }
+    )
+    foreach ($wt in $watPaths) {
+        $wv = Get-ItemProperty -LiteralPath $wt.Path -ErrorAction SilentlyContinue
+        $mProp = if ($null -ne $wv) { $wv.PSObject.Properties['MachineId'] } else { $null }
+        if ($null -ne $mProp -and $null -ne $mProp.Value) {
+            $mv = [string]$mProp.Value
+            $mShape = ($mv -match '^[\x20-\x7E]+$')
+            Write-Output ('INFO eac.wat.' + $wt.Label + '.machineId_present=True len=' + $mv.Length +
+                ' sha8=' + (Sha8 $mv) + ' printable_shape=' + [bool]$mShape +
+                ' active_journal=' + [bool]$script:spoofActive + ' handled_by_cfgctl=True')
+            CheckBaseline ('wat.' + $wt.Label + '.machineId_shape') ([string]$mShape) 'True' 'wat_machineid_baseline_variance'
+        } else {
+            Write-Output ('INFO eac.wat.' + $wt.Label + '.machineId_present=False')
+        }
+    }
+} catch { Write-Output ('INFO eac.wat.check_error=' + $_.Exception.Message) }
+try {
+    $dmRoot = 'HKLM:\HARDWARE\DeviceMap\Scsi'
+    $dmIds = New-Object System.Collections.ArrayList
+    $dmSers = New-Object System.Collections.ArrayList
+    $dmKeys = 0
+    function Read-DeviceMapScsi([string]$keyPath, [int]$depth) {
+        if ($depth -gt 5) { return }
+        if (-not (Test-Path -LiteralPath $keyPath)) { return }
+        $script:dmKeys++
+        $props = Get-ItemProperty -LiteralPath $keyPath -ErrorAction SilentlyContinue
+        if ($null -ne $props) {
+            $ip = $props.PSObject.Properties['Identifier']
+            if ($null -ne $ip -and $null -ne $ip.Value) { [void]$script:dmIds.Add([string]$ip.Value) }
+            $sp = $props.PSObject.Properties['SerialNumber']
+            if ($null -ne $sp -and $null -ne $sp.Value) { [void]$script:dmSers.Add([string]$sp.Value) }
+        }
+        foreach ($sub in @(Get-ChildItem -LiteralPath $keyPath -ErrorAction SilentlyContinue)) {
+            Read-DeviceMapScsi $sub.PSPath ($depth + 1)
+        }
+    }
+    $script:dmKeys = 0; $script:dmIds = $dmIds; $script:dmSers = $dmSers
+    if (Test-Path -LiteralPath $dmRoot) {
+        Read-DeviceMapScsi $dmRoot 0
+        $dmModels = @()
+        try { $dmModels = @(Get-CimInstance Win32_DiskDrive -ErrorAction Stop | ForEach-Object { [string]$_.Model }) } catch { }
+        try { $dmModels += @(Get-Disk -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Model }) } catch { }
+        $dmModels = @($dmModels | Where-Object { $_ } | ForEach-Object { $_.Trim().ToLowerInvariant() } | Sort-Object -Unique)
+        $dmSerials = @()
+        try { $dmSerials = @(Get-CimInstance Win32_DiskDrive -ErrorAction Stop | ForEach-Object { [string]$_.SerialNumber }) } catch { }
+        try { $dmSerials += @(Get-Disk -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.SerialNumber }) } catch { }
+        $dmSerials = @($dmSerials | Where-Object { $_ } | ForEach-Object { $_.Trim().ToLowerInvariant() } | Sort-Object -Unique)
+        $dmIdMatch = 0; $dmSerMatch = 0
+        foreach ($v in @($dmIds)) { if ($dmModels -contains $v.Trim().ToLowerInvariant()) { $dmIdMatch++ } }
+        foreach ($v in @($dmSers)) { if ($dmSerials -contains $v.Trim().ToLowerInvariant()) { $dmSerMatch++ } }
+        $dmAll = (@($dmIds) + @($dmSers)) -join '|'
+        Write-Output ('INFO eac.devicemap_scsi keys=' + $script:dmKeys + ' identifiers=' + $dmIds.Count +
+            ' serials=' + $dmSers.Count + ' identifier_model_matches=' + $dmIdMatch + ' serial_matches=' + $dmSerMatch +
+            ' sha8=' + (Sha8 $dmAll) + ' active_journal=' + [bool]$script:spoofActive +
+            ' handled_by_cfgctl=True residual=active_pnp_keypath')
+        if ($dmIds.Count -gt 0) {
+            CheckBaseline 'devicemap.scsi.identifiersMatchDiskModels' ([string]($dmIdMatch -ge 1)) 'True' 'devicemap_scsi_baseline_variance'
+        }
+        if ($dmSers.Count -gt 0) {
+            CheckBaseline 'devicemap.scsi.serialsMatchDiskSerials' ([string]($dmSerMatch -ge 1)) 'True' 'devicemap_scsi_baseline_variance'
+        }
+    } else {
+        Write-Output ('INFO eac.devicemap_scsi present=False path=' + $dmRoot)
+    }
+} catch { Write-Output ('INFO eac.devicemap_scsi.check_error=' + $_.Exception.Message) }
+try {
+    $kuser = $null
+    try { $kuser = [HwCheck]::KuserProcessorFeatures() } catch { }
+    if ($kuser -is [byte[]] -and $kuser.Length -eq 64) {
+        $nonzero = 0; foreach ($b in $kuser) { if ($b -ne 0) { $nonzero++ } }
+        Write-Output ('INFO eac.sharedUserData.processor_features_present=True len=64 nonzero=' + $nonzero +
+            ' sha8=' + (Sha8Bytes $kuser) + ' active_journal=' + [bool]$script:spoofActive +
+            ' residual=read_only_kernel_shared_page_not_spoofable')
+    } else {
+        Write-Output ('INFO eac.sharedUserData.processor_features_present=False residual=read_only_kernel_shared_page_not_spoofable')
+    }
+} catch { Write-Output ('INFO eac.sharedUserData.check_error=' + $_.Exception.Message) }
+
+# ---------- security / anti-cheat posture (INFO only, honest warnings) ----------
+try {
+    $pSbKnown = $false; $pSb = $false
+    try { $pSb = [bool](Confirm-SecureBootUEFI -ErrorAction Stop); $pSbKnown = $true } catch { }
+    $pTpmPresent = $false; $pTpmReady = $false
+    try {
+        $pt = Get-Tpm -ErrorAction Stop
+        $pTpmPresent = [bool]$pt.TpmPresent; $pTpmReady = [bool]$pt.TpmReady
+    } catch {
+        try {
+            $wt = Get-CimInstance -Namespace 'root\cimv2\security\microsofttpm' -ClassName Win32_Tpm -ErrorAction Stop
+            if ($null -ne $wt) {
+                $pTpmPresent = [bool]$wt.IsEnabled_InitialValue
+                $pTpmReady = [bool]$wt.IsReady_InitialValue
+            }
+        } catch { }
+    }
+    $pTs = 'not_set'; $pNi = 'not_set'
+    try {
+        foreach ($line in @(& bcdedit.exe /enum '{current}' 2>$null)) {
+            $t = [string]$line
+            if ($t -match '^\s*testsigning\s+(\S+)') { $pTs = $Matches[1] }
+            elseif ($t -match '^\s*nointegritychecks\s+(\S+)') { $pNi = $Matches[1] }
+        }
+    } catch { $pTs = 'unknown' }
+    $pHvci = $false; $pVbs = $false; $pVbsStatus = -1; $pDmaCap = $false; $pCi = 'unknown'; $pUsrCi = 'unknown'
+    try {
+        $pdg = Get-CimInstance -Namespace 'root\Microsoft\Windows\DeviceGuard' -ClassName Win32_DeviceGuard -ErrorAction Stop
+        if ($null -ne $pdg) {
+            $pHvci = (@($pdg.SecurityServicesRunning) -contains 2)
+            $pVbsStatus = [int]$pdg.VirtualizationBasedSecurityStatus
+            $pVbs = ($pVbsStatus -eq 2)
+            $pDmaCap = (@($pdg.AvailableSecurityProperties) -contains 3)
+            try { if ($null -ne $pdg.PSObject.Properties['CodeIntegrityPolicyEnforcementStatus']) { $pCi = [string]$pdg.CodeIntegrityPolicyEnforcementStatus } } catch { }
+            try { if ($null -ne $pdg.PSObject.Properties['UsermodeCodeIntegrityPolicyEnforcementStatus']) { $pUsrCi = [string]$pdg.UsermodeCodeIntegrityPolicyEnforcementStatus } } catch { }
+        }
+    } catch { }
+    $pHvciReg = 'unset'; $pVbsReg = 'unset'; $pBlock = 'unset'
+    try { $pp = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' -Name Enabled -ErrorAction Stop; $pHvciReg = [string]$pp.Enabled } catch { }
+    try { $pp = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard' -Name EnableVirtualizationBasedSecurity -ErrorAction Stop; $pVbsReg = [string]$pp.EnableVirtualizationBasedSecurity } catch { }
+    try { $pp = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' -Name VulnerableDriverBlocklistEnable -ErrorAction Stop; $pBlock = [string]$pp.VulnerableDriverBlocklistEnable } catch { }
+    $pKdp = 'unknown'
+    try {
+        $kk = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\KernelDmaProtection' -Name Enabled -ErrorAction Stop
+        $pKdp = if ([int]$kk.Enabled -ne 0) { 'on' } else { 'off' }
+    } catch { }
+    $pWarn = @()
+    if ($pSbKnown -and -not $pSb) { $pWarn += 'secure_boot_off_required_by_unsigned_uefi_loader' }
+    if (-not $pSbKnown) { $pWarn += 'secure_boot_unknown' }
+    if (-not $pTpmReady) { $pWarn += 'tpm2_not_ready_or_disabled' }
+    if (@('Yes', 'Sim', 'On') -contains $pTs -or @('Yes', 'Sim', 'On') -contains $pNi) { $pWarn += 'testsigning_or_nointegritychecks_enabled' }
+    if (-not $pHvci) { $pWarn += 'hvci_not_running' }
+    if (-not $pVbs) { $pWarn += 'vbs_not_running' }
+    if ($pBlock -eq '0') { $pWarn += 'vulnerable_driver_blocklist_disabled_for_byovd' }
+    if (-not $pDmaCap) { $pWarn += 'dma_protection_capability_not_reported' }
+    if ($pKdp -ne 'on') { $pWarn += 'kernel_dma_protection_not_confirmed_on' }
+    $pWarn += 'memory_encryption_msr_not_readable_in_user_mode'
+    $pWarn += 'disabled_security_features_or_byovd_detectable_statistical_anomaly_risk'
+    $pAcCompat = [bool]($pSb -and $pTpmReady -and (-not (@('Yes', 'Sim', 'On') -contains $pTs)) -and $pHvci -and $pVbs -and ($pBlock -ne '0'))
+    Write-Output ('INFO posture.secure_boot=' + [bool]$pSb + ' secure_boot_known=' + [bool]$pSbKnown +
+        ' tpm2_ready=' + [bool]$pTpmReady + ' tpm_present=' + [bool]$pTpmPresent +
+        ' testsigning=' + $pTs + ' nointegritychecks=' + $pNi +
+        ' hvci_registry=' + $pHvciReg + ' vbs_registry=' + $pVbsReg +
+        ' hvci_running=' + [bool]$pHvci + ' vbs_running=' + [bool]$pVbs + ' vbs_status=' + $pVbsStatus +
+        ' blocklist=' + $pBlock + ' dma_protection_capability=' + [bool]$pDmaCap +
+        ' kernel_dma_protection=' + $pKdp + ' ci_policy_enforcement=' + $pCi +
+        ' usermode_ci_policy_enforcement=' + $pUsrCi + ' virtualization_level=' + $pVbsStatus +
+        ' memory_encryption_msr=unknown_user_mode_residual')
+    Write-Output ('INFO posture.ac_compatible=' + [bool]$pAcCompat + ' warnings=' + (($pWarn | Sort-Object -Unique) -join ',') +
+        ' note=modern_ac_may_require_secure_boot_tpm2_iommu_dma_guard_vbs_hvci_and_flag_disabled_security; this_flow_requires_security_off_and_byovd; no_fake_compliance')
+} catch { Write-Output ('INFO posture.inspect_error=' + $_.Exception.Message) }
+
+# ---------- TPM state / EK registry cache diagnostics (booleans/counts/hashes only) ----------
+# Hardware EK/TPM2 identity remains residual. Registry EK caches are scrubbed
+# by CfgCtl apply and re-scrubbed after boot by scrub-net; when the TPM layer is
+# active (journal marker), stale caches are a FAIL even if TPM is disabled.
 try {
     $tpmEnd = 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Endorsement'
     $tpmAdmin = 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Admin'

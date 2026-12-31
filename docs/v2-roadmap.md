@@ -171,6 +171,27 @@ It also carries the status/verify/preflight/repair/install robustness layer
   preserves journals/profiles/security baseline, and writes version stamps;
   uninstall removes both scheduled tasks, all firmware entries/order reset,
   ESP files, legacy shortcuts/certs and schedules verified scoped cleanup.
+- **Anti-cheat posture and EAC/ACE paths (supplemental research)**: new
+  `-Mode posture` and preflight/status/verify posture reporting expose Secure
+  Boot, TPM 2.0 ready/off, testsigning/nointegritychecks/DSE, HVCI/VBS registry
+  + effective state, vulnerable-driver blocklist, DMA protection capability
+  (`Win32_DeviceGuard.AvailableSecurityProperties` contains 3), Kernel DMA
+  Protection registry (`DeviceGuard\Scenarios\KernelDmaProtection\Enabled`),
+  CI policy enforcement fields, virtualization level, and
+  `memory_encryption_msr` as an explicit `unknown_user_mode_residual`. Honest warnings state that
+  modern AC (EAC/Rust/FACEIT/Ricochet/ACE/EA/Vanguard) may require Secure
+  Boot + TPM2 + IOMMU/DMA Guard + VBS/HVCI and may flag disabled security
+  features or the unsigned-UEFI/BYOVD flow; `posture_ac_compatible` is
+  computed from observed state (no fake compliance). CfgCtl now journals and
+  derives EAC-read `WAT\AdminObject\Store\MachineId` (native + WOW6432) and
+  `HARDWARE\DeviceMap\Scsi\...\Identifier`/`SerialNumber` (mirroring disk
+  model/serial derivation, replayed by `scrub-net`) alongside existing
+  `SusClientId` derivation and journaled `SusClientIdValidation` deletion.
+  Consistency-check reports WAT MachineId shape/hash, SusClientId shape/hash,
+  SusClientIdValidation length/hash (deleted on apply, Windows may regenerate),
+  DeviceMap\Scsi identifier/serial match counts vs disk views, and hashes
+  KUSER_SHARED_DATA +0x274 ProcessorFeatures (`SharedUserData` read-only shared
+  page; EAC hashes it; cannot be rewritten in user mode, documented residual).
 - Restore recreates Windows' self-healing `HKLM\SYSTEM\HardwareConfig\Current`
   key after deep-clean removed it while a spoof journal was active; deep-clean
   skips deleting `Current`/`LastConfig` while `cfg-journal.dat` exists;

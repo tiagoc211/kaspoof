@@ -130,6 +130,13 @@
 //                          NetworkList signature gateway MAC/DNS suffix, NIC
 //                          PnP repair, GPU registry/VBIOS, CPU and TPM EK caches)
 //   selftest
+//   EAC-facing surfaces: WindowsUpdate SusClientId/SusClientIdValidation,
+//                        WAT AdminObject\Store MachineId (journaled/derived),
+//                        Hardware\DeviceMap\Scsi Identifier/SerialNumber
+//                        (mirrors storage filter model/serial), plus existing
+//                        SMBIOS/CPU/GPU/network/MachineGuid telemetry copies.
+//                        SharedUserData processor features stay read-only
+//                        kernel-page hardware residual (reported by consistency).
 //   version | help
 //
 // Exit codes: 0 ok, 1 failure, 2 usage error, 3 state conflict.
@@ -2338,6 +2345,7 @@ struct ArpChange {
 const std::wstring kEnumPciKey = L"SYSTEM\\CurrentControlSet\\Enum\\PCI";
 const std::wstring kDisplayClassGuid = L"{4d36e968-e325-11ce-bfc1-08002be10318}";
 const std::wstring kEnumScsiKey = L"SYSTEM\\CurrentControlSet\\Enum\\SCSI";
+const std::wstring kDeviceMapScsiKey = L"HARDWARE\\DeviceMap\\Scsi";
 const std::wstring kDiskClassGuid = L"{4d36e967-e325-11ce-bfc1-08002be10318}";
 const std::wstring kScsiAdapterClassGuid = L"{4d36e97b-e325-11ce-bfc1-08002be10318}";
 const std::wstring kHdcClassGuid = L"{4d36e96a-e325-11ce-bfc1-08002be10318}";
@@ -2766,6 +2774,142 @@ std::string RewriteDiskHardwareId(const std::string& id, const DiskPnpIdentity& 
     }
     if (!changed) return id;
     return prefixOut + rest;
+}
+
+// EAC also reads Hardware\DeviceMap\Scsi\...\Logical Unit Id 0 Identifier and
+// SerialNumber. Mirror the disk filter's model/serial derivation so those
+// registry copies stay coherent with the storage IOCTLs. The serial prefix
+// rules mirror OemCfgFilterSerialPrefixAlnum/DeriveSerial exactly enough to
+// preserve manufacturer prefixes / hex shape across all surfaces.
+std::string DerivedStoragePattern(const std::string& seed, const std::string& domain,
+                                  const std::string& orig);
+struct Plan;
+void AddRegPlan(Plan& plan, const std::wstring& subkey, const std::wstring& name,
+                const std::string& newText);
+
+bool DiskSerialIsAlnumChar(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+bool DiskSerialIsHexAlnum(const std::string& s) {
+    bool have = false;
+    for (char c : s) {
+        if (!DiskSerialIsAlnumChar(c)) continue;
+        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')))
+            return false;
+        have = true;
+    }
+    return have;
+}
+bool DiskSerialIsPlaceholder(const std::string& s) {
+    static const char* const kPlaceholders[] = {
+        "to be filled", "not applicable", "not specified", "unknown", "none",
+        "default", "placeholder", "n/a", "tbd", "o.e.m", "serial number",
+        "system serial", "chassis serial", "baseboard serial"};
+    char first = 0;
+    bool have = false, same = true;
+    for (char c : s) {
+        if (!DiskSerialIsAlnumChar(c)) continue;
+        if (!have) { first = c; have = true; }
+        else if (c != first) same = false;
+    }
+    if (!have || same) return true;
+    const std::string low = LowerAscii(s);
+    for (const char* p : kPlaceholders) {
+        if (low.find(p) != std::string::npos) return true;
+    }
+    return false;
+}
+bool DiskSerialIsNvmeOuiStyle(const std::string& s) {
+    if (s.size() < 19) return false;
+    for (size_t i = 0; i < 19; ++i) {
+        const char c = s[i];
+        if ((i % 5) == 4) {
+            if (c != '_') return false;
+        } else if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    for (size_t i = 19; i < s.size(); ++i) {
+        if (DiskSerialIsAlnumChar(s[i])) return false;
+    }
+    return true;
+}
+size_t DiskSerialPrefixAlnum(const std::string& s) {
+    size_t alnum = 0;
+    for (char c : s) if (DiskSerialIsAlnumChar(c)) ++alnum;
+    if (alnum == 0 || alnum < 8) return 0;
+    if (DiskSerialIsPlaceholder(s)) return 0;
+    size_t maxPrefix = DiskSerialIsNvmeOuiStyle(s) ? 8 : 6;
+    if (maxPrefix > alnum / 2) maxPrefix = alnum / 2;
+    return maxPrefix;
+}
+std::string DerivedDiskSerial(const std::string& seed, const std::string& origRaw) {
+    std::string orig = origRaw;
+    while (!orig.empty() && (orig.back() == ' ' || orig.back() == '\0')) orig.pop_back();
+    size_t start = 0;
+    while (start < orig.size() && (orig[start] == ' ' || orig[start] == '\0')) ++start;
+    if (start > 0) orig = orig.substr(start);
+    if (orig.empty()) return origRaw;
+    std::string out = DerivedStoragePattern(seed, "serial", orig);
+    const bool hexOnly = DiskSerialIsHexAlnum(orig);
+    const size_t preserve = DiskSerialPrefixAlnum(orig);
+    size_t seen = 0;
+    for (size_t i = 0; i < orig.size() && i < out.size(); ++i) {
+        if (!DiskSerialIsAlnumChar(orig[i])) continue;
+        if (seen < preserve) {
+            out[i] = orig[i];
+        } else if (hexOnly) {
+            if (orig[i] >= 'A' && orig[i] <= 'F')
+                out[i] = static_cast<char>('A' + ((out[i] - 'A') % 6));
+            else if (orig[i] >= 'a' && orig[i] <= 'f')
+                out[i] = static_cast<char>('a' + ((out[i] - 'a') % 6));
+        }
+        ++seen;
+    }
+    if (out == orig && seen > preserve) {
+        seen = 0;
+        for (size_t i = 0; i < orig.size(); ++i) {
+            if (!DiskSerialIsAlnumChar(orig[i])) continue;
+            if (seen == preserve) {
+                const char c = orig[i];
+                if (c >= '0' && c <= '9') out[i] = (c == '9') ? '0' : static_cast<char>(c + 1);
+                else if (c >= 'A' && c <= 'Z')
+                    out[i] = hexOnly ? ((c >= 'F') ? 'A' : static_cast<char>(c + 1))
+                                     : ((c == 'Z') ? 'A' : static_cast<char>(c + 1));
+                else if (c >= 'a' && c <= 'z')
+                    out[i] = hexOnly ? ((c >= 'f') ? 'a' : static_cast<char>(c + 1))
+                                     : ((c == 'z') ? 'a' : static_cast<char>(c + 1));
+                break;
+            }
+            ++seen;
+        }
+    }
+    return out;
+}
+void AddDeviceMapScsiPlan(Plan& plan, const std::string& seedUtf8) {
+    std::function<void(const std::wstring&, int)> walk = [&](const std::wstring& key, int depth) {
+        if (depth > 5) return;
+        RegValue idv = RegQueryValue(key, L"Identifier");
+        if (idv.exists && idv.type == REG_SZ) {
+            const std::string orig = WideToUtf8(RegStringFromBytes(idv.data));
+            if (!orig.empty()) {
+                const std::string derived = DiskProductToken(seedUtf8, orig);
+                if (!derived.empty() && derived != orig) AddRegPlan(plan, key, L"Identifier", derived);
+            }
+        }
+        RegValue snv = RegQueryValue(key, L"SerialNumber");
+        if (snv.exists && snv.type == REG_SZ) {
+            const std::string orig = WideToUtf8(RegStringFromBytes(snv.data));
+            if (!orig.empty()) {
+                const std::string derived = DerivedDiskSerial(seedUtf8, orig);
+                if (!derived.empty() && derived != orig) AddRegPlan(plan, key, L"SerialNumber", derived);
+            }
+        }
+        for (const std::wstring& sub : RegEnumSubkeys(key)) {
+            walk(key + L"\\" + sub, depth + 1);
+        }
+    };
+    try { walk(kDeviceMapScsiKey, 0); } catch (const std::exception&) {}
 }
 
 std::string RewriteDiskIdentityText(const std::string& text, const DiskPnpIdentity& idn) {
@@ -4358,6 +4502,12 @@ const wchar_t* const kActivationSppWowKey =
     L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\SoftwareProtectionPlatform";
 const wchar_t* const kActivationMsLicensingHardwareKey =
     L"SOFTWARE\\Microsoft\\MSLicensing\\HardwareID";
+// EAC reads the WAT AdminObject Store MachineId value (HKLM\SOFTWARE\Microsoft\
+// Windows NT\CurrentVersion\Windows Activation Technologies\AdminObject\Store).
+const wchar_t* const kActivationWatStoreKey =
+    L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows Activation Technologies\\AdminObject\\Store";
+const wchar_t* const kActivationWatStoreWowKey =
+    L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Windows Activation Technologies\\AdminObject\\Store";
 
 uint32_t ReadLe32At(const Bytes& data, size_t off) {
     if (off + 4 > data.size()) return 0;
@@ -7284,6 +7434,18 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
             // SusClientIdValidation is a 348-byte validation blob bound to the
             // old SusClientId; delete it (journaled) so Windows reissues it.
             AddRegDeletePlan(plan, wu, L"SusClientIdValidation");
+            // EAC reads WAT AdminObject Store MachineId; derive a format-
+            // preserving value (journaled/restored) when present.
+            for (const std::wstring& watKey : {std::wstring(kActivationWatStoreKey),
+                                               std::wstring(kActivationWatStoreWowKey)}) {
+                RegValue wat = RegQueryValue(watKey, L"MachineId");
+                if (!wat.exists || wat.type != REG_SZ) continue;
+                const std::string origWat = WideToUtf8(RegStringFromBytes(wat.data));
+                if (origWat.empty()) continue;
+                const std::string derivedWat =
+                    DeriveFixedAsciiToken(seedUtf8, "wat-machine-id", origWat);
+                if (derivedWat != origWat) AddRegPlan(plan, watKey, L"MachineId", derivedWat);
+            }
         }
         {
             // Per-user Advertising ID (32-char hex string).
@@ -7626,6 +7788,8 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
                 }
             }
         }
+        // EAC reads Hardware\DeviceMap\Scsi Identifier/SerialNumber copies.
+        AddDeviceMapScsiPlan(plan, seedUtf8);
     }
 
     if (!options.skipRegistry && !options.skipVolume) {
@@ -8374,6 +8538,8 @@ int ScrubActivationLicensing(const std::string& seedUtf8, const std::vector<Jour
     const std::wstring sppLower = LowerAscii(kActivationSppKey);
     const std::wstring sppWowLower = LowerAscii(kActivationSppWowKey);
     const std::wstring msLower = LowerAscii(kActivationMsLicensingHardwareKey);
+    const std::wstring watLower = LowerAscii(kActivationWatStoreKey);
+    const std::wstring watWowLower = LowerAscii(kActivationWatStoreWowKey);
     auto isDpidKey = [&](const std::wstring& k) {
         return k == curVerLower || k == cvDefLower || k == wowCvLower || k == wowDefLower;
     };
@@ -8447,6 +8613,47 @@ int ScrubActivationLicensing(const std::string& seedUtf8, const std::vector<Jour
             if (BuildDerivedClientHwid(seedUtf8, rec.data, want)) {
                 applyValue(rec.a, rec.b, REG_BINARY, want);
             }
+        } else if ((keyLower == watLower || keyLower == watWowLower) &&
+                   nameLower == L"machineid") {
+            if (origType != REG_SZ) continue;
+            const std::string orig = WideToUtf8(RegStringFromBytes(rec.data));
+            if (orig.empty()) continue;
+            const std::string want = DeriveFixedAsciiToken(seedUtf8, "wat-machine-id", orig);
+            if (!want.empty() && want != orig) {
+                applyValue(rec.a, rec.b, REG_SZ, RegStringBytes(Utf8ToWide(want)));
+            }
+        }
+    }
+    return updated;
+}
+
+// Boot-time scrub for EAC Hardware\DeviceMap\Scsi Identifier/SerialNumber
+// copies; derives from journaled originals and never rewrites non-disk paths.
+int ScrubDeviceMapScsiFromJournal(const std::string& seedUtf8,
+                                  const std::vector<JournalRec>& recs) {
+    int updated = 0;
+    const std::wstring prefix = kDeviceMapScsiKey + L"\\";
+    for (const JournalRec& rec : recs) {
+        if (rec.kind != RecKind::Reg || rec.c == L"ABSENT") continue;
+        if (!StartsWithFoldW(rec.a, prefix)) continue;
+        if (rec.b != L"Identifier" && rec.b != L"SerialNumber") continue;
+        uint64_t typeValue = 0;
+        try { typeValue = ParseUint64(rec.c); } catch (const std::exception&) { continue; }
+        if (typeValue != REG_SZ) continue;
+        const std::string orig = WideToUtf8(RegStringFromBytes(rec.data));
+        if (orig.empty()) continue;
+        const std::string want = (rec.b == L"Identifier")
+                                     ? DiskProductToken(seedUtf8, orig)
+                                     : DerivedDiskSerial(seedUtf8, orig);
+        if (want.empty() || want == orig) continue;
+        try {
+            if (!RegKeyWritable(rec.a)) continue;
+            RegValue cur = RegQueryValue(rec.a, rec.b);
+            if (cur.exists && cur.type == REG_SZ &&
+                WideToUtf8(RegStringFromBytes(cur.data)) == want) continue;
+            RegSetValueData(rec.a, rec.b, REG_SZ, RegStringBytes(Utf8ToWide(want)));
+            ++updated;
+        } catch (const std::exception&) {
         }
     }
     return updated;
@@ -8952,9 +9159,14 @@ int CmdScrubNet(bool quiet) {
                                ? 0
                                : ScrubGpuRegistry(seedUtf8, journalRecs, gpuVbiosUpdated);
     int activationUpdated = 0;
+    int deviceMapUpdated = 0;
     if (haveJournal) {
         try {
             activationUpdated = ScrubActivationLicensing(seedUtf8, journalRecs);
+        } catch (const std::exception&) {
+        }
+        try {
+            deviceMapUpdated = ScrubDeviceMapScsiFromJournal(seedUtf8, journalRecs);
         } catch (const std::exception&) {
         }
     }
@@ -8973,6 +9185,7 @@ int CmdScrubNet(bool quiet) {
               L" cpu_updated=" + std::to_wstring(cpuUpdated) +
               L" cpu_skipped=" + std::to_wstring(cpuSkipped) +
               L" activation_updated=" + std::to_wstring(activationUpdated) +
+              L" devicemap_scsi_updated=" + std::to_wstring(deviceMapUpdated) +
               L" tpm_layer_active=" + std::wstring(tpmLayerActive ? L"true" : L"false") +
               L" tpm_cert_cache_removed=" + std::to_wstring(tpmScrub.certEntriesRemoved) +
               L" tpm_identity_values_removed=" + std::to_wstring(tpmScrub.identityValuesRemoved) +
@@ -10151,6 +10364,32 @@ int CmdSelftest() {
         const auto items = ParseMultiSzList(EncodeMultiSzList({L"SCSI\\GenDisk", L"x"}));
         check(items.size() == 2 && items[0] == L"SCSI\\GenDisk" && items[1] == L"x",
               "multi-sz list roundtrip");
+    }
+
+    // EAC-facing copies: WAT AdminObject Store MachineId, DeviceMap\Scsi
+    // Identifier/SerialNumber, and shared derivation parity.
+    {
+        const std::string wat1 = DeriveFixedAsciiToken("seed-a", "wat-machine-id", "A1B2-C3D4-E5F6");
+        const std::string wat2 = DeriveFixedAsciiToken("seed-a", "wat-machine-id", "A1B2-C3D4-E5F6");
+        const std::string wat3 = DeriveFixedAsciiToken("seed-b", "wat-machine-id", "A1B2-C3D4-E5F6");
+        check(wat1.size() == 14 && wat1 != "A1B2-C3D4-E5F6" && wat1 == wat2 && wat1 != wat3,
+              "wat machine id derived format preserving");
+        const std::string ds1 = DerivedDiskSerial("seed-a", "JR1000BNKPDMVE");
+        const std::string ds2 = DerivedDiskSerial("seed-b", "JR1000BNKPDMVE");
+        const std::string dsHex = DerivedDiskSerial("seed-a", "0025_38B9_81B0_39F8.");
+        const std::string dsShort = DerivedDiskSerial("seed-a", "ABC123");
+        check(ds1.size() == 14 && ds1 != "JR1000BNKPDMVE" && ds1.substr(0, 6) == "JR1000" &&
+                  ds1 == DerivedDiskSerial("seed-a", "JR1000BNKPDMVE") && ds1 != ds2,
+              "devicemap scsi disk serial derived prefix");
+        check(dsHex.size() == 20 && dsHex.substr(0, 10) == "0025_38B9_" &&
+                  dsHex != "0025_38B9_81B0_39F8." && dsShort != "ABC123" &&
+                  dsShort.size() == 6,
+              "devicemap scsi serial nvme/hex/short vectors");
+        const std::string dmModel = DiskProductToken("seed-a", "WDC WD10EZEX-08WN4A0");
+        check(!dmModel.empty() && dmModel != "WDC WD10EZEX-08WN4A0" &&
+                  dmModel.size() == 20 &&
+                  dmModel == DiskProductToken("seed-a", "WDC WD10EZEX-08WN4A0"),
+              "devicemap scsi identifier shares disk model token");
     }
 
     // Storage controller derivation (mirror of OemCfgFilterDerivePattern).

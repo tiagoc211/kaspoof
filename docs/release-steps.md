@@ -415,6 +415,25 @@ hardware validation pending):**
   baseline, and writes version stamps; uninstall removes both tasks, all
   firmware entries/order, ESP/config, shortcuts/certs and schedules scoped
   cleanup; cleanup never changes Defender real-time/behavior/tamper settings.
+- **Anti-cheat posture + EAC/ACE-facing paths (supplemental 2026 research)**:
+  `-Mode posture`, preflight, status and verify report observed Secure Boot,
+  TPM2 ready/off, testsigning/nointegritychecks/DSE, HVCI/VBS registry +
+  effective/running state, vulnerable-driver blocklist, DMA protection
+  capability, Kernel DMA Protection registry state, CI policy enforcement,
+  virtualization level and `memory_encryption_msr=unknown_user_mode_residual`.
+  Honest warnings note modern AC (EAC/Rust/FACEIT/Ricochet/ACE/EA/Vanguard) may
+  require Secure Boot + TPM2 + IOMMU/DMA Guard + VBS/HVCI and may flag disabled
+  security features or the unsigned-UEFI/BYOVD flow; `posture_ac_compatible`
+  reflects observed state only (never fake compliance; this flow deliberately
+  requires Secure Boot OFF, TPM-off recommended, testsigning No, HVCI/VBS off,
+  blocklist 0 for unsigned UEFI/BYOVD). CfgCtl journals/derives WAT
+  `AdminObject\Store\MachineId` (native + WOW6432, format-preserving) and
+  `HARDWARE\DeviceMap\Scsi` `Identifier`/`SerialNumber` (disk model/serial
+  parity, scrub-net replay) alongside existing SusClientId derivation and
+  journaled SusClientIdValidation deletion. Consistency-check reports WAT/
+  SusClientId shape+hash, SusClientIdValidation length/hash (Windows may
+  regenerate after apply), DeviceMap\Scsi identifier/serial match counts and
+  EAC's `SharedUserData` ProcessorFeatures hash as read-only residual.
 - **Host validation**: `PYTHONPATH=src python3 -m pytest -q` (including
   `tests/test_status_verify_robustness_contract.py`) passes. Hardware E2E for
   this layer is not performed on host and remains pending on DESKTOP/LAPTOP.
