@@ -32,7 +32,7 @@ sorted zip with fixed timestamps for the setup payload. Verify two independent
 builds produce identical hashes:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.23 -Arch arm64
+powershell -NoProfile -ExecutionPolicy Bypass -File lab\final\verify-reproducible-build.ps1 -Repo C:\OemCfgLab -Version 4.5.24 -Arch arm64
 ```
 
 Expected final line: `reproducible=True ...`.
@@ -75,7 +75,7 @@ V3 BYOVD prerequisites (x64):
    - `kaspoof -Mode status` → `unified : YES`
    - `kaspoof -Mode verify` → `SUMMARY pass=N fail=0` (includes disk raw
      serial/model/firmware/UniqueId, `netprof.*`, `monitor.*`, DHCP cache).
-     The combined V4.5.23 release includes all 23 `4.5.x` surfaces documented
+     The combined V4.5.24 release includes all 24 `4.5.x` surfaces documented
      in `docs/v2-roadmap.md`: disk PnP value surfaces (`diskpnp`), NTFS backup
      VBR serial, MountedDevices volume-GUID aliases, extended raw GPT/MBR
      patching, extra storage properties/controller scrubs, permanent-MAC
@@ -168,6 +168,8 @@ hardware must report `fail=0`.
 - [x] V4.5.22 Windows x64/arm64 build + runtime validation: `reproducible=True` x64/arm64; `new-identity` registered `OemCfgPhase2Load` (SYSTEM, boot 15s + logon 10s triggers, action auto-load-driver; post-apply status `PHASE 2 PENDING`/`missing=disk_phase2`, task `LastTaskResult=267011` not yet run); after reboot auto-load succeeded without manual `load-driver` (`phase2-autoload.log`: `result=loaded attempt=1 seed_present/valid/match=True loader_present=True driver_loaded=True rc=0 storage_cache_refreshed=True uniqueid_synced=True`, task `LastTaskResult=0`), status `STATE: SPOOF ACTIVE`, `unified=YES`, `missing=none`, verify/consistency `pass=98 fail=0`; manual `load-driver` idempotent (`driver_loaded=True driver_already_loaded=True seed_match=True`, attached count unchanged); restore removed `OemCfgPhase2Load`, returned ORIGINAL `100/0` with task/journals/baseline absent and no-op task behavior on original; TPM-off active/restore passed. Residual: early user-mode/EDR before task completion still sees original disk identity (two-phase window reduced, not eliminated).
 - [x] V4.5.23 host-side tests: full pytest host suite passes, covering removal of `OemCfgPhase2Load`/`auto-load-driver`/`phase2-task`/auto-load status fields, legacy task cleanup wiring, manual `load-driver` idempotency/cache sync, docs/version 4.5.23, and absence of auto-load registration in apply/repair/install/restore.
 - [x] V4.5.23 Windows x64/arm64 build + LAPTOP manual two-phase validation: `reproducible=True` x64/arm64; dummy legacy `OemCfgPhase2Load` task was removed by install (`legacy_phase2_autoload_removed=True`, task absent); `new-identity` exit 0 with no phase2/autoload output and no task registered (137 cfg records, TPM caches 2/EKPub scrubbed with TPM off); post-apply `STATE: PHASE 2 PENDING`/`missing=disk_phase2`; after reboot still `PHASE 2 PENDING`, driver not loaded, no `OemCfgPhase2Load` task, no auto-load occurred; manual `load-driver` (`trace_* cleaned`, `driver_loaded=True`, `storage_cache=refreshed physicaldisk_uniqueid=synced`, `attached=3`, `spaceport_attached=1`, `spaceport_patched=5`) reached `STATE: SPOOF ACTIVE`, `unified=YES`, `missing=none`, verify/consistency `pass=98 fail=0` with TPM-off lines (`tpm.off=True`, caches `0`, `EKPub` absent); second manual `load-driver` idempotent (`driver_already_loaded=True seed_match=True`, attached count unchanged); `-Mode auto-load-driver` rejected by ValidateSet; restore removed legacy task/log/journals/baseline, ESP `mode=probe` without seed, TPM-off Endorsement originals restored (`1/1`, `EKPub` present), `STATE: ORIGINAL`; post-reboot ORIGINAL verify/consistency `100/0`.
+- [x] V4.5.24 host-side tests: `python3 -m pytest -q tests/test_driver_vectors.py tests/test_uefi_vectors.py tests/test_uefi_smbios.py`, `python3 -m pytest -q tests/test_tpm_contract.py tests/test_v4520_contract.py tests/test_v4521_contract.py tests/test_v4523_contract.py tests/test_v4524_contract.py`, full `PYTHONPATH=src python3 -m pytest -q`, and `git diff --check` pass. Contract/golden vectors cover OUI preservation (global unicast original), LAA/multicast/all-zero/broadcast/zero-FF-OUI curated real-OUI fallback, deterministic per seed/original, derived unicast/global bits, `derived != original`, shared `netcfg` vs `CfgCtl` golden vectors, CfgCtl active gateway/NetworkList signature/DHCP gateway cache matching, DHCPv6 DUID global link-layer, and unchanged journal/restore/reapply/idempotence plus manual two-phase/no-auto-load contract. CfgCtl selftests updated in source.
+- [ ] V4.5.24 Windows x64/arm64 build + LAPTOP validation pending: build with `build-release.ps1 -Version 4.5.24` and `verify-reproducible-build.ps1 -Version 4.5.24` (reproducible=True x64/arm64), then on LAPTOP (TPM off, manual two-phase, DSE ON) verify both adapters derive globally administered unicast MACs preserving their real vendor OUIs (derived != original, no `02:` LAA, NDI defaults + registry copies aligned, journal original preserved), `kaspoof -Mode status`/consistency show global unicast and `mac==NetworkAddress`, reapply same seed idempotent and revert restores hardware MACs, `DefaultGatewayMac`/`DhcpGatewayHardware`/NetworkList signatures and DHCPv6 DUID match derived values, and `permanent_differs` still reports the unchanged NDIS `PermanentAddress` residual.
 - [x] Per-surface hardware validation checklist for 4.5.17 on LAPTOP (surfaces absent/placeholder on this unit are marked):
   - [x] 4.5.1 spaceport `UniqueId` sync: printable `eui.`/`naa.`/bare UniqueId tokens use the same `"uid"` transform as `StorageDeviceUniqueIdProperty`; raw NAA field at spaceport record `+0xAA` (8/16 bytes for NAA type 2/5/6) uses `"uid-id"`; `load-driver` reached `physicaldisk_uniqueid=synced`, both disks match, verify 94/0 (residual non-NAA/EUI provider formats).
   - [x] 4.5.2 disk PnP `Enum\SCSI` value surfaces changed (`enumScsi` digest) and restored; instance key path/`PNPDeviceID` remains documented residual.
@@ -221,7 +223,9 @@ Remaining residuals:
 - Permanent NIC MAC (`Get-NetAdapter.PermanentAddress`/NDIS miniport cache),
   Bluetooth radio `BD_ADDR`, standalone USB/Bluetooth PnP IDs/serials and
   `ContainerID`s remain hardware/bus-backed (4.5.7/4.5.8 scrub only registry
-  copies and report `permanent_differs`).
+  copies and report `permanent_differs`; 4.5.24 makes derived MACs realistic
+  globally administered OUI-preserving values with curated real-OUI fallback
+  but cannot change the NDIS miniport cached PermanentAddress).
 - GPU direct vendor queries (NVAPI/NVML/NV-SMI VBIOS/UUID/board serial), PCI
   config space, driver version/date and monitor kernel `PNPDeviceID` remain
   hardware/vendor-driver backed (4.5.10/4.5.11/4.5.12 cover persisted registry

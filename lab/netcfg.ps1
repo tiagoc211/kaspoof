@@ -1,11 +1,29 @@
 # netcfg.ps1 - Phase 4 user-mode NIC MAC layer.
 #
-# Derives a deterministic locally administered MAC per adapter from the
-# adapter's original MAC and a seed, and applies it through the vendor
-# NetworkAddress keyword on the adapter's class key:
+# Derives a deterministic realistic globally administered unicast MAC per
+# adapter from the adapter's original MAC and a seed, preserving the real
+# vendor OUI when the original is a valid global-unicast MAC, and applies it
+# through the vendor NetworkAddress keyword on the adapter's class key:
 #
-#   token = 02 : SHA-256("hwidlab/net/v1/" + seed + ":" + orig_mac_12hex_lower)[0:5]
-#   NetworkAddress = token (12 hex, uppercase)
+#   v2 domain = "hwidlab/net/v2/" + seed + ":" + orig_mac_12hex_lower
+#   valid global original (unicast, not locally administered, not all-zero/
+#     all-FF, OUI not 00:00:00/FF:FF:FF): keep first 3 bytes (OUI), set last
+#     3 bytes = SHA-256(domain)[0:3]. If the result equals the original, retry
+#     with ":" + attempt (0..31) until different.
+#   invalid/LAA/multicast original: deterministic fallback from a curated list
+#     of real globally administered OUI prefixes keyed by seed/original:
+#       SHA-256("hwidlab/net/v2/fallback/" + seed + ":" + orig_lower)
+#       OUI = curated[h[0] % 8], last 3 bytes = h[1:4]; retry with ":"+attempt
+#       on collision. Curated list (all global-unicast):
+#         00:1B:21 Intel, 00:E0:4C Realtek, 00:10:18 Broadcom, 3C:52:82 Intel,
+#         50:EB:71 Intel, B4:2E:99 GIGA-BYTE, F4:8E:38 Dell, 2C:F0:5D Micro-Star
+#     Never blindly clear bits to invent an unassigned/vendor-mismatched OUI
+#     and never emit 02: LAA/multicast/all-zero/all-FF for a derived MAC.
+#   Golden vectors (v4.5.24, shared with CfgCtl selftest):
+#     seed-a, 00:1b:21:aa:bb:cc -> 00-1B-21-0B-DC-16 (OUI preserved)
+#     seed-a, 02:00:00:00:00:99 -> 00-E0-4C-68-26-ED (LAA fallback)
+#     seed-a gateway seed-only  -> 00-1B-21-31-D0-73
+#   NetworkAddress = derived token (12 hex, uppercase)
 #
 # Drivers that hide the "Network Address" advanced property (e.g. Intel Wi-Fi)
 # ignore the keyword until the Ndi\Params\NetworkAddress definition exists, so
@@ -55,6 +73,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ClassBase = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-BFC1-08002BE10318}'
+$script:NetMacV2Domain = 'hwidlab/net/v2/'
+$script:NetMacV2FallbackDomain = 'hwidlab/net/v2/fallback/'
+$script:NetMacV2FallbackOuis = @('001b21', '00e04c', '001018', '3c5282', '50eb71', 'b42e99', 'f48e38', '2cf05d')
 
 function Out([string]$s) { Write-Output $s }
 
@@ -139,14 +160,52 @@ function Find-ClassKey($a) {
     return $null
 }
 
-function Get-DerivedMac([string]$seed, [string]$orig12) {
+function Get-Sha256Ascii([string]$text) {
     $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $bytes = [Text.Encoding]::ASCII.GetBytes("hwidlab/net/v1/$seed`:$orig12")
-        $h = $sha.ComputeHash($bytes)
-        $tok = ($h[0..4] | ForEach-Object { $_.ToString('x2') }) -join ''
-        return ('02' + $tok)
-    } finally { $sha.Dispose() }
+    try { return ,$sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($text)) } finally { $sha.Dispose() }
+}
+
+function Test-GlobalUnicastMac12([string]$mac12) {
+    $m = ([string]$mac12).ToLowerInvariant()
+    if ($m -notmatch '^[0-9a-f]{12}$') { return $false }
+    if ($m -eq '000000000000' -or $m -eq 'ffffffffffff') { return $false }
+    $oui = $m.Substring(0, 6)
+    if ($oui -eq '000000' -or $oui -eq 'ffffff') { return $false }
+    $b0 = [Convert]::ToByte($m.Substring(0, 2), 16)
+    return (($b0 -band 0x03) -eq 0)
+}
+
+function Get-DerivedMac([string]$seed, [string]$orig12) {
+    $norm = ([string]$orig12).ToLowerInvariant()
+    $isHex = ($norm -match '^[0-9a-f]{12}$')
+    if ($isHex -and (Test-GlobalUnicastMac12 $norm)) {
+        $oui = $norm.Substring(0, 6)
+        $origTail = $norm.Substring(6, 6)
+        for ($attempt = 0; $attempt -lt 32; $attempt++) {
+            $domain = $script:NetMacV2Domain + $seed + ':' + $norm
+            if ($attempt -gt 0) { $domain += ':' + $attempt }
+            $h = Get-Sha256Ascii $domain
+            $tail = (($h[0..2] | ForEach-Object { $_.ToString('x2') }) -join '')
+            if ($tail -ne $origTail) { return ($oui + $tail) }
+        }
+    }
+    $key = if ($isHex) { $norm } else { 'invalid:' + $norm }
+    $last = ''
+    for ($attempt = 0; $attempt -lt 32; $attempt++) {
+        $domain = $script:NetMacV2FallbackDomain + $seed + ':' + $key
+        if ($attempt -gt 0) { $domain += ':' + $attempt }
+        $h = Get-Sha256Ascii $domain
+        $idx = [int]$h[0] % $script:NetMacV2FallbackOuis.Count
+        $oui = [string]$script:NetMacV2FallbackOuis[$idx]
+        $tail = (($h[1..3] | ForEach-Object { $_.ToString('x2') }) -join '')
+        $last = $oui + $tail
+        if (-not $isHex -or $last -ne $norm) { return $last }
+    }
+    if ($last -eq $norm -and $last.Length -eq 12) {
+        $b = [Convert]::ToByte($last.Substring(10, 2), 16)
+        $last = $last.Substring(0, 10) + (($b -bxor 1).ToString('x2'))
+    }
+    return $last
 }
 
 function Get-Mac12($a) { return (($a.MacAddress -replace '[^0-9A-Fa-f]', '').ToLower()) }
@@ -416,13 +475,13 @@ if ($Action -eq 'status') {
                 $ndiDefaultMatch = ([string]$dp.default).ToUpper() -eq ([string]$ck.Props.NetworkAddress).ToUpper()
             } catch { }
         }
-        $locally = ($cur.Length -eq 12 -and $cur.Substring(1, 1) -match '[26ae]')
+        $globalUnicast = Test-GlobalUnicastMac12 $cur
         $scrubCount = 0
         if ($j -and ($j.PSObject.Properties.Name -contains 'scrubs')) { $scrubCount = @($j.scrubs).Count }
         Out ("adapter=$name status=" + $a.Status + " class_key=" + $(if ($ck) { $ck.SubKey } else { 'none' }) +
              " has_network_address_value=" + $hasVal + " param_key_present=" + $paramKey +
              " ndi_default_matches=" + $ndiDefaultMatch +
-             " current_is_locally_administered=" + $locally + " journaled=" + [bool]$j +
+             " current_is_global_unicast=" + $globalUnicast + " journaled=" + [bool]$j +
              " journal_scrubs=$scrubCount permanent_differs=" + (Get-PermanentDiffers $a) +
              " current_equals_journal_spoof=" + [bool]($j -and ($j.spoof -eq $cur)))
     }
@@ -465,12 +524,12 @@ if ($Action -eq 'apply') {
             $origSource = 'journal'
         } else {
             # No journal: recover original from PermanentAddress when the live
-            # MAC is already locally administered (partial prior apply/crash)
-            # instead of treating the spoofed MAC as the original.
+            # MAC differs (partial prior apply/crash; old LAA spoof or v4.5.24
+            # global OUI-preserving spoof) instead of treating the spoofed MAC
+            # as the original.
             $perm = ''
             try { $perm = (([string]$a.PermanentAddress) -replace '[^0-9A-Fa-f]', '').ToLower() } catch { }
-            $curLocal = ($cur.Length -eq 12 -and $cur.Substring(1, 1) -match '[26ae]')
-            if ($curLocal -and $perm.Length -eq 12 -and $perm -ne $cur) {
+            if ($perm.Length -eq 12 -and $perm -ne $cur) {
                 $orig = $perm
                 $origSource = 'permanent_fallback'
             } else {
@@ -592,7 +651,7 @@ if ($Action -eq 'revert') {
         $after = if ($a2) { Get-Mac12 $a2 } else { '' }
         Out ("adapter=$name removed_value=$removedValue removed_param_key=$removedParam restored_registry_copies=" +
              $restoredScrubs + " journal_present=" + [bool]$j + " restarted=$restarted " +
-             "mac_is_globally_unique=" + ($after.Length -eq 12 -and $after.Substring(1, 1) -notmatch '[26ae]') +
+             "mac_is_global_unicast=" + (Test-GlobalUnicastMac12 $after) +
              " status=" + $(if ($a2) { $a2.Status } else { 'missing' }))
     }
     exit 0
