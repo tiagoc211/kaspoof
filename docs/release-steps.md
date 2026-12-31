@@ -48,11 +48,18 @@ V3 BYOVD prerequisites (x64):
 - BitLocker OFF or suspended
 - Administrator rights
 - x64 only: installer auto-sets VulnerableDriverBlocklistEnable=0, HVCI/VBS off (pending restart) and Defender exclusions; Secure Boot still must be disabled in BIOS
-- **TPM (recommended OFF)**: disable TPM in BIOS/UEFI firmware for the
-  complete TPM identity mitigation (`Get-Tpm`/WMI reports absent/not ready;
-  apply/scrub-net/restore still exit 0, no TPM service/device required, and
-  stale `Endorsement\EKCertStore`/`EKCertStoreECC`/`EKPub` registry caches are
-  still scrubbed). If TPM stays enabled in firmware, registry EK caches are
+- **TPM (recommended OFF, or opt-in `-HideTpm`)**: disable TPM in BIOS/UEFI
+  firmware for the complete hardware-rooted mitigation (`Get-Tpm`/WMI reports
+  absent/not ready; apply/scrub-net/restore still exit 0, no TPM service/device
+  required). CfgCtl journals/restores and boot re-scrubs Endorsement EK leaf
+  certificates (`EKCertStore`/`EKCertStoreECC`) + `EKPub`, Admin `SRKPub`/
+  `WindowsAIKPub`/`PlatformQuoteKeys` values/subkeys + `IntermediateCACertStore`
+  certificate entries, and `C:\Windows\Logs\MeasuredBoot\*.log` files.
+  Alternatively, opt-in `kaspoof -Mode new-identity -HideTpm` (default off,
+  refused while BitLocker protection is On) stages UEFI `tpm=hide`, which
+  installs a relocated ACPI XSDT/RSDT copy without TPM2/TCPA entries and drops
+  SMBIOS Type 43 on the patched copy; restore/probe boot restores TPM
+  visibility. If TPM stays enabled and unhidden, registry/log caches are
   scrubbed and re-scrubbed after boot, but direct TPM/TBS/TPM2 quote/credential
   or EK challenges still answer from hardware (documented residual).
 
@@ -288,6 +295,49 @@ recorded in `runs/release-5.0.1/SHA256SUMS.txt`.
 Full V5 real-hardware E2E (including post-reboot SMBIOS/verify on LAPTOP)
 remains pending due to the Sync-contaminated laptop baseline.
 
+**V5.0.1 TPM and hardware-backed attestation layer (host-side implemented,
+hardware validation pending):**
+- [x] CfgCtl expanded TPM registry cache plan/scrub/restore: Endorsement
+  `EKCertStore`/`EKCertStoreECC` leaf certs + `EKPub`; Admin `SRKPub`/
+  `WindowsAIKPub`/`PlatformQuoteKeys` values and subkeys; Admin
+  `IntermediateCACertStore\Certificates` entries; plus journaled file-record
+  removal/restore of `C:\Windows\Logs\MeasuredBoot\*.log`. `scrub-net`
+  re-scrubs all of them idempotently (journal-marker-aware, `--skip-tpm` safe,
+  TPM-on and TPM-off/absent both clean no-op/cleanup). All registry paths are
+  allow-listed/opaque in logs; no raw EK/cert/key bytes are printed; no
+  TPM/TBS/NCrypt command APIs are called.
+- [x] Opt-in UEFI pre-boot hiding (`tpm=hide`, stage-uefi `-Tpm hide`,
+  kaspoof new-identity `-HideTpm`): builds a relocated ACPI XSDT/RSDT copy
+  with every TPM2/TCPA table entry removed (length/checksums/RSDP address
+  updated; invalid input fails safe), installs ACPI 1.0/2.0 config tables, and
+  omits SMBIOS Type 43 (TPM Device) from the patched SMBIOS copy. Firmware is
+  never modified; restore/probe boot (no `tpm=hide`) restores visibility.
+  stage-uefi refuses `-Tpm hide` when BitLocker protection is On; restore-safe
+  and opt-in because a TPM-bound Windows Hello PIN needs the TPM present.
+  Host C vectors cover XSDT/RSDT stripping, checksums, output bounds, malformed
+  input, no-TPM no-op, and Type 43 hide/presence.
+- [x] Diagnostics/reporting: consistency-check reports TPM present/ready/off,
+  EK cache counts, Admin values/trees/IntermediateCA counts, measured-boot log
+  count, Hello NGC presence boolean, BitLocker status, layer marker, and
+  FAILs stale caches/logs only when the TPM layer is active; `uefi-audit.ps1`
+  reports the same counts/booleans; kaspoof status/preflight/JSON include
+  Admin cache/measured-log counts and UEFI `tpm=hide` state; docs cover TPM-on
+  vs TPM-off behavior and honest hardware-rooted residuals.
+- [x] Host tests: `PYTHONPATH=src python3 -m pytest -q` passes with new
+  TPM-attestation contract tests and expanded UEFI ACPI/SMBIOS vectors; CfgCtl
+  selftest source covers Admin path/value/tree allow-lists, measured-log file
+  journal roundtrip/legacy inference and TPM marker behavior.
+- [ ] Windows build + real-hardware validation of UEFI `tpm=hide` and Admin/
+  measured-log scrub/restore remaining pending (DESKTOP/VM untouched by this
+  host-side layer; validate on re-baselined LAPTOP). Residual while TPM is
+  enabled and not hidden: hardware EK key pair/NV EK cert, AIK/SRK private
+  keys/owner/auth state, live PCR/measured-boot values and direct
+  TPM/TBS/TPM2/NCrypt quote/credential/EK challenges; Windows Hello NGC
+  credential containers and BitLocker keys are deliberately untouched; live
+  TPM event-log `.evtx` files/WMI repository are not rewritten; Windows may
+  repopulate caches/logs between task ticks; firmware raw SMBIOS/ACPI tables
+  stay original until reboot (UEFI changes are volatile per boot).
+
 ## V5.0.0 release notes and validation status
 
 Version defaults in `lab/final/build-release.ps1` and
@@ -449,30 +499,39 @@ Remaining residuals:
   config space, driver version/date and monitor kernel `PNPDeviceID` remain
   hardware/vendor-driver backed (4.5.10/4.5.11/4.5.12 cover persisted registry
   copies only).
-- TPM hardware EK/EKPub/EK certificate, NV EK cert, AIK/SRK, measured boot/PCRs
-  and root/intermediate stores remain hardware-backed; 4.5.13 scrubs Windows
-  registry caches, 4.5.19 re-scrubs repopulated registry caches after boot via
-  `scrub-net`/`OemCfgNetScrub` and handles TPM-off/absent cleanly (stale
-  `Endorsement` caches still removed; `--skip-tpm` opts out and is honored by
-  the boot scrub). If TPM remains enabled in firmware, direct TPM/TBS/TPM2
-  quote/credential or EK challenges still prove the hardware identity; user-mode
-  cannot change/disable/clear the TPM safely without risking
-  BitLocker/Windows Hello/boot, so disabling TPM in BIOS/UEFI firmware is the
-  reliable complete mitigation for that evidence. TPM Admin `SRKPub`,
-  `WindowsAIKPub`, `PlatformQuoteKeys`, `IntermediateCACertStore`, owner/auth
-  and PCR logs remain untouched; Windows may repopulate caches between task
-  ticks.
-- TPM mitigation assessment (4.5.19): registry EK cache scrub + boot re-scrub is
-  the only safe user-mode mitigation implemented. Stopping/disabling the TPM
-  service or PnP device is not safe (BitLocker/Windows Hello/attestation/boot
-  recovery risk) and is not a reliable barrier to direct TPM calls; clearing the
-  TPM or changing ownership/auth/AIK/SRK is destructive and does not make the
-  hardware EK prove a different identity; hiding PnP/registry visibility is
-  cosmetic because direct TPM/TBS/TPM2/NCrypt PCP queries bypass it; a pre-boot
-  UEFI app cannot portably and safely disable/re-provision the TPM (vendor-
-  specific, boot-risk) and is not implemented. Disabling TPM in BIOS/UEFI
-  firmware is the reliable complete mitigation for direct TPM key/attestation
-  challenges, and 4.5.19 supports that TPM-off mode cleanly.
+- TPM hardware EK/EKPub/EK certificate, NV EK cert, AIK/SRK, measured boot/PCR
+  values and root/intermediate private stores remain hardware-backed. 4.5.13
+  scrubs Windows registry caches; 4.5.19 re-scrubs repopulated registry caches
+  after boot via `scrub-net`/`OemCfgNetScrub` and handles TPM-off/absent
+  cleanly; V5.0.1 expands journaled scrub/restore to Admin `SRKPub`,
+  `WindowsAIKPub`, `PlatformQuoteKeys`, `IntermediateCACertStore` certificate
+  entries and `C:\Windows\Logs\MeasuredBoot\*.log` files (all counted
+  honestly; `--skip-tpm` opts out and is honored by the boot scrub). If TPM
+  remains enabled and unhidden, direct TPM/TBS/TPM2 quote/credential or EK
+  challenges still prove the hardware identity; clearing/ownership/service-
+  disable/device-disable is destructive or cosmetic (BitLocker/Windows Hello/
+  boot risk), so V5.0.1 adds opt-in UEFI `tpm=hide` (`kaspoof -HideTpm`): it
+  installs a relocated ACPI XSDT/RSDT copy without TPM2/TCPA table entries
+  (with checksums/RSDP updated) and drops SMBIOS Type 43 from the patched copy
+  for that boot, hiding the TPM device from PnP/TBS/attestation. It is default
+  off, refused when BitLocker protection is On, never modifies firmware, and
+  restore/probe boot restores visibility; a TPM-bound Windows Hello PIN needs
+  TPM present and will be unavailable while hidden (documented; do not enable
+  with BitLocker on). Windows Hello NGC credential containers, owner/auth
+  state, BitLocker keys, root CA stores, TPM NV/private keys, live PCR values,
+  WMI repository and locked `.evtx` event logs remain untouched; Windows may
+  repopulate registry caches/measured logs between task ticks. Disabling TPM
+  in BIOS/UEFI firmware remains the complete persistent mitigation; the
+  user-mode + opt-in UEFI layers support both TPM-on (masked caches) and
+  TPM-off/absent cleanly.
+- TPM mitigation assessment (V5.0.1): safe layers are journaled registry cache
+  + measured-log scrub with boot re-scrub, plus opt-in pre-boot ACPI TPM2/TCPA
+  + SMBIOS T43 hiding for that boot. Hardware EK key pair, NV EK cert, AIK/SRK
+  private material, owner/auth, real PCR quote/credential challenges, TBS
+  kernel service and Windows Hello NGC containers are hardware/firmware-rooted
+  residuals unless the TPM is hidden via UEFI `tpm=hide` or disabled in
+  firmware. No TPM clear/ownership change/NCrypt command is issued, and
+  BitLocker/Hello credential stores are never modified.
 - CPUID, `Win32_Processor.ProcessorId`, vendor/family/model/stepping,
   cores/threads/clock/cache, actual microcode revision and `PROCESSOR_*`
   environment remain hardware; 4.5.15 derives only cosmetic

@@ -18,6 +18,7 @@ param(
     [string]$Fields = '',
     [string]$Acpi = '',
     [string]$Chain = '',
+    [ValidateSet('', 'hide')][string]$Tpm = '',
     [switch]$NoReport
 )
 $ErrorActionPreference = 'Stop'
@@ -30,6 +31,24 @@ if ($Seed -ne '') {
 }
 if ($Mode -eq 'patch' -and -not $Seed) {
     throw 'invalid -Seed: mode=patch requires a seed (1-63 printable ASCII characters)'
+}
+# Opt-in TPM2 ACPI/SMBIOS hiding. Refuse while BitLocker protection is On so
+# an encrypted volume cannot drop into recovery when the TPM device disappears.
+# Windows Hello PIN users must be warned by the caller (opt-in only).
+if ($Tpm -eq 'hide') {
+    try {
+        $blVols = @(Get-BitLockerVolume -ErrorAction Stop)
+        $blOn = @($blVols | Where-Object {
+            [string]$_.ProtectionStatus -eq 'On' -or
+            ([string]$_.VolumeStatus -eq 'FullyEncrypted' -and [string]$_.ProtectionStatus -ne 'Off')
+        })
+        if ($blOn.Count -gt 0) {
+            throw 'refusing -Tpm hide: BitLocker protection is On (s suspend/disable BitLocker or use firmware TPM-off)'
+        }
+    } catch {
+        if ($_.Exception.Message -like 'refusing*') { throw }
+        Write-Output 'tpm_hide_bitlocker_probe=unavailable (continuing; explicit opt-in)'
+    }
 }
 $uefiDir = 'C:\ProgramData\OemCfg\uefi'
 $desc = 'Windows Boot Manager'
@@ -234,6 +253,7 @@ try {
     if ($Seed -ne '') { $cfg += "seed=$Seed`r`n" }
     if ($Fields -ne '') { $cfg += "fields=$Fields`r`n" }
     if ($Acpi -ne '') { $cfg += "acpi=$Acpi`r`n" }
+    if ($Tpm -eq 'hide') { $cfg += "tpm=hide`r`n" }
     if ($Chain -eq 'skip') { $cfg += "chain=skip`r`n" }
     if ($NoReport) { $cfg += "report=0`r`n" } else { $cfg += "report=1`r`n" }
     foreach ($ln in $carry) { $cfg += ([string]$ln + "`r`n") }

@@ -486,9 +486,10 @@ try { $wmiUuid = [string](Get-CimInstance Win32_ComputerSystemProduct -ErrorActi
 Write-Output ("nvram.systemuuid." + [UefiAudit]::SystemUuidNvramAudit($wmiUuid))
 Write-Output ("nvram.boot." + [UefiAudit]::BootVarsAudit())
 
-# TPM state + registry EK cache presence (booleans/counts/hashes only; never raw EK)
+# TPM state + registry EK/Admin cache + measured-boot log presence (booleans/counts/hashes only; never raw EK)
 try {
     $tpmEnd = 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Endorsement'
+    $tpmAdmin = 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Admin'
     $tpmPresent = $false; $tpmReady = $false; $tpmProbe = 'unavailable'
     try {
         $t = Get-Tpm -ErrorAction Stop
@@ -542,6 +543,33 @@ try {
     if ($ekPub -and $liveEkPresent -and $ekPubSha8 -ne 'absent' -and $liveEkSha -ne 'absent' -and $ekPubSha8 -eq $liveEkSha) { $cacheMatchesLive = $true }
     Write-Output ("tpm=present:" + $tpmPresent + ",ready:" + $tpmReady + ",off:" + ((-not $tpmPresent) -or (-not $tpmReady)) + ",probe:" + $tpmProbe + ",ek_cert_cache:" + $ekCert + ",ek_cert_cache_ecc:" + $ekCertEcc + ",ekpub_present:" + $ekPub + ",ekpub_sha:" + $ekPubSha8)
     Write-Output ("tpm.ek_cache_vs_live cache_present=" + $ekPub + " live_present=" + $liveEkPresent + " cache_matches_live=" + $cacheMatchesLive + " cache_sha=" + $ekPubSha8 + " live_sha=" + $liveEkSha)
+    $adminVals = 0
+    try {
+        $ai = Get-ItemProperty -LiteralPath $tpmAdmin -ErrorAction SilentlyContinue
+        if ($null -ne $ai) {
+            foreach ($vn in @('SRKPub', 'WindowsAIKPub', 'PlatformQuoteKeys')) {
+                $pp = $ai.PSObject.Properties[$vn]
+                if ($null -ne $pp -and $null -ne $pp.Value) { $adminVals++ }
+            }
+        }
+    } catch { }
+    $adminTrees = 0
+    foreach ($kn in @('SRKPub', 'WindowsAIKPub', 'PlatformQuoteKeys')) {
+        if (Test-Path -LiteralPath (Join-Path $tpmAdmin $kn)) { $adminTrees++ }
+    }
+    $ica = 0
+    $icaPath = Join-Path $tpmAdmin 'IntermediateCACertStore\Certificates'
+    if (Test-Path -LiteralPath $icaPath) { $ica = @(Get-ChildItem -LiteralPath $icaPath -ErrorAction SilentlyContinue).Count }
+    $measuredLogs = 0
+    if (Test-Path -LiteralPath 'C:\Windows\Logs\MeasuredBoot') {
+        $measuredLogs = @(Get-ChildItem -LiteralPath 'C:\Windows\Logs\MeasuredBoot' -Filter '*.log' -File -ErrorAction SilentlyContinue).Count
+    }
+    $helloNgc = $false
+    $ngcDir = 'C:\Windows\ServiceProfiles\LocalService\AppData\Local\Microsoft\Ngc'
+    if (Test-Path -LiteralPath $ngcDir) { $helloNgc = (@(Get-ChildItem -LiteralPath $ngcDir -Directory -ErrorAction SilentlyContinue).Count -gt 0) }
+    $blC = 'unknown'
+    try { $blC = [string](Get-BitLockerVolume -MountPoint 'C:' -ErrorAction Stop).ProtectionStatus } catch { }
+    Write-Output ("tpm=present:" + $tpmPresent + ",ready:" + $tpmReady + ",off:" + ((-not $tpmPresent) -or (-not $tpmReady)) + ",probe:" + $tpmProbe + ",ek_cert_cache:" + $ekCert + ",ek_cert_cache_ecc:" + $ekCertEcc + ",ekpub_present:" + $ekPub + ",ekpub_sha:" + $ekPubSha8 + ",admin_values:" + $adminVals + ",admin_trees:" + $adminTrees + ",intermediate_ca:" + $ica + ",measured_logs:" + $measuredLogs + ",hello_ngc_present:" + $helloNgc + ",bitlocker_c:" + $blC)
 } catch { Write-Output 'tpm=inspect_error' }
 
 # UEFI variables (presence/length only; needs SeSystemEnvironmentPrivilege)

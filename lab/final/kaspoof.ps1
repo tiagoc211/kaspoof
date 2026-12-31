@@ -30,6 +30,8 @@
 #        -Json (with status/verify) / -NoReboot (CLI: do not schedule Restart)
 #        -PurgeVss / -PurgeUsn / -PurgeEventLogs (with deep-clean: destructive opt-in trace cleanup;
 #        full event-log wipe is opt-in only, targeted network/registry scrub runs by default)
+#        -HideTpm (with new-identity: opt-in UEFI ACPI TPM2/TCPA + SMBIOS Type 43 hiding;
+#        refused while BitLocker protection is On; restore/probe boot restores TPM visibility)
 param(
     [ValidateSet('gui', 'status', 'verify', 'audit', 'new-identity', 'restore', 'uninstall', 'deep-clean', 'preflight', 'repair', 'load-driver', 'unload-driver', 'backup-seed', 'restore-seed', 'profile-save', 'profile-list', 'profile-apply', 'profile-delete')]
     [string]$Mode = 'gui',
@@ -42,7 +44,8 @@ param(
     [switch]$NoReboot,
     [switch]$PurgeVss,
     [switch]$PurgeUsn,
-    [switch]$PurgeEventLogs
+    [switch]$PurgeEventLogs,
+    [switch]$HideTpm
 )
 
 $ErrorActionPreference = 'Stop'
@@ -126,8 +129,8 @@ function Write-UefiConfigFile([string]$path, [string]$text) {
     [IO.File]::WriteAllBytes($path, $out)
 }
 function Get-SmbiosConfig {
-    # returns hashtable @{mode=...; seed=...; raw=@(...)} or $null
-    $res = @{ mode = ''; seed = ''; raw = @() }
+    # returns hashtable @{mode=...; seed=...; tpm=...; raw=@(...)} or $null
+    $res = @{ mode = ''; seed = ''; tpm = ''; raw = @() }
     $ok = $false
     $letter = Mount-Esp
     if (-not $letter) { return $null }
@@ -140,6 +143,7 @@ function Get-SmbiosConfig {
             foreach ($l in $lines) {
                 if ($l -match '^mode=(.*)$') { $res.mode = $Matches[1].Trim() }
                 if ($l -match '^seed=(.*)$') { $res.seed = $Matches[1].Trim() }
+                if ($l -match '^tpm=(.*)$') { $res.tpm = $Matches[1].Trim() }
             }
             if ($res.seed -and -not (Test-ValidSeed $res.seed)) { $res.seed = '' }
             $ok = $true
@@ -151,12 +155,14 @@ function Get-SmbiosConfig {
     if ($ok) { return $res } else { return $null }
 }
 
-function Set-SmbiosConfig([string]$newMode, [string]$newSeed) {
+function Set-SmbiosConfig([string]$newMode, [string]$newSeed, [string]$newTpm = '') {
     if ($newSeed -and -not (Test-ValidSeed $newSeed)) {
         throw 'invalid seed: must be 1-63 printable ASCII characters (no control/newline/NUL)'
     }
+    if ($newTpm -and $newTpm -ne 'hide') { throw 'invalid tpm config (only hide is supported)' }
     $lines = @("mode=$newMode")
     if ($newSeed) { $lines += "seed=$newSeed" }
+    if ($newTpm -eq 'hide') { $lines += 'tpm=hide' }
     $lines += 'report=0'
     $letter = Mount-Esp
     if (-not $letter) { throw 'mountvol /s failed (no free drive letter)' }
@@ -950,7 +956,7 @@ function Get-TpmStateInfo {
 }
 
 function Get-TpmCacheInfo {
-    $r = @{ certEntries = 0; ekPubPresent = $false }
+    $r = @{ certEntries = 0; ekPubPresent = $false; adminCacheEntries = 0; measuredLogs = 0 }
     try {
         $tpmEnd = 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Endorsement'
         foreach ($ts in @('EKCertStore', 'EKCertStoreECC')) {
@@ -963,6 +969,24 @@ function Get-TpmCacheInfo {
             $ek = Get-ItemProperty -LiteralPath $tpmEnd -Name EKPub -ErrorAction Stop
             if ($null -ne $ek.PSObject.Properties['EKPub'] -and $null -ne $ek.EKPub) { $r.ekPubPresent = $true }
         } catch { }
+        $tpmAdmin = 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Admin'
+        try {
+            $a = Get-ItemProperty -LiteralPath $tpmAdmin -ErrorAction SilentlyContinue
+            foreach ($vn in @('SRKPub', 'WindowsAIKPub', 'PlatformQuoteKeys')) {
+                if ($null -ne $a -and $null -ne $a.PSObject.Properties[$vn] -and $null -ne $a.$vn) { $r.adminCacheEntries++ }
+            }
+        } catch { }
+        foreach ($kn in @('SRKPub', 'WindowsAIKPub', 'PlatformQuoteKeys')) {
+            if (Test-Path -LiteralPath (Join-Path $tpmAdmin $kn)) { $r.adminCacheEntries++ }
+        }
+        $ica = Join-Path $tpmAdmin 'IntermediateCACertStore\Certificates'
+        if (Test-Path -LiteralPath $ica) {
+            $r.adminCacheEntries += @(Get-ChildItem -LiteralPath $ica -ErrorAction SilentlyContinue).Count
+        }
+        $mb = 'C:\Windows\Logs\MeasuredBoot'
+        if (Test-Path -LiteralPath $mb) {
+            $r.measuredLogs = @(Get-ChildItem -LiteralPath $mb -Filter '*.log' -File -ErrorAction SilentlyContinue).Count
+        }
     } catch { }
     return $r
 }
@@ -1037,7 +1061,8 @@ function Get-StatusReport {
     $L.Add('leak     : ' + (Get-LeakAuditSummary))
     $tpmState = Get-TpmStateInfo
     $tpmCache = Get-TpmCacheInfo
-    $L.Add('tpm      : present=' + $tpmState.present + ' ready=' + $tpmState.ready + ' off=' + $tpmState.off + ' ek_cert_cache_entries=' + $tpmCache.certEntries + ' ekpub_present=' + $tpmCache.ekPubPresent + ' (registry cache only; hardware EK residual; TPM off in firmware removes direct TPM challenge)')
+    $tpmHideTxt = if ($smb -and [string]$smb.tpm -eq 'hide') { 'true' } else { 'false' }
+    $L.Add('tpm      : present=' + $tpmState.present + ' ready=' + $tpmState.ready + ' off=' + $tpmState.off + ' ek_cert_cache_entries=' + $tpmCache.certEntries + ' ekpub_present=' + $tpmCache.ekPubPresent + ' admin_cache_entries=' + $tpmCache.adminCacheEntries + ' measured_logs=' + $tpmCache.measuredLogs + ' uefi_hide=' + $tpmHideTxt + ' (registry/measured-log caches: scrub-net re-scrubs; hardware EK/TBS residual unless UEFI hide or firmware TPM off)')
     $L.Add('')
 
     $L.Add('=== CURRENT VIEW (derived values) ===')
@@ -1095,7 +1120,7 @@ function Invoke-NativeCapture([scriptblock]$Action) {
     return @{ rc = $rc; text = $out }
 }
 
-function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
+function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag, [switch]$HideTpm) {
     $log = New-Object System.Collections.Generic.List[string]
     if (-not (Test-Admin)) { throw 'Administrator rights are required.' }
     if (-not $newSeed) {
@@ -1133,6 +1158,27 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     Set-ByovdEnvironment $log
 
     # 2) stage boot-time layers for the next boot
+    $tpmCfg = ''
+    $prevSmbCfg = Get-SmbiosConfig
+    if ($HideTpm) {
+        try {
+            $blVols = @(Get-BitLockerVolume -ErrorAction Stop)
+            $blOn = @($blVols | Where-Object {
+                [string]$_.ProtectionStatus -eq 'On' -or
+                ([string]$_.VolumeStatus -eq 'FullyEncrypted' -and [string]$_.ProtectionStatus -ne 'Off')
+            })
+            if ($blOn.Count -gt 0) {
+                throw 'refusing -HideTpm: BitLocker protection is On (suspend/disable BitLocker or use firmware TPM-off)'
+            }
+        } catch {
+            if ($_.Exception.Message -like 'refusing*') { throw }
+            $log.Add('[tpm-hide] bitlocker_probe=unavailable (continuing; explicit opt-in)')
+        }
+        $tpmCfg = 'hide'
+        $log.Add('[tpm-hide] opt-in UEFI ACPI TPM2/TCPA + SMBIOS Type 43 hiding enabled; restore/probe boot shows TPM again; TPM-bound Windows Hello PIN may be unavailable until restore')
+    } elseif ($prevSmbCfg -and [string]$prevSmbCfg.tpm -eq 'hide') {
+        $tpmCfg = 'hide'
+    }
     $stageUefi = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
     try {
         if (Test-Path -LiteralPath $stageUefi) {
@@ -1140,7 +1186,9 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
             $prevEapS = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
             try {
-                $r = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stageUefi -Mode 'patch' -Seed $newSeed -NoReport 2>&1 | Out-String
+                $stageArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $stageUefi, '-Mode', 'patch', '-Seed', $newSeed, '-NoReport')
+                if ($tpmCfg -eq 'hide') { $stageArgs += @('-Tpm', 'hide') }
+                $r = & powershell.exe @stageArgs 2>&1 | Out-String
                 $stageRc = $LASTEXITCODE
             } finally { $ErrorActionPreference = $prevEapS }
             if ($stageRc -ne 0) {
@@ -1150,14 +1198,20 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
             if (-not $cfgNow -or $cfgNow.mode -ne 'patch' -or [string]$cfgNow.seed -ne $newSeed) {
                 throw 'stage-uefi did not produce ESP config mode=patch with the requested seed'
             }
-            $log.Add('[smbios] staged via stage-uefi (rc=' + $stageRc + ') ESP config mode=patch verified (active after restart)')
+            if ($tpmCfg -eq 'hide' -and [string]$cfgNow.tpm -ne 'hide') {
+                throw 'stage-uefi did not produce ESP config tpm=hide'
+            }
+            $log.Add('[smbios] staged via stage-uefi (rc=' + $stageRc + ') ESP config mode=patch verified (active after restart)' + $(if ($tpmCfg -eq 'hide') { ' tpm=hide' } else { '' }))
         } else {
-            Set-SmbiosConfig -newMode 'patch' -newSeed $newSeed
+            Set-SmbiosConfig -newMode 'patch' -newSeed $newSeed -newTpm $tpmCfg
             $cfgNow = Get-SmbiosConfig
             if (-not $cfgNow -or $cfgNow.mode -ne 'patch' -or [string]$cfgNow.seed -ne $newSeed) {
                 throw 'ESP config verification failed after Set-SmbiosConfig'
             }
-            $log.Add('[smbios] ESP config mode=patch verified (active after restart)')
+            if ($tpmCfg -eq 'hide' -and [string]$cfgNow.tpm -ne 'hide') {
+                throw 'ESP config verification failed: tpm=hide missing'
+            }
+            $log.Add('[smbios] ESP config mode=patch verified (active after restart)' + $(if ($tpmCfg -eq 'hide') { ' tpm=hide' } else { '' }))
         }
     } catch {
         $stageErr = $_.Exception.Message
@@ -1913,7 +1967,7 @@ function Invoke-Preflight {
     $L = New-Object System.Collections.Generic.List[string]
     $L.Add('admin=' + (Test-Admin))
     $smb = Get-SmbiosConfig
-    $L.Add('smbios_config=' + $(if ($smb) { 'mode=' + $smb.mode + ' seed_present=' + [bool]$smb.seed } else { 'missing' }))
+    $L.Add('smbios_config=' + $(if ($smb) { 'mode=' + $smb.mode + ' seed_present=' + [bool]$smb.seed + ' tpm=' + $(if ([string]$smb.tpm) { [string]$smb.tpm } else { 'normal' }) } else { 'missing' }))
     $fw = Get-FwBootState
     $L.Add('fw_boot_entry=' + [bool]$fw.entryId + ' in_order=' + $fw.oursInOrder + ' first=' + $fw.oursFirst)
     try {
@@ -1966,15 +2020,23 @@ function Invoke-Repair {
     $L.Add('expected_seed_present=' + [bool]$expected)
     $fw = Get-FwBootState
     $stage = Join-Path $Repo 'lab\uefi\stage-uefi.ps1'
+    $repairTpm = if ($smb) { [string]$smb.tpm } else { '' }
+    if ($repairTpm -ne 'hide') { $repairTpm = '' }
     if (-not $fw.ok) {
         if (Test-Path -LiteralPath $stage) {
-            $null = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $stage -Mode 'patch' -Seed $expected -NoReport 2>&1 | Out-String
-            $L.Add('[smbios] boot entry/order repaired via stage-uefi (rc=' + $LASTEXITCODE + ')')
+            $repairStageArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $stage, '-Mode', 'patch', '-Seed', $expected, '-NoReport')
+            if ($repairTpm -eq 'hide') { $repairStageArgs += @('-Tpm', 'hide') }
+            $null = & powershell.exe @repairStageArgs 2>&1 | Out-String
+            $L.Add('[smbios] boot entry/order repaired via stage-uefi (rc=' + $LASTEXITCODE + ')' + $(if ($repairTpm -eq 'hide') { ' tpm=hide preserved' } else { '' }))
             $needReboot = $true
         } else { $L.Add('[smbios] boot entry/order wrong and stage-uefi.ps1 missing') }
     } else {
         if ($smb -and $smb.mode -eq 'patch' -and [string]$smb.seed -eq $expected) { $L.Add('[smbios] ok (mode=patch, seed matches, boot entry ' + $(if ($fw.oursFirst) { 'first' } else { 'in order' }) + ')') }
-        else { Set-SmbiosConfig -newMode 'patch' -newSeed $expected; $L.Add('[smbios] ESP config rewritten to mode=patch with expected seed'); $needReboot = $true }
+        else {
+            Set-SmbiosConfig -newMode 'patch' -newSeed $expected -newTpm $repairTpm
+            $L.Add('[smbios] ESP config rewritten to mode=patch with expected seed' + $(if ($repairTpm -eq 'hide') { ' tpm=hide preserved' } else { '' }))
+            $needReboot = $true
+        }
     }
     Set-ByovdEnvironment $L
     if (Test-Path -LiteralPath $DiskLoader) {
@@ -2092,7 +2154,7 @@ function Get-StatusJson {
         unified = [bool]($text -match 'unified  : YES')
         state = $state.Trim()
         missing = $missing
-        smbios = @{ mode = $(if ($smb) { $smb.mode } else { '' }); seed = $(if ($smb) { [string]$smb.seed } else { '' }) }
+        smbios = @{ mode = $(if ($smb) { $smb.mode } else { '' }); seed = $(if ($smb) { [string]$smb.seed } else { '' }); tpm = $(if ($smb) { [string]$smb.tpm } else { '' }) }
         disk = @{ loaded = (Get-DiskDriverInfo).loaded; seed = (Get-DiskSeed); loader_present = (Test-Path -LiteralPath $DiskLoader) }
         cfgctl = @{ journal = (Test-Path -LiteralPath $HwidJournal); seed = (Get-HwidctlSeed) }
         procctl = @{ present = (Test-Path -LiteralPath $ProcCtl); journal = $procInfo.exists; records = $procInfo.records; error = $procInfo.error }
@@ -2336,7 +2398,7 @@ if ($Mode -eq 'restore-seed') {
 }
 if ($Mode -eq 'new-identity') {
     if ($DryRun) { Write-Output (Get-NewIdentityPlan -SeedIn $Seed); exit 0 }
-    try { $txt = Invoke-NewIdentity -newSeed $Seed -NoRebootFlag:$NoReboot; Write-Output $txt }
+    try { $txt = Invoke-NewIdentity -newSeed $Seed -NoRebootFlag:$NoReboot -HideTpm:$HideTpm; Write-Output $txt }
     catch { Write-Output ("error: " + $_.Exception.Message); exit 1 }
     if (-not $NoReboot) { if (-not (Start-Restart)) { exit 1 } }
     exit 0

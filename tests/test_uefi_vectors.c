@@ -991,6 +991,156 @@ static void test_placeholder_parity_and_seed_contract(void) {
     }
 }
 
+static void acpi_make_root(u8 *tbl, u32 total, int xsdt, const u64 *addrs, u32 n) {
+    static const u8 zeros[64] = { 0 };
+    mem_copy(tbl, zeros, 36);
+    mem_copy(tbl, xsdt ? "XSDT" : "RSDT", 4);
+    wr32(tbl + 4, total);
+    tbl[8] = 1;
+    for (u32 i = 0; i < n; ++i) {
+        if (xsdt) wr64(tbl + 36 + i * 8, addrs[i]);
+        else wr32(tbl + 36 + i * 4, (u32)addrs[i]);
+    }
+    acpi_fix_checksum(tbl, total, 9);
+}
+
+static int test_acpi_sig(u64 addr, u8 sig[4]) {
+    if (addr == 0x20000100ULL) mem_copy(sig, "FACP", 4);
+    else if (addr == 0x20000200ULL) mem_copy(sig, "TCPA", 4);
+    else if (addr == 0x20000300ULL) mem_copy(sig, "TPM2", 4);
+    else return 0;
+    return 1;
+}
+
+static void test_tpm2_acpi_hide(void) {
+    static u8 facp[16];
+    static u8 tpm2[16];
+    static u8 dsdt[16];
+    static u8 tcpa[16];
+    mem_copy(facp, "FACP", 4);
+    mem_copy(tpm2, "TPM2", 4);
+    mem_copy(dsdt, "DSDT", 4);
+    mem_copy(tcpa, "TCPA", 4);
+
+    u64 addrs[3];
+    addrs[0] = (u64)(UINTN)facp;
+    addrs[1] = (u64)(UINTN)tpm2;
+    addrs[2] = (u64)(UINTN)dsdt;
+    u8 tbl[36 + 3 * 8];
+    acpi_make_root(tbl, (u32)sizeof(tbl), 1, addrs, 3);
+    u8 rsdp[36];
+    mem_zero(rsdp, sizeof(rsdp));
+    mem_copy(rsdp, "RSD PTR ", 8);
+    rsdp[15] = 2;
+    wr32(rsdp + 20, (u32)sizeof(rsdp));
+    wr64(rsdp + 24, (u64)(UINTN)tbl);
+    acpi_fix_checksum(rsdp, 20, 8);
+    acpi_fix_checksum(rsdp, 36, 32);
+
+    u8 out_tbl[256];
+    u8 out_rsdp[64];
+    u32 out_len = 0, removed = 0;
+    int rc = acpi_strip_tpm2(rsdp, (u32)sizeof(rsdp), out_rsdp, (u32)sizeof(out_rsdp),
+                             out_tbl, (u32)sizeof(out_tbl), (u64)(UINTN)out_tbl,
+                             &out_len, &removed);
+    CHECK(rc == 0, "acpi strip xsdt rc");
+    CHECK(removed == 1, "acpi strip xsdt removed tpm2");
+    CHECK(out_len == 36 + 2 * 8, "acpi strip xsdt length");
+    CHECK(mem_cmp(out_tbl, "XSDT", 4) == 0, "acpi strip xsdt signature");
+    CHECK(acpi_sum(out_tbl, out_len) == 0, "acpi strip xsdt checksum");
+    CHECK(rd64(out_tbl + 36) == (u64)(UINTN)facp &&
+              rd64(out_tbl + 44) == (u64)(UINTN)dsdt,
+          "acpi strip xsdt entries kept");
+    CHECK(acpi_sum(out_rsdp, 20) == 0 && acpi_sum(out_rsdp, 36) == 0,
+          "acpi strip rsdp checksums");
+    CHECK(rd64(out_rsdp + 24) == (u64)(UINTN)out_tbl, "acpi strip rsdp xsdt ptr");
+    CHECK(rd32(out_rsdp + 20) == 36, "acpi strip rsdp length");
+
+    // RSDT (ACPI 1.0) path and TCPA removal. Host stack addresses are >4 GiB,
+    // so call the impl helper with an in-memory root override and a signature
+    // resolver for the synthetic 32-bit table addresses.
+    u64 raddrs[3];
+    raddrs[0] = 0x20000100ULL;
+    raddrs[1] = 0x20000200ULL;
+    raddrs[2] = 0x20000300ULL;
+    u8 rtbl[36 + 3 * 4];
+    acpi_make_root(rtbl, (u32)sizeof(rtbl), 0, raddrs, 3);
+    u8 rrsdp[20];
+    mem_zero(rrsdp, sizeof(rrsdp));
+    mem_copy(rrsdp, "RSD PTR ", 8);
+    rrsdp[15] = 1;
+    wr32(rrsdp + 16, 0x20000000U);
+    acpi_fix_checksum(rrsdp, 20, 8);
+    rc = acpi_strip_tpm2_impl(rrsdp, (u32)sizeof(rrsdp), rtbl, test_acpi_sig,
+                              out_rsdp, (u32)sizeof(out_rsdp),
+                              out_tbl, (u32)sizeof(out_tbl), 0x20000800ULL,
+                              &out_len, &removed);
+    CHECK(rc == 0 && removed == 2 && out_len == 36 + 4,
+          "acpi strip rsdt removes tcpa+tpm2");
+    CHECK(mem_cmp(out_tbl, "RSDT", 4) == 0 && acpi_sum(out_tbl, out_len) == 0,
+          "acpi strip rsdt checksum");
+    CHECK(rd32(out_rsdp + 16) == 0x20000800U, "acpi strip rsdp rsdt ptr");
+
+    // Invalid input/checksum/capacity fail closed.
+    u8 bad_rsdp[20];
+    mem_copy(bad_rsdp, rrsdp, 20);
+    bad_rsdp[8] ^= 0x55;
+    out_len = 0; removed = 0;
+    CHECK(acpi_strip_tpm2(bad_rsdp, 20, out_rsdp, (u32)sizeof(out_rsdp),
+                          out_tbl, (u32)sizeof(out_tbl), (u64)(UINTN)out_tbl,
+                          &out_len, &removed) < 0, "acpi strip bad rsdp checksum");
+    CHECK(acpi_strip_tpm2_impl(rrsdp, 20, rtbl, test_acpi_sig,
+                               out_rsdp, (u32)sizeof(out_rsdp),
+                               out_tbl, 38, 0x20000800ULL,
+                               &out_len, &removed) < 0, "acpi strip small output cap");
+    u8 big_rsdp[16];
+    CHECK(acpi_strip_tpm2(big_rsdp, 16, out_rsdp, (u32)sizeof(out_rsdp),
+                          out_tbl, (u32)sizeof(out_tbl), (u64)(UINTN)out_tbl,
+                          &out_len, &removed) < 0, "acpi strip short rsdp");
+
+    // No TPM entries -> empty removed count and no crash.
+    u64 noaddrs[1];
+    noaddrs[0] = (u64)(UINTN)facp;
+    u8 ntbl[36 + 8];
+    acpi_make_root(ntbl, (u32)sizeof(ntbl), 1, noaddrs, 1);
+    u8 nrsdp[36];
+    mem_zero(nrsdp, sizeof(nrsdp));
+    mem_copy(nrsdp, "RSD PTR ", 8);
+    nrsdp[15] = 2;
+    wr32(nrsdp + 20, 36);
+    wr64(nrsdp + 24, (u64)(UINTN)ntbl);
+    acpi_fix_checksum(nrsdp, 20, 8);
+    acpi_fix_checksum(nrsdp, 36, 32);
+    rc = acpi_strip_tpm2(nrsdp, 36, out_rsdp, 64, out_tbl, 256,
+                         (u64)(UINTN)out_tbl, &out_len, &removed);
+    CHECK(rc == 0 && removed == 0 && out_len == 36 + 8, "acpi strip no tpm kept");
+}
+
+static void test_tpm_smbios_type43_hide(void) {
+    raw_reset();
+    u8 t1[0x1B];
+    mem_zero(t1, sizeof(t1));
+    t1[4] = 1; t1[5] = 2; t1[6] = 3; t1[7] = 4;
+    static const char *const s1[] = { "HP", "Product", "1.0", "SERIAL1" };
+    add_struct(1, 0x100, t1, sizeof(t1), s1, 4);
+    u8 t43[0x16];
+    mem_zero(t43, sizeof(t43));
+    t43[4] = 'I'; t43[5] = 'F'; t43[6] = 'X'; t43[7] = 0;
+    static const char *const s43[] = { "TPM description" };
+    add_struct(43, 0x200, t43, sizeof(t43), s43, 1);
+    u8 end[4];
+    mem_zero(end, sizeof(end));
+    add_struct(127, 0xFEFF, end, sizeof(end), 0, 0);
+
+    g_tpm_hide = 1;
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "t43 hide parse");
+    CHECK(find_type(43, 0) == 0, "t43 hidden when tpm=hide");
+    CHECK(find_type(1, 0) != 0, "t41 kept when tpm=hide");
+    g_tpm_hide = 0;
+    CHECK(parse_table(g_t_raw, g_t_raw_len) == 0, "t43 normal parse");
+    CHECK(find_type(43, 0) != 0, "t43 present when normal");
+}
+
 int main(void) {
     test_identity_patches();
     test_placeholders_kept();
@@ -1003,6 +1153,8 @@ int main(void) {
     test_uuid_mac_coherence();
     test_serial_relation_coherence();
     test_placeholder_parity_and_seed_contract();
+    test_tpm2_acpi_hide();
+    test_tpm_smbios_type43_hide();
     if (failures != 0) {
         fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

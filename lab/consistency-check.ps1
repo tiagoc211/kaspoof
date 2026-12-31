@@ -1452,12 +1452,15 @@ try {
     Write-Output ("netprof.check.error=" + $_.Exception.Message)
 }
 
-# ---------- TPM state / EK registry cache diagnostics (booleans/counts/hashes only) ----------
-# Hardware EK/TPM2 identity remains residual. Registry EK caches are scrubbed
-# by CfgCtl apply and re-scrubbed after boot by scrub-net; when the TPM layer is
-# active (journal marker), stale caches are a FAIL even if TPM is disabled.
+# ---------- TPM state / registry + measured-boot cache diagnostics (booleans/counts/hashes only) ----------
+# Hardware EK/TPM2/TBS identity remains residual while TPM is enabled unless the
+# opt-in UEFI tpm=hide ACPI strip removes the device. Registry EK/Admin caches
+# and measured-boot logs are scrubbed by CfgCtl apply and re-scrubbed after boot
+# by scrub-net; when the TPM layer is active (journal marker), stale caches/logs
+# are a FAIL even if TPM is disabled.
 try {
     $tpmEnd = 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Endorsement'
+    $tpmAdmin = 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Admin'
     $tpmPresent = $false; $tpmReady = $false; $tpmEnabled = $false; $tpmActivated = $false
     $tpmProbe = 'unavailable'
     try {
@@ -1510,6 +1513,40 @@ try {
             }
         }
     } catch { }
+    $adminValues = 0; $adminTrees = 0; $intermediateCa = 0
+    try {
+        $adminItem = Get-ItemProperty -LiteralPath $tpmAdmin -ErrorAction SilentlyContinue
+        if ($null -ne $adminItem) {
+            foreach ($vn in @('SRKPub', 'WindowsAIKPub', 'PlatformQuoteKeys')) {
+                $p = $adminItem.PSObject.Properties[$vn]
+                if ($null -ne $p -and $null -ne $p.Value) { $adminValues++ }
+            }
+        }
+    } catch { }
+    foreach ($kn in @('SRKPub', 'WindowsAIKPub', 'PlatformQuoteKeys')) {
+        if (Test-Path -LiteralPath (Join-Path $tpmAdmin $kn)) { $adminTrees++ }
+    }
+    $icaPath = Join-Path $tpmAdmin 'IntermediateCACertStore\Certificates'
+    if (Test-Path -LiteralPath $icaPath) {
+        $intermediateCa = @(Get-ChildItem -LiteralPath $icaPath -ErrorAction SilentlyContinue).Count
+    }
+    $adminCacheEntries = $adminValues + $adminTrees + $intermediateCa
+    $measuredLogs = 0
+    try {
+        $mbDir = 'C:\Windows\Logs\MeasuredBoot'
+        if (Test-Path -LiteralPath $mbDir) {
+            $measuredLogs = @(Get-ChildItem -LiteralPath $mbDir -Filter '*.log' -File -ErrorAction SilentlyContinue).Count
+        }
+    } catch { }
+    $helloNgcPresent = $false
+    try {
+        $ngcDir = 'C:\Windows\ServiceProfiles\LocalService\AppData\Local\Microsoft\Ngc'
+        if (Test-Path -LiteralPath $ngcDir) {
+            $helloNgcPresent = (@(Get-ChildItem -LiteralPath $ngcDir -Directory -ErrorAction SilentlyContinue).Count -gt 0)
+        }
+    } catch { }
+    $bitlockerC = 'unknown'
+    try { $bitlockerC = [string](Get-BitLockerVolume -MountPoint 'C:' -ErrorAction Stop).ProtectionStatus } catch { }
     $tpmLayerKnown = $false; $tpmLayerActive = $false
     $tpmCfgCtl = 'C:\ProgramData\OemCfg\cfgctl.exe'
     $tpmJournal = 'C:\ProgramData\OemCfg\cfg-journal.dat'
@@ -1544,16 +1581,22 @@ try {
         }
     } catch { }
     if ($ekPubPresent -and $liveEkPresent -and $ekPubSha8 -ne 'absent' -and $liveEkSha -ne 'absent' -and $ekPubSha8 -eq $liveEkSha) { $cacheMatchesLive = $true }
-    $staleTpmCache = (($ekCertEntries -gt 0) -or $ekPubPresent)
+    $staleTpmCache = (($ekCertEntries -gt 0) -or $ekPubPresent -or ($adminCacheEntries -gt 0) -or ($measuredLogs -gt 0))
     Write-Output ('INFO tpm.present=' + $tpmPresent + ' tpm.ready=' + $tpmReady + ' tpm.enabled=' + $tpmEnabled + ' tpm.activated=' + $tpmActivated + ' tpm.off=' + $tpmOff + ' service=' + $tpmServiceState + ' probe=' + $tpmProbe)
     Write-Output ('INFO tpm.ek_cert_cache_entries=' + $ekCertEntries + ' ek_cert_store=' + $ekStoreCount + ' ek_cert_store_ecc=' + $ekStoreEccCount + ' ekpub_present=' + $ekPubPresent + ' ekpub_sha=' + $ekPubSha8 + ' stale_ek_cache=' + $staleTpmCache)
     Write-Output ('INFO tpm.ek_cache_vs_live cache_present=' + $ekPubPresent + ' live_present=' + $liveEkPresent + ' cache_matches_live=' + $cacheMatchesLive + ' live_sha=' + $liveEkSha + ' note=firmware_tpm_ek_nv_copy_vs_registry_cache')
-    Write-Output ('INFO tpm.layer_active=' + $tpmLayerActive + ' layer_known=' + $tpmLayerKnown + ' (registry cache only; hardware EK/TPM2 challenge residual)')
+    Write-Output ('INFO tpm.admin_cache_entries=' + $adminCacheEntries + ' admin_values=' + $adminValues + ' admin_trees=' + $adminTrees + ' intermediate_ca_entries=' + $intermediateCa + ' measured_logs=' + $measuredLogs + ' hello_ngc_present=' + $helloNgcPresent + ' bitlocker_c=' + $bitlockerC)
+    Write-Output ('INFO tpm.layer_active=' + $tpmLayerActive + ' layer_known=' + $tpmLayerKnown + ' (registry/measured-log caches only; hardware EK/TPM2/TBS challenge residual while TPM enabled)')
     if ($tpmLayerActive) {
         Check 'tpm.ek_cert_cache_cleared' ($ekCertEntries -eq 0) $true
         Check 'tpm.ek_cert_store_cleared' ($ekStoreCount -eq 0) $true
         Check 'tpm.ek_cert_store_ecc_cleared' ($ekStoreEccCount -eq 0) $true
         Check 'tpm.ekpub_cache_cleared' (-not $ekPubPresent) $true
+        Check 'tpm.admin_cache_cleared' ($adminCacheEntries -eq 0) $true
+        Check 'tpm.admin_values_cleared' ($adminValues -eq 0) $true
+        Check 'tpm.admin_trees_cleared' ($adminTrees -eq 0) $true
+        Check 'tpm.intermediate_ca_cache_cleared' ($intermediateCa -eq 0) $true
+        Check 'tpm.measured_logs_cleared' ($measuredLogs -eq 0) $true
     }
     if ($tpmOff) {
         Write-Output ('INFO tpm.off_state=1 stale_ek_cache_clear=' + ((-not $staleTpmCache)) + ' note=firmware_tpm_absent_or_disabled_registry_caches_supported')

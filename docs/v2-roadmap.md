@@ -122,6 +122,20 @@ Host-side implementation integrated into `lab/uefi/OemCfgUefi.c`,
   (review regression caused `Get-NetAdapter -Name $null`
   `ParameterBindingValidationException` after the first adapter, including
   renamed/non-ASCII adapter names); all selected adapters apply again.
+- TPM attestation layer (V5.0.1, host-side): CfgCtl journal/restore + boot
+  re-scrub now covers Endorsement EK leaf certs/`EKPub`, Admin `SRKPub`/
+  `WindowsAIKPub`/`PlatformQuoteKeys` values/subkeys + `IntermediateCACertStore`
+  certificate entries, and measured-boot log files (new file journal record
+  kind). Opt-in UEFI `tpm=hide` (`stage-uefi -Tpm hide`, `kaspoof -HideTpm`,
+  BitLocker-guarded, default off) builds a relocated ACPI XSDT/RSDT copy
+  without TPM2/TCPA entries (checksums/RSDP updated, fail-safe) and drops
+  SMBIOS Type 43 from the patched copy; restore/probe boot restores visibility.
+  Consistency/audit/status report counts/booleans only. Hardware-rooted EK/NV
+  EK cert/AIK/SRK/owner-auth/real PCR/direct TPM-TBS-TPM2-NCrypt challenges
+  remain residual while TPM is enabled and unhidden; Hello NGC containers,
+  BitLocker keys, root CA stores and locked event logs untouched. Real-hardware
+  validation of `tpm=hide`/Admin/measured-log paths pending; host pytest + UEFI
+  vectors cover them.
 - Host tests/contracts updated for `5.0.1`; artifacts and hashes are in
   `runs/release-5.0.1/SHA256SUMS.txt` (not pushed). Full V5 hardware E2E
   remains pending until the laptop is re-baselined/reimaged.
@@ -1154,24 +1168,26 @@ validated in the same combined cycle (see below).
 
 - [ ] TPM EK / EK certificate / AIK / measured boot — hardware-backed; 4.5.13
   scrubs Windows registry EK leaf-cert caches (`EKCertStore`/
-  `EKCertStoreECC`) and `EKPub` journaledly. LAPTOP validation showed cert
-  caches stayed scrubbed while Windows repopulated `EKPub` after boot; 4.5.19
-  adds boot-time `scrub-net`/`OemCfgNetScrub` re-scrub of repopulated EK
-  caches (journal-marker-aware, `--skip-tpm`-safe, TPM-absent/disabled clean
-  no-op) and consistency-check stale-cache checks. Honest residual: if TPM
-  remains enabled in firmware, direct TPM/TBS/TPM2 quote/credential or EK
-  challenges still prove the hardware identity; user-mode cannot alter,
-  clear, disable or hide the hardware EK/TPM key safely without risking
-  BitLocker/Windows Hello/boot (clear/ownership/service-disable/device-disable
-  not done; pre-boot UEFI TPM manipulation is boot-risk/firmware-specific and
-  not implemented). The reliable complete mitigation for that evidence is
-  disabling TPM in BIOS/UEFI firmware; the user-mode layers work cleanly with
-  TPM off/absent and still scrub stale Endorsement caches. Windows may
-  repopulate caches between task ticks (brief window). TPM NV EK cert, EK key
-  pair, AIK/SRK, owner/endorsement auth, PCR/measured-boot logs,
-  `Admin\SRKPub`, `WindowsAIKPub`, `PlatformQuoteKeys`, `IntermediateCACertStore`
-  and root/intermediate CA stores are untouched; attestation stays
-  hardware-rooted when TPM is enabled.
+  `EKCertStoreECC`) and `EKPub` journaledly; 4.5.19 adds boot-time `scrub-net`/
+  `OemCfgNetScrub` re-scrub and TPM-off/absent handling; V5.0.1 expands
+  journaled scrub/restore/re-scrub to Admin `SRKPub`/`WindowsAIKPub`/
+  `PlatformQuoteKeys` values and subkeys, `IntermediateCACertStore`
+  certificate entries, and `C:\Windows\Logs\MeasuredBoot\*.log` files
+  (file journal records; consistency checks stale caches/logs only when the
+  TPM layer is active). Honest residual: if TPM remains enabled and unhidden,
+  the hardware EK key pair/NV EK cert, AIK/SRK private keys, owner/auth state,
+  live PCR/measured-boot values and direct TPM/TBS/TPM2/NCrypt
+  quote/credential/EK challenges still prove the hardware identity. V5.0.1
+  adds opt-in UEFI `tpm=hide` (`kaspoof -HideTpm`): a relocated ACPI XSDT/RSDT
+  copy omits TPM2/TCPA table entries (checksums/RSDP updated, invalid input
+  fails safe) and SMBIOS Type 43 is dropped from the patched copy for that
+  boot, hiding the TPM device from PnP/TBS/attestation; it is default off,
+  BitLocker-guarded, never modifies firmware, and restore/probe boot restores
+  visibility (a TPM-bound Windows Hello PIN needs TPM present; Hello NGC
+  containers/BitLocker keys/owner-auth/root CA stores/live event logs are
+  deliberately untouched). Windows may repopulate caches/logs between task
+  ticks; disabling TPM in BIOS/UEFI firmware remains the persistent complete
+  mitigation.
 - [ ] CPUID / `Win32_Processor.ProcessorId` / CPU vendor-family-model-stepping,
   core/clock/cache specs, actual microcode revision (4.5.15 only derives
   cosmetic `ProcessorNameString` + microcode registry caches; full CPUID/MSR

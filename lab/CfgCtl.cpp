@@ -82,17 +82,24 @@
 //             created/last-connected dates, signature gateway MAC (matching the
 //             ARP spoof for the active gateway) and DNS suffix. Journaled via
 //             full registry-tree snapshots (keytree records).
-//   tpm       user-mode TPM EK cache mitigation only: remove cached leaf EK
-//             certificates (EKCertStore/EKCertStoreECC Certificates) and the
-//             cached EKPub value under TPM\WMI\Endorsement, journaled via
-//             keytree/value records so restore brings them back. scrub-net
-//             re-scrubs any cache Windows repopulates after boot (idempotent;
-//             journaled originals stay intact for restore). When TPM is
-//             absent/disabled in firmware the same plan/scrub is a successful
-//             no-op or cleans stale Endorsement caches. The hardware EK/TPM2
-//             identity, TPM NV certificates, AIK/SRK, owner/auth values,
-//             measured-boot/PCR state and intermediate/root CA stores are never
-//             modified; no TPM commands are issued.
+//   tpm       user-mode TPM attestation cache mitigation: remove cached leaf
+//             EK certificates (Endorsement\EKCertStore / EKCertStoreECC
+//             Certificates) and cached EKPub, plus TPM\WMI\Admin caches:
+//             SRKPub/WindowsAIKPub/PlatformQuoteKeys and
+//             IntermediateCACertStore\Certificates entries (values/trees
+//             journaled so restore brings them back), and journal/restore
+//             Windows measured-boot event-log files under
+//             C:\Windows\Logs\MeasuredBoot. scrub-net re-scrubs any cache or
+//             log Windows repopulates after boot (idempotent; journaled
+//             originals stay intact for restore). When TPM is absent/disabled
+//             in firmware the same plan/scrub is a successful no-op or cleans
+//             stale caches/logs. The hardware EK/TPM2 identity, TPM NV
+//             certificates, owner/auth values, Windows Hello NGC containers,
+//             BitLocker keys and root/intermediate CA stores are never
+//             modified; no TPM/TBS commands are issued. Opt-in UEFI `tpm=hide`
+//             strips the ACPI TPM2 table/device and SMBIOS Type 43 on the
+//             pre-boot copy (BitLocker-guarded, default off, restored by
+//             reboot/stage probe).
 //   arp       flush the IPv4 neighbor cache and add a static spoofed neighbor
 //             entry for the default gateway on the active virtual NIC.
 //             Neighbor cache state is volatile: a reboot clears it.
@@ -1830,15 +1837,15 @@ void RemoveStaticGatewayNeighbor(uint32_t ifIndex, const std::wstring& gateway, 
 // Journal (tab-separated, hex-encoded original data)
 // ---------------------------------------------------------------------------
 
-enum class RecKind { Reg, Volume, VolumeBackup, Arp, KeyTree };
+enum class RecKind { Reg, Volume, VolumeBackup, Arp, KeyTree, File };
 
 struct JournalRec {
     RecKind kind = RecKind::Reg;
-    std::wstring a;  // reg: subkey       volume: drive   arp: ifIndex
+    std::wstring a;  // reg: subkey       volume: drive   arp: ifIndex   file: absolute path
     std::wstring b;  // reg: value name   volume: offset  volume-backup: absolute sector offset
-                     //                   arp: gateway IP
-    std::wstring c;  // reg: type|ABSENT  volume/backup: length  arp: spoof MAC
-    Bytes data;      // reg: old bytes    volume/backup: old serial bytes
+                     //                   arp: gateway IP                 file: old
+    std::wstring c;  // reg: type|ABSENT  volume/backup: length  arp: spoof MAC file: PRESENT|ABSENT
+    Bytes data;      // reg: old bytes    volume/backup: old serial bytes   file: old bytes
     std::wstring d;  // volume/backup: stable volume GUID path recorded at apply (v4.5.20)
 };
 
@@ -1957,6 +1964,7 @@ std::string JournalEncode(const std::wstring& seed, const std::vector<JournalRec
         if (rec.kind == RecKind::VolumeBackup) kind = "volume-backup";
         if (rec.kind == RecKind::Arp) kind = "arp";
         if (rec.kind == RecKind::KeyTree) kind = "keytree";
+        if (rec.kind == RecKind::File) kind = "file";
         body += kind;
         body += "\t" + CheckedField(rec.a);
         body += "\t" + CheckedField(rec.b);
@@ -2041,6 +2049,8 @@ JournalFile JournalDecodeV1(const std::string& text) {
             rec.kind = RecKind::Arp;
         } else if (f[0] == "keytree") {
             rec.kind = RecKind::KeyTree;
+        } else if (f[0] == "file") {
+            rec.kind = RecKind::File;
         } else {
             throw AppError("journal record has an unknown kind", 1);
         }
@@ -2127,6 +2137,59 @@ JournalFile JournalDecode(const std::string& text) {
 bool FileExists(const std::wstring& path) {
     DWORD attr = GetFileAttributesW(path.c_str());
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+// Read a regular file as raw bytes with a bounded size (journal file records
+// are DPAPI-protected; measured-boot logs are small but cap defensively).
+bool ReadFileBytes(const std::wstring& path, Bytes& out, size_t maxBytes = 16u * 1024u * 1024u) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(h, &size) || size.QuadPart < 0 ||
+        static_cast<uint64_t>(size.QuadPart) > static_cast<uint64_t>(maxBytes)) {
+        CloseHandle(h);
+        return false;
+    }
+    out.resize(static_cast<size_t>(size.QuadPart));
+    size_t pos = 0;
+    while (pos < out.size()) {
+        DWORD got = 0;
+        if (!ReadFile(h, out.data() + pos, static_cast<DWORD>(out.size() - pos), &got, nullptr)) {
+            CloseHandle(h);
+            return false;
+        }
+        if (got == 0) break;
+        pos += got;
+    }
+    CloseHandle(h);
+    out.resize(pos);
+    return true;
+}
+
+bool WriteFileBytesFlushed(const std::wstring& path, const Bytes& data) {
+    // Ensure the parent directory exists (measured-boot logs dir may have been
+    // recreated/removed between apply and restore).
+    const size_t slash = path.find_last_of(L"\\/");
+    if (slash != std::wstring::npos && slash > 2) {
+        const std::wstring dir = path.substr(0, slash);
+        if (!CreateDirectoryW(dir.c_str(), nullptr)) {
+            DWORD err = GetLastError();
+            if (err != ERROR_ALREADY_EXISTS) return false;
+        }
+    }
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wrote = 0;
+    BOOL ok = data.empty() ? TRUE : WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &wrote, nullptr);
+    if (!ok || (!data.empty() && static_cast<size_t>(wrote) != data.size())) {
+        CloseHandle(h);
+        return false;
+    }
+    ok = FlushFileBuffers(h);
+    CloseHandle(h);
+    return ok != FALSE;
 }
 
 std::string ReadTextFile(const std::wstring& path) {
@@ -2226,6 +2289,13 @@ struct VolumeChange {
     uint64_t bytesPerSector = 512;
     uint64_t backupSectorOffset = 0;
     Bytes newSerial;
+};
+
+struct FileChange {
+    std::wstring path;
+    bool oldExists = false;
+    Bytes oldData;
+    bool remove = false;
 };
 
 // Fixed NTFS volumes by drive letter (C:, D:, E:, ...), sorted.
@@ -4864,9 +4934,12 @@ struct Plan {
     std::vector<KeyOp> keyOps;
     std::vector<RegChange> regs;
     std::vector<VolumeChange> volumes;
+    std::vector<FileChange> files;
     ArpChange arp;
     int tpmEkCertEntries = 0;
     bool tpmEkPubPlanned = false;
+    int tpmAdminCaches = 0;
+    int tpmMeasuredLogs = 0;
     int tpmSkipped = 0;
 };
 
@@ -6475,19 +6548,39 @@ void ScrubNicPnpFromJournal(const std::string& seedUtf8, const JournalFile& jour
     }
 }
 
+const wchar_t* const kTpmWmiKey = L"SYSTEM\\CurrentControlSet\\Services\\TPM\\WMI";
 const wchar_t* const kTpmEndorsementKey =
     L"SYSTEM\\CurrentControlSet\\Services\\TPM\\WMI\\Endorsement";
+const wchar_t* const kTpmAdminKey = L"SYSTEM\\CurrentControlSet\\Services\\TPM\\WMI\\Admin";
 const wchar_t* const kTpmCertStores[] = {L"EKCertStore", L"EKCertStoreECC"};
-// Only documented cached EK identity values belong here. TPM Admin\SRKPub,
-// WindowsAIKPub, PlatformQuoteKeys, owner/auth values, measured-boot PCR state
-// and intermediate/root CA stores are TPM state/keys, not safe cache values.
+const wchar_t* const kTpmIntermediateCertStore = L"IntermediateCACertStore";
+const wchar_t* const kTpmMeasuredBootLogDir = L"C:\\Windows\\Logs\\MeasuredBoot";
+// Documented Windows TPM WMI caches (public key/cert/quote caches only).
+// OwnerAuth/auth values and Windows Hello NGC credential containers are
+// deliberately absent: removing them is destructive (BitLocker/Hello/boot).
 const wchar_t* const kTpmIdentityValueNames[] = {L"EKPub"};
+const wchar_t* const kTpmAdminCacheValueNames[] = {L"SRKPub", L"WindowsAIKPub",
+                                                   L"PlatformQuoteKeys"};
+const wchar_t* const kTpmAdminCacheTreeNames[] = {L"SRKPub", L"WindowsAIKPub",
+                                                  L"PlatformQuoteKeys"};
 
 bool IsTpmSensitivePath(const std::wstring& path) {
-    const wchar_t prefix[] = L"SYSTEM\\CurrentControlSet\\Services\\TPM\\WMI\\Endorsement";
-    const size_t prefixLen = sizeof(prefix) / sizeof(prefix[0]) - 1;
-    return path.size() >= prefixLen &&
-           _wcsnicmp(path.c_str(), prefix, prefixLen) == 0;
+    const std::wstring prefix = kTpmWmiKey;
+    if (path.size() < prefix.size() ||
+        _wcsnicmp(path.c_str(), prefix.c_str(), prefix.size()) != 0) {
+        return false;
+    }
+    return path.size() == prefix.size() || path[prefix.size()] == L'\\';
+}
+
+bool IsTpmSensitiveFilePath(const std::wstring& path) {
+    const std::wstring prefix = std::wstring(kTpmMeasuredBootLogDir) + L"\\";
+    if (path.size() <= prefix.size() || _wcsnicmp(path.c_str(), prefix.c_str(), prefix.size()) != 0) {
+        return false;
+    }
+    const std::wstring leaf = path.substr(prefix.size());
+    if (leaf == L"." || leaf == L"..") return false;
+    return leaf.find_first_of(L"\\/") == std::wstring::npos;
 }
 
 bool IsTpmIdentityCacheValueName(const std::wstring& name) {
@@ -6497,8 +6590,26 @@ bool IsTpmIdentityCacheValueName(const std::wstring& name) {
     return false;
 }
 
+bool IsTpmAdminCacheValueName(const std::wstring& name) {
+    for (const wchar_t* known : kTpmAdminCacheValueNames) {
+        if (_wcsicmp(name.c_str(), known) == 0) return true;
+    }
+    return false;
+}
+
+bool IsTpmAdminCacheTreeName(const std::wstring& name) {
+    for (const wchar_t* known : kTpmAdminCacheTreeNames) {
+        if (_wcsicmp(name.c_str(), known) == 0) return true;
+    }
+    return false;
+}
+
 std::wstring TpmCertCachePath(const wchar_t* store) {
     return std::wstring(kTpmEndorsementKey) + L"\\" + store + L"\\Certificates";
+}
+
+std::wstring TpmAdminCertCachePath(const wchar_t* store) {
+    return std::wstring(kTpmAdminKey) + L"\\" + store + L"\\Certificates";
 }
 
 bool JournalTpmLayerActive(const JournalFile& journal) {
@@ -6509,6 +6620,9 @@ bool JournalTpmLayerActive(const JournalFile& journal) {
     for (const JournalRec& rec : journal.recs) {
         if ((rec.kind == RecKind::Reg || rec.kind == RecKind::KeyTree) &&
             IsTpmSensitivePath(rec.a)) {
+            return true;
+        }
+        if (rec.kind == RecKind::File && IsTpmSensitiveFilePath(rec.a)) {
             return true;
         }
     }
@@ -6526,132 +6640,283 @@ bool RegTreeDeletable(const std::wstring& subkey) {
 
 // TPM EK/TPM2 identity is hardware-backed: user-mode cannot derive or alter the
 // EK key pair, TPM NV EK certificates, AIK/SRK or owner/endorsement auth without
-// dangerous TPM command tampering (which this tool never does). The only safe
-// mitigation in this architecture is to scrub the Windows registry cache of EK
-// leaf certificates and the cached EKPub value, journaled for restore. The same
-// plan is a clean no-op when TPM is absent/disabled or the Endorsement key is
-// missing, and still removes stale Endorsement caches when the TPM device or
-// service is absent. Auth values, AIK/SRK keys, task state, measured-boot/PCR
-// state and intermediate/root CA stores are left untouched. The OS TPM service
-// may repopulate the cache from hardware after boot; scrub-net re-scrubs it.
-void AddTpmPlan(Plan& plan) {
-    bool keyExists = false;
+// dangerous TPM command tampering (which this tool never does). The safe
+// mitigation in this architecture is to scrub Windows registry/measured-boot
+// caches journaled for restore: Endorsement EK leaf certs + EKPub, Admin
+// SRKPub/WindowsAIKPub/PlatformQuoteKeys + IntermediateCACertStore certs, and
+// C:\Windows\Logs\MeasuredBoot\*.log files. The same plan is a clean no-op
+// when TPM is absent/disabled or keys are missing, and still removes stale
+// caches/logs when the TPM device/service is absent. OwnerAuth/auth values,
+// Windows Hello NGC containers, BitLocker keys and root CA stores are left
+// untouched. The OS TPM service may repopulate caches from hardware after
+// boot; scrub-net re-scrubs them idempotently.
+bool AddTpmKeyTreeDeletePlan(Plan& plan, const std::wstring& path) {
     try {
-        keyExists = RegKeyExists(kTpmEndorsementKey);
+        if (!RegKeyExists(path)) return false;
+        if (!RegTreeDeletable(path)) {
+            plan.tpmSkipped++;
+            return false;
+        }
+        RegTree tree = ReadRegTree(path);
+        KeyOp op;
+        op.oldPath = path;
+        op.newPath = path;
+        op.oldExists = true;
+        op.remove = true;
+        op.oldTree = std::move(tree);
+        plan.keyOps.push_back(std::move(op));
+        return true;
     } catch (const std::exception&) {
         plan.tpmSkipped++;
-        return;
+        return false;
     }
-    if (!keyExists) return;
-    // Remove cached EK public key value(s) when the key is writable.
-    for (const wchar_t* valueName : kTpmIdentityValueNames) {
+}
+
+void AddTpmMeasuredBootLogPlan(Plan& plan) {
+    WIN32_FIND_DATAW fd{};
+    const std::wstring dir = kTpmMeasuredBootLogDir;
+    const std::wstring pattern = dir + L"\\*.log";
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        const std::wstring path = dir + L"\\" + fd.cFileName;
+        Bytes data;
         try {
-            RegValue v = RegQueryValue(kTpmEndorsementKey, valueName);
-            if (!v.exists) continue;
-            if (RegKeyWritable(kTpmEndorsementKey)) {
-                AddRegDeletePlan(plan, kTpmEndorsementKey, valueName);
-                if (_wcsicmp(valueName, L"EKPub") == 0) plan.tpmEkPubPlanned = true;
-            } else {
+            if (!ReadFileBytes(path, data, 8u * 1024u * 1024u)) {
                 plan.tpmSkipped++;
+                continue;
             }
         } catch (const std::exception&) {
             plan.tpmSkipped++;
+            continue;
+        }
+        FileChange fc;
+        fc.path = path;
+        fc.oldExists = true;
+        fc.oldData = std::move(data);
+        fc.remove = true;
+        plan.files.push_back(std::move(fc));
+        plan.tpmMeasuredLogs++;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+void AddTpmPlan(Plan& plan) {
+    bool endorsementExists = false;
+    try {
+        endorsementExists = RegKeyExists(kTpmEndorsementKey);
+    } catch (const std::exception&) {
+        plan.tpmSkipped++;
+    }
+    if (endorsementExists) {
+        // Remove cached EK public key value(s) when the key is writable.
+        for (const wchar_t* valueName : kTpmIdentityValueNames) {
+            try {
+                RegValue v = RegQueryValue(kTpmEndorsementKey, valueName);
+                if (!v.exists) continue;
+                if (RegKeyWritable(kTpmEndorsementKey)) {
+                    AddRegDeletePlan(plan, kTpmEndorsementKey, valueName);
+                    if (_wcsicmp(valueName, L"EKPub") == 0) plan.tpmEkPubPlanned = true;
+                } else {
+                    plan.tpmSkipped++;
+                }
+            } catch (const std::exception&) {
+                plan.tpmSkipped++;
+            }
+        }
+        // Remove cached leaf EK certificate entries (subkey names are
+        // hardware-bound thumbprints; whole subkeys are journaled/restored).
+        for (const wchar_t* store : kTpmCertStores) {
+            const std::wstring certs = TpmCertCachePath(store);
+            std::vector<std::wstring> entries;
+            try {
+                entries = RegEnumSubkeys(certs);
+            } catch (const std::exception&) {
+                plan.tpmSkipped++;
+                continue;
+            }
+            for (const std::wstring& thumb : entries) {
+                const std::wstring path = certs + L"\\" + thumb;
+                try {
+                    if (!RegTreeDeletable(path)) {
+                        plan.tpmSkipped++;
+                        continue;
+                    }
+                    RegTree tree = ReadRegTree(path);
+                    KeyOp op;
+                    op.oldPath = path;
+                    op.newPath = path;
+                    op.oldExists = true;
+                    op.remove = true;
+                    op.oldTree = std::move(tree);
+                    plan.keyOps.push_back(std::move(op));
+                    plan.tpmEkCertEntries++;
+                } catch (const std::exception&) {
+                    plan.tpmSkipped++;
+                }
+            }
         }
     }
-    // Remove cached leaf EK certificate entries (subkey names are hardware-bound
-    // thumbprints; whole subkeys are journaled and restored by keytree records).
-    for (const wchar_t* store : kTpmCertStores) {
-        const std::wstring certs = TpmCertCachePath(store);
+    bool adminExists = false;
+    try {
+        adminExists = RegKeyExists(kTpmAdminKey);
+    } catch (const std::exception&) {
+        plan.tpmSkipped++;
+    }
+    if (adminExists) {
+        // Admin caches: SRKPub/WindowsAIKPub/PlatformQuoteKeys may appear as
+        // values or subkeys across Windows builds; cover both journaledly.
+        for (const wchar_t* valueName : kTpmAdminCacheValueNames) {
+            try {
+                RegValue v = RegQueryValue(kTpmAdminKey, valueName);
+                if (!v.exists) continue;
+                if (RegKeyWritable(kTpmAdminKey)) {
+                    AddRegDeletePlan(plan, kTpmAdminKey, valueName);
+                    plan.tpmAdminCaches++;
+                } else {
+                    plan.tpmSkipped++;
+                }
+            } catch (const std::exception&) {
+                plan.tpmSkipped++;
+            }
+        }
+        for (const wchar_t* treeName : kTpmAdminCacheTreeNames) {
+            const std::wstring path = std::wstring(kTpmAdminKey) + L"\\" + treeName;
+            if (AddTpmKeyTreeDeletePlan(plan, path)) plan.tpmAdminCaches++;
+        }
+        const std::wstring certs = TpmAdminCertCachePath(kTpmIntermediateCertStore);
         std::vector<std::wstring> entries;
         try {
             entries = RegEnumSubkeys(certs);
         } catch (const std::exception&) {
             plan.tpmSkipped++;
-            continue;
+            entries.clear();
         }
         for (const std::wstring& thumb : entries) {
             const std::wstring path = certs + L"\\" + thumb;
-            if (!RegTreeDeletable(path)) {
-                plan.tpmSkipped++;
-                continue;
-            }
-            try {
-                RegTree tree = ReadRegTree(path);
-                KeyOp op;
-                op.oldPath = path;
-                op.newPath = path;
-                op.oldExists = true;
-                op.remove = true;
-                op.oldTree = std::move(tree);
-                plan.keyOps.push_back(std::move(op));
-                plan.tpmEkCertEntries++;
-            } catch (const std::exception&) {
-                plan.tpmSkipped++;
-            }
+            if (AddTpmKeyTreeDeletePlan(plan, path)) plan.tpmAdminCaches++;
         }
     }
+    AddTpmMeasuredBootLogPlan(plan);
 }
 
 struct TpmScrubResult {
     int certEntriesRemoved = 0;
     int identityValuesRemoved = 0;
+    int adminValuesRemoved = 0;
+    int adminTreesRemoved = 0;
+    int measuredLogsRemoved = 0;
     int skipped = 0;
     int failed = 0;
 };
 
-// Boot-time re-scrub of Windows-cached TPM EK identity values (called by
-// scrub-net when the journal says the TPM layer was active). It is idempotent,
-// never issues TPM/TBS commands and cleanly reports zeros when TPM is disabled
-// or the Endorsement key is absent. Journaled originals remain untouched so
-// `restore` still brings the apply-time values back.
-TpmScrubResult ScrubTpmCaches() {
-    TpmScrubResult result;
-    bool keyExists = false;
-    try {
-        keyExists = RegKeyExists(kTpmEndorsementKey);
-    } catch (const std::exception&) {
-        result.skipped++;
-        return result;
-    }
-    if (!keyExists) return result;
-    for (const wchar_t* valueName : kTpmIdentityValueNames) {
-        try {
-            RegValue v = RegQueryValue(kTpmEndorsementKey, valueName);
-            if (!v.exists) continue;
-            if (!RegKeyWritable(kTpmEndorsementKey)) {
-                result.skipped++;
-                continue;
-            }
-            if (RegDeleteValueIfExists(kTpmEndorsementKey, valueName)) {
-                result.identityValuesRemoved++;
-            }
-        } catch (const std::exception&) {
-            result.failed++;
-        }
-    }
-    for (const wchar_t* store : kTpmCertStores) {
-        const std::wstring certs = TpmCertCachePath(store);
-        std::vector<std::wstring> entries;
-        try {
-            entries = RegEnumSubkeys(certs);
-        } catch (const std::exception&) {
-            result.skipped++;
+int ScrubTpmMeasuredBootLogs(int* skipped, int* failed) {
+    int removed = 0;
+    WIN32_FIND_DATAW fd{};
+    const std::wstring dir = kTpmMeasuredBootLogDir;
+    const std::wstring pattern = dir + L"\\*.log";
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        const std::wstring path = dir + L"\\" + fd.cFileName;
+        if (!DeleteFileW(path.c_str())) {
+            DWORD err = GetLastError();
+            if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) (*failed)++;
             continue;
         }
-        for (const std::wstring& thumb : entries) {
-            const std::wstring path = certs + L"\\" + thumb;
-            try {
-                if (!RegTreeDeletable(path)) {
-                    result.skipped++;
-                    continue;
-                }
-                DeleteRegKeyTree(path);
-                result.certEntriesRemoved++;
-            } catch (const std::exception&) {
-                result.failed++;
+        removed++;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    (void)skipped;
+    return removed;
+}
+
+void ScrubTpmValuesIfPresent(const std::wstring& key, const wchar_t* const* names, size_t count,
+                             int* removed, int* skipped, int* failed) {
+    try {
+        if (!RegKeyExists(key)) return;
+    } catch (const std::exception&) {
+        (*skipped)++;
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        try {
+            RegValue v = RegQueryValue(key, names[i]);
+            if (!v.exists) continue;
+            if (!RegKeyWritable(key)) {
+                (*skipped)++;
+                continue;
             }
+            if (RegDeleteValueIfExists(key, names[i])) (*removed)++;
+        } catch (const std::exception&) {
+            (*failed)++;
         }
     }
+}
+
+void ScrubTpmChildTreesIfPresent(const std::wstring& parent, int* removed, int* skipped, int* failed) {
+    std::vector<std::wstring> entries;
+    try {
+        entries = RegEnumSubkeys(parent);
+    } catch (const std::exception&) {
+        (*skipped)++;
+        return;
+    }
+    for (const std::wstring& child : entries) {
+        const std::wstring path = parent + L"\\" + child;
+        try {
+            if (!RegTreeDeletable(path)) {
+                (*skipped)++;
+                continue;
+            }
+            DeleteRegKeyTree(path);
+            (*removed)++;
+        } catch (const std::exception&) {
+            (*failed)++;
+        }
+    }
+}
+
+void ScrubTpmExactTreeIfPresent(const std::wstring& path, int* removed, int* skipped, int* failed) {
+    try {
+        if (!RegKeyExists(path)) return;
+        if (!RegTreeDeletable(path)) {
+            (*skipped)++;
+            return;
+        }
+        DeleteRegKeyTree(path);
+        (*removed)++;
+    } catch (const std::exception&) {
+        (*failed)++;
+    }
+}
+
+// Boot-time re-scrub of Windows TPM registry/measured-boot caches (called by
+// scrub-net when the journal says the TPM layer was active). Idempotent, never
+// issues TPM/TBS commands, and cleanly reports zeros when TPM is disabled or
+// missing. Journaled originals remain untouched so `restore` still brings the
+// apply-time values back.
+TpmScrubResult ScrubTpmCaches() {
+    TpmScrubResult result;
+    ScrubTpmValuesIfPresent(kTpmEndorsementKey, kTpmIdentityValueNames,
+                            sizeof(kTpmIdentityValueNames) / sizeof(kTpmIdentityValueNames[0]),
+                            &result.identityValuesRemoved, &result.skipped, &result.failed);
+    for (const wchar_t* store : kTpmCertStores) {
+        ScrubTpmChildTreesIfPresent(TpmCertCachePath(store), &result.certEntriesRemoved,
+                                    &result.skipped, &result.failed);
+    }
+    ScrubTpmValuesIfPresent(kTpmAdminKey, kTpmAdminCacheValueNames,
+                            sizeof(kTpmAdminCacheValueNames) / sizeof(kTpmAdminCacheValueNames[0]),
+                            &result.adminValuesRemoved, &result.skipped, &result.failed);
+    for (const wchar_t* treeName : kTpmAdminCacheTreeNames) {
+        ScrubTpmExactTreeIfPresent(std::wstring(kTpmAdminKey) + L"\\" + treeName,
+                                   &result.adminTreesRemoved, &result.skipped, &result.failed);
+    }
+    ScrubTpmChildTreesIfPresent(TpmAdminCertCachePath(kTpmIntermediateCertStore),
+                                &result.adminTreesRemoved, &result.skipped, &result.failed);
+    result.measuredLogsRemoved = ScrubTpmMeasuredBootLogs(&result.skipped, &result.failed);
     return result;
 }
 
@@ -7455,6 +7720,16 @@ std::vector<JournalRec> PlanToRecords(const Plan& plan) {
         rec.data = change.old.data;
         recs.push_back(std::move(rec));
     }
+    for (const FileChange& file : plan.files) {
+        if (!file.remove) continue;
+        JournalRec rec;
+        rec.kind = RecKind::File;
+        rec.a = file.path;
+        rec.b = L"old";
+        rec.c = file.oldExists ? L"PRESENT" : L"ABSENT";
+        if (file.oldExists) rec.data = file.oldData;
+        recs.push_back(std::move(rec));
+    }
     for (const VolumeChange& volume : plan.volumes) {
         if (!volume.enabled) continue;
         JournalRec rec;
@@ -7522,6 +7797,24 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                     WriteRegTreeRecursive(rec.a, tree);
                     if (opaque) Print(L"restore keytree: TPM EK cache entry restored (opaque path)");
                     else Print(L"restore keytree: HKLM\\" + rec.a + L" = ok (original tree restored)");
+                }
+            } else if (rec.kind == RecKind::File) {
+                const bool opaque = IsTpmSensitiveFilePath(rec.a);
+                if (rec.c == L"ABSENT") {
+                    if (!DeleteFileW(rec.a.c_str())) {
+                        DWORD err = GetLastError();
+                        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+                            throw AppError(WideToUtf8(Win32ErrorText(L"delete " + rec.a, err)));
+                        }
+                    }
+                    Print(opaque ? L"restore file: TPM cache file deleted (opaque path)"
+                                 : L"restore file: " + rec.a + L" deleted (was absent before apply)");
+                } else {
+                    if (!WriteFileBytesFlushed(rec.a, rec.data)) {
+                        throw AppError(WideToUtf8(L"restore file write failed: " + rec.a));
+                    }
+                    Print(opaque ? L"restore file: TPM cache file restored (opaque path)"
+                                 : L"restore file: " + rec.a + L" = ok (original restored)");
                 }
             } else if (rec.kind == RecKind::Volume) {
                 if (!rec.d.empty() && !VolumeGuidMatches(rec.d, QueryVolumeGuid(rec.a))) {
@@ -7648,6 +7941,19 @@ int CmdApply(const ApplyOptions& options) {
             Print(L"registry keytree: key moved/replaced (opaque)");
             tick();
         }
+        for (const FileChange& file : plan.files) {
+            if (!file.remove) continue;
+            if (!DeleteFileW(file.path.c_str())) {
+                DWORD err = GetLastError();
+                if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+                    throw AppError(WideToUtf8(Win32ErrorText(L"delete " + file.path, err)));
+                }
+            }
+            Print(IsTpmSensitiveFilePath(file.path)
+                      ? L"file: TPM measured-boot/cache log removed (opaque path)"
+                      : L"file: removed");
+            tick();
+        }
         for (const RegChange& change : plan.regs) {
             std::wstring shownNew;
             if (change.remove) {
@@ -7736,8 +8042,10 @@ int CmdApply(const ApplyOptions& options) {
     } else if (!options.skipRegistry) {
         Print(L"tpm: ek_cert_cache_scrubbed=" + std::to_wstring(plan.tpmEkCertEntries) +
               L" ekpub_scrubbed=" + std::wstring(plan.tpmEkPubPlanned ? L"true" : L"false") +
+              L" admin_caches_scrubbed=" + std::to_wstring(plan.tpmAdminCaches) +
+              L" measured_logs_scrubbed=" + std::to_wstring(plan.tpmMeasuredLogs) +
               L" skipped=" + std::to_wstring(plan.tpmSkipped) +
-              L" (registry cache only; hardware EK/TPM2 not modified; TPM absent/disabled is a clean no-op)");
+              L" (registry/measured-log caches only; hardware EK/TPM2 not modified; TPM absent/disabled is a clean no-op)");
     }
     Print(L"apply ok");
     return 0;
@@ -8370,6 +8678,9 @@ int CmdScrubNet(bool quiet) {
         if (!quiet && tpmLayerActive) {
             Print(L"scrub-net: tpm_cert_cache_removed=" + std::to_wstring(tpmScrub.certEntriesRemoved) +
                   L" tpm_identity_values_removed=" + std::to_wstring(tpmScrub.identityValuesRemoved) +
+                  L" tpm_admin_values_removed=" + std::to_wstring(tpmScrub.adminValuesRemoved) +
+                  L" tpm_admin_trees_removed=" + std::to_wstring(tpmScrub.adminTreesRemoved) +
+                  L" tpm_measured_logs_removed=" + std::to_wstring(tpmScrub.measuredLogsRemoved) +
                   L" tpm_skipped=" + std::to_wstring(tpmScrub.skipped) +
                   L" tpm_failed=" + std::to_wstring(tpmScrub.failed));
         }
@@ -8661,6 +8972,9 @@ int CmdScrubNet(bool quiet) {
               L" tpm_layer_active=" + std::wstring(tpmLayerActive ? L"true" : L"false") +
               L" tpm_cert_cache_removed=" + std::to_wstring(tpmScrub.certEntriesRemoved) +
               L" tpm_identity_values_removed=" + std::to_wstring(tpmScrub.identityValuesRemoved) +
+              L" tpm_admin_values_removed=" + std::to_wstring(tpmScrub.adminValuesRemoved) +
+              L" tpm_admin_trees_removed=" + std::to_wstring(tpmScrub.adminTreesRemoved) +
+              L" tpm_measured_logs_removed=" + std::to_wstring(tpmScrub.measuredLogsRemoved) +
               L" tpm_skipped=" + std::to_wstring(tpmScrub.skipped) +
               L" tpm_failed=" + std::to_wstring(tpmScrub.failed));
     }
@@ -10487,6 +10801,45 @@ int CmdSelftest() {
         legacyPlainJournal.recs[0].a = L"SOFTWARE\\Microsoft\\Cryptography";
         check(!JournalTpmLayerActive(legacyPlainJournal),
               "tpm legacy journal inference inactive");
+        // v5 TPM attestation cache expansion: Admin caches + measured-boot logs.
+        check(IsTpmSensitivePath(kTpmAdminKey), "tpm admin path sensitive");
+        check(IsTpmSensitivePath(std::wstring(kTpmAdminKey) + L"\\PlatformQuoteKeys\\K"),
+              "tpm admin cache path sensitive");
+        check(!IsTpmSensitivePath(L"SYSTEM\\CurrentControlSet\\Services\\TPM\\WMI2"),
+              "tpm sibling prefix not sensitive");
+        check(IsTpmAdminCacheValueName(L"SRKPub") &&
+                  IsTpmAdminCacheValueName(L"WindowsAIKPub") &&
+                  IsTpmAdminCacheValueName(L"PlatformQuoteKeys") &&
+                  !IsTpmAdminCacheValueName(L"OwnerAuth"),
+              "tpm admin cache values listed");
+        check(IsTpmAdminCacheTreeName(L"PlatformQuoteKeys") &&
+                  !IsTpmAdminCacheTreeName(L"OwnerAuth"),
+              "tpm admin cache trees listed");
+        check(IsTpmSensitiveFilePath(L"C:\\Windows\\Logs\\MeasuredBoot\\20260101-000000.log") &&
+                  !IsTpmSensitiveFilePath(L"C:\\Windows\\Logs\\MeasuredBoot\\..\\other.log") &&
+                  !IsTpmSensitiveFilePath(L"C:\\Windows\\Logs\\Other\\x.log"),
+              "tpm measured log path allowlist");
+        Plan tpmFilePlan;
+        FileChange logFc;
+        logFc.path = L"C:\\Windows\\Logs\\MeasuredBoot\\20260101-000000.log";
+        logFc.oldExists = true;
+        logFc.oldData = Bytes{0x45, 0x76, 0x74, 0x78};
+        logFc.remove = true;
+        tpmFilePlan.files.push_back(logFc);
+        const std::vector<JournalRec> tpmFileRecs = PlanToRecords(tpmFilePlan);
+        check(tpmFileRecs.size() == 1 && tpmFileRecs[0].kind == RecKind::File &&
+                  tpmFileRecs[0].c == L"PRESENT" &&
+                  tpmFileRecs[0].data == logFc.oldData,
+              "tpm measured log file journaled");
+        const JournalFile tpmFileJournal = JournalDecode(JournalEncode(L"tpm-seed", tpmFileRecs, 1));
+        check(tpmFileJournal.recs.size() == 1 &&
+                  tpmFileJournal.recs[0].kind == RecKind::File &&
+                  tpmFileJournal.recs[0].a == logFc.path,
+              "tpm measured log file journal roundtrip");
+        JournalFile legacyFileJournal;
+        legacyFileJournal.recs = tpmFileRecs;
+        check(!legacyFileJournal.tpmLayerKnown && JournalTpmLayerActive(legacyFileJournal),
+              "tpm legacy file journal inference active");
     }
 
     // v4.5.20 placeholder parity (UEFI is_placeholder identical list) and seed contract.
@@ -10686,7 +11039,7 @@ int CmdSelftest() {
     expectThrow([&] { ApplySectorPatch(sector, 510, replacement); }, "sector patch bounds");
 
     Print(L"PASS: " + std::to_wstring(passed) +
-          L" checks (hex, utf8, uuid, derive, smbios, serial, mac, gpu catalog/vbios/uuid, activation/licensing, tpm, journal, registry strings, decimal, ntfs geometry, sector patch)");
+          L" checks (hex, utf8, uuid, derive, smbios, serial, mac, gpu catalog/vbios/uuid, activation/licensing, tpm attestation, journal, registry strings, decimal, ntfs geometry, sector patch)");
     return 0;
 }
 
@@ -10724,8 +11077,10 @@ void PrintHelp() {
     Print(L"      NTFS volume's primary + backup boot-sector serial and the default");
     Print(L"      gateway's ARP neighbor to values derived from the seed. Without --seed");
     Print(L"      a random 16-byte hex seed is generated. Volume serial and GUID aliases show after reboot.");
-    Print(L"      Also scrubs cached TPM EK leaf certificates (EKCertStore/EKCertStoreECC) and");
-    Print(L"      EKPub in the Endorsement registry key (journaled; hardware EK/TPM2 untouched;");
+    Print(L"      Also scrubs cached TPM EK leaf certificates (EKCertStore/EKCertStoreECC)");
+    Print(L"      and EKPub in Endorsement, Admin SRKPub/WindowsAIKPub/PlatformQuoteKeys and");
+    Print(L"      IntermediateCACertStore certificate entries, plus measured-boot log files");
+    Print(L"      (all journaled/restored; hardware EK/TPM2/Hello/BitLocker untouched;");
     Print(L"      --skip-tpm opts out; TPM absent/disabled in firmware is a clean no-op).");
     Print(L"  CfgCtl.exe restore");
     Print(L"      Undo values recorded in the journal (no-op when no journal exists).");
@@ -10735,9 +11090,9 @@ void PrintHelp() {
     Print(L"  CfgCtl.exe scrub-net [--quiet]");
     Print(L"      Idempotently align DHCP gateway MAC/DNS cache, NDI NetworkAddress default,");
     Print(L"      DHCPv6 DUID, stale NetworkList signature MAC/suffix, GPU VBIOS, CPU,");
-    Print(L"      activation/licensing registry caches and TPM EK registry caches with");
-    Print(L"      the active seed/journal (TPM re-scrub only when the journal layer was");
-    Print(L"      active; no TPM commands).");
+    Print(L"      activation/licensing registry caches and TPM EK/Admin registry caches");
+    Print(L"      plus measured-boot logs with the active seed/journal (TPM re-scrub only");
+    Print(L"      when the journal layer was active; no TPM commands).");
     Print(L"  CfgCtl.exe scrub-oem [--quiet]");
     Print(L"      Idempotently align cached OEM/SMBIOS registry copies and stale UUID keys.");
     Print(L"  CfgCtl.exe selftest");

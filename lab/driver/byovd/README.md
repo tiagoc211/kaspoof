@@ -72,24 +72,35 @@ Requirements:
 The filter is two-phase: apply + reboot stages SMBIOS/user-mode layers and the
 disk filter is loaded on demand after each boot (`kaspoof -Mode load-driver`).
 
-TPM residual and TPM-off deployment (v4.5.19): CfgCtl still only scrubs the
-Windows registry EK identity caches (`Endorsement\EKCertStore`/`EKCertStoreECC`
-leaf certificates and `EKPub`) journaledly and issues no TPM/TBS commands.
-`scrub-net` (run by `OemCfgNetScrub` at boot/logon and every minute) now
-re-scrubs those caches after Windows repopulates them, honoring the journal
-`--skip-tpm` marker and working cleanly when TPM is absent/disabled while
-still cleaning stale Endorsement state. If TPM remains enabled in firmware, a
-direct TPM2 quote/credential challenge to the hardware EK/TPM key can still
-answer; disabling TPM in BIOS/UEFI firmware is the reliable way to remove that
-evidence, and the user-mode layers support that mode cleanly. No clear/disable/
-ownership/AIK/SRK/BitLocker/Windows Hello or PCR state is touched. Validated
-on LAPTOP with TPM on (4.5.19): active `verify`/consistency 98/0, TPM caches
-0/absent and `EKPub` absent after boot re-scrub, idempotent second `scrub-net`,
-restore returned apply-time EK certs/EKPub and ORIGINAL 100/0; firmware TPM-off
+TPM residual and TPM-off deployment (v4.5.19 + V5.0.1): CfgCtl scrubs
+Windows registry EK/Admin attestation caches journaledly and issues no
+TPM/TBS commands: `Endorsement\EKCertStore`/`EKCertStoreECC` leaf
+certificates + `EKPub`, `Admin\SRKPub`/`WindowsAIKPub`/`PlatformQuoteKeys`
+values/subkeys + `IntermediateCACertStore\Certificates` entries, and
+`C:\Windows\Logs\MeasuredBoot\*.log` files (new file journal kind,
+restored exactly). `scrub-net` (run by `OemCfgNetScrub` at boot/logon and
+every minute) re-scrubs those caches/logs after Windows repopulates them,
+honoring the journal `--skip-tpm` marker and working cleanly when TPM is
+absent/disabled while still cleaning stale state. V5.0.1 adds opt-in UEFI
+`tpm=hide` (`stage-uefi.ps1 -Tpm hide`, `kaspoof -Mode new-identity -HideTpm`,
+default off, refused while BitLocker protection is On): it installs a
+relocated ACPI XSDT/RSDT copy with TPM2/TCPA entries removed (lengths,
+checksums and RSDP updated; invalid input fails safe) and drops SMBIOS Type 43
+from the patched copy, hiding the TPM device from PnP/TBS/attestation for that
+boot without changing firmware; restore/probe boot restores visibility. If TPM
+remains enabled and unhidden, direct TPM/TBS/TPM2 quote/credential/EK
+challenges still answer from hardware (`Get-TpmEndorsementKeyInfo`, TBS,
+NCrypt, live PCRs) and Windows Hello NGC containers/BitLocker keys/owner auth/
+root CA stores/live `.evtx` logs are deliberately untouched; disabling TPM in
+BIOS/UEFI firmware is the persistent complete mitigation. Validated on LAPTOP
+with TPM on (4.5.19): active `verify`/consistency 98/0, TPM caches 0/absent
+and `EKPub` absent after boot re-scrub, idempotent second `scrub-net`, restore
+returned apply-time EK certs/EKPub and ORIGINAL 100/0; firmware TPM-off
 validated on LAPTOP (4.5.22 cycle): Get-Tpm present/ready false, service
 Stopped, consistency `tpm.off=True layer_active=True` caches 0/EKPub absent,
 active 98/0; restore with TPM off restored apply-time EK certs/EKPub and
-ORIGINAL 100/0. `--skip-tpm` remains host-tested only.
+ORIGINAL 100/0. V5.0.1 TPM additions are host-tested (pytest + UEFI ACPI
+vectors); hardware validation pending. `--skip-tpm` remains host-tested only.
 
 V4.5.20 hardening: `StorageAdapterSerialNumberProperty` is 57 (53 is
 topology and left untouched) and NVMe protocol-specific parsing accepts only

@@ -42,6 +42,17 @@
 // MSDM metadata/key-shape malformed or any checksum failure leaves the
 // original ACPI namespace intact (conservative fail-open to Windows).
 //
+// Optional TPM attestation hiding (opt-in `tpm=hide`, default off):
+//   Builds a relocated ACPI XSDT/RSDT copy with every TPM2 (and legacy TCPA)
+//   table entry removed, updates the RSDP checksum/table address, installs the
+//   ACPI 1.0/2.0 configuration tables, and drops SMBIOS Type 43 (TPM Device)
+//   from the relocated SMBIOS table copy when patch/copy rebuilds it. This
+//   hides the TPM2 ACPI device from Windows PnP/TBS/attestation on that boot
+//   (firmware flash is never changed; a normal probe boot or firmware TPM-off
+//   restores visibility). BitLocker/Windows Hello are never touched by the
+//   app; stage-uefi.ps1 refuses tpm=hide while BitLocker is On and the feature
+//   is opt-in because a TPM-bound Hello PIN needs the TPM present.
+//
 // Optional config keys:
 //   fields=<decimal bitmask>  limits what patch rewrites (1=T1 strings,
 //                             2=T1 UUID, 4=T3 strings/OEM, 8=T17, 16=T2 strings,
@@ -51,6 +62,8 @@
 //   acpi=1                    patch ACPI namespace (default 1; 0 disables)
 //   acpi_msdm=1               derive MSDM product key payload (default 1)
 //   acpi_pnp=1                derive AML vendor _HID/_CID PNP IDs (default 1)
+//   tpm=hide                  opt-in: hide ACPI TPM2/TCPA table + SMBIOS T43
+//                             from the Windows view for this boot
 //   report=1                  write verbose report.txt (default 0: no report;
 //                             stale diagnostic files are deleted at boot; reports
 //                             never contain raw seeds or raw identifiers)
@@ -1678,6 +1691,7 @@ static u32 g_nstruc;
 static u32 g_used;          // actual table bytes consumed up to and incl. Type 127
 static u32 g_counts[256];
 static u8 g_raw[RAW_CAP];
+static u8 g_tpm_hide = 0;   // 1 when config has tpm=hide (opt-in attestation masking)
 
 static void eps3_parse(const u8 *p, EPS *e) {
     mem_zero(e, sizeof(EPS));
@@ -1749,6 +1763,17 @@ static int parse_table(const u8 *t, u32 n) {
         u32 fl = (u32)t[p + 1];
         if (fl < 4 || fl > n - p) return -2;
         if (g_nstruc >= MAX_STRUC) return -3;
+        // Opt-in tpm=hide: omit SMBIOS Type 43 (TPM Device) from the relocated
+        // copy so Windows cannot report TPM vendor/firmware via SMBIOS either.
+        const int drop_t43 = (g_tpm_hide && type == 43) ? 1 : 0;
+        if (drop_t43) {
+            u32 q = p + fl;
+            u32 qe = q;
+            while (qe + 1 < n && !(t[qe] == 0 && t[qe + 1] == 0)) ++qe;
+            if (qe + 1 >= n) return -4;
+            p = qe + 2;
+            continue;
+        }
         STRUC *s = &g_struc[g_nstruc];
         mem_copy(s->fmt, t + p, fl);
         s->handle = rd16(t + p + 2);
@@ -2050,6 +2075,7 @@ static void load_config(char *mode, u32 modecap, char *seed, u32 seedcap) {
     g_orig_uuid_valid = 0;
     g_derived_uuid_valid = 0;
     u32 n = read_config_text();
+    g_tpm_hide = 0;
     if (n == 0xFFFFFFFFu || n == 0) return;
     g_cfg_found = 1;
     u32 i = 0;
@@ -2092,6 +2118,8 @@ static void load_config(char *mode, u32 modecap, char *seed, u32 seedcap) {
             u32 lv = parse_uint((const char *)(g_cfg + s + 18), len - 18);
             g_orig_nvram_layout = (u8)(lv == 2 ? 2 : (lv == 1 ? 1 : 0));
         }
+        else if (len == 8 && mem_cmp(g_cfg + s, "tpm=hide", 8) == 0) g_tpm_hide = 1;
+        else if (len == 7 && mem_cmp(g_cfg + s, "tpm=off", 7) == 0) g_tpm_hide = 1;
     }
 }
 
@@ -2744,6 +2772,189 @@ static void run_acpi_patch(SYSTEM_TABLE *ST, const char *seed) {
     r_s(" verify=ok\r\n");
 }
 
+// Opt-in TPM2 ACPI hiding (tpm=hide)
+// ---------------------------------------------------------------------------
+static u8 acpi_sum(const u8 *p, u32 n) {
+    u8 s = 0;
+    for (u32 i = 0; i < n; ++i) s = (u8)(s + p[i]);
+    return s;
+}
+
+static void acpi_fix_checksum(u8 *p, u32 n, u32 off) {
+    p[off] = 0;
+    p[off] = (u8)(0x100 - acpi_sum(p, n));
+}
+
+typedef int (*AcpiSigReader)(u64 addr, u8 sig[4]);
+
+static int acpi_sig_from_memory(u64 addr, u8 sig[4]) {
+    if (addr == 0) return 0;
+    mem_copy(sig, (const void *)(UINTN)addr, 4);
+    return 1;
+}
+
+// Build a relocated ACPI root table (XSDT or RSDT) without TPM2/TCPA entries
+// and a matching RSDP. Pure helper (no firmware calls) so host vectors can
+// validate checksums/bounds; returns 0 on success, negative on invalid input.
+static int acpi_strip_tpm2_impl(const u8 *rsdp, u32 rsdp_len, const u8 *root_override,
+                                AcpiSigReader read_sig,
+                                u8 *out_rsdp, u32 out_rsdp_cap,
+                                u8 *out_tbl, u32 out_tbl_cap, u64 out_tbl_addr,
+                                u32 *out_tbl_len, u32 *removed_count) {
+    if (!read_sig) read_sig = acpi_sig_from_memory;
+    if (!rsdp || !out_rsdp || !out_tbl || !out_tbl_len || !removed_count) return -1;
+    *out_tbl_len = 0;
+    *removed_count = 0;
+    if (rsdp_len < 20 || mem_cmp(rsdp, "RSD PTR ", 8) != 0) return -2;
+    const u8 rev = rsdp[15];
+    const u32 rlen = (rev >= 2) ? rd32(rsdp + 20) : 20;
+    if (rev >= 2 && (rlen < 36 || rlen > 64 || rlen > rsdp_len)) return -3;
+    if (acpi_sum(rsdp, 20) != 0) return -4;
+    if (rev >= 2 && acpi_sum(rsdp, rlen) != 0) return -5;
+
+    int use_xsdt = 0;
+    u64 tbl_addr = 0;
+    if (rev >= 2) {
+        const u64 x = rd64(rsdp + 24);
+        if (x != 0) {
+            use_xsdt = 1;
+            tbl_addr = x;
+        }
+    }
+    if (!use_xsdt) {
+        tbl_addr = (u64)rd32(rsdp + 16);
+        if (tbl_addr == 0) return -6;
+    }
+    if (out_tbl_addr == 0 || (!use_xsdt && out_tbl_addr > 0xFFFFFFFFULL)) return -7;
+
+    const u8 *tbl = root_override ? root_override : (const u8 *)(UINTN)tbl_addr;
+    const u32 entry_sz = use_xsdt ? 8 : 4;
+    if (use_xsdt) {
+        if (mem_cmp(tbl, "XSDT", 4) != 0) return -8;
+    } else {
+        if (mem_cmp(tbl, "RSDT", 4) != 0) return -8;
+    }
+    const u32 tbl_len = rd32(tbl + 4);
+    if (tbl_len < 36 || tbl_len > 0x10000) return -9;
+    if (((tbl_len - 36) % entry_sz) != 0) return -10;
+    if (acpi_sum(tbl, tbl_len) != 0) return -11;
+
+    const u32 entries = (tbl_len - 36) / entry_sz;
+    u32 kept = 0;
+    u32 removed = 0;
+    if (36 > out_tbl_cap) return -12;
+    mem_copy(out_tbl, tbl, 36);
+    for (u32 i = 0; i < entries; ++i) {
+        const u8 *ep = tbl + 36 + i * entry_sz;
+        const u64 dst_addr = use_xsdt ? rd64(ep) : (u64)rd32(ep);
+        int is_tpm = 0;
+        if (dst_addr != 0) {
+            u8 sig[4];
+            if (read_sig(dst_addr, sig) &&
+                (mem_cmp(sig, "TPM2", 4) == 0 || mem_cmp(sig, "TCPA", 4) == 0)) {
+                is_tpm = 1;
+            }
+        }
+        if (is_tpm) {
+            removed++;
+            continue;
+        }
+        if (36 + (kept + 1) * entry_sz > out_tbl_cap) return -13;
+        mem_copy(out_tbl + 36 + kept * entry_sz, ep, entry_sz);
+        kept++;
+    }
+    const u32 new_len = 36 + kept * entry_sz;
+    wr32(out_tbl + 4, new_len);
+    acpi_fix_checksum(out_tbl, new_len, 9);
+    *out_tbl_len = new_len;
+    *removed_count = removed;
+
+    const u32 need = (rev >= 2) ? rlen : 20;
+    if (need > out_rsdp_cap) return -14;
+    mem_copy(out_rsdp, rsdp, need);
+    if (use_xsdt) {
+        wr64(out_rsdp + 24, out_tbl_addr);
+        if (rev >= 2) {
+            // Keep the RSDT pointer consistent too when present.
+            wr32(out_rsdp + 16, 0);
+        }
+    } else {
+        if (out_tbl_addr > 0xFFFFFFFFULL) return -15;
+        wr32(out_rsdp + 16, (u32)out_tbl_addr);
+        if (rev >= 2) wr64(out_rsdp + 24, 0);
+    }
+    acpi_fix_checksum(out_rsdp, 20, 8);
+    if (rev >= 2) acpi_fix_checksum(out_rsdp, rlen, 32);
+    return 0;
+}
+
+static int acpi_strip_tpm2(const u8 *rsdp, u32 rsdp_len,
+                           u8 *out_rsdp, u32 out_rsdp_cap,
+                           u8 *out_tbl, u32 out_tbl_cap, u64 out_tbl_addr,
+                           u32 *out_tbl_len, u32 *removed_count) {
+    return acpi_strip_tpm2_impl(rsdp, rsdp_len, 0, acpi_sig_from_memory,
+                                out_rsdp, out_rsdp_cap, out_tbl, out_tbl_cap,
+                                out_tbl_addr, out_tbl_len, removed_count);
+}
+
+static void hide_tpm2_acpi(SYSTEM_TABLE *ST) {
+    void *rsdp20 = 0;
+    void *rsdp10 = 0;
+    if (ST && ST->ConfigurationTable) {
+        for (u64 i = 0; i < ST->NumberOfTableEntries; ++i) {
+            CONFIG_TABLE *e = &ST->ConfigurationTable[i];
+            if (mem_cmp(&e->VendorGuid, &gAcpi20Guid, 16) == 0 && e->VendorTable) rsdp20 = e->VendorTable;
+            if (mem_cmp(&e->VendorGuid, &gAcpi10Guid, 16) == 0 && e->VendorTable) rsdp10 = e->VendorTable;
+        }
+    }
+    const u8 *rsdp = (const u8 *)(rsdp20 ? rsdp20 : rsdp10);
+    if (!rsdp) {
+        r_s("tpm2_hide=skipped (no ACPI configuration table)\r\n");
+        return;
+    }
+    if (!g_bs || !g_bs->AllocatePages || !g_bs->InstallConfigurationTable) {
+        r_s("tpm2_hide=skipped (boot services unavailable)\r\n");
+        return;
+    }
+    const u32 pages = 17; // 64 KiB table cap + 4 KiB RSDP/runtime area
+    u64 mem = 0xFFFFFFFFULL & ~0xFFFULL;
+    EFI_STATUS st = g_bs->AllocatePages(1, 6 /* EfiRuntimeServicesData */, pages, &mem);
+    if (st != EFI_SUCCESS || mem == 0) {
+        r_s("tpm2_hide=failed (AllocatePages rc=0x"); r_hex((u64)st, 16); r_s(")\r\n");
+        return;
+    }
+    u8 *blk = (u8 *)(UINTN)mem;
+    mem_zero(blk, pages * 4096);
+    u8 *out_tbl = blk;
+    const u32 out_tbl_cap = 0xF000;
+    u8 *out_rsdp = blk + out_tbl_cap;
+    const u32 out_rsdp_cap = 0x1000;
+    u32 out_len = 0;
+    u32 removed = 0;
+    const u32 in_len = (rsdp[15] >= 2) ? rd32(rsdp + 20) : 20;
+    int rc = acpi_strip_tpm2(rsdp, in_len, out_rsdp, out_rsdp_cap, out_tbl, out_tbl_cap,
+                             (u64)(UINTN)out_tbl, &out_len, &removed);
+    if (rc != 0) {
+        r_s("tpm2_hide=skipped (acpi_parse rc="); r_dec((u64)(-rc)); r_s(")\r\n");
+        return;
+    }
+    if (removed == 0) {
+        r_s("tpm2_hide=no_tpm2_acpi_table\r\n");
+        return;
+    }
+    EFI_STATUS ir20 = EFI_SUCCESS;
+    EFI_STATUS ir10 = EFI_SUCCESS;
+    if (rsdp20) ir20 = g_bs->InstallConfigurationTable(&gAcpi20Guid, out_rsdp);
+    if (rsdp10) ir10 = g_bs->InstallConfigurationTable(&gAcpi10Guid, out_rsdp);
+    r_s("tpm2_hide=stripped removed="); r_dec(removed);
+    r_s(" table=0x"); r_hex((u64)(UINTN)out_tbl, 16);
+    r_s(" len=0x"); r_hex(out_len, 4);
+    r_s(" rsdp=0x"); r_hex((u64)(UINTN)out_rsdp, 16);
+    r_s(" rc20=0x"); r_hex((u64)ir20, 16);
+    r_s(" rc10=0x"); r_hex((u64)ir10, 16);
+    r_s("\r\n");
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -2769,6 +2980,7 @@ EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
     r_s("fields=0x"); r_hex((u64)g_fields, 2); r_s("\r\n");
     r_s("acpi="); r_dec((u64)g_acpi); r_s(" acpi_msdm="); r_dec((u64)g_acpi_msdm);
     r_s(" acpi_pnp="); r_dec((u64)g_acpi_pnp); r_s(" nvram="); r_dec((u64)g_nvram); r_s("\r\n");
+    r_s("tpm="); r_s(g_tpm_hide ? "hide" : "normal"); r_s("\r\n");
     r_s("chain="); r_s(g_chain ? "windows" : "skip"); r_s(" report="); r_dec((u64)g_report);
     r_s(" rawdump="); r_dec((u64)g_rawdump); r_s("\r\n");
     r_s("config_file="); r_s(g_cfg_found ? "found" : "missing (defaults used)"); r_s(" seed_valid="); r_s(seed_ok ? "1" : "0"); r_s("\r\n");
@@ -2949,6 +3161,8 @@ EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
     if (!is_patch && !is_copy) {
         sync_system_uuid_nvram(ST, 0);
     }
+
+    if (g_tpm_hide) hide_tpm2_acpi(ST);
 
     if (fail) r_s("result=FAILED (firmware tables left unchanged)\r\n");
     else if (is_patch) r_s("result=OK (patched SMBIOS+ACPI tables installed)\r\n");
