@@ -101,7 +101,7 @@ static void build_test_mbr(u8 *mbr, u32 diskSig, int validEntry)
 static void test_serial_cross_surface(void)
 {
     static const char kOrig[] = "S3Z9N0X12345";
-    static const char kExpected[] = "H7Q3X2U89069"; /* SHA-256 vector for test-seed */
+    static const char kExpected[] = "S3Z9N0U89069"; /* SHA-256 vector for test-seed */
     char got[64];
 
     strcpy(g_Seed, "test-seed");
@@ -178,9 +178,101 @@ static void test_serial_cross_surface(void)
     {
         char out[64];
         strcpy(g_Seed, "other-seed");
-        OemCfgFilterDerivePattern("serial", kOrig, out);
+        OemCfgFilterDeriveSerial(kOrig, out);
         CHECK(strcmp(out, kExpected) != 0, "serial changes with seed");
         strcpy(g_Seed, "test-seed");
+    }
+}
+
+static int serial_same_classes(const char *orig, const char *out)
+{
+    size_t i;
+    if (strlen(orig) != strlen(out)) return 0;
+    for (i = 0; orig[i] != 0; ++i) {
+        const char a = orig[i], b = out[i];
+        if (a >= '0' && a <= '9') { if (!(b >= '0' && b <= '9')) return 0; }
+        else if (a >= 'A' && a <= 'Z') { if (!(b >= 'A' && b <= 'Z')) return 0; }
+        else if (a >= 'a' && a <= 'z') { if (!(b >= 'a' && b <= 'z')) return 0; }
+        else if (a != b) return 0;
+    }
+    return 1;
+}
+
+static void test_serial_prefix_and_edges(void)
+{
+    char out[160];
+    char out2[160];
+    char field[32];
+    char got[64];
+    ULONG i;
+
+    strcpy(g_Seed, "test-seed");
+
+    /* Generic serial keeps the first 6 alphanumeric chars (HGST-style JR1000). */
+    OemCfgFilterDeriveSerial("JR1000BNKPDMVE", out);
+    CHECK(strcmp(out, "JR1000UFVIBORY") == 0, "generic serial golden");
+    CHECK(strncmp(out, "JR1000", 6) == 0, "generic serial prefix kept");
+    CHECK(strcmp(out, "JR1000BNKPDMVE") != 0, "generic serial changed");
+    CHECK(serial_same_classes("JR1000BNKPDMVE", out), "generic serial classes");
+
+    /* NVMe OUI-style groups keep first two 4-hex groups and punctuation,
+     * derive remaining hex groups with the same hex/case style. */
+    OemCfgFilterDeriveSerial("0025_38B9_81B0_39F8.", out);
+    CHECK(strcmp(out, "0025_38B9_85E4_06C0.") == 0, "nvme oui serial golden");
+    CHECK(strncmp(out, "0025_38B9_", 10) == 0, "nvme oui prefix kept");
+    CHECK(out[19] == '.' && strlen(out) == 20, "nvme oui punctuation kept");
+    CHECK(strcmp(out, "0025_38B9_81B0_39F8.") != 0, "nvme oui serial changed");
+    for (i = 10; i < 19; ++i) {
+        char c = out[i];
+        if (c == '_') continue;
+        CHECK((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'),
+              "nvme oui derived tail stays hex");
+    }
+
+    /* Lowercase serial keeps prefix and lowercase tail classes. */
+    OemCfgFilterDeriveSerial("abcd1234efgh", out);
+    CHECK(strncmp(out, "abcd12", 6) == 0, "lowercase prefix kept");
+    CHECK(serial_same_classes("abcd1234efgh", out), "lowercase classes kept");
+    CHECK(strcmp(out, "abcd1234efgh") != 0, "lowercase serial changed");
+
+    /* Different disks and different seeds derive different serials. */
+    OemCfgFilterDeriveSerial("JR1000BNKPDMVE", out);
+    OemCfgFilterDeriveSerial("JR1000BNKPDMVF", out2);
+    CHECK(strcmp(out, out2) != 0, "different disks derive different serials");
+    strcpy(g_Seed, "other-seed");
+    OemCfgFilterDeriveSerial("JR1000BNKPDMVE", out2);
+    CHECK(strcmp(out, out2) != 0, "different seeds derive different serials");
+    strcpy(g_Seed, "test-seed");
+
+    /* Fixed-width field with leading/trailing padding trims identically and
+     * repads with spaces. */
+    memset(field, 'X', sizeof(field));
+    OemCfgFilterWriteSerialField(field, 20, "      JR1000BNKPDMVE    ", 24);
+    trim_field(got, sizeof(got), field, 20);
+    CHECK(strcmp(got, out) == 0, "padded field derives same serial");
+    for (i = 14; i < 20; ++i) CHECK(field[i] == ' ', "serial field space padded");
+
+    /* Short, empty, placeholder and punctuation-only serials are safe. */
+    OemCfgFilterDeriveSerial("AB12", out);
+    CHECK(strlen(out) == 4 && strcmp(out, "AB12") != 0 &&
+          serial_same_classes("AB12", out), "short serial derived safely");
+    OemCfgFilterDeriveSerial("0000000000", out);
+    CHECK(strlen(out) == 10 && strcmp(out, "0000000000") != 0 &&
+          serial_same_classes("0000000000", out), "placeholder digits derived safely");
+    OemCfgFilterDeriveSerial("To Be Filled By O.E.M.", out);
+    CHECK(strlen(out) == strlen("To Be Filled By O.E.M.") &&
+          strcmp(out, "To Be Filled By O.E.M.") != 0 &&
+          serial_same_classes("To Be Filled By O.E.M.", out),
+          "placeholder text derived safely");
+    OemCfgFilterDeriveSerial("----", out);
+    CHECK(strcmp(out, "----") == 0, "punctuation-only serial stable");
+    memset(field, 'X', sizeof(field));
+    OemCfgFilterWriteSerialField(field, 20, "", 0);
+    for (i = 0; i < 20; ++i) {
+        if (field[i] != ' ') {
+            CHECK(0, "empty serial leaves all-space field");
+            break;
+        }
     }
 }
 
@@ -1251,7 +1343,7 @@ static void test_vpd80_large_page_padding(void)
     u8 buf[4 + 300 + 16];
     u8 cdb[6] = { 0x12, 1, 0x80, 0, 0, 0 };
     static const char kOrig[] = "S3Z9N0X12345";
-    static const char kExpected[] = "H7Q3X2U89069";
+    static const char kExpected[] = "S3Z9N0U89069";
     ULONG i;
 
     strcpy(g_Seed, "test-seed");
@@ -1631,7 +1723,7 @@ static void init_spc_buffer(u8 *buf, size_t total, ULONG dataLen)
 static void test_storage_protocol_command(void)
 {
     static const char kOrig[] = "S3Z9N0X12345";
-    static const char kExpected[] = "H7Q3X2U89069";
+    static const char kExpected[] = "S3Z9N0U89069";
     static const u8 kRaw8[8] = { 0x50, 0x00, 0xCC, 0xA8, 0xE6, 0xF4, 0x01, 0xC1 };
     static const u8 kDerived8[8] = { 0x5D, 0x15, 0xC1, 0x92, 0xD6, 0x16, 0x7E, 0xC2 };
     static const u8 kRaw16[16] = {
@@ -1824,7 +1916,7 @@ static void init_ata_identify(u8 *ata)
 
 static void test_scsi_ata_and_vpd89(void)
 {
-    static const char kExpected[] = "H7Q3X2U89069";
+    static const char kExpected[] = "S3Z9N0U89069";
     u8 data[512 + 16];
     u8 ataBefore[512];
     u8 vpdBefore[4 + 568];
@@ -1994,6 +2086,7 @@ static void test_scsi_ata_and_vpd89(void)
 int main(void)
 {
     test_serial_cross_surface();
+    test_serial_prefix_and_edges();
     test_revision_cross_surface();
     test_revision_two_disks_and_edges();
     test_spaceport_uniqueid();

@@ -2,8 +2,9 @@
 // disk identity surfaces returned to user mode:
 //
 //   * IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceProperty):
-//       SerialNumber -> 12-char Crockford token of
-//         SHA-256("hwidlab/disk/v1/" + seed + ":" + original_serial_trimmed)
+//       SerialNumber -> format-preserving derived serial (same length/classes;
+//         bounded manufacturer prefix kept, tail derived via
+//         SHA-256("hwidlab/disk-pattern/v1/serial:" + seed + ":" + trimmed))
 //       VendorId / ProductId -> derived tokens; ProductRevision -> canonical
 //         per-disk 8-char revision token shared with every other storage surface
 //   * IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceUniqueIdProperty /
@@ -1005,22 +1006,176 @@ static void OemCfgFilterPatchFixedField(char *s, ULONG len, const char *salt)
     }
 }
 
+/* Copy a serial field into a NUL-terminated buffer, trimming leading/trailing
+ * space and NUL padding exactly the same way for every storage surface. */
+static ULONG OemCfgFilterTrimSerialCopy(const char *src, ULONG srcLen, char *dst, ULONG cap)
+{
+    ULONG start = 0, end = srcLen, i, n;
+
+    if (dst == NULL || cap == 0) return 0;
+    dst[0] = 0;
+    while (end > 0 && (src[end - 1] == ' ' || src[end - 1] == 0)) end--;
+    while (start < end && (src[start] == ' ' || src[start] == 0)) start++;
+    n = end - start;
+    if (n > cap - 1) n = cap - 1;
+    for (i = 0; i < n; ++i) dst[i] = src[start + i];
+    dst[n] = 0;
+    return n;
+}
+
+static int OemCfgFilterSerialIsAlnum(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+/* True for a Windows NVMe OUI-style serial: four 4-hex groups separated by
+ * underscores, optionally followed by punctuation (e.g. "0025_38B9_81B0_39F8."). */
+static int OemCfgFilterSerialIsNvmeOuiStyle(const char *s)
+{
+    ULONG i;
+    for (i = 0; i < 19; ++i) {
+        int groupPos = (int)(i % 5);
+        if (groupPos == 4) {
+            if (s[i] != '_') return 0;
+        } else {
+            char c = s[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'))) return 0;
+        }
+    }
+    for (i = 19; s[i] != 0; ++i) {
+        if (OemCfgFilterSerialIsAlnum(s[i])) return 0;
+    }
+    return 1;
+}
+
+static int OemCfgFilterSerialIsPlaceholder(const char *s)
+{
+    static const char *const kPlaceholders[] = {
+        "to be filled", "not applicable", "not specified", "unknown",
+        "none", "default", "placeholder", "n/a", "tbd", "o.e.m",
+        "serial number", "system serial", "chassis serial", "baseboard serial"
+    };
+    ULONG i;
+    char first = 0;
+    int have = 0, same = 1;
+
+    for (i = 0; s[i] != 0; ++i) {
+        char c = s[i];
+        if (!OemCfgFilterSerialIsAlnum(c)) continue;
+        if (!have) { first = c; have = 1; }
+        else if (c != first) same = 0;
+    }
+    if (!have || same) return 1;
+    for (i = 0; i < sizeof(kPlaceholders) / sizeof(kPlaceholders[0]); ++i) {
+        if (OemCfgFilterContainsCI(s, kPlaceholders[i])) return 1;
+    }
+    return 0;
+}
+
+/* Disk serial format realism: preserve a bounded leading manufacturer prefix
+ * and derive the rest with the shared format-preserving pattern mapping.
+ * Exact prefix rule (applied to the trimmed serial):
+ *   - empty, all-same-alphanumeric or placeholder text -> preserve 0 alnum;
+ *   - a Windows NVMe OUI-style 4x4 hex group serial -> preserve the first
+ *     two 4-hex groups (8 alnum, e.g. "0025_38B9_");
+ *   - any other serial -> preserve up to 6 leading alnum characters
+ *     (e.g. "JR1000" from "JR1000BNKPDMVE", "WD-WCC" from "WD-WCC4N...");
+ *   - entropy cap: always derive at least half the alphanumeric characters
+ *     (and at least 4 for short strings): preserve <= alnumCount/2, and
+ *     preserve 0 when alnumCount < 8. Punctuation is always kept in place
+ *     by the pattern mapping, as are per-character case/digit classes; when
+ *     every alphanumeric is [0-9A-Fa-f] the derived tail stays hex too.
+ * The prefix and tail are derived from the full original serial in one
+ * SHA-256 preimage ("serial" domain), so every storage surface agrees. */
+static ULONG OemCfgFilterSerialPrefixAlnum(const char *orig)
+{
+    ULONG alnum = 0, i, maxPrefix;
+
+    for (i = 0; orig[i] != 0; ++i) {
+        if (OemCfgFilterSerialIsAlnum(orig[i])) alnum++;
+    }
+    if (alnum == 0 || alnum < 8) return 0;
+    if (OemCfgFilterSerialIsPlaceholder(orig)) return 0;
+    maxPrefix = OemCfgFilterSerialIsNvmeOuiStyle(orig) ? 8 : 6;
+    if (maxPrefix > alnum / 2) maxPrefix = alnum / 2;
+    return maxPrefix;
+}
+
+static int OemCfgFilterSerialIsHexAlnum(const char *orig)
+{
+    ULONG i;
+    int have = 0;
+
+    for (i = 0; orig[i] != 0; ++i) {
+        char c = orig[i];
+        if (!OemCfgFilterSerialIsAlnum(c)) continue;
+        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'))) {
+            return 0;
+        }
+        have = 1;
+    }
+    return have;
+}
+
+static char OemCfgFilterSerialNextChar(char c, int hexOnly)
+{
+    if (c >= '0' && c <= '9') return (c == '9') ? '0' : (char)(c + 1);
+    if (c >= 'A' && c <= 'Z') {
+        if (hexOnly) return (c >= 'F') ? 'A' : (char)(c + 1);
+        return (c == 'Z') ? 'A' : (char)(c + 1);
+    }
+    if (c >= 'a' && c <= 'z') {
+        if (hexOnly) return (c >= 'f') ? 'a' : (char)(c + 1);
+        return (c == 'z') ? 'a' : (char)(c + 1);
+    }
+    return c;
+}
+
+static void OemCfgFilterDeriveSerial(const char *orig, char *out)
+{
+    ULONG preserve, seen = 0, i;
+    int hexOnly = OemCfgFilterSerialIsHexAlnum(orig);
+
+    OemCfgFilterDerivePattern("serial", orig, out);
+    preserve = OemCfgFilterSerialPrefixAlnum(orig);
+    for (i = 0; orig[i] != 0; ++i) {
+        if (!OemCfgFilterSerialIsAlnum(orig[i])) continue;
+        if (seen < preserve) {
+            out[i] = orig[i];
+        } else if (hexOnly) {
+            /* Keep all-hex serials (e.g. NVMe OUI-style groups) hex-shaped. */
+            if (orig[i] >= 'A' && orig[i] <= 'F') out[i] = (char)('A' + ((out[i] - 'A') % 6));
+            else if (orig[i] >= 'a' && orig[i] <= 'f') out[i] = (char)('a' + ((out[i] - 'a') % 6));
+        }
+        seen++;
+    }
+    /* Format-preserving hashes can coincide with the original with tiny
+     * probability; guarantee the derived serial is never the original. */
+    if (strcmp(out, orig) == 0 && seen > preserve) {
+        ULONG target = preserve;
+        seen = 0;
+        for (i = 0; orig[i] != 0; ++i) {
+            if (!OemCfgFilterSerialIsAlnum(orig[i])) continue;
+            if (seen == target) {
+                out[i] = OemCfgFilterSerialNextChar(orig[i], hexOnly);
+                break;
+            }
+            seen++;
+        }
+    }
+}
+
 /* Trimmed original serial -> format-preserving derived serial (same length and
  * character classes), written into a fixed-width space-padded ASCII field. */
 static void OemCfgFilterWriteSerialField(char *dst, ULONG fieldLen, const char *orig, ULONG origLen)
 {
     char trimmed[256];
     char pattern[256];
-    ULONG tlen, i, start = 0;
+    ULONG tlen, i;
 
-    while (origLen > 0 && (orig[origLen - 1] == ' ' || orig[origLen - 1] == 0)) origLen--;
-    while (start < origLen && (orig[start] == ' ' || orig[start] == 0)) start++;
-    tlen = origLen - start;
-    if (tlen > sizeof(trimmed) - 1) tlen = sizeof(trimmed) - 1;
-    for (i = 0; i < tlen; ++i) trimmed[i] = orig[start + i];
-    trimmed[tlen] = 0;
-    if (tlen > 0) OemCfgFilterDerivePattern("serial", trimmed, pattern);
-    else pattern[0] = 0;
+    pattern[0] = 0;
+    tlen = OemCfgFilterTrimSerialCopy(orig, origLen, trimmed, sizeof(trimmed));
+    if (tlen > 0) OemCfgFilterDeriveSerial(trimmed, pattern);
     for (i = 0; i < fieldLen; ++i) {
         dst[i] = (i < tlen) ? pattern[i] : ' ';
     }
@@ -1156,7 +1311,7 @@ static void OemCfgFilterPatchDescriptor(PVOID Buffer, ULONG Length)
 {
     PSTORAGE_DEVICE_DESCRIPTOR desc;
     char *s;
-    ULONG maxLen, len, start, end, w, i;
+    ULONG maxLen, len, w, i;
     char orig[128];
     char token[128];
     OEMCFG_REVISION_CONTEXT revCtx;
@@ -1194,16 +1349,9 @@ static void OemCfgFilterPatchDescriptor(PVOID Buffer, ULONG Length)
             len++;
         }
         if (len > 0 && len < maxLen) {
-            start = 0;
-            while (start < len && s[start] == ' ') start++;
-            end = len;
-            while (end > start && s[end - 1] == ' ') end--;
-            if (end > start) {
-                ULONG tlen = end - start;
-                if (tlen > sizeof(orig) - 1) tlen = sizeof(orig) - 1;
-                for (i = 0; i < tlen; ++i) orig[i] = s[start + i];
-                orig[tlen] = 0;
-                OemCfgFilterDerivePattern("serial", orig, token);
+            ULONG tlen = OemCfgFilterTrimSerialCopy(s, len, orig, sizeof(orig));
+            if (tlen > 0) {
+                OemCfgFilterDeriveSerial(orig, token);
                 w = tlen;
                 if (w > len) w = len;
                 for (i = 0; i < w; ++i) s[i] = token[i];
