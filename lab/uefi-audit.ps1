@@ -25,6 +25,10 @@ public static class UefiAudit
     static extern uint EnumSystemFirmwareTables(uint sig, byte[] buf, uint size);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     static extern bool GetFirmwareEnvironmentVariableW(string name, string guid, byte[] buf, uint size);
+    [StructLayout(LayoutKind.Sequential)]
+    struct UniStr { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+    [DllImport("ntdll.dll")]
+    static extern int NtQuerySystemEnvironmentValueEx(ref UniStr name, ref Guid guid, byte[] buf, ref uint size, out uint attrs);
     [DllImport("advapi32.dll", SetLastError = true)]
     static extern bool OpenProcessToken(IntPtr h, uint access, out IntPtr tok);
     [DllImport("advapi32.dll", SetLastError = true)]
@@ -335,6 +339,127 @@ public static class UefiAudit
             " oemid_set=" + oemidSet + " msdm=" + msdm + " msdm_key_shape=" + msdmShape +
             " slic=" + slic + " dsdt=" + dsdt + " detail=[" + sb.ToString() + "]";
     }
+
+    static byte[] NvRead(string name, string guidText)
+    {
+        IntPtr p = Marshal.StringToHGlobalUni(name);
+        try
+        {
+            UniStr us = new UniStr();
+            us.Buffer = p;
+            us.Length = (ushort)(name.Length * 2);
+            us.MaximumLength = (ushort)((name.Length + 1) * 2);
+            Guid g = new Guid(guidText);
+            uint size = 0, attrs = 0;
+            int st = NtQuerySystemEnvironmentValueEx(ref us, ref g, null, ref size, out attrs);
+            if (st != 0 && st != unchecked((int)0xC0000023)) return null;
+            if (size == 0) return new byte[0];
+            if (size > 8192) return null;
+            byte[] b = new byte[size];
+            uint sz = (uint)b.Length;
+            st = NtQuerySystemEnvironmentValueEx(ref us, ref g, b, ref sz, out attrs);
+            if (st != 0) return null;
+            if (sz < b.Length) Array.Resize(ref b, (int)sz);
+            return b;
+        }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    static string FmtUuidRaw(byte[] b, int o)
+    {
+        return string.Format("{0:X2}{1:X2}{2:X2}{3:X2}-{4:X2}{5:X2}-{6:X2}{7:X2}-{8:X2}{9:X2}-{10:X2}{11:X2}{12:X2}{13:X2}{14:X2}{15:X2}",
+            b[o + 3], b[o + 2], b[o + 1], b[o], b[o + 5], b[o + 4], b[o + 7], b[o + 6],
+            b[o + 8], b[o + 9], b[o + 10], b[o + 11], b[o + 12], b[o + 13], b[o + 14], b[o + 15]);
+    }
+    static string FmtUuidStd(byte[] b, int o)
+    {
+        return string.Format("{0:X2}{1:X2}{2:X2}{3:X2}-{4:X2}{5:X2}-{6:X2}{7:X2}-{8:X2}{9:X2}-{10:X2}{11:X2}{12:X2}{13:X2}{14:X2}{15:X2}",
+            b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7],
+            b[o + 8], b[o + 9], b[o + 10], b[o + 11], b[o + 12], b[o + 13], b[o + 14], b[o + 15]);
+    }
+
+    // Cross-check SMBIOS Type 1 UUID against the firmware SystemUUID NVRAM
+    // variable (definitive UEFI spoof-detector check). Hashes/booleans only.
+    public static string SystemUuidNvramAudit(string wmiUuid)
+    {
+        byte[] v = NvRead("SystemUUID", "8be4df61-93ca-11d2-aa0d-00e098032b8c");
+        if (v == null) return "present=False len=0 matches_smbios=False matches_wmi=False layout=none";
+        string sm = SmbiosSystem()[1] ?? "";
+        string wmi = wmiUuid ?? "";
+        string rawTxt = "", stdTxt = "";
+        if (v.Length >= 16)
+        {
+            rawTxt = FmtUuidRaw(v, 0);
+            stdTxt = FmtUuidStd(v, 0);
+        }
+        bool matchRaw = sm.Length > 0 && string.Equals(rawTxt, sm, StringComparison.OrdinalIgnoreCase);
+        bool matchStd = sm.Length > 0 && string.Equals(stdTxt, sm, StringComparison.OrdinalIgnoreCase);
+        bool matchWmi = wmi.Length > 0 && (string.Equals(rawTxt, wmi.Trim('{', '}'), StringComparison.OrdinalIgnoreCase) ||
+                                           string.Equals(stdTxt, wmi.Trim('{', '}'), StringComparison.OrdinalIgnoreCase));
+        string layout = matchRaw ? "raw" : (matchStd ? "std" : "mismatch");
+        string sha = v.Length >= 16 ? HashText(rawTxt) : "-";
+        return "present=True len=" + v.Length + " matches_smbios=" + (matchRaw || matchStd) +
+            " matches_wmi=" + matchWmi + " layout=" + layout + " sha8=" + sha;
+    }
+
+    // Firmware BootOrder/BootCurrent/Boot#### variable audit. Parses EFI_LOAD_OPTION
+    // entries for counts/path-length/hash only (never prints descriptions/paths).
+    public static string BootVarsAudit()
+    {
+        string g = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+        byte[] order = NvRead("BootOrder", g);
+        byte[] cur = NvRead("BootCurrent", g);
+        int orderCount = order != null ? order.Length / 2 : 0;
+        bool curPresent = cur != null && cur.Length >= 2;
+        int curIndex = curPresent ? (int)BitConverter.ToUInt16(cur, 0) : -1;
+        int entries = 0;
+        bool curInOrder = false;
+        var all = new StringBuilder();
+        var orderSet = new System.Collections.Generic.HashSet<int>();
+        if (order != null)
+        {
+            for (int i = 0; i + 1 < order.Length; i += 2) orderSet.Add((int)BitConverter.ToUInt16(order, i));
+        }
+        if (curPresent && orderSet.Contains(curIndex)) curInOrder = true;
+        for (int i = 0; i < 256; ++i)
+        {
+            string name = "Boot" + i.ToString("X4");
+            byte[] b = NvRead(name, g);
+            if (b == null) continue;
+            entries++;
+            if (b.Length >= 6)
+            {
+                int fpl = BitConverter.ToUInt16(b, 4);
+                int p = 6;
+                while (p + 1 < b.Length && !(b[p] == 0 && b[p + 1] == 0)) p += 2;
+                p += 2;
+                int pathLen = Math.Min(fpl, Math.Max(0, b.Length - p));
+                all.Append(name).Append(':').Append(b.Length).Append(':').Append(pathLen).Append(':');
+                if (pathLen > 0)
+                {
+                    using (var sha = SHA256.Create())
+                    {
+                        var h = sha.ComputeHash(b, p, pathLen);
+                        all.Append(BitConverter.ToString(h).Replace("-", "").Substring(0, 8));
+                    }
+                }
+                all.Append(';');
+            }
+        }
+        bool orderRefsValid = orderCount > 0;
+        if (order != null)
+        {
+            for (int i = 0; i + 1 < order.Length; i += 2)
+            {
+                int idx = (int)BitConverter.ToUInt16(order, i);
+                if (NvRead("Boot" + idx.ToString("X4"), g) == null) orderRefsValid = false;
+            }
+        }
+        return "boot_order_present=" + (order != null) + " boot_order_entries=" + orderCount +
+            " boot_order_refs_valid=" + orderRefsValid + " boot_current_present=" + curPresent +
+            " boot_current_in_order=" + curInOrder + " boot_entries=" + entries +
+            " boot_entries_sha=" + HashText(all.ToString());
+    }
 }
 '@
 Add-Type -TypeDefinition $src -Language CSharp
@@ -355,6 +480,11 @@ if ($ms) {
 # ACPI tables (signatures/lengths/hashes only; no raw OEM IDs or MSDM key)
 Write-Output ("acpi=" + [UefiAudit]::AcpiTables())
 Write-Output ("acpi.detail=" + [UefiAudit]::AcpiDetail())
+[void][UefiAudit]::EnablePriv()
+$wmiUuid = ''
+try { $wmiUuid = [string](Get-CimInstance Win32_ComputerSystemProduct -ErrorAction SilentlyContinue).UUID } catch { }
+Write-Output ("nvram.systemuuid." + [UefiAudit]::SystemUuidNvramAudit($wmiUuid))
+Write-Output ("nvram.boot." + [UefiAudit]::BootVarsAudit())
 
 # TPM state + registry EK cache presence (booleans/counts/hashes only; never raw EK)
 try {
@@ -392,7 +522,26 @@ try {
             }
         }
     } catch { }
+    $liveEkPresent = $false; $liveEkSha = 'absent'; $cacheMatchesLive = $false
+    try {
+        $ekInfo = Get-TpmEndorsementKeyInfo -ErrorAction Stop
+        if ($null -ne $ekInfo) {
+            $raw = $null
+            foreach ($pn in @('EndorsementKey', 'PublicKey', 'Identity')) {
+                $pp = $ekInfo.PSObject.Properties[$pn]
+                if ($pp -and $null -ne $pp.Value) { $raw = $pp.Value; break }
+            }
+            if ($raw -is [byte[]]) {
+                $liveEkPresent = $true
+                $s = [System.Security.Cryptography.SHA256]::Create()
+                try { $liveEkSha = ([BitConverter]::ToString($s.ComputeHash($raw)) -replace '-', '').Substring(0, 8).ToLower() + '/len' + $raw.Length }
+                finally { $s.Dispose() }
+            }
+        }
+    } catch { }
+    if ($ekPub -and $liveEkPresent -and $ekPubSha8 -ne 'absent' -and $liveEkSha -ne 'absent' -and $ekPubSha8 -eq $liveEkSha) { $cacheMatchesLive = $true }
     Write-Output ("tpm=present:" + $tpmPresent + ",ready:" + $tpmReady + ",off:" + ((-not $tpmPresent) -or (-not $tpmReady)) + ",probe:" + $tpmProbe + ",ek_cert_cache:" + $ekCert + ",ek_cert_cache_ecc:" + $ekCertEcc + ",ekpub_present:" + $ekPub + ",ekpub_sha:" + $ekPubSha8)
+    Write-Output ("tpm.ek_cache_vs_live cache_present=" + $ekPub + " live_present=" + $liveEkPresent + " cache_matches_live=" + $cacheMatchesLive + " cache_sha=" + $ekPubSha8 + " live_sha=" + $liveEkSha)
 } catch { Write-Output 'tpm=inspect_error' }
 
 # UEFI variables (presence/length only; needs SeSystemEnvironmentPrivilege)
@@ -415,6 +564,66 @@ try {
 foreach ($v in @('KEK', 'db', 'dbx')) {
     $b = [UefiAudit]::FwVarFirstByte($v, '{d719b2cb-3d3a-4596-a3bc-dad00e67656f}')
     Write-Output ("uefivar " + $v + " present=" + ($b -ge 0))
+}
+
+# Windows Boot GUID / generated BCD object GUIDs (version-1 GUIDs encode MAC/time)
+# and WinRE link audit: counts/booleans/hashes only, never raw GUIDs.
+try {
+    $bcdAll = (@(& bcdedit.exe /enum all 2>$null) -join "`n")
+    $bcdGuids = @([regex]::Matches($bcdAll, '(?i)\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}') | ForEach-Object { $_.Value.ToUpperInvariant() } | Sort-Object -Unique)
+    $v1 = 0; $v4 = 0; $other = 0; $bcdHashSrc = New-Object System.Text.StringBuilder
+    foreach ($g in $bcdGuids) {
+        $core = $g.Trim('{', '}').ToLowerInvariant()
+        $ver = $core.Substring(14, 1)
+        if ($ver -eq '1') { $v1++ } elseif ($ver -eq '4') { $v4++ } else { $other++ }
+        [void]$bcdHashSrc.Append($g)
+    }
+    $bcdHash = ([BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash([Text.Encoding]::UTF8.GetBytes($bcdHashSrc.ToString()))) -replace '-', '').Substring(0, 8).ToLower()
+    $winBoot = (@(& bcdedit.exe /enum '{bootmgr}' 2>$null) -join "`n")
+    $winBootPathOk = [bool]($winBoot -match '(?im)^\s*path\s+\\EFI\\Microsoft\\Boot\\bootmgfw\.efi\s*$')
+    $recSeq = [bool]($winBoot -match '(?im)^\s*recoverysequence\s+\{[0-9a-f-]+\}')
+    $recEnabled = [bool]($winBoot -match '(?im)^\s*recoveryenabled\s+Yes')
+    Write-Output ("bcd.objects=" + $bcdGuids.Count + " v1_objects=" + $v1 + " v4_objects=" + $v4 + " other_objects=" + $other + " objects_sha=" + $bcdHash + " windows_boot_path_ok=" + $winBootPathOk + " recovery_sequence=" + $recSeq + " recovery_enabled=" + $recEnabled)
+} catch { Write-Output 'bcd.audit=unavailable' }
+try {
+    $wrPaths = @('C:\Windows\System32\Recovery\Winre.wim', 'C:\Recovery\WindowsRE\Winre.wim', 'C:\Windows\System32\Recovery\ReAgent.xml')
+    $wrPresent = @($wrPaths | Where-Object { Test-Path -LiteralPath $_ }).Count
+    Write-Output ("winre.files_present=" + $wrPresent + " winre_exists=" + ($wrPresent -gt 0))
+} catch { Write-Output 'winre.audit=unavailable' }
+try {
+    $espParts = @(Get-Partition -ErrorAction SilentlyContinue | Where-Object { [string]$_.GptType -ieq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' })
+    $espHash = '-'
+    if ($espParts.Count -gt 0) {
+        $gs = ($espParts | ForEach-Object { [string]$_.Guid } | Sort-Object) -join ','
+        $espHash = ([BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash([Text.Encoding]::UTF8.GetBytes($gs))) -replace '-', '').Substring(0, 8).ToLower()
+    }
+    Write-Output ("esp.partitions=" + $espParts.Count + " esp_guid_sha=" + $espHash)
+} catch { Write-Output 'esp.audit=unavailable' }
+
+# Read-only ESP footprint audit (neutral app/config, legacy dir, WinRE BCD copy)
+$espLetter = $null
+foreach ($l in @('S','T','R','Q','P','O','N','M','L','K','J','I','H','G','F','E')) {
+    if (Test-Path -LiteralPath ($l + ':\')) { continue }
+    & mountvol.exe ($l + ':') /s *> $null
+    if ($LASTEXITCODE -eq 0) { $espLetter = $l; break }
+}
+if ($espLetter) {
+    try {
+        $espRoot = ($espLetter + ':\')
+        $neutralDir = Join-Path $espRoot 'EFI\Microsoft\Boot'
+        $legacyDir = Join-Path $espRoot 'EFI\OemCfg'
+        $appP = Join-Path $neutralDir 'bootres.efi'
+        $cfgP = Join-Path $neutralDir 'bootres.dat'
+        $cfgOcf1 = $false
+        if (Test-Path -LiteralPath $cfgP) {
+            $b = [IO.File]::ReadAllBytes($cfgP)
+            $cfgOcf1 = ($b.Length -ge 4 -and $b[0] -eq 0x4F -and $b[1] -eq 0x43 -and $b[2] -eq 0x46 -and $b[3] -eq 0x31)
+        }
+        $winreBcd = Test-Path -LiteralPath (Join-Path $espRoot 'EFI\Microsoft\Recovery\BCD')
+        Write-Output ("esp.footprint neutral_app_present=" + (Test-Path -LiteralPath $appP) + " config_present=" + (Test-Path -LiteralPath $cfgP) + " config_ocf1=" + $cfgOcf1 + " legacy_dir_present=" + (Test-Path -LiteralPath $legacyDir) + " winre_bcd_present=" + $winreBcd)
+    } finally {
+        & mountvol.exe ($espLetter + ':') /d *> $null
+    }
 }
 
 # CHID check

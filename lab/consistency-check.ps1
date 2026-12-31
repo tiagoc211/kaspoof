@@ -24,6 +24,88 @@ public static class HwCheck
     static extern bool DeviceIoControl(IntPtr h, uint code, byte[] inBuf, int inLen, byte[] outBuf, int outLen, out int ret, IntPtr ov);
     [DllImport("kernel32.dll")]
     static extern bool CloseHandle(IntPtr h);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool OpenProcessToken(IntPtr h, uint access, out IntPtr tok);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool AdjustTokenPrivileges(IntPtr tok, bool disable, IntPtr newState, uint len, IntPtr prev, IntPtr retLen);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool LookupPrivilegeValueW(string sys, string name, out long luid);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [StructLayout(LayoutKind.Sequential)]
+    struct UniStr { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+    [DllImport("ntdll.dll")]
+    static extern int NtQuerySystemEnvironmentValueEx(ref UniStr name, ref Guid guid, byte[] buf, ref uint size, out uint attrs);
+
+    public static bool EnableFirmwarePriv()
+    {
+        IntPtr tok;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x28, out tok)) return false;
+        long luid;
+        if (!LookupPrivilegeValueW(null, "SeSystemEnvironmentPrivilege", out luid)) return false;
+        IntPtr p = Marshal.AllocHGlobal(16);
+        try
+        {
+            Marshal.WriteInt32(p, 0, 1);
+            Marshal.WriteInt64(p, 4, luid);
+            Marshal.WriteInt32(p, 12, 2);
+            return AdjustTokenPrivileges(tok, false, p, 0, IntPtr.Zero, IntPtr.Zero);
+        }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    static byte[] NvRead(string name, string guidText)
+    {
+        IntPtr p = Marshal.StringToHGlobalUni(name);
+        try
+        {
+            UniStr us = new UniStr();
+            us.Buffer = p;
+            us.Length = (ushort)(name.Length * 2);
+            us.MaximumLength = (ushort)((name.Length + 1) * 2);
+            Guid g = new Guid(guidText);
+            uint size = 0, attrs = 0;
+            int st = NtQuerySystemEnvironmentValueEx(ref us, ref g, null, ref size, out attrs);
+            if (st != 0 && st != unchecked((int)0xC0000023)) return null;
+            if (size == 0) return new byte[0];
+            if (size > 8192) return null;
+            byte[] b = new byte[size];
+            uint sz = (uint)b.Length;
+            st = NtQuerySystemEnvironmentValueEx(ref us, ref g, b, ref sz, out attrs);
+            if (st != 0) return null;
+            if (sz < b.Length) Array.Resize(ref b, (int)sz);
+            return b;
+        }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+    static string FmtUuidLead(byte[] b, bool stdOrder)
+    {
+        int o = 0;
+        if (stdOrder)
+            return string.Format("{0:X2}{1:X2}{2:X2}{3:X2}-{4:X2}{5:X2}-{6:X2}{7:X2}-{8:X2}{9:X2}-{10:X2}{11:X2}{12:X2}{13:X2}{14:X2}{15:X2}",
+                b[o], b[o+1], b[o+2], b[o+3], b[o+4], b[o+5], b[o+6], b[o+7],
+                b[o+8], b[o+9], b[o+10], b[o+11], b[o+12], b[o+13], b[o+14], b[o+15]);
+        return string.Format("{0:X2}{1:X2}{2:X2}{3:X2}-{4:X2}{5:X2}-{6:X2}{7:X2}-{8:X2}{9:X2}-{10:X2}{11:X2}{12:X2}{13:X2}{14:X2}{15:X2}",
+            b[o+3], b[o+2], b[o+1], b[o], b[o+5], b[o+4], b[o+7], b[o+6],
+            b[o+8], b[o+9], b[o+10], b[o+11], b[o+12], b[o+13], b[o+14], b[o+15]);
+    }
+    // Compares firmware SystemUUID NVRAM with SMBIOS Type 1 UUID and WMI UUID.
+    public static string SystemUuidNvramAudit(string wmiUuid)
+    {
+        byte[] v = NvRead("SystemUUID", "8be4df61-93ca-11d2-aa0d-00e098032b8c");
+        if (v == null) return "present=False len=0 matches_smbios=False matches_wmi=False layout=none sha8=-";
+        string sm = SmbiosSystem()[1] ?? "";
+        string wmi = wmiUuid ?? "";
+        string rawTxt = v.Length >= 16 ? FmtUuidLead(v, false) : "";
+        string stdTxt = v.Length >= 16 ? FmtUuidLead(v, true) : "";
+        bool matchRaw = sm.Length > 0 && string.Equals(rawTxt, sm, StringComparison.OrdinalIgnoreCase);
+        bool matchStd = sm.Length > 0 && string.Equals(stdTxt, sm, StringComparison.OrdinalIgnoreCase);
+        bool matchWmi = wmi.Length > 0 && (string.Equals(rawTxt, wmi.Trim('{','}'), StringComparison.OrdinalIgnoreCase) ||
+                                          string.Equals(stdTxt, wmi.Trim('{','}'), StringComparison.OrdinalIgnoreCase));
+        string layout = matchRaw ? "raw" : (matchStd ? "std" : "mismatch");
+        string sha = v.Length >= 16 ? Hash8(rawTxt) : "-";
+        return "present=True len=" + v.Length + " matches_smbios=" + (matchRaw || matchStd) +
+            " matches_wmi=" + matchWmi + " layout=" + layout + " sha8=" + sha;
+    }
 
     static string Str(byte[] b, int s, int e, int idx)
     {
@@ -659,6 +741,63 @@ try {
         } catch { }
     }
 } catch { }
+
+# ---------- firmware NVRAM SystemUUID / Boot#####/BCD/WinRE/ESP consistency ----------
+try {
+    [void][HwCheck]::EnableFirmwarePriv()
+    $wmiUuidCr = ''
+    try { $wmiUuidCr = [string]$csp.UUID } catch { }
+    $nu = [HwCheck]::SystemUuidNvramAudit($wmiUuidCr)
+    Write-Output ('INFO uefi.nvram_systemuuid.' + $nu)
+    if ($nu -match 'present=True') {
+        Check 'uefi.nvram_systemuuid.matches_smbios' ([string]($nu -match 'matches_smbios=True')) 'True'
+        if ($wmiUuidCr) { Check 'uefi.nvram_systemuuid.matches_wmi' ([string]($nu -match 'matches_wmi=True')) 'True' }
+    } else { Write-Output 'INFO uefi.nvram_systemuuid.absent' }
+} catch { Write-Output 'INFO uefi.nvram_systemuuid.unavailable' }
+try {
+    $bcdAllCr = (@(& bcdedit.exe /enum all 2>$null) -join "`n")
+    $bcdGuidsCr = @([regex]::Matches($bcdAllCr, '(?i)\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}') | ForEach-Object { $_.Value.ToUpperInvariant() } | Sort-Object -Unique)
+    $v1Cr = 0; $bcdSrcCr = New-Object System.Text.StringBuilder
+    foreach ($g in $bcdGuidsCr) {
+        $core = $g.Trim('{','}').ToLowerInvariant()
+        if ($core.Substring(14,1) -eq '1') { $v1Cr++ }
+        [void]$bcdSrcCr.Append($g)
+    }
+    $bcdHashCr = ([BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash([Text.Encoding]::UTF8.GetBytes($bcdSrcCr.ToString()))) -replace '-', '').Substring(0, 8).ToLower()
+    $winBootCr = (@(& bcdedit.exe /enum '{bootmgr}' 2>$null) -join "`n")
+    $winBootPathOkCr = [bool]($winBootCr -match '(?im)^\s*path\s+\\EFI\\Microsoft\\Boot\\bootmgfw\.efi\s*$')
+    $recSeqCr = [bool]($winBootCr -match '(?im)^\s*recoverysequence\s+\{[0-9a-f-]+\}')
+    Write-Output ('INFO bcd.objects=' + $bcdGuidsCr.Count + ' v1_objects=' + $v1Cr + ' objects_sha=' + $bcdHashCr + ' windows_boot_path_ok=' + $winBootPathOkCr + ' recovery_sequence=' + $recSeqCr)
+    if ($bcdGuidsCr.Count -gt 0) { Check 'bcd.windows_boot_path_ok' ([string]$winBootPathOkCr) 'True' }
+    Write-Output ('INFO winre.files_present=' + @(@('C:\Windows\System32\Recovery\Winre.wim','C:\Recovery\WindowsRE\Winre.wim','C:\Windows\System32\Recovery\ReAgent.xml') | Where-Object { Test-Path -LiteralPath $_ }).Count)
+} catch { Write-Output 'INFO bcd.audit=unavailable' }
+try {
+    $espPartsCr = @(Get-Partition -ErrorAction SilentlyContinue | Where-Object { [string]$_.GptType -ieq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' })
+    Write-Output ('INFO esp.partitions=' + $espPartsCr.Count)
+    $espLetterCr = $null
+    foreach ($l in @('S','T','R','Q','P','O','N','M','L','K','J','I','H','G','F','E')) {
+        if (Test-Path -LiteralPath ($l + ':\')) { continue }
+        & mountvol.exe ($l + ':') /s *> $null
+        if ($LASTEXITCODE -eq 0) { $espLetterCr = $l; break }
+    }
+    if ($espLetterCr) {
+        try {
+            $er = ($espLetterCr + ':\')
+            $nd = Join-Path $er 'EFI\Microsoft\Boot'
+            $ld = Join-Path $er 'EFI\OemCfg'
+            $cfgP = Join-Path $nd 'bootres.dat'
+            $cfgOcf = $false
+            if (Test-Path -LiteralPath $cfgP) {
+                $cb = [IO.File]::ReadAllBytes($cfgP)
+                $cfgOcf = ($cb.Length -ge 4 -and $cb[0] -eq 0x4F -and $cb[1] -eq 0x43 -and $cb[2] -eq 0x46 -and $cb[3] -eq 0x31)
+                Check 'uefi.esp.config_ocf1' ([string]$cfgOcf) 'True'
+            }
+            $neutralPresent = (Test-Path -LiteralPath (Join-Path $nd 'bootres.efi')) -or (Test-Path -LiteralPath $cfgP)
+            Write-Output ('INFO esp.footprint neutral_present=' + $neutralPresent + ' legacy_dir_present=' + (Test-Path -LiteralPath $ld) + ' winre_bcd_present=' + (Test-Path -LiteralPath (Join-Path $er 'EFI\Microsoft\Recovery\BCD')))
+            Check 'uefi.esp.legacy_dir_absent' ([string](-not (Test-Path -LiteralPath $ld))) 'True'
+        } finally { & mountvol.exe ($espLetterCr + ':') /d *> $null }
+    }
+} catch { Write-Output 'INFO esp.audit=unavailable' }
 
 # ---------- OEM (HP) copies vs SMBIOS ----------
 foreach ($k in @('HKLM:\SOFTWARE\HP\CommonInfo', 'HKLM:\SOFTWARE\Hewlett-Packard\CommonInfo', 'HKLM:\SOFTWARE\WOW6432Node\HP\CommonInfo', 'HKLM:\SOFTWARE\WOW6432Node\Hewlett-Packard\CommonInfo')) {
@@ -1387,9 +1526,28 @@ try {
             }
         } catch { }
     }
+    $liveEkPresent = $false; $liveEkSha = 'absent'; $cacheMatchesLive = $false
+    try {
+        $ekInfo = Get-TpmEndorsementKeyInfo -ErrorAction Stop
+        if ($null -ne $ekInfo) {
+            $raw = $null
+            foreach ($pn in @('EndorsementKey', 'PublicKey', 'Identity')) {
+                $pp = $ekInfo.PSObject.Properties[$pn]
+                if ($pp -and $null -ne $pp.Value) { $raw = $pp.Value; break }
+            }
+            if ($raw -is [byte[]]) {
+                $liveEkPresent = $true
+                $s = [System.Security.Cryptography.SHA256]::Create()
+                try { $liveEkSha = ([BitConverter]::ToString($s.ComputeHash($raw)) -replace '-', '').Substring(0, 8).ToLower() + '/len' + $raw.Length }
+                finally { $s.Dispose() }
+            }
+        }
+    } catch { }
+    if ($ekPubPresent -and $liveEkPresent -and $ekPubSha8 -ne 'absent' -and $liveEkSha -ne 'absent' -and $ekPubSha8 -eq $liveEkSha) { $cacheMatchesLive = $true }
     $staleTpmCache = (($ekCertEntries -gt 0) -or $ekPubPresent)
     Write-Output ('INFO tpm.present=' + $tpmPresent + ' tpm.ready=' + $tpmReady + ' tpm.enabled=' + $tpmEnabled + ' tpm.activated=' + $tpmActivated + ' tpm.off=' + $tpmOff + ' service=' + $tpmServiceState + ' probe=' + $tpmProbe)
     Write-Output ('INFO tpm.ek_cert_cache_entries=' + $ekCertEntries + ' ek_cert_store=' + $ekStoreCount + ' ek_cert_store_ecc=' + $ekStoreEccCount + ' ekpub_present=' + $ekPubPresent + ' ekpub_sha=' + $ekPubSha8 + ' stale_ek_cache=' + $staleTpmCache)
+    Write-Output ('INFO tpm.ek_cache_vs_live cache_present=' + $ekPubPresent + ' live_present=' + $liveEkPresent + ' cache_matches_live=' + $cacheMatchesLive + ' live_sha=' + $liveEkSha + ' note=firmware_tpm_ek_nv_copy_vs_registry_cache')
     Write-Output ('INFO tpm.layer_active=' + $tpmLayerActive + ' layer_known=' + $tpmLayerKnown + ' (registry cache only; hardware EK/TPM2 challenge residual)')
     if ($tpmLayerActive) {
         Check 'tpm.ek_cert_cache_cleared' ($ekCertEntries -eq 0) $true

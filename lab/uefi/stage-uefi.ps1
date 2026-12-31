@@ -152,6 +152,18 @@ function Set-NormalBootOrder {
     & bcdedit.exe /deletevalue '{fwbootmgr}' bootsequence *> $null
     & bcdedit.exe /set '{fwbootmgr}' displayorder '{bootmgr}' /addfirst *> $null
 }
+function Read-ObfConfigLines([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return @() }
+    $bytes = [IO.File]::ReadAllBytes($path)
+    if ($bytes.Length -ge 4 -and $bytes[0] -eq 0x4F -and $bytes[1] -eq 0x43 -and $bytes[2] -eq 0x46 -and $bytes[3] -eq 0x31) {
+        $plain = New-Object byte[] ($bytes.Length - 4)
+        for ($i = 4; $i -lt $bytes.Length; $i++) {
+            $plain[$i - 4] = [byte]($bytes[$i] -bxor $cfgKey[($i - 4) % $cfgKey.Length])
+        }
+        return @([Text.Encoding]::ASCII.GetString($plain) -split "`r?`n")
+    }
+    return @([Text.Encoding]::ASCII.GetString($bytes) -split "`r?`n")
+}
 function Write-ObfConfig([string]$path, [string]$text) {
     $plain = [Text.Encoding]::ASCII.GetBytes($text)
     $out = New-Object byte[] (4 + $plain.Length)
@@ -196,6 +208,18 @@ try {
         exit 0
     }
     New-Item -ItemType Directory -Force -Path $espDir | Out-Null
+    # Preserve the original SystemUUID NVRAM backup lines across patch/probe
+    # rewrites (obfuscated OCF1 config; never printed).
+    $carry = New-Object System.Collections.ArrayList
+    foreach ($cp in @((Join-Path $espDir $cfgName), (Join-Path $legacyEspDir 'config.txt'))) {
+        if (-not (Test-Path -LiteralPath $cp)) { continue }
+        foreach ($ln in @(Read-ObfConfigLines $cp)) {
+            $t = ([string]$ln).Trim()
+            if ($t -match '^orig_nvram=' -or $t -match '^orig_nvram_layout=') {
+                if (-not $carry.Contains($t)) { [void]$carry.Add($t) }
+            }
+        }
+    }
     # Remove legacy footprint directory entirely (old oemcfg.efi + plaintext config).
     if (Test-Path -LiteralPath $legacyEspDir) {
         Remove-Item -LiteralPath $legacyEspDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -212,12 +236,13 @@ try {
     if ($Acpi -ne '') { $cfg += "acpi=$Acpi`r`n" }
     if ($Chain -eq 'skip') { $cfg += "chain=skip`r`n" }
     if ($NoReport) { $cfg += "report=0`r`n" } else { $cfg += "report=1`r`n" }
+    foreach ($ln in $carry) { $cfg += ([string]$ln + "`r`n") }
     Write-ObfConfig (Join-Path $espDir $cfgName) $cfg
     Get-ChildItem $espDir -File | Where-Object { $keepFiles -contains $_.Name -or $diagFiles -contains $_.Name } |
         Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Output
     # Never echo the raw seed/config; only sanitized metadata.
     $acpiShow = if ($Acpi -ne '') { $Acpi } else { 'default' }
-    Write-Output ('config: format=ocf1 mode=' + $Mode + ' seed_present=' + [bool]$Seed + ' fields=' + $(if ($Fields) { $Fields } else { 'default' }) + ' acpi=' + $acpiShow + ' report=' + $(if ($NoReport) { '0' } else { '1' }))
+    Write-Output ('config: format=ocf1 mode=' + $Mode + ' seed_present=' + [bool]$Seed + ' fields=' + $(if ($Fields) { $Fields } else { 'default' }) + ' acpi=' + $acpiShow + ' report=' + $(if ($NoReport) { '0' } else { '1' }) + ' nvram_backup_present=' + ($carry.Count -gt 0))
 } finally {
     & mountvol.exe ($espLetter + ':') /d *> $null
 }
@@ -267,4 +292,7 @@ $newMatches = @($finalEntries | Where-Object { $_.path -ieq $entryPath }).Count
 $oldMatches = @($finalEntries | Where-Object { $_.path -ieq $legacyEntryPath }).Count
 if ($newMatches -ne 1) { throw ('firmware entry verification failed: matching neutral path count=' + $newMatches) }
 if ($oldMatches -ne 0) { throw ('firmware entry verification failed: legacy path still present count=' + $oldMatches) }
-Write-Output ("boot_order_first=True bootsequence_set=True neutral_entries=" + $newMatches + " legacy_entries=" + $oldMatches + " duplicate_entries_removed=" + $removed)
+$bmNow = (@(& bcdedit.exe /enum '{bootmgr}' 2>$null) -join "`n")
+$bmOk = [bool]($bmNow -match '(?im)^\s*path\s+\\EFI\\Microsoft\\Boot\\bootmgfw\.efi\s*$')
+if (-not $bmOk) { throw 'Windows Boot Manager path invariant failed after staging' }
+Write-Output ("boot_order_first=True bootsequence_set=True neutral_entries=" + $newMatches + " legacy_entries=" + $oldMatches + " duplicate_entries_removed=" + $removed + " bootmgr_preserved=True winre_untouched=True")

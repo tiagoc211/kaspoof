@@ -163,6 +163,15 @@ function Set-SmbiosConfig([string]$newMode, [string]$newSeed) {
     try {
         $dir = ($letter + ':\' + $UefiCfgDir)
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        # carry original SystemUUID NVRAM backup lines (obfuscated config; not printed)
+        foreach ($cp in @((Join-Path $dir $UefiCfgName), ($letter + ':\EFI\OemCfg\config.txt'))) {
+            if (-not (Test-Path -LiteralPath $cp)) { continue }
+            foreach ($ln in @(Read-UefiConfigLines $cp)) {
+                $t = ([string]$ln).Trim()
+                if ($t -match '^orig_nvram=' -or $t -match '^orig_nvram_layout=') { $lines += $t }
+            }
+        }
+        $lines = @($lines | Select-Object -Unique)
         # keep a one-time backup of the pre-spoof config (probe/default) for reference
         if (-not (Test-Path -LiteralPath $SavedSmbios)) {
             $oldCfg = Join-Path $dir $UefiCfgName

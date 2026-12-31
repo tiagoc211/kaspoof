@@ -56,6 +56,22 @@ def test_uefi_acpi_implementation_contract() -> None:
         "acpi: ",
         "run_acpi_patch(ST, seed)",
         "result=OK (patched SMBIOS+ACPI tables installed)",
+        "sync_system_uuid_nvram(ST, 1)",
+        "sync_system_uuid_nvram(ST, 0)",
+        "RUNTIME_SERVICES",
+        "gEfiGlobalVariableGuid",
+        "GetVariable",
+        "SetVariable",
+        "uuid_prepare_nvram",
+        "uuid_le_to_std_bytes",
+        "hex16_parse",
+        "config_append_orig_nvram",
+        "orig_nvram=",
+        "orig_nvram_layout=",
+        "nvram_systemuuid=",
+        "nvram_backup=",
+        "nvram=",
+        "orig_nvram_absent",
     ):
         assert token in src, token
     # New SMBIOS identity gaps covered.
@@ -106,6 +122,13 @@ def test_stage_uefi_neutral_footprint_and_secure_boot_contract() -> None:
         "Write-ObfConfig",
         "bootres.efi",
         "bootres.dat",
+        "Read-ObfConfigLines",
+        "orig_nvram=",
+        "orig_nvram_layout=",
+        "nvram_backup_present=",
+        "bootmgr_preserved=True winre_untouched=True",
+        "Windows Boot Manager path invariant failed",
+        "bcdedit.exe /enum '{bootmgr}'",
     ):
         assert token in stage, token
     # Never print the raw config/seed or boot-entry GUIDs.
@@ -139,6 +162,9 @@ def test_kaspoof_config_decoder_and_restore_contract() -> None:
         "stage-uefi.ps1",
         "bootres.efi",
         "seed_present=",
+        "orig_nvram=",
+        "orig_nvram_layout=",
+        "Read-UefiConfigLines",
     ):
         assert token in kas, token
     # Status/plan never print raw seeds.
@@ -160,6 +186,7 @@ def test_collect_audit_consistency_contract() -> None:
         "seed_present=",
         "legacy_dir_present=",
         "ocf1=",
+        "nvram_backup_present=",
     ):
         assert token in collect, token
     assert "Get-Content -Raw $cfg" not in collect
@@ -177,6 +204,28 @@ def test_collect_audit_consistency_contract() -> None:
         "uefi.entry_legacy_path_present=",
         "uefi.entry_legacy_desc_present=",
         "bootres.efi",
+        "SystemUuidNvramAudit",
+        "SystemUuidNvramAudit($wmiUuid)",
+        "nvram.systemuuid.",
+        "matches_smbios=",
+        "matches_wmi=",
+        "BootVarsAudit",
+        "boot_order_present=",
+        "boot_current_in_order=",
+        "boot_entries_sha=",
+        "boot_order_refs_valid=",
+        "bcd.objects=",
+        "v1_objects=",
+        "windows_boot_path_ok=",
+        "recovery_sequence=",
+        "winre.files_present=",
+        "esp.partitions=",
+        "esp.footprint",
+        "legacy_dir_present=",
+        "winre_bcd_present=",
+        "tpm.ek_cache_vs_live",
+        "cache_matches_live=",
+        "NtQuerySystemEnvironmentValueEx",
     ):
         assert token in audit, token
     cons = _read("lab/consistency-check.ps1")
@@ -193,8 +242,23 @@ def test_collect_audit_consistency_contract() -> None:
         "acpi.oemids_present",
         "acpi.msdm.key_shape",
         "acpi.msdm_absent",
+        "EnableFirmwarePriv",
+        "SystemUuidNvramAudit",
+        "uefi.nvram_systemuuid.matches_smbios",
+        "uefi.nvram_systemuuid.matches_wmi",
+        "bcd.objects=",
+        "v1_objects=",
+        "windows_boot_path_ok",
+        "recovery_sequence=",
+        "winre.files_present=",
+        "esp.partitions=",
+        "esp.footprint",
+        "uefi.esp.config_ocf1",
+        "uefi.esp.legacy_dir_absent",
     ):
         assert token in section, token
+    for token in ("tpm.ek_cache_vs_live", "cache_matches_live=", "firmware_tpm_ek_nv_copy_vs_registry_cache"):
+        assert token in cons, token
 
 
 def test_firmware_docs_and_notes_contract() -> None:
@@ -214,6 +278,10 @@ def test_firmware_docs_and_notes_contract() -> None:
             "host-side",
             "pending",
             "residual",
+            "systemuuid",
+            "bcd",
+            "winre",
+            "esp",
         ):
             assert token in low, (name, token)
     assert "ACPI tables (`MSDM` product key, DSDT/SSDT/FADT/xSDT OEM IDs) and ACPI PnP" not in release

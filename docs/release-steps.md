@@ -237,6 +237,18 @@ path/config readers in `lab/final/kaspoof.ps1`, diagnostics in
   before chainload; uefi-audit reports ACPI table checksum/OEMID/table-id/MSDM
   key shape hashes; consistency-check adds `INFO acpi.audit...` +
   `acpi.table_checksums_valid`/`acpi.oemids_present`/`acpi.msdm.key_shape`.
+- Supplemental NVRAM/boot footprint coverage (2026 research cross-check):
+  SystemUUID NVRAM synchronization with raw/standard layout detection, readback
+  verify, OCF1 obfuscated original backup/absent state + layout, probe/restore
+  exact NVRAM restore (stage/kaspoof/collect carry backup lines; `nvram=0`
+  disables); Boot####/BootOrder/BootCurrent EFI_LOAD_OPTION audit; Windows Boot
+  Manager path invariant, WinRE recovery link/files, ESP partition count/hash
+  and read-only ESP footprint audit; BCD object GUID total + version-1 object
+  count/hash (version-1 GUIDs encode MAC/time, audited as boot-critical
+  residual); firmware/registry EK cache vs live TPM EK hash/boolean compare;
+  ACPI DSDT/RSDT/MSDM/SLIC raw-table checksum/identity hashes remain in
+  audit/consistency. New host vectors cover both NVRAM layouts and hex config
+  parse.
 - Host validation run: `PYTHONPATH=src python3 -m pytest -q` (full suite
   including new `tests/test_uefi_acpi.py` vectors + firmware contract tests);
   `cc -std=c11 -fshort-wchar -Wall -Wextra` clean for UEFI ACPI/SMBIOS vector
@@ -245,7 +257,11 @@ path/config readers in `lab/final/kaspoof.ps1`, diagnostics in
   first boot of the rebuilt loader). Residuals: visible neutral Boot#### NVRAM
   entry, physical firmware flash, non-string/package AML IDs and OEM driver
   ACPI binding effects, MSDM key readback not a valid licensed key (digital
-  license/service activation unchanged), static OCF1 obfuscation key in source.
+  license/service activation unchanged), static OCF1 obfuscation key in source,
+  visible version-1 BCD object GUIDs (MAC/creation-date encoding; renaming is
+  boot-critical), read-only/protected SystemUUID NVRAM variable or missing
+  write access, and firmware TPM EK/NV copy on hardware when TPM stays enabled
+  (registry cache scrubbed; live EK remains).
 
 ## V5.0.1 hotfix release notes
 
@@ -483,11 +499,15 @@ Remaining residuals:
   `\EFI\OemCfg` files/config removed by staging/restore/uninstall; no
   plaintext seed on ESP), single generic-description entry first in boot order,
   duplicate/legacy entries deleted, Secure Boot must remain OFF (patch refuses
-  when ON; probe/restore cleans up). The neutral firmware boot entry/Boot####
-  variable necessarily remains visible in NVRAM/`bcdedit /enum firmware` and
-  physical firmware flash is untouched. Diagnostics are opt-in and never print
-  raw seeds/identifiers; stale copies are removed at boot and by
-  `stage-uefi.ps1`.
+  when ON; probe/restore cleans up). SystemUUID NVRAM is synchronized with the
+  SMBIOS Type 1 UUID and original value/layout backed up OCF1-obfuscated in the
+  config for probe/restore; if firmware makes it read-only the app reports
+  `write_failed` safely. The neutral firmware boot entry/Boot#### variable
+  necessarily remains visible in NVRAM/`bcdedit /enum firmware`, version-1 BCD
+  object GUIDs (MAC/creation date) stay intact, WinRE/ESP partition are
+  audited/untouched, and physical firmware flash is untouched. Diagnostics are
+  opt-in and never print raw seeds/identifiers; stale copies are removed at
+  boot and by `stage-uefi.ps1`.
 
 ## Recovery notes
 

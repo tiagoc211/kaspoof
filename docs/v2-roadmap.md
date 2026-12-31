@@ -62,6 +62,39 @@ Host-side implementation integrated into `lab/uefi/OemCfgUefi.c`,
   checksums, original-table immutability, FADT DSDT pointer rewrite, AML PNP
   matching/standard preservation, MSDM key shape/malformed cases, SLIC body
   preservation, deterministic/seeded derivation and validation failures.
+- [x] **SystemUUID NVRAM cross-check**: SMBIOS Type 1 UUID and firmware
+  `SystemUUID` UEFI variable (EFI global GUID) are kept coherent. Patch mode
+  reads the existing variable, detects its byte layout (EFI_GUID raw vs
+  standard byte order) against the original SMBIOS Type 1 raw UUID, writes the
+  derived UUID via `RuntimeServices->SetVariable`, verifies readback, and
+  stores the original variable bytes/absent state + layout in the OCF1
+  obfuscated config (`orig_nvram=`, `orig_nvram_layout=`, never printed) so
+  probe/restore can restore the exact original NVRAM value/deletion. Stage/
+  kaspoof/collect preserve those backup lines across patch/probe rewrites;
+  `nvram=0` disables the layer. If the firmware variable is read-only the app
+  reports `write_failed` and leaves boot safe; `uefi-audit`/consistency compare
+  `SystemUUID` NVRAM vs SMBIOS/WMI (`matches_smbios`, `matches_wmi`, layout/
+  hash only, no raw UUIDs). Host vectors cover both raw/standard layouts,
+  layout override, absent-variable default and config hex parsing.
+- [x] **Boot####/BootOrder/BootCurrent, BCD/WinRE/ESP footprint audit**:
+  UEFI audit reads BootOrder/BootCurrent and all Boot#### EFI_LOAD_OPTION
+  variables via NtQuerySystemEnvironmentValueEx, reporting presence/counts,
+  order-reference validity, current-in-order and path hashes only. `uefi-audit`
+  and `consistency-check` report Windows Boot Manager path invariant
+  (`bootmgfw.efi`), WinRE recovery link/files (`recoverysequence`/
+  `recoveryenabled`/Winre.wim/ReAgent.xml), ESP partition count/hash and
+  read-only ESP footprint (neutral app/config present, OCF1 config, legacy
+  `\EFI\OemCfg` absent, WinRE BCD present), plus BCD object GUID total and
+  version-1 object count/hash (`v1_objects`). Generated Windows BCD object
+  GUIDs (version-1 GUIDs encode NIC MAC/creation date) are audited and
+  documented as boot-critical residual (renaming them would break Windows
+  Boot Manager); staging verifies `{bootmgr}` path and WinRE remain untouched.
+- [x] **Firmware NVRAM EK cache vs live TPM EK**: audit/consistency report
+  firmware/registry Endorsement `EKPub` cache presence/hash alongside a
+  best-effort live `Get-TpmEndorsementKeyInfo` hash and
+  `cache_matches_live` boolean (no raw EK), complementing the existing
+  journaled EK cache scrub and TPM-off handling; hardware TPM EK/NV index
+  remains firmware/hardware-backed.
 - **Residual (firmware/boot-layer)**: the firmware boot entry path/Boot####
   variable remains visible in `bcdedit /enum firmware` NVRAM (obfuscated to a
   neutral Microsoft boot path/description, but must exist for firmware to load
@@ -191,8 +224,9 @@ are recorded in `runs/release-5.0.0/SHA256SUMS.txt` (not pushed).
   UUID/serial equality and hashes only (no raw blobs), plus GPU
   `derived_v4` active-only reporting. Residual: firmware raw table stays
   original until reboot, ACPI/MSDM/SLIC rewritten per-boot in the V5.0.1
-  firmware/UEFI layer, non-primary structure caches and Wi-Fi LAA suffix edge
-  as documented.
+  firmware/UEFI layer, SystemUUID NVRAM synchronized with obfuscated backup/
+  restore (read-only firmware variable and persistent NVRAM caveats documented),
+  non-primary structure caches and Wi-Fi LAA suffix edge as documented.
 - [x] **Disk serial manufacturer-prefix realism**: the disk filter preserves a
   bounded leading manufacturer prefix in derived serials (generic serials keep
   at most 6 leading alnum chars, e.g. `JR1000...`; Windows NVMe OUI-style
@@ -1164,8 +1198,10 @@ validated in the same combined cycle (see below).
   derivation, MSDM key derivation, neutral boot path/config obfuscation,
   duplicate/legacy entry cleanup, Secure Boot-off guard and boot-time
   consistency checks; residual: visible neutral Boot#### NVRAM entry, physical
-  flash, non-string/package AML IDs and device driver binding effects (see
-  V5.0.1 firmware section above); real-hardware validation pending.
+  flash, non-string/package AML IDs and device driver binding effects, visible
+  version-1 BCD object GUIDs (boot-critical to rename), read-only SystemUUID
+  NVRAM variables and real-hardware validation pending (see V5.0.1 firmware
+  section above).
 - [ ] Direct RAM SPD EEPROM reads over SMBus/I2C (0x50–0x57): SMBIOS Type 17 is
   spoofed (4.5.16) but hardware SPD stays original; SPD writes are unsafe and
   the runtime filter sees only storage IOCTLs/IRPs, not chipset SMBus I/O.

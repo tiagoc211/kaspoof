@@ -324,11 +324,19 @@ vendor string `_HID`/`_CID` derivation (standard IDs/non-string forms kept),
 MSDM product-key derivation (validated metadata/key shape), SLIC header
 identity with body preserved, full checksum recomputation and install only
 after internal verification; any failure leaves the original ACPI namespace
-intact. Residual: neutral Boot#### NVRAM entry/path remains visible in
-`bcdedit /enum firmware`, physical firmware flash is untouched, non-string/
-package AML IDs and Windows ACPI device instance/PNP paths/driver bindings are
-not rewritten, OCF1 obfuscation uses a static key in source, and real-hardware
-validation of the V5.0.1 firmware layer is pending (host-side vectors only).
+intact. SystemUUID NVRAM is synchronized with the SMBIOS Type 1 UUID (layout
+detected, readback verified, original value/absent state/layout backed up
+OCF1-obfuscated in config and restored in probe mode; read-only variable
+reported safely). Boot####/BootOrder/BootCurrent, Windows Boot Manager path,
+WinRE recovery link/files, ESP partition/footprint, BCD version-1 object GUIDs
+and firmware EK cache vs live TPM EK are audited hash/boolean-only; version-1
+BCD GUIDs (MAC/creation date) are boot-critical residual. Residual: neutral
+Boot#### NVRAM entry/path remains visible in `bcdedit /enum firmware`,
+physical firmware flash is untouched, non-string/package AML IDs and Windows
+ACPI device instance/PNP paths/driver bindings are not rewritten, OCF1
+obfuscation uses a static key in source, read-only SystemUUID/missing NVRAM
+write access and real-hardware validation of the V5.0.1 firmware layer are
+pending (host-side vectors only).
 
 ## V5.0.1 hotfix (5.0.1)
 

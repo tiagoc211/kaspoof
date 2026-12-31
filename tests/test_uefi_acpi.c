@@ -638,7 +638,29 @@ static void test_extra_smbios_identity_types(void) {
     }
 }
 
+
+static void test_uuid_nvram_layout(void) {
+    u8 old_le[16], new_le[16], old_std[16], new_std[16], out[16];
+    for (int i = 0; i < 16; ++i) { old_le[i] = (u8)(0x10 + i); new_le[i] = (u8)(0x80 + i); }
+    uuid_le_to_std_bytes(old_le, old_std);
+    uuid_le_to_std_bytes(new_le, new_std);
+    CHECK(uuid_prepare_nvram(old_le, old_le, 16, new_le, 0, out) == 1 &&
+          memcmp(out, new_le, 16) == 0, "NVRAM raw layout detected and mirrored");
+    CHECK(uuid_prepare_nvram(old_le, old_std, 16, new_le, 0, out) == 2 &&
+          memcmp(out, new_std, 16) == 0, "NVRAM standard layout detected and mirrored");
+    CHECK(uuid_prepare_nvram(old_le, old_le, 16, new_le, 2, out) == 2 &&
+          memcmp(out, new_std, 16) == 0, "stored layout override honored");
+    CHECK(uuid_prepare_nvram(0, 0, 0, new_le, 0, out) == 1 &&
+          memcmp(out, new_le, 16) == 0, "missing NVRAM defaults to EFI raw layout");
+    u8 parsed[16];
+    CHECK(hex16_parse("00112233445566778899aabbccddeeff", 32, parsed) &&
+          parsed[0] == 0x00 && parsed[15] == 0xFF, "NVRAM config hex parse valid");
+    CHECK(!hex16_parse("00112233445566778899aabbccddee", 30, parsed), "NVRAM config hex length rejected");
+    CHECK(!hex16_parse("00112233445566778899aabbccddeefg", 32, parsed), "NVRAM config hex char rejected");
+}
+
 int main(void) {
+    test_uuid_nvram_layout();
     test_extra_smbios_identity_types();
     test_full_rewrite();
     test_validation_failures();

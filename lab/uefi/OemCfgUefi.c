@@ -199,6 +199,23 @@ typedef struct {
     EFI_STATUS (*Write)(void *This, UINTN *Size, void *Buf);
 } FILE_PROTO;
 
+// Runtime services layout up through SetVariable (UEFI spec 4.2). Only these
+// slots are accessed (GetVariable at +0x48, SetVariable at +0x58 on 64-bit).
+typedef struct {
+    TABLE_HDR Hdr;
+    void *GetTime;
+    void *SetTime;
+    void *GetWakeupTime;
+    void *SetWakeupTime;
+    void *SetVirtualAddressMap;
+    void *ConvertPointer;
+    EFI_STATUS (*GetVariable)(u16 *VariableName, GUID *VendorGuid, u32 *Attributes,
+                              UINTN *DataSize, void *Data);
+    void *GetNextVariableName;
+    EFI_STATUS (*SetVariable)(u16 *VariableName, GUID *VendorGuid, u32 Attributes,
+                              UINTN DataSize, void *Data);
+} RUNTIME_SERVICES;
+
 typedef struct {
     u64 Revision;
     EFI_HANDLE ParentHandle;
@@ -255,6 +272,7 @@ static GUID gSmbios2Guid = {0xEB9D2D31, 0x2D88, 0x11D3, {0x9A, 0x16, 0x00, 0x90,
 static GUID gSmbios3Guid = {0xF2FD1544, 0x9794, 0x4A2C, {0x99, 0x2E, 0xE5, 0xBB, 0xCF, 0x20, 0xE3, 0x94}};
 static GUID gAcpi20Guid = {0x8868E871, 0xE4F1, 0x11D3, {0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81}};
 static GUID gAcpi10Guid = {0xEB9D2D30, 0x2D88, 0x11D3, {0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D}};
+static GUID gEfiGlobalVariableGuid = {0x8BE4DF61, 0x93CA, 0x11D2, {0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C}};
 
 // ---------------------------------------------------------------------------
 // Tiny libc
@@ -801,6 +819,58 @@ static void make_domain_occ(char *out, const char *base, u32 index) {
 static u8 g_acpi = 1;
 static u8 g_acpi_msdm = 1;
 static u8 g_acpi_pnp = 1;
+static u8 g_nvram = 1;
+static u32 g_cfg_len;
+static u8 g_orig_uuid_valid, g_derived_uuid_valid;
+static u8 g_orig_uuid_raw[16];
+static u8 g_derived_uuid_raw[16];
+static u8 g_orig_nvram_valid, g_orig_nvram_absent;
+static u8 g_orig_nvram_raw[16];
+static u8 g_orig_nvram_layout; // 0=unknown, 1=raw LE (EFI_GUID), 2=standard byte order
+
+// SMBIOS Type 1 UUID raw (little-endian first 3 fields) <-> standard UUID bytes
+// (big-endian first 3 fields, as used by canonical text and some firmware
+// SystemUUID variables).
+static void uuid_le_to_std_bytes(const u8 le[16], u8 std[16]) {
+    std[0] = le[3]; std[1] = le[2]; std[2] = le[1]; std[3] = le[0];
+    std[4] = le[5]; std[5] = le[4];
+    std[6] = le[7]; std[7] = le[6];
+    for (int i = 8; i < 16; ++i) std[i] = le[i];
+}
+// Choose the SystemUUID NVRAM byte layout based on how the original firmware
+// variable matched the original SMBIOS Type 1 UUID; default is EFI_GUID/raw LE
+// (SMBIOS raw layout), matching common firmware. Returns layout tag 1=raw,
+// 2=standard.
+static int uuid_prepare_nvram(const u8 *old_smbios, const u8 *old_nvram, u32 old_nvram_len,
+                              const u8 *new_smbios, int layout, u8 out[16]) {
+    int use_std = 0;
+    if (layout == 2) {
+        use_std = 1;
+    } else if (layout != 1 && old_smbios && old_nvram && old_nvram_len == 16) {
+        if (mem_cmp(old_nvram, old_smbios, 16) == 0) {
+            use_std = 0;
+        } else {
+            u8 std_old[16];
+            uuid_le_to_std_bytes(old_smbios, std_old);
+            if (mem_cmp(old_nvram, std_old, 16) == 0) use_std = 1;
+        }
+    }
+    if (use_std) {
+        uuid_le_to_std_bytes(new_smbios, out);
+        return 2;
+    }
+    mem_copy(out, new_smbios, 16);
+    return 1;
+}
+static int hex16_parse(const char *s, u32 n, u8 out[16]) {
+    if (n != 32) return 0;
+    for (u32 i = 0; i < 16; ++i) {
+        int hi = hex_nibble(s[i * 2]), lo = hex_nibble(s[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return 0;
+        out[i] = (u8)((hi << 4) | lo);
+    }
+    return 1;
+}
 
 // ---------------------------------------------------------------------------
 // ACPI firmware table rewrite (RSDP / XSDT / RSDT / DSDT / SSDT / OEM tables,
@@ -1505,6 +1575,7 @@ static u8 g_cfg_raw[4096];
 static u8 g_cfg[2048];
 
 static u32 read_config_text(void) {
+    g_cfg_len = 0;
     u32 n = read_file(kCfgPath, g_cfg_raw, sizeof(g_cfg_raw));
     if (n == 0xFFFFFFFFu || n == 0) n = read_file(kLegacyCfgPath, g_cfg_raw, sizeof(g_cfg_raw));
     if (n == 0xFFFFFFFFu || n == 0) return 0xFFFFFFFFu;
@@ -1513,13 +1584,64 @@ static u32 read_config_text(void) {
         if (m > sizeof(g_cfg) - 1) m = sizeof(g_cfg) - 1;
         for (u32 i = 0; i < m; ++i) g_cfg[i] = (u8)(g_cfg_raw[4 + i] ^ kCfgKey[i % 16]);
         g_cfg[m] = 0;
+        g_cfg_len = m;
         return m;
     }
     u32 m = n;
     if (m > sizeof(g_cfg) - 1) m = sizeof(g_cfg) - 1;
     mem_copy(g_cfg, g_cfg_raw, m);
     g_cfg[m] = 0;
+    g_cfg_len = m;
     return m;
+}
+
+// Persist the original SystemUUID NVRAM value (or its absent state) into the
+// obfuscated config so probe/restore can put NVRAM back exactly. The original
+// bytes are never printed/logged and only stored XOR-obfuscated on the ESP.
+static int config_append_orig_nvram(const u8 *raw16, int absent, int layout) {
+    if (g_orig_nvram_valid || g_orig_nvram_absent) return 0;
+    static u8 plain[3072];
+    static u8 enc[3100];
+    u32 p = 0;
+    if (g_cfg_len > sizeof(plain) - 100) return 0;
+    mem_copy(plain, g_cfg, g_cfg_len);
+    p = g_cfg_len;
+    if (p > 0 && plain[p - 1] != '\n') {
+        plain[p++] = '\r'; plain[p++] = '\n';
+    }
+    static const char kKey[] = "orig_nvram=";
+    for (u32 i = 0; i < 11 && p < sizeof(plain) - 2; ++i) plain[p++] = (u8)kKey[i];
+    if (absent) {
+        static const char kAbs[] = "absent";
+        for (u32 i = 0; i < 6; ++i) plain[p++] = (u8)kAbs[i];
+    } else {
+        static const char H[] = "0123456789abcdef";
+        for (u32 i = 0; i < 16; ++i) {
+            plain[p++] = (u8)H[raw16[i] >> 4];
+            plain[p++] = (u8)H[raw16[i] & 0x0F];
+        }
+    }
+    plain[p++] = '\r'; plain[p++] = '\n';
+    static const char kLay[] = "orig_nvram_layout=";
+    for (u32 i = 0; i < 18 && p < sizeof(plain) - 4; ++i) plain[p++] = (u8)kLay[i];
+    plain[p++] = (u8)('0' + (layout == 2 ? 2 : 1));
+    plain[p++] = '\r'; plain[p++] = '\n';
+    if (p + 4 > sizeof(enc)) return 0;
+    enc[0] = 'O'; enc[1] = 'C'; enc[2] = 'F'; enc[3] = '1';
+    for (u32 i = 0; i < p; ++i) enc[4 + i] = (u8)(plain[i] ^ kCfgKey[i % 16]);
+    EFI_STATUS wr = write_file(kCfgPath, enc, p + 4);
+    if (wr == 0) {
+        if (absent) {
+            g_orig_nvram_absent = 1;
+            g_orig_nvram_layout = 1;
+        } else {
+            mem_copy(g_orig_nvram_raw, raw16, 16);
+            g_orig_nvram_valid = 1;
+            g_orig_nvram_layout = (u8)(layout == 2 ? 2 : 1);
+        }
+        return 1;
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1921,6 +2043,12 @@ static void load_config(char *mode, u32 modecap, char *seed, u32 seedcap) {
     g_acpi = 1;
     g_acpi_msdm = 1;
     g_acpi_pnp = 1;
+    g_nvram = 1;
+    g_orig_nvram_valid = 0;
+    g_orig_nvram_absent = 0;
+    g_orig_nvram_layout = 0;
+    g_orig_uuid_valid = 0;
+    g_derived_uuid_valid = 0;
     u32 n = read_config_text();
     if (n == 0xFFFFFFFFu || n == 0) return;
     g_cfg_found = 1;
@@ -1948,6 +2076,22 @@ static void load_config(char *mode, u32 modecap, char *seed, u32 seedcap) {
         else if (len > 5 && mem_cmp(g_cfg + s, "acpi=", 5) == 0) g_acpi = (parse_uint((const char *)(g_cfg + s + 5), len - 5) != 0) ? 1 : 0;
         else if (len > 10 && mem_cmp(g_cfg + s, "acpi_msdm=", 10) == 0) g_acpi_msdm = (parse_uint((const char *)(g_cfg + s + 10), len - 10) != 0) ? 1 : 0;
         else if (len > 9 && mem_cmp(g_cfg + s, "acpi_pnp=", 9) == 0) g_acpi_pnp = (parse_uint((const char *)(g_cfg + s + 9), len - 9) != 0) ? 1 : 0;
+        else if (len > 6 && mem_cmp(g_cfg + s, "nvram=", 6) == 0) g_nvram = (parse_uint((const char *)(g_cfg + s + 6), len - 6) != 0) ? 1 : 0;
+        else if (len > 11 && mem_cmp(g_cfg + s, "orig_nvram=", 11) == 0) {
+            const char *ov = (const char *)(g_cfg + s + 11);
+            u32 ol = len - 11;
+            if (ol == 6 && mem_cmp(ov, "absent", 6) == 0) {
+                g_orig_nvram_absent = 1;
+                g_orig_nvram_valid = 0;
+            } else if (hex16_parse(ov, ol, g_orig_nvram_raw)) {
+                g_orig_nvram_valid = 1;
+                g_orig_nvram_absent = 0;
+            }
+        }
+        else if (len > 18 && mem_cmp(g_cfg + s, "orig_nvram_layout=", 18) == 0) {
+            u32 lv = parse_uint((const char *)(g_cfg + s + 18), len - 18);
+            g_orig_nvram_layout = (u8)(lv == 2 ? 2 : (lv == 1 ? 1 : 0));
+        }
     }
 }
 
@@ -2161,6 +2305,12 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                     r_s("patch type=1 handle=0x"); r_hex(s->handle, 4);
                     r_s(" system-uuid: 16-byte value updated\r\n");
                     mem_copy(s->fmt + 0x08, raw16, 16);
+                    if (!g_orig_uuid_valid) {
+                        mem_copy(g_orig_uuid_raw, old16, 16);
+                        g_orig_uuid_valid = 1;
+                    }
+                    mem_copy(g_derived_uuid_raw, raw16, 16);
+                    g_derived_uuid_valid = 1;
                     record_uuid_tokens(old16, raw16);
                     *applied += 1;
                 } else {
@@ -2411,6 +2561,114 @@ static void build_eps2(const EPS *orig, u32 table_addr, u32 table_size, u16 nstr
 }
 
 // ---------------------------------------------------------------------------
+// SystemUUID NVRAM variable synchronization (SMBIOS Type 1 UUID cross-check)
+// ---------------------------------------------------------------------------
+static const u16 kNvramSystemUuid[] = L"SystemUUID";
+
+static int nvram_read_uuid(SYSTEM_TABLE *ST, u8 out[16], u32 *out_len, u32 *out_attrs) {
+    if (!ST || !ST->RuntimeServices) return -1;
+    RUNTIME_SERVICES *rt = (RUNTIME_SERVICES *)ST->RuntimeServices;
+    if (!rt->GetVariable) return -1;
+    u8 buf[64];
+    UINTN sz = sizeof(buf);
+    u32 attrs = 0;
+    EFI_STATUS st = rt->GetVariable((u16 *)kNvramSystemUuid, &gEfiGlobalVariableGuid,
+                                    &attrs, &sz, buf);
+    if (st != EFI_SUCCESS) return -2;
+    if (out_len) *out_len = (u32)sz;
+    if (out_attrs) *out_attrs = attrs;
+    if (sz >= 16 && out) mem_copy(out, buf, 16);
+    return 0;
+}
+
+static int nvram_write_uuid(SYSTEM_TABLE *ST, const u8 *raw16, u32 attrs) {
+    if (!ST || !ST->RuntimeServices) return -1;
+    RUNTIME_SERVICES *rt = (RUNTIME_SERVICES *)ST->RuntimeServices;
+    if (!rt->SetVariable) return -1;
+    if (!raw16) {
+        EFI_STATUS st = rt->SetVariable((u16 *)kNvramSystemUuid, &gEfiGlobalVariableGuid,
+                                        0, 0, 0);
+        return (st == EFI_SUCCESS) ? 0 : -2;
+    }
+    if (!attrs) attrs = 0x7u; // NV | BS | RT
+    EFI_STATUS st = rt->SetVariable((u16 *)kNvramSystemUuid, &gEfiGlobalVariableGuid,
+                                    attrs, 16, (void *)raw16);
+    return (st == EFI_SUCCESS) ? 0 : -2;
+}
+
+static void sync_system_uuid_nvram(SYSTEM_TABLE *ST, int is_patch) {
+    if (!g_nvram) { r_s("nvram_systemuuid=disabled by config\r\n"); return; }
+    u8 cur[16];
+    u32 cur_len = 0, cur_attrs = 0;
+    int cur_ok = (nvram_read_uuid(ST, cur, &cur_len, &cur_attrs) == 0);
+    if (is_patch) {
+        if (!g_derived_uuid_valid) {
+            r_s("nvram_systemuuid=skipped (UUID field not patched)\r\n");
+            return;
+        }
+        if (!g_orig_nvram_valid && !g_orig_nvram_absent) {
+            if (cur_ok && cur_len >= 16) {
+                int lay = 1;
+                if (g_orig_uuid_valid) {
+                    if (mem_cmp(cur, g_orig_uuid_raw, 16) == 0) lay = 1;
+                    else {
+                        u8 std_old[16];
+                        uuid_le_to_std_bytes(g_orig_uuid_raw, std_old);
+                        if (mem_cmp(cur, std_old, 16) == 0) lay = 2;
+                    }
+                }
+                if (config_append_orig_nvram(cur, 0, lay)) r_s("nvram_backup=saved\r\n");
+                else r_s("nvram_backup=save_failed\r\n");
+            } else {
+                if (config_append_orig_nvram(0, 1, 1)) r_s("nvram_backup=saved_absent\r\n");
+                else r_s("nvram_backup=save_failed\r\n");
+            }
+        }
+        u8 want[16];
+        uuid_prepare_nvram(g_orig_uuid_valid ? g_orig_uuid_raw : 0,
+                           (cur_ok && cur_len == 16) ? cur : 0,
+                           cur_ok ? cur_len : 0, g_derived_uuid_raw,
+                           g_orig_nvram_layout, want);
+        if (cur_ok && cur_len == 16 && mem_cmp(cur, want, 16) == 0) {
+            r_s("nvram_systemuuid=unchanged (matches derived SMBIOS UUID)\r\n");
+            return;
+        }
+        u32 attrs = cur_ok ? cur_attrs : 0x7u;
+        if (attrs == 0) attrs = 0x7u;
+        if (nvram_write_uuid(ST, want, attrs) != 0) {
+            r_s("nvram_systemuuid=write_failed (firmware variable read-only/protected)\r\n");
+            return;
+        }
+        u8 chk[16];
+        u32 cklen = 0;
+        if (nvram_read_uuid(ST, chk, &cklen, 0) == 0 && cklen >= 16 &&
+            mem_cmp(chk, want, 16) == 0)
+            r_s("nvram_systemuuid=updated+verified\r\n");
+        else
+            r_s("nvram_systemuuid=updated (verify readback unavailable)\r\n");
+        return;
+    }
+    if (!g_orig_nvram_valid && !g_orig_nvram_absent) {
+        r_s("nvram_systemuuid=unchanged (no restore backup)\r\n");
+        return;
+    }
+    if (g_orig_nvram_absent) {
+        if (!cur_ok) { r_s("nvram_systemuuid=restored_absent (already absent)\r\n"); return; }
+        if (nvram_write_uuid(ST, 0, 0) == 0) r_s("nvram_systemuuid=restored_absent\r\n");
+        else r_s("nvram_systemuuid=restore_failed (firmware variable protected)\r\n");
+        return;
+    }
+    if (cur_ok && cur_len == 16 && mem_cmp(cur, g_orig_nvram_raw, 16) == 0) {
+        r_s("nvram_systemuuid=original (unchanged)\r\n");
+        return;
+    }
+    u32 attrs = cur_ok ? cur_attrs : 0x7u;
+    if (attrs == 0) attrs = 0x7u;
+    if (nvram_write_uuid(ST, g_orig_nvram_raw, attrs) == 0) r_s("nvram_systemuuid=restored\r\n");
+    else r_s("nvram_systemuuid=restore_failed (firmware variable protected)\r\n");
+}
+
+// ---------------------------------------------------------------------------
 // ACPI config-table patch (copy-on-write namespace installed as new RSDP)
 // ---------------------------------------------------------------------------
 static void run_acpi_patch(SYSTEM_TABLE *ST, const char *seed) {
@@ -2510,7 +2768,7 @@ EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
     r_s("seed_present="); r_s(seed[0] ? "1" : "0"); r_s("\r\n");
     r_s("fields=0x"); r_hex((u64)g_fields, 2); r_s("\r\n");
     r_s("acpi="); r_dec((u64)g_acpi); r_s(" acpi_msdm="); r_dec((u64)g_acpi_msdm);
-    r_s(" acpi_pnp="); r_dec((u64)g_acpi_pnp); r_s("\r\n");
+    r_s(" acpi_pnp="); r_dec((u64)g_acpi_pnp); r_s(" nvram="); r_dec((u64)g_nvram); r_s("\r\n");
     r_s("chain="); r_s(g_chain ? "windows" : "skip"); r_s(" report="); r_dec((u64)g_report);
     r_s(" rawdump="); r_dec((u64)g_rawdump); r_s("\r\n");
     r_s("config_file="); r_s(g_cfg_found ? "found" : "missing (defaults used)"); r_s(" seed_valid="); r_s(seed_ok ? "1" : "0"); r_s("\r\n");
@@ -2685,7 +2943,11 @@ EFI_STATUS UefiMain(EFI_HANDLE ImageHandle, SYSTEM_TABLE *ST) {
         }
         if (!fail && is_patch) {
             run_acpi_patch(ST, seed);
+            sync_system_uuid_nvram(ST, 1);
         }
+    }
+    if (!is_patch && !is_copy) {
+        sync_system_uuid_nvram(ST, 0);
     }
 
     if (fail) r_s("result=FAILED (firmware tables left unchanged)\r\n");

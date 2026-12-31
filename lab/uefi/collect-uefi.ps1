@@ -44,16 +44,17 @@ try {
                 } else {
                     $text = [Text.Encoding]::ASCII.GetString($bytes)
                 }
-                $mode = ''; $seedPresent = $false; $reportVal = ''; $fields = ''; $acpi = ''
+                $mode = ''; $seedPresent = $false; $reportVal = ''; $fields = ''; $acpi = ''; $nvBackup = $false
                 foreach ($ln in ($text -split "`r?`n")) {
                     if ($ln -match '^mode=(.*)$') { $mode = $Matches[1].Trim() }
                     elseif ($ln -match '^seed=(.*)$') { $seedPresent = ($Matches[1].Trim().Length -gt 0) }
                     elseif ($ln -match '^report=(.*)$') { $reportVal = $Matches[1].Trim() }
                     elseif ($ln -match '^fields=(.*)$') { $fields = $Matches[1].Trim() }
                     elseif ($ln -match '^acpi=(.*)$') { $acpi = $Matches[1].Trim() }
+                    elseif ($ln -match '^orig_nvram=') { $nvBackup = $true }
                 }
                 Write-Output ("--- $f (ocf1=" + ($bytes.Length -ge 4 -and $bytes[0] -eq 0x4F) + ") ---")
-                Write-Output ('config: mode=' + $mode + ' seed_present=' + $seedPresent + ' fields=' + $(if ($fields) { $fields } else { 'default' }) + ' acpi=' + $(if ($acpi) { $acpi } else { 'default' }) + ' report=' + $reportVal)
+                Write-Output ('config: mode=' + $mode + ' seed_present=' + $seedPresent + ' fields=' + $(if ($fields) { $fields } else { 'default' }) + ' acpi=' + $(if ($acpi) { $acpi } else { 'default' }) + ' report=' + $reportVal + ' nvram_backup_present=' + $nvBackup)
                 Copy-Item -LiteralPath $p -Destination (Join-Path $outDir 'config.txt') -Force
             } else {
                 Write-Output ("--- $f ---")
