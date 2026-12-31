@@ -524,3 +524,29 @@ Bluetooth targets need per-surface resolvers and ABI decoders; TPM/PCI/firmware
 remain hardware-backed). Windows x64 WDK build/reproducibility and
 real-hardware validation for this prototype are pending; host decoder/plan/
 journal vectors pass normal + ASAN/UBSAN.
+
+**EAC-facing supplement (2026 research notes).** The runtime helper now also
+provides `OemCfgRuntimeWmiQueryAll` wrapping `IoWMIOpenBlock` +
+`IoWMIQueryAllData` + `ObDereferenceObject` (kernel WMI query helper; it does
+not intercept another driver's kernel WMI calls, which would need a
+PatchGuard-sensitive `ntoskrnl` hook or a flagged TCP/Nsi/NetIo provider
+filter), a seed-derived journaled SharedUserData `ProcessorFeatures` patch
+(kernel alias `0xFFFFF78000000274`, 64 bytes: defined PF indices 0..45 are
+preserved and only currently-unused trailing bytes 46..63 are derived 0/1 so
+the EAC 0x40-byte hash changes while `IsProcessorFeaturePresent` answers stay
+valid; exact restore on unload/restore-all; direct CPUID remains hardware), and
+`OemCfgRuntimeHookInstallExport` for fixed non-PatchGuard NDIS/GPU/SMBus driver
+query hooks. No unknown device filters are added on TCP/Nsi/NetIo (EAC flags
+them). Loader trace hardening now clears both KLDR `FullDllName` (`+0x48`) and
+`BaseDllName` (`+0x58`) and zeroes both name buffers before unload, so
+`MiRememberUnloadedDriver` skips the `MmUnloadedDrivers` entry and
+`MmLastUnloadedDriver`/list consistency stays intact; ETW/CI telemetry from
+loading the signed vulnerable helper and executable-pool/pool-tag scanning
+remain documented residuals (no ETW/CI/event-log/tamper erasure, no
+anti-forensics). EAC direct-registry reads: `SystemInformation`, `BIOS`,
+covered `Control\Class` values and `WindowsUpdate\SusClientId` are covered by
+the user-mode journaled layers; `HARDWARE\DEVICEMAP\Scsi\...\Logical Unit Id 0`
+`Identifier`/`SerialNumber` and `Windows Activation Technologies\AdminObject\
+Store\MachineId` are explicitly documented as not yet covered by V5.0.1 CfgCtl
+(see `docs/kernel-runtime-hooks.md`). Host vectors cover the ProcessorFeatures
+derivation; Windows validation still pending.

@@ -3445,6 +3445,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     OemCfgFilterReadSeed();
     OemCfgRuntimeInit();
+    if (OemCfgFilterSeedValid()) {
+        ULONG runtimeSeedLen = 0;
+        while (runtimeSeedLen < OEMCFG_SEED_MAX && g_Seed[runtimeSeedLen] != 0) {
+            runtimeSeedLen++;
+        }
+        (void)OemCfgRuntimeApplySharedUserDataFeatures(g_Seed, runtimeSeedLen);
+    }
 
     g_DriverObject = DriverObject;
     OemCfgFilterTrackerInit(&g_AttachTracker);

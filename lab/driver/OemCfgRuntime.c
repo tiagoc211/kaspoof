@@ -26,6 +26,7 @@
 
 #ifndef OEMCFG_HOST_TEST
 #include <ntddk.h>
+#include <wmistr.h>
 #define OEMCFG_RT_RANGE_START 0xFFFF800000000000ULL
 #endif
 
@@ -569,6 +570,75 @@ int OemCfgRuntimePatchRestoreBytes(OEMCFG_RUNTIME_PATCH *patch, oemcfg_u8 *targe
     return OEMCFG_RUNTIME_OK;
 }
 
+static oemcfg_u64 OemCfgRuntimeMix64(oemcfg_u64 z)
+{
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+int OemCfgRuntimeValidateProcessorFeatures(const oemcfg_u8 *features, oemcfg_u32 length)
+{
+    oemcfg_u32 i;
+    if (features == 0 || length != OEMCFG_RUNTIME_PROCESSOR_FEATURE_LEN) {
+        return OEMCFG_RUNTIME_ERR_INVALID;
+    }
+    for (i = 0; i < length; ++i) {
+        if (features[i] > 1u) return OEMCFG_RUNTIME_ERR_INVALID;
+    }
+    return OEMCFG_RUNTIME_OK;
+}
+
+/* Deterministically derive a seed-specific SharedUserData ProcessorFeatures
+ * image. Defined PF_* indices 0..45 are preserved byte-for-byte (their values
+ * are used by IsProcessorFeaturePresent); only the currently unused trailing
+ * 18 BOOLEAN bytes are derived 0/1 values, and at least one byte always
+ * differs from the original so the EAC hash over 0x40 bytes changes. */
+int OemCfgRuntimeDeriveProcessorFeatures(const oemcfg_u8 *orig, const char *seed,
+                                         oemcfg_u32 seed_len, oemcfg_u8 *out)
+{
+    static const char kDomain[] = "hwidlab/runtime/v1/processor-features:";
+    oemcfg_u64 state = 0xCBF29CE484222325ULL;
+    oemcfg_u32 i;
+    int same = 1;
+    int rc;
+
+    if (orig == 0 || seed == 0 || out == 0 || seed_len == 0 || seed_len > 63u) {
+        return OEMCFG_RUNTIME_ERR_INVALID;
+    }
+    rc = OemCfgRuntimeValidateProcessorFeatures(orig, OEMCFG_RUNTIME_PROCESSOR_FEATURE_LEN);
+    if (rc != OEMCFG_RUNTIME_OK) return rc;
+
+    for (i = 0; i < OEMCFG_RUNTIME_PROCESSOR_FEATURE_KNOWN; ++i) out[i] = orig[i];
+    for (i = 0; kDomain[i] != 0; ++i) {
+        state ^= (oemcfg_u64)(oemcfg_u8)kDomain[i];
+        state *= 0x100000001B3ULL;
+    }
+    for (i = 0; i < seed_len; ++i) {
+        state ^= (oemcfg_u64)(oemcfg_u8)seed[i];
+        state *= 0x100000001B3ULL;
+    }
+    for (i = OEMCFG_RUNTIME_PROCESSOR_FEATURE_KNOWN;
+         i < OEMCFG_RUNTIME_PROCESSOR_FEATURE_LEN; ++i) {
+        state ^= (oemcfg_u64)orig[i] + (oemcfg_u64)i * 0x9E3779B97F4A7C15ULL;
+        state *= 0x100000001B3ULL;
+        state ^= state >> 29;
+    }
+    for (i = OEMCFG_RUNTIME_PROCESSOR_FEATURE_KNOWN;
+         i < OEMCFG_RUNTIME_PROCESSOR_FEATURE_LEN; ++i) {
+        oemcfg_u64 z;
+        state += 0x9E3779B97F4A7C15ULL;
+        z = OemCfgRuntimeMix64(state);
+        out[i] = (oemcfg_u8)(z & 1ULL);
+    }
+    for (i = OEMCFG_RUNTIME_PROCESSOR_FEATURE_KNOWN;
+         i < OEMCFG_RUNTIME_PROCESSOR_FEATURE_LEN; ++i) {
+        if (out[i] != orig[i]) { same = 0; break; }
+    }
+    if (same) out[OEMCFG_RUNTIME_PROCESSOR_FEATURE_LEN - 1u] ^= 1u;
+    return OEMCFG_RUNTIME_OK;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Kernel-side implementation                                                */
 /* ------------------------------------------------------------------------- */
@@ -918,6 +988,99 @@ int OemCfgRuntimeDataPatchRestore(void *target)
     return rc;
 }
 
+void *OemCfgRuntimeSharedUserDataFeatures(void)
+{
+#if defined(_M_AMD64)
+    /* KUSER_SHARED_DATA kernel alias + ProcessorFeatures offset 0x274. */
+    return (void *)(ULONG_PTR)0xFFFFF78000000274ULL;
+#else
+    return NULL;
+#endif
+}
+
+int OemCfgRuntimeApplySharedUserDataFeatures(const char *seed, oemcfg_u32 seed_len)
+{
+#if defined(_M_AMD64)
+    oemcfg_u8 orig[OEMCFG_RUNTIME_PROCESSOR_FEATURE_LEN];
+    oemcfg_u8 repl[OEMCFG_RUNTIME_PROCESSOR_FEATURE_LEN];
+    void *addr = OemCfgRuntimeSharedUserDataFeatures();
+    int rc;
+    if (addr == NULL || seed == NULL || seed_len == 0 || seed_len > 63u) {
+        return OEMCFG_RUNTIME_ERR_INVALID;
+    }
+    rc = OemCfgRuntimeReadBytes(addr, orig, OEMCFG_RUNTIME_PROCESSOR_FEATURE_LEN);
+    if (rc != OEMCFG_RUNTIME_OK) {
+        g_RuntimeStats.last_status = (oemcfg_u32)(oemcfg_i32)rc;
+        return rc;
+    }
+    rc = OemCfgRuntimeDeriveProcessorFeatures(orig, seed, seed_len, repl);
+    if (rc != OEMCFG_RUNTIME_OK) {
+        g_RuntimeStats.last_status = (oemcfg_u32)(oemcfg_i32)rc;
+        return rc;
+    }
+    return OemCfgRuntimeDataPatchApply(addr, repl, orig,
+                                       OEMCFG_RUNTIME_PROCESSOR_FEATURE_LEN,
+                                       OEMCFG_RUNTIME_PATCH_REQUIRE_EXPECTED);
+#else
+    UNREFERENCED_PARAMETER(seed);
+    UNREFERENCED_PARAMETER(seed_len);
+    g_RuntimeStats.last_status = (oemcfg_u32)(oemcfg_i32)OEMCFG_RUNTIME_ERR_UNSUPPORTED;
+    return OEMCFG_RUNTIME_ERR_UNSUPPORTED;
+#endif
+}
+
+int OemCfgRuntimeRestoreSharedUserDataFeatures(void)
+{
+#if defined(_M_AMD64)
+    return OemCfgRuntimeDataPatchRestore(OemCfgRuntimeSharedUserDataFeatures());
+#else
+    return OEMCFG_RUNTIME_ERR_UNSUPPORTED;
+#endif
+}
+
+/* Kernel WMI query helper (IoWMIOpenBlock + IoWMIQueryAllData). This can read
+ * kernel WMI data blocks for diagnostics/fixed transformations; it does NOT
+ * intercept another driver's separate IoWMIQueryAllData calls (that would need
+ * a PatchGuard-sensitive ntoskrnl hook or a provider device filter, which EAC
+ * flags on TCP/Nsi/NetIo). */
+int OemCfgRuntimeWmiQueryAll(const void *class_guid, void *out_buffer,
+                             oemcfg_u32 in_size, oemcfg_u32 *out_size)
+{
+#if defined(_M_AMD64) || defined(_M_ARM64)
+    PVOID block = NULL;
+    NTSTATUS status;
+    ULONG size;
+    if (class_guid == NULL || out_size == NULL) return OEMCFG_RUNTIME_ERR_INVALID;
+    *out_size = 0;
+    status = IoWMIOpenBlock((LPCGUID)class_guid, WMIGUID_QUERY, &block);
+    if (!NT_SUCCESS(status) || block == NULL) {
+        g_RuntimeStats.last_status = (oemcfg_u32)(oemcfg_i32)OEMCFG_RUNTIME_ERR_WMI;
+        return OEMCFG_RUNTIME_ERR_WMI;
+    }
+    size = (ULONG)in_size;
+    status = IoWMIQueryAllData(block, &size, out_buffer);
+    ObDereferenceObject(block);
+    if (NT_SUCCESS(status)) {
+        *out_size = (oemcfg_u32)size;
+        g_RuntimeStats.last_status = (oemcfg_u32)OEMCFG_RUNTIME_OK;
+        return OEMCFG_RUNTIME_OK;
+    }
+    if (status == STATUS_BUFFER_TOO_SMALL) {
+        *out_size = (oemcfg_u32)size;
+        g_RuntimeStats.last_status = (oemcfg_u32)(oemcfg_i32)OEMCFG_RUNTIME_ERR_BOUNDS;
+        return OEMCFG_RUNTIME_ERR_BOUNDS;
+    }
+    g_RuntimeStats.last_status = (oemcfg_u32)(oemcfg_i32)OEMCFG_RUNTIME_ERR_WMI;
+    return OEMCFG_RUNTIME_ERR_WMI;
+#else
+    UNREFERENCED_PARAMETER(class_guid);
+    UNREFERENCED_PARAMETER(out_buffer);
+    UNREFERENCED_PARAMETER(in_size);
+    UNREFERENCED_PARAMETER(out_size);
+    return OEMCFG_RUNTIME_ERR_UNSUPPORTED;
+#endif
+}
+
 int OemCfgRuntimeRestoreAll(void)
 {
     oemcfg_u32 i;
@@ -1082,6 +1245,21 @@ void *OemCfgRuntimeResolveExport(const char *module_leaf, const char *export_nam
     }
     ExFreePoolWithTag(mods, 'rtHO');
     return result;
+}
+
+int OemCfgRuntimeHookInstallExport(const char *module_leaf, const char *export_name,
+                                   void *detour, void **out_trampoline)
+{
+    void *target;
+    if (module_leaf == NULL || export_name == NULL || detour == NULL) {
+        return OEMCFG_RUNTIME_ERR_INVALID;
+    }
+    target = OemCfgRuntimeResolveExport(module_leaf, export_name);
+    if (target == NULL) {
+        g_RuntimeStats.last_status = (oemcfg_u32)(oemcfg_i32)OEMCFG_RUNTIME_ERR_NOTFOUND;
+        return OEMCFG_RUNTIME_ERR_NOTFOUND;
+    }
+    return OemCfgRuntimeHookInstall(target, detour, out_trampoline);
 }
 
 /* Private self-test bodies (never exported/targeted by other code). */

@@ -1345,3 +1345,21 @@ validated in the same combined cycle (see below).
     identities remain hardware/firmware/server-backed.
 - [ ] Windows x64 WDK compile/reproducibility and real-hardware validation for
   this prototype: pending (host-only worktree; not run on VM/relay/DESKTOP).
+
+- [x] Supplemental EAC-facing helper/research accounting (post-5.0.1 layer):
+  kernel WMI query wrapper (`IoWMIOpenBlock`/`IoWMIQueryAllData`), seed-derived
+  journaled `SharedUserData+0x274` `ProcessorFeatures` patch preserving defined
+  PF indices `0..45` (only unused trailing bytes `46..63` derived; exact
+  restore; CPUID still hardware), `OemCfgRuntimeHookInstallExport` for fixed
+  non-PG NDIS/GPU/SMBus hooks, and loader unloaded-driver trace hardening
+  (`FullDllName`/`BaseDllName` clear + buffer scrub so `MmUnloadedDrivers` is
+  skipped and `MmLastUnloadedDriver`/list consistency is preserved).
+- [ ] EAC kernel-derived residuals documented in `docs/kernel-runtime-hooks.md`:
+  direct kernel WMI interception needs `ntoskrnl` PatchGuard-sensitive hook or
+  signed provider (TCP/Nsi/NetIo unknown filters flagged); ETW/CI/
+  `PiDDBCacheTable`/`MmUnloadedDrivers`/`MmLastUnloadedDriver`/pool-tag scanning
+  residuals; direct registry reads (`DeviceMap\Scsi` Identifier/SerialNumber
+  and WAT `AdminObject\Store\MachineId` not yet covered by V5.0.1 CfgCtl,
+  needs journaled registry layer); direct CPUID, NDIS/GPU/SMBus hardware/
+  vendor paths, and complete coverage require hypervisor/signed driver/
+  firmware.

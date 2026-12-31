@@ -43,8 +43,18 @@ typedef long long          oemcfg_i64;
 #define OEMCFG_RUNTIME_ERR_EMPTY       (-7)
 #define OEMCFG_RUNTIME_ERR_FAULT       (-8)
 #define OEMCFG_RUNTIME_ERR_SELFTEST    (-9)
+#define OEMCFG_RUNTIME_ERR_WMI         (-10)
+#define OEMCFG_RUNTIME_ERR_NOTFOUND    (-11)
 
 #define OEMCFG_RUNTIME_PATCH_REQUIRE_EXPECTED 1u
+
+/* SharedUserData (KUSER_SHARED_DATA) ProcessorFeatures: 0x40 BOOLEAN bytes at
+ * fixed user offset 0x274 (kernel alias x64 0xFFFFF78000000274). Known PF_*
+ * indices 0..45 are semantically significant to IsProcessorFeaturePresent;
+ * only the currently-unused trailing 18 bytes (46..63) are derived so the
+ * EAC kernel hash changes without changing defined feature answers. */
+#define OEMCFG_RUNTIME_PROCESSOR_FEATURE_LEN 64u
+#define OEMCFG_RUNTIME_PROCESSOR_FEATURE_KNOWN 46u
 
 #define OEMCFG_RUNTIME_INSN_RIPREL    0x1u
 #define OEMCFG_RUNTIME_INSN_CONTROL   0x2u
@@ -116,6 +126,9 @@ int OemCfgRuntimePatchPrepare(OEMCFG_RUNTIME_PATCH *patch, const oemcfg_u8 *targ
                               const oemcfg_u8 *replacement, const oemcfg_u8 *expected,
                               oemcfg_u32 length, oemcfg_u32 flags);
 int OemCfgRuntimePatchRestoreBytes(OEMCFG_RUNTIME_PATCH *patch, oemcfg_u8 *target);
+int OemCfgRuntimeValidateProcessorFeatures(const oemcfg_u8 *features, oemcfg_u32 length);
+int OemCfgRuntimeDeriveProcessorFeatures(const oemcfg_u8 *orig, const char *seed,
+                                         oemcfg_u32 seed_len, oemcfg_u8 *out);
 
 /* Kernel API (compiled into OemCfgFilter.sys). */
 void OemCfgRuntimeInit(void);
@@ -129,5 +142,12 @@ int OemCfgRuntimeDataPatchApply(void *target, const void *replacement,
                                 const void *expected, oemcfg_u32 length,
                                 oemcfg_u32 flags);
 int OemCfgRuntimeDataPatchRestore(void *target);
+void *OemCfgRuntimeSharedUserDataFeatures(void);
+int OemCfgRuntimeApplySharedUserDataFeatures(const char *seed, oemcfg_u32 seed_len);
+int OemCfgRuntimeRestoreSharedUserDataFeatures(void);
+int OemCfgRuntimeWmiQueryAll(const void *class_guid, void *out_buffer,
+                             oemcfg_u32 in_size, oemcfg_u32 *out_size);
+int OemCfgRuntimeHookInstallExport(const char *module_leaf, const char *export_name,
+                                   void *detour, void **out_trampoline);
 
 #endif /* OEMCFG_RUNTIME_H */

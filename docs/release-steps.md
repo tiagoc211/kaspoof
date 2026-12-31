@@ -632,3 +632,25 @@ source/build/loader/stats/consistency/docs contract checks; full host pytest
 suite passes. Windows x64 WDK build, reproducibility and real-hardware
 validation of this layer remain pending (not run in the isolated host worktree;
 no VM/relay/DESKTOP state touched).
+
+**Supplemental EAC-facing coverage in the kernel runtime helper layer:**
+`OemCfgRuntime.c/.h` adds `OemCfgRuntimeWmiQueryAll` (`IoWMIOpenBlock` /
+`IoWMIQueryAllData` / `ObDereferenceObject` query helper, not interception),
+seed-derived journaled `SharedUserData+0x274` 64-byte `ProcessorFeatures`
+patching (preserves defined PF indices 0..45 and 0/1 shape, derives unused
+bytes 46..63 so the EAC kernel hash changes; auto-applied on x64 when seed is
+valid; exact restore via unload/restore-all; direct CPUID remains hardware),
+and `OemCfgRuntimeHookInstallExport` for fixed non-PatchGuard NDIS/GPU/SMBus
+query hooks. `OemCfgLoader` trace scrub now clears both `FullDllName` (`+0x48`)
+and `BaseDllName` (`+0x58`) plus zeroes both name buffers before unload, so
+`MiRememberUnloadedDriver` skips the `MmUnloadedDrivers` entry while
+`MmLastUnloadedDriver` list consistency stays intact. No unknown TCP/Nsi/NetIo
+device filters are added (EAC flags them); ETW/CI/pool-scan/executable-pool
+driver-load residuals remain (no anti-forensics/tamper/event-log erasure).
+EAC direct-registry paths are accounted for in `docs/kernel-runtime-hooks.md`:
+covered values are journaled by CfgCtl/netcfg; `DeviceMap\Scsi` Identifier/
+SerialNumber and WAT `AdminObject\Store\MachineId` are documented as
+uncovered V5.0.1 registry gaps for the follow-up user-mode registry workstream.
+Host vectors updated (`tests/test_kernel_runtime_vectors.c` normal + ASAN/UBSAN,
+contract tests); Windows x64 WDK/reproducibility/hardware validation for this
+supplement remains pending.

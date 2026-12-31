@@ -243,6 +243,50 @@ static void test_data_patch_journal(void)
           memcmp(target, original, 8) == 0, "restore detects already-original");
 }
 
+static void test_processor_features(void)
+{
+    oemcfg_u8 base[64], derived[64], derived2[64], other[64], bad[64];
+    oemcfg_u32 i;
+
+    for (i = 0; i < 64; ++i) base[i] = (i < 46u) ? (oemcfg_u8)((i * 7u + 3u) & 1u) : 0u;
+    CHECK(OemCfgRuntimeValidateProcessorFeatures(base, 64) == 0, "features validate");
+    CHECK(OemCfgRuntimeValidateProcessorFeatures(base, 63) ==
+          OEMCFG_RUNTIME_ERR_INVALID, "features length rejected");
+    memcpy(bad, base, 64);
+    bad[10] = 2u;
+    CHECK(OemCfgRuntimeValidateProcessorFeatures(bad, 64) ==
+          OEMCFG_RUNTIME_ERR_INVALID, "features non-boolean rejected");
+
+    CHECK(OemCfgRuntimeDeriveProcessorFeatures(base, "test-seed", 9, derived) == 0,
+          "features derive");
+    for (i = 0; i < 46; ++i) {
+        CHECK(derived[i] == base[i], "known processor feature preserved");
+    }
+    for (i = 46; i < 64; ++i) {
+        CHECK(derived[i] <= 1u, "derived processor feature boolean");
+    }
+    CHECK(memcmp(derived, base, 64) != 0, "derived features differ from original");
+    CHECK(OemCfgRuntimeDeriveProcessorFeatures(base, "test-seed", 9, derived2) == 0 &&
+          memcmp(derived, derived2, 64) == 0, "features deterministic");
+    CHECK(OemCfgRuntimeDeriveProcessorFeatures(base, "other-seed", 10, other) == 0 &&
+          memcmp(derived, other, 64) != 0, "features seed separated");
+
+    memset(base, 0, 64);
+    for (i = 0; i < 46; ++i) base[i] = (oemcfg_u8)(i & 1u);
+    CHECK(OemCfgRuntimeDeriveProcessorFeatures(base, "s", 1, derived) == 0 &&
+          memcmp(derived, base, 64) != 0, "all-zero tail still changes");
+    CHECK(OemCfgRuntimeDeriveProcessorFeatures(NULL, "s", 1, derived) ==
+          OEMCFG_RUNTIME_ERR_INVALID, "null orig rejected");
+    CHECK(OemCfgRuntimeDeriveProcessorFeatures(base, NULL, 1, derived) ==
+          OEMCFG_RUNTIME_ERR_INVALID, "null seed rejected");
+    CHECK(OemCfgRuntimeDeriveProcessorFeatures(base, "s", 0, derived) ==
+          OEMCFG_RUNTIME_ERR_INVALID, "empty seed rejected");
+    CHECK(OemCfgRuntimeDeriveProcessorFeatures(base, "s", 64, derived) ==
+          OEMCFG_RUNTIME_ERR_INVALID, "overlong seed rejected");
+    CHECK(OemCfgRuntimeDeriveProcessorFeatures(base, "s", 1, NULL) ==
+          OEMCFG_RUNTIME_ERR_INVALID, "null out rejected");
+}
+
 int main(void)
 {
     test_x64_decoder();
@@ -250,6 +294,7 @@ int main(void)
     test_hook_plan_abs14_and_relocation();
     test_hook_plan_rejects();
     test_data_patch_journal();
+    test_processor_features();
     if (failures != 0) {
         fprintf(stderr, "%d kernel runtime vector(s) failed\n", failures);
         return 1;
