@@ -413,6 +413,22 @@ function Get-HvciVbsEffectiveState {
     } catch { }
     return $r
 }
+function Get-AttestationSummary($tpmState) {
+    $r = @{ secure_boot = 'unknown'; tpm2 = $false; tpm_present = $false; vbs = 'unknown'; hvci = $false; iommu = 'unverified_firmware' }
+    try { $r.secure_boot = [string](Confirm-SecureBootUEFI -ErrorAction Stop) } catch { }
+    if ($null -ne $tpmState) {
+        $r.tpm_present = [bool]$tpmState.present
+        $r.tpm2 = ([bool]$tpmState.present -and [bool]$tpmState.ready)
+    }
+    try {
+        $dg = Get-HvciVbsEffectiveState
+        if ($dg.known) {
+            $r.vbs = [string]$dg.vbs
+            $r.hvci = [bool]$dg.hvci
+        }
+    } catch { }
+    return $r
+}
 function Test-SecurityRegNonZero($Value) {
     if ($null -eq $Value) { return $false }
     $s = ([string]$Value).Trim()
@@ -1063,6 +1079,8 @@ function Get-StatusReport {
     $tpmCache = Get-TpmCacheInfo
     $tpmHideTxt = if ($smb -and [string]$smb.tpm -eq 'hide') { 'true' } else { 'false' }
     $L.Add('tpm      : present=' + $tpmState.present + ' ready=' + $tpmState.ready + ' off=' + $tpmState.off + ' ek_cert_cache_entries=' + $tpmCache.certEntries + ' ekpub_present=' + $tpmCache.ekPubPresent + ' admin_cache_entries=' + $tpmCache.adminCacheEntries + ' measured_logs=' + $tpmCache.measuredLogs + ' uefi_hide=' + $tpmHideTxt + ' (registry/measured-log caches: scrub-net re-scrubs; hardware EK/TBS residual unless UEFI hide or firmware TPM off)')
+    $att = Get-AttestationSummary $tpmState
+    $L.Add('attest   : secure_boot=' + $att.secure_boot + ' tpm2=' + $att.tpm2 + ' vbs=' + $att.vbs + ' hvci=' + $att.hvci + ' iommu=' + $att.iommu + ' tpm2_and_secure_boot_met=' + (($att.secure_boot -eq 'True') -and [bool]$att.tpm2) + ' (EAC/FACEIT/Ricochet/ACE require TPM2+Secure Boot; Vanguard/EA may require IOMMU/VBS/HVCI; kaspoof needs Secure Boot OFF and optionally hides TPM via -HideTpm; hardware/attestation requirements are not spoofed)')
     $L.Add('')
 
     $L.Add('=== CURRENT VIEW (derived values) ===')
@@ -1994,6 +2012,8 @@ function Invoke-Preflight {
     $L.Add('cfgctl_journal=' + (Test-Path -LiteralPath $HwidJournal))
     $tpmPre = Get-TpmStateInfo
     $L.Add('tpm_present=' + $tpmPre.present + ' tpm_ready=' + $tpmPre.ready + ' tpm_off=' + $tpmPre.off + ' tpm_probe=' + $tpmPre.probe)
+    $attPre = Get-AttestationSummary $tpmPre
+    $L.Add('attest_secure_boot=' + $attPre.secure_boot + ' attest_tpm2=' + $attPre.tpm2 + ' attest_vbs=' + $attPre.vbs + ' attest_hvci=' + $attPre.hvci + ' attest_iommu=' + $attPre.iommu + ' anti_cheat_requirements_note=EAC/FACEIT/Ricochet/ACE_need_TPM2+SecureBoot;Vanguard/EA_may_need_IOMMU/VBS/HVCI;not_spoofed')
     $L.Add('procctl_present=' + (Test-Path -LiteralPath $ProcCtl))
     $L.Add('procctl_journal=' + (Test-Path -LiteralPath $ProcJournal))
     $L.Add('mac_journal=' + (Test-Path -LiteralPath $MacJournal))
@@ -2155,6 +2175,7 @@ function Get-StatusJson {
         state = $state.Trim()
         missing = $missing
         smbios = @{ mode = $(if ($smb) { $smb.mode } else { '' }); seed = $(if ($smb) { [string]$smb.seed } else { '' }); tpm = $(if ($smb) { [string]$smb.tpm } else { '' }) }
+        attest = (Get-AttestationSummary (Get-TpmStateInfo))
         disk = @{ loaded = (Get-DiskDriverInfo).loaded; seed = (Get-DiskSeed); loader_present = (Test-Path -LiteralPath $DiskLoader) }
         cfgctl = @{ journal = (Test-Path -LiteralPath $HwidJournal); seed = (Get-HwidctlSeed) }
         procctl = @{ present = (Test-Path -LiteralPath $ProcCtl); journal = $procInfo.exists; records = $procInfo.records; error = $procInfo.error }

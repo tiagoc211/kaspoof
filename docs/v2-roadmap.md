@@ -130,12 +130,23 @@ Host-side implementation integrated into `lab/uefi/OemCfgUefi.c`,
   BitLocker-guarded, default off) builds a relocated ACPI XSDT/RSDT copy
   without TPM2/TCPA entries (checksums/RSDP updated, fail-safe) and drops
   SMBIOS Type 43 from the patched copy; restore/probe boot restores visibility.
-  Consistency/audit/status report counts/booleans only. Hardware-rooted EK/NV
-  EK cert/AIK/SRK/owner-auth/real PCR/direct TPM-TBS-TPM2-NCrypt challenges
-  remain residual while TPM is enabled and unhidden; Hello NGC containers,
-  BitLocker keys, root CA stores and locked event logs untouched. Real-hardware
-  validation of `tpm=hide`/Admin/measured-log paths pending; host pytest + UEFI
-  vectors cover them.
+  Consistency/audit/status report counts/booleans only, including read-only
+  HWID-Privacy-style inventory (TPM state/manufacturer/fw/spec presence, live
+  EK public-key/cert counts, EKPub SHA-8 cache prefix, Admin SRKPub/
+  WindowsAIKPub/PlatformQuoteKeys/IntermediateCA presence) without raw keys/
+  cert serials/thumbprints/issuers. No fabricated EK/cert chain is ever
+  substituted, so key/cert mismatch detection stays honest. Firmware NVRAM EK
+  cert copy is a hardware residual (safe rewrite needs platform/owner-auth
+  TPM2 NV commands; mitigated only by UEFI `tpm=hide`/firmware TPM-off).
+  Hardware-rooted EK/NV EK cert/AIK/SRK/owner-auth/real PCR/direct
+  TPM-TBS-TPM2-NCrypt challenges (incl. FACEIT EK SHA-256) remain residual
+  while TPM is enabled and unhidden; Hello NGC containers, BitLocker keys,
+  root CA stores and locked event logs untouched. Anti-cheat requirements are
+  flagged honestly: EAC/FACEIT/Ricochet/ACE require TPM2 + Secure Boot;
+  Vanguard/EA may require IOMMU/VBS/HVCI; kaspoof needs Secure Boot OFF and
+  clears VBS/HVCI/blocklist, so these are not met/spoofed by design.
+  Real-hardware validation of `tpm=hide`/Admin/measured-log paths pending;
+  host pytest + UEFI vectors cover them.
 - Host tests/contracts updated for `5.0.1`; artifacts and hashes are in
   `runs/release-5.0.1/SHA256SUMS.txt` (not pushed). Full V5 hardware E2E
   remains pending until the laptop is re-baselined/reimaged.
@@ -1187,7 +1198,10 @@ validated in the same combined cycle (see below).
   containers/BitLocker keys/owner-auth/root CA stores/live event logs are
   deliberately untouched). Windows may repopulate caches/logs between task
   ticks; disabling TPM in BIOS/UEFI firmware remains the persistent complete
-  mitigation.
+  mitigation. The firmware NVRAM EK certificate copy, hardware EK/Windows AIK/
+  SRK private material and FACEIT's hardware EK SHA-256 remain hardware-rooted
+  unless TPM is hidden/disabled; Secure Boot/TPM2/VBS/HVCI/IOMMU anti-cheat
+  requirements are never spoofed and are reported honestly as booleans.
 - [ ] CPUID / `Win32_Processor.ProcessorId` / CPU vendor-family-model-stepping,
   core/clock/cache specs, actual microcode revision (4.5.15 only derives
   cosmetic `ProcessorNameString` + microcode registry caches; full CPUID/MSR

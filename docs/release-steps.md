@@ -61,7 +61,11 @@ V3 BYOVD prerequisites (x64):
   SMBIOS Type 43 on the patched copy; restore/probe boot restores TPM
   visibility. If TPM stays enabled and unhidden, registry/log caches are
   scrubbed and re-scrubbed after boot, but direct TPM/TBS/TPM2 quote/credential
-  or EK challenges still answer from hardware (documented residual).
+  or EK challenges still answer from hardware (documented residual). Modern
+  EAC/FACEIT/Ricochet/ACE require TPM 2.0 + Secure Boot (FACEIT sends EK
+  SHA-256); Vanguard/EA may require IOMMU/VBS/HVCI. kaspoof requires Secure
+  Boot OFF and clears VBS/HVCI/blocklist, so those hardware attestation
+  requirements are flagged honestly and not spoofed.
 
 1. Run `kaspoof-Setup-<version>.exe` as administrator.
    - Copies files to `C:\OemCfgLab` + `C:\ProgramData\OemCfg` including the
@@ -323,6 +327,24 @@ hardware validation pending):**
   reports the same counts/booleans; kaspoof status/preflight/JSON include
   Admin cache/measured-log counts and UEFI `tpm=hide` state; docs cover TPM-on
   vs TPM-off behavior and honest hardware-rooted residuals.
+- [x] HWID-Privacy / FACEIT / anti-cheat inventory coverage: read-only local
+  TPM inventory reports booleans/counts only (TPM state, manufacturer/version/
+  spec presence, live EK public key/cert counts via
+  `Get-TpmEndorsementKeyInfo`, cached EKPub SHA-8 prefix, Admin SRKPub/
+  WindowsAIKPub/PlatformQuoteKeys/IntermediateCA presence, measured logs;
+  never raw public keys/cert serials/thumbprints/issuers). The tool never
+  fabricates or substitutes an EK/cert chain (only removes caches or hides
+  the device), so EK key/cert mismatch or fabricated-chain detection stays
+  unambiguous. The firmware NVRAM EK certificate copy cannot be rewritten
+  safely without platform/owner-auth TPM2 NV commands and destructive state
+  change; it remains a documented hardware/firmware residual mitigated only
+  by UEFI `tpm=hide` or BIOS firmware TPM-off. Status/audit/consistency also
+  flag anti-cheat requirements honestly: modern EAC/FACEIT/Ricochet/ACE require
+  TPM 2.0 + Secure Boot and FACEIT sends the hardware EK SHA-256; Vanguard/EA
+  may require IOMMU/VBS/HVCI. kaspoof requires Secure Boot OFF and clears
+  VBS/HVCI/blocklist (and optionally hides TPM), so those hardware/firmware
+  attestation requirements are not met/spoofed by design (reported as
+  booleans only, no bypass).
 - [x] Host tests: `PYTHONPATH=src python3 -m pytest -q` passes with new
   TPM-attestation contract tests and expanded UEFI ACPI/SMBIOS vectors; CfgCtl
   selftest source covers Admin path/value/tree allow-lists, measured-log file
@@ -330,13 +352,15 @@ hardware validation pending):**
 - [ ] Windows build + real-hardware validation of UEFI `tpm=hide` and Admin/
   measured-log scrub/restore remaining pending (DESKTOP/VM untouched by this
   host-side layer; validate on re-baselined LAPTOP). Residual while TPM is
-  enabled and not hidden: hardware EK key pair/NV EK cert, AIK/SRK private
-  keys/owner/auth state, live PCR/measured-boot values and direct
-  TPM/TBS/TPM2/NCrypt quote/credential/EK challenges; Windows Hello NGC
-  credential containers and BitLocker keys are deliberately untouched; live
-  TPM event-log `.evtx` files/WMI repository are not rewritten; Windows may
-  repopulate caches/logs between task ticks; firmware raw SMBIOS/ACPI tables
-  stay original until reboot (UEFI changes are volatile per boot).
+  enabled and not hidden: hardware EK key pair/NV EK cert + firmware NVRAM EK
+  copy/Windows AIK/SRK private keys/owner/auth state, live PCR/measured-boot
+  values and direct TPM/TBS/TPM2/NCrypt quote/credential/EK challenges (FACEIT
+  EK SHA-256 and hardware attestation remain hardware-rooted); Windows Hello
+  NGC credential containers and BitLocker keys are deliberately untouched;
+  live TPM event-log `.evtx` files/WMI repository are not rewritten; Windows
+  may repopulate caches/logs between task ticks; firmware raw SMBIOS/ACPI
+  tables stay original until reboot (UEFI changes are volatile per boot).
+  Secure Boot/TPM2/VBS/HVCI/IOMMU anti-cheat requirements are not spoofed.
 
 ## V5.0.0 release notes and validation status
 

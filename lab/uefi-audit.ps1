@@ -478,8 +478,10 @@ if ($ms) {
 } else { Write-Output 'msoemcfg.cache absent' }
 
 # ACPI tables (signatures/lengths/hashes only; no raw OEM IDs or MSDM key)
-Write-Output ("acpi=" + [UefiAudit]::AcpiTables())
+$acpiStr = [UefiAudit]::AcpiTables()
+Write-Output ("acpi=" + $acpiStr)
 Write-Output ("acpi.detail=" + [UefiAudit]::AcpiDetail())
+Write-Output ("acpi.flags=tpm2_present:" + [bool]($acpiStr -match '(^|,)TPM2:') + ",tcpa_present:" + [bool]($acpiStr -match '(^|,)TCPA:') + ",dmar_present:" + [bool]($acpiStr -match '(^|,)DMAR:') + ",ivrs_present:" + [bool]($acpiStr -match '(^|,)IVRS:') + ",note:IOMMU/DMA-protection also requires firmware setting")
 [void][UefiAudit]::EnablePriv()
 $wmiUuid = ''
 try { $wmiUuid = [string](Get-CimInstance Win32_ComputerSystemProduct -ErrorAction SilentlyContinue).UUID } catch { }
@@ -491,9 +493,13 @@ try {
     $tpmEnd = 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Endorsement'
     $tpmAdmin = 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Admin'
     $tpmPresent = $false; $tpmReady = $false; $tpmProbe = 'unavailable'
+    $tpmMfg = $false; $tpmFw = $false; $tpmSpec = $false
     try {
         $t = Get-Tpm -ErrorAction Stop
         $tpmPresent = [bool]$t.TpmPresent; $tpmReady = [bool]$t.TpmReady; $tpmProbe = 'get-tpm'
+        $tpmMfg = -not [string]::IsNullOrWhiteSpace([string]$t.ManufacturerIdTxt)
+        $tpmFw = -not [string]::IsNullOrWhiteSpace([string]$t.ManufacturerVersion)
+        $tpmSpec = -not [string]::IsNullOrWhiteSpace([string]$t.SpecVersion)
     } catch {
         try {
             $wt = Get-CimInstance -Namespace 'root\cimv2\security\microsofttpm' -ClassName Win32_Tpm -ErrorAction Stop
@@ -541,8 +547,17 @@ try {
         }
     } catch { }
     if ($ekPub -and $liveEkPresent -and $ekPubSha8 -ne 'absent' -and $liveEkSha -ne 'absent' -and $ekPubSha8 -eq $liveEkSha) { $cacheMatchesLive = $true }
-    Write-Output ("tpm=present:" + $tpmPresent + ",ready:" + $tpmReady + ",off:" + ((-not $tpmPresent) -or (-not $tpmReady)) + ",probe:" + $tpmProbe + ",ek_cert_cache:" + $ekCert + ",ek_cert_cache_ecc:" + $ekCertEcc + ",ekpub_present:" + $ekPub + ",ekpub_sha:" + $ekPubSha8)
     Write-Output ("tpm.ek_cache_vs_live cache_present=" + $ekPub + " live_present=" + $liveEkPresent + " cache_matches_live=" + $cacheMatchesLive + " cache_sha=" + $ekPubSha8 + " live_sha=" + $liveEkSha)
+    $ekLiveProbe = 'unavailable'; $ekLivePub = $false; $ekLiveMfgCerts = 0; $ekLiveAddCerts = 0
+    try {
+        $eki = Get-TpmEndorsementKeyInfo -ErrorAction Stop
+        if ($null -ne $eki) {
+            $ekLiveProbe = 'get-tpmendorsementkeyinfo'
+            $ekLivePub = ($null -ne $eki.PublicKey)
+            if ($null -ne $eki.ManufacturerCertificates) { $ekLiveMfgCerts = @($eki.ManufacturerCertificates).Count }
+            if ($null -ne $eki.AdditionalCertificates) { $ekLiveAddCerts = @($eki.AdditionalCertificates).Count }
+        }
+    } catch { }
     $adminVals = 0
     try {
         $ai = Get-ItemProperty -LiteralPath $tpmAdmin -ErrorAction SilentlyContinue
@@ -569,7 +584,7 @@ try {
     if (Test-Path -LiteralPath $ngcDir) { $helloNgc = (@(Get-ChildItem -LiteralPath $ngcDir -Directory -ErrorAction SilentlyContinue).Count -gt 0) }
     $blC = 'unknown'
     try { $blC = [string](Get-BitLockerVolume -MountPoint 'C:' -ErrorAction Stop).ProtectionStatus } catch { }
-    Write-Output ("tpm=present:" + $tpmPresent + ",ready:" + $tpmReady + ",off:" + ((-not $tpmPresent) -or (-not $tpmReady)) + ",probe:" + $tpmProbe + ",ek_cert_cache:" + $ekCert + ",ek_cert_cache_ecc:" + $ekCertEcc + ",ekpub_present:" + $ekPub + ",ekpub_sha:" + $ekPubSha8 + ",admin_values:" + $adminVals + ",admin_trees:" + $adminTrees + ",intermediate_ca:" + $ica + ",measured_logs:" + $measuredLogs + ",hello_ngc_present:" + $helloNgc + ",bitlocker_c:" + $blC)
+    Write-Output ("tpm=present:" + $tpmPresent + ",ready:" + $tpmReady + ",off:" + ((-not $tpmPresent) -or (-not $tpmReady)) + ",probe:" + $tpmProbe + ",mfg_present:" + $tpmMfg + ",fw_version_present:" + $tpmFw + ",spec_version_present:" + $tpmSpec + ",ek_live_probe:" + $ekLiveProbe + ",ek_live_public_key:" + $ekLivePub + ",ek_live_mfg_certs:" + $ekLiveMfgCerts + ",ek_live_add_certs:" + $ekLiveAddCerts + ",ek_cert_cache:" + $ekCert + ",ek_cert_cache_ecc:" + $ekCertEcc + ",ekpub_present:" + $ekPub + ",ekpub_sha:" + $ekPubSha8 + ",admin_values:" + $adminVals + ",admin_trees:" + $adminTrees + ",intermediate_ca:" + $ica + ",measured_logs:" + $measuredLogs + ",hello_ngc_present:" + $helloNgc + ",bitlocker_c:" + $blC + ",nv_ek_copy:hardware_firmware_residual")
 } catch { Write-Output 'tpm=inspect_error' }
 
 # UEFI variables (presence/length only; needs SeSystemEnvironmentPrivilege)
@@ -589,6 +604,8 @@ try {
     Write-Output ("uefi.entry_legacy_path_present=" + $fwDump.Contains($legacyEntryPath))
     Write-Output ("uefi.entry_legacy_desc_present=" + $fwDump.Contains('OEM Configuration Table Loader'))
 } catch { Write-Output 'uefi.entry_audit=unavailable' }
+$attSb = if ($sbVal -eq 1) { 'True' } elseif ($sbVal -eq 0) { 'False' } else { 'unknown' }
+Write-Output ("attest=secure_boot:" + $attSb + ",tpm2_acpi:" + [bool]($acpiStr -match '(^|,)TPM2:') + ",dmar:" + [bool]($acpiStr -match '(^|,)DMAR:') + ",ivrs:" + [bool]($acpiStr -match '(^|,)IVRS:') + ",note:EAC/FACEIT/Ricochet/ACE_require_TPM2+SecureBoot;Vanguard/EA_may_require_IOMMU/VBS/HVCI;hardware_requirements_not_spoofed")
 foreach ($v in @('KEK', 'db', 'dbx')) {
     $b = [UefiAudit]::FwVarFirstByte($v, '{d719b2cb-3d3a-4596-a3bc-dad00e67656f}')
     Write-Output ("uefivar " + $v + " present=" + ($b -ge 0))

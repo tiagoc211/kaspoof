@@ -264,11 +264,11 @@ public static class HwCheck
     public static string AcpiInfo()
     {
         uint n = EnumSystemFirmwareTables(0x41435049, null, 0);
-        if (n == 0) return "tables=0 msdm_present=False";
+        if (n == 0) return "tables=0 msdm_present=False tpm2_present=False tcpa_present=False dmar_present=False ivrs_present=False";
         byte[] b = new byte[n];
         n = EnumSystemFirmwareTables(0x41435049, b, n);
         int tables = 0, msdmLen = 0;
-        bool msdm = false;
+        bool msdm = false, tpm2 = false, tcpa = false, dmar = false, ivrs = false;
         for (int i = 0; i + 4 <= n; i += 4)
         {
             tables++;
@@ -281,9 +281,17 @@ public static class HwCheck
                 msdm = true;
                 msdmLen = (int)sz;
             }
+            if (sig == "TPM2") tpm2 = true;
+            if (sig == "TCPA") tcpa = true;
+            if (sig == "DMAR") dmar = true;
+            if (sig == "IVRS") ivrs = true;
         }
         return "tables=" + tables + " msdm_present=" + (msdm ? "True" : "False") +
-            (msdm ? " msdm_len=" + msdmLen : "");
+            (msdm ? " msdm_len=" + msdmLen : "") +
+            " tpm2_present=" + (tpm2 ? "True" : "False") +
+            " tcpa_present=" + (tcpa ? "True" : "False") +
+            " dmar_present=" + (dmar ? "True" : "False") +
+            " ivrs_present=" + (ivrs ? "True" : "False");
     }
 
     static string Hash8(string s)
@@ -1463,12 +1471,18 @@ try {
     $tpmAdmin = 'HKLM:\SYSTEM\CurrentControlSet\Services\TPM\WMI\Admin'
     $tpmPresent = $false; $tpmReady = $false; $tpmEnabled = $false; $tpmActivated = $false
     $tpmProbe = 'unavailable'
+    $tpmMfgPresent = $false; $tpmFwVersionPresent = $false; $tpmSpecVersionPresent = $false
+    $tpmSrkPresent = $false
     try {
         $t = Get-Tpm -ErrorAction Stop
         $tpmPresent = [bool]$t.TpmPresent
         $tpmReady = [bool]$t.TpmReady
         $tpmEnabled = [bool]$t.TpmEnabled
         $tpmActivated = [bool]$t.TpmActivated
+        $tpmMfgPresent = -not [string]::IsNullOrWhiteSpace([string]$t.ManufacturerIdTxt)
+        $tpmFwVersionPresent = -not [string]::IsNullOrWhiteSpace([string]$t.ManufacturerVersion)
+        $tpmSpecVersionPresent = -not [string]::IsNullOrWhiteSpace([string]$t.SpecVersion)
+        $tpmSrkPresent = -not [string]::IsNullOrWhiteSpace([string]$t.StorageRootKey)
         $tpmProbe = 'get-tpm'
     } catch {
         try {
@@ -1488,6 +1502,19 @@ try {
         if ($null -ne $tpmSvc) { $tpmServiceState = [string]$tpmSvc.Status }
     } catch { }
     $tpmOff = (-not $tpmPresent) -or (-not $tpmReady)
+    # Read-only live TPM EK/AIK/quote view inventory (presence/counts only, no
+    # raw public keys/certificates/thumbprints/issuers; hardware-rooted residual).
+    $ekLiveProbe = 'unavailable'
+    $ekLivePubPresent = $false; $ekLiveMfgCerts = 0; $ekLiveAddCerts = 0
+    try {
+        $eki = Get-TpmEndorsementKeyInfo -ErrorAction Stop
+        if ($null -ne $eki) {
+            $ekLiveProbe = 'get-tpmendorsementkeyinfo'
+            $ekLivePubPresent = ($null -ne $eki.PublicKey)
+            if ($null -ne $eki.ManufacturerCertificates) { $ekLiveMfgCerts = @($eki.ManufacturerCertificates).Count }
+            if ($null -ne $eki.AdditionalCertificates) { $ekLiveAddCerts = @($eki.AdditionalCertificates).Count }
+        }
+    } catch { $ekLiveProbe = 'unavailable' }
     $ekStoreCount = 0; $ekStoreEccCount = 0
     foreach ($ts in @('EKCertStore', 'EKCertStoreECC')) {
         $tp = Join-Path $tpmEnd ($ts + '\Certificates')
@@ -1514,17 +1541,28 @@ try {
         }
     } catch { }
     $adminValues = 0; $adminTrees = 0; $intermediateCa = 0
+    $adminSrkPresent = $false; $adminAikPresent = $false; $adminQuotePresent = $false
     try {
         $adminItem = Get-ItemProperty -LiteralPath $tpmAdmin -ErrorAction SilentlyContinue
         if ($null -ne $adminItem) {
             foreach ($vn in @('SRKPub', 'WindowsAIKPub', 'PlatformQuoteKeys')) {
                 $p = $adminItem.PSObject.Properties[$vn]
-                if ($null -ne $p -and $null -ne $p.Value) { $adminValues++ }
+                if ($null -ne $p -and $null -ne $p.Value) {
+                    $adminValues++
+                    if ($vn -eq 'SRKPub') { $adminSrkPresent = $true }
+                    if ($vn -eq 'WindowsAIKPub') { $adminAikPresent = $true }
+                    if ($vn -eq 'PlatformQuoteKeys') { $adminQuotePresent = $true }
+                }
             }
         }
     } catch { }
     foreach ($kn in @('SRKPub', 'WindowsAIKPub', 'PlatformQuoteKeys')) {
-        if (Test-Path -LiteralPath (Join-Path $tpmAdmin $kn)) { $adminTrees++ }
+        if (Test-Path -LiteralPath (Join-Path $tpmAdmin $kn)) {
+            $adminTrees++
+            if ($kn -eq 'SRKPub') { $adminSrkPresent = $true }
+            if ($kn -eq 'WindowsAIKPub') { $adminAikPresent = $true }
+            if ($kn -eq 'PlatformQuoteKeys') { $adminQuotePresent = $true }
+        }
     }
     $icaPath = Join-Path $tpmAdmin 'IntermediateCACertStore\Certificates'
     if (Test-Path -LiteralPath $icaPath) {
@@ -1581,12 +1619,33 @@ try {
         }
     } catch { }
     if ($ekPubPresent -and $liveEkPresent -and $ekPubSha8 -ne 'absent' -and $liveEkSha -ne 'absent' -and $ekPubSha8 -eq $liveEkSha) { $cacheMatchesLive = $true }
+    $attSecureBoot = 'unknown'
+    try { $attSecureBoot = [string](Confirm-SecureBootUEFI -ErrorAction Stop) } catch { }
+    $attVbs = 'unknown'; $attHvciRunning = $false
+    try {
+        $dgAtt = Get-CimInstance -Namespace 'root\Microsoft\Windows\DeviceGuard' -ClassName Win32_DeviceGuard -ErrorAction Stop
+        if ($null -ne $dgAtt) {
+            $attVbs = [string]$dgAtt.VirtualizationBasedSecurityStatus
+            $attHvciRunning = (@($dgAtt.SecurityServicesRunning) -contains 2)
+        }
+    } catch { }
+    $attHvciReg = 'unknown'
+    try { $attHvciReg = [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' -Name Enabled -ErrorAction Stop).Enabled } catch { }
+    $attAcpi = ''
+    try { $attAcpi = [HwCheck]::AcpiInfo() } catch { }
+    $attTpm2Acpi = ($attAcpi -match 'tpm2_present=True')
+    $attTcpaAcpi = ($attAcpi -match 'tcpa_present=True')
+    $attDmar = ($attAcpi -match 'dmar_present=True')
+    $attIvrs = ($attAcpi -match 'ivrs_present=True')
     $staleTpmCache = (($ekCertEntries -gt 0) -or $ekPubPresent -or ($adminCacheEntries -gt 0) -or ($measuredLogs -gt 0))
     Write-Output ('INFO tpm.present=' + $tpmPresent + ' tpm.ready=' + $tpmReady + ' tpm.enabled=' + $tpmEnabled + ' tpm.activated=' + $tpmActivated + ' tpm.off=' + $tpmOff + ' service=' + $tpmServiceState + ' probe=' + $tpmProbe)
+    Write-Output ('INFO tpm.live_inventory=' + ' mfg_present=' + $tpmMfgPresent + ' fw_version_present=' + $tpmFwVersionPresent + ' spec_version_present=' + $tpmSpecVersionPresent + ' srk_present=' + $tpmSrkPresent + ' ek_probe=' + $ekLiveProbe + ' ek_public_key_present=' + $ekLivePubPresent + ' ek_manufacturer_certs=' + $ekLiveMfgCerts + ' ek_additional_certs=' + $ekLiveAddCerts + ' nv_ek_copy=hardware_firmware_residual')
     Write-Output ('INFO tpm.ek_cert_cache_entries=' + $ekCertEntries + ' ek_cert_store=' + $ekStoreCount + ' ek_cert_store_ecc=' + $ekStoreEccCount + ' ekpub_present=' + $ekPubPresent + ' ekpub_sha=' + $ekPubSha8 + ' stale_ek_cache=' + $staleTpmCache)
     Write-Output ('INFO tpm.ek_cache_vs_live cache_present=' + $ekPubPresent + ' live_present=' + $liveEkPresent + ' cache_matches_live=' + $cacheMatchesLive + ' live_sha=' + $liveEkSha + ' note=firmware_tpm_ek_nv_copy_vs_registry_cache')
-    Write-Output ('INFO tpm.admin_cache_entries=' + $adminCacheEntries + ' admin_values=' + $adminValues + ' admin_trees=' + $adminTrees + ' intermediate_ca_entries=' + $intermediateCa + ' measured_logs=' + $measuredLogs + ' hello_ngc_present=' + $helloNgcPresent + ' bitlocker_c=' + $bitlockerC)
-    Write-Output ('INFO tpm.layer_active=' + $tpmLayerActive + ' layer_known=' + $tpmLayerKnown + ' (registry/measured-log caches only; hardware EK/TPM2/TBS challenge residual while TPM enabled)')
+    Write-Output ('INFO tpm.admin_cache_entries=' + $adminCacheEntries + ' admin_values=' + $adminValues + ' admin_trees=' + $adminTrees + ' srkpub_present=' + $adminSrkPresent + ' windowsaikpub_present=' + $adminAikPresent + ' platformquotekeys_present=' + $adminQuotePresent + ' intermediate_ca_entries=' + $intermediateCa + ' measured_logs=' + $measuredLogs + ' hello_ngc_present=' + $helloNgcPresent + ' bitlocker_c=' + $bitlockerC)
+    Write-Output ('INFO tpm.layer_active=' + $tpmLayerActive + ' layer_known=' + $tpmLayerKnown + ' (registry/measured-log caches only; hardware EK/TPM2/TBS challenge and NVRAM EK copy residual while TPM enabled)')
+    Write-Output ('INFO attest.requirements=secure_boot=' + $attSecureBoot + ' tpm2=' + ($tpmPresent -and $tpmReady) + ' vbs_status=' + $attVbs + ' hvci_running=' + $attHvciRunning + ' hvci_registry=' + $attHvciReg + ' acpi_tpm2=' + $attTpm2Acpi + ' acpi_tcpa=' + $attTcpaAcpi + ' acpi_dmar=' + $attDmar + ' acpi_ivrs=' + $attIvrs + ' iommu_dma_protection=unverified_firmware')
+    Write-Output ('INFO attest.note=EAC/FACEIT/Ricochet/ACE require TPM2+Secure Boot; Vanguard/EA may require IOMMU/VBS/HVCI; kaspoof needs Secure Boot OFF and may hide TPM; these hardware/firmware attestation requirements are not spoofed')
     if ($tpmLayerActive) {
         Check 'tpm.ek_cert_cache_cleared' ($ekCertEntries -eq 0) $true
         Check 'tpm.ek_cert_store_cleared' ($ekStoreCount -eq 0) $true

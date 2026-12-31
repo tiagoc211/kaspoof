@@ -99,7 +99,11 @@
 //             modified; no TPM/TBS commands are issued. Opt-in UEFI `tpm=hide`
 //             strips the ACPI TPM2 table/device and SMBIOS Type 43 on the
 //             pre-boot copy (BitLocker-guarded, default off, restored by
-//             reboot/stage probe).
+//             reboot/stage probe). Never fabricates/replaces EK keys or cert
+//             chains; the firmware NVRAM EK cert copy and direct TPM/TBS
+//             challenges remain hardware/firmware residuals (EK/cert mismatch
+//             or a fabricated chain stays detectable), and anti-cheat
+//             TPM2/Secure Boot/VBS/HVCI/IOMMU requirements are not spoofed.
 //   arp       flush the IPv4 neighbor cache and add a static spoofed neighbor
 //             entry for the default gateway on the active virtual NIC.
 //             Neighbor cache state is volatile: a reboot clears it.

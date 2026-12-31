@@ -91,7 +91,17 @@ boot without changing firmware; restore/probe boot restores visibility. If TPM
 remains enabled and unhidden, direct TPM/TBS/TPM2 quote/credential/EK
 challenges still answer from hardware (`Get-TpmEndorsementKeyInfo`, TBS,
 NCrypt, live PCRs) and Windows Hello NGC containers/BitLocker keys/owner auth/
-root CA stores/live `.evtx` logs are deliberately untouched; disabling TPM in
+root CA stores/live `.evtx` logs are deliberately untouched; the firmware NVRAM
+EK certificate copy is also hardware-rooted (safe rewrite needs platform/owner-
+auth TPM2 NV commands) and is only masked by `tpm=hide` or firmware TPM-off.
+Read-only diagnostics (HWID-Privacy-style inventory) report TPM state/
+manufacturer/fw/spec presence, live EK public-key/cert counts, EKPub SHA-8
+prefix and Admin caches without raw keys/certs/thumbprints/issuers; no
+fabricated EK/cert chain is ever substituted.
+Anti-cheat requirements are flagged honestly: EAC/FACEIT/Ricochet/ACE require
+TPM2 + Secure Boot (FACEIT sends EK SHA-256); Vanguard/EA may require
+IOMMU/VBS/HVCI; kaspoof requires Secure Boot OFF and clears VBS/HVCI/blocklist,
+so those requirements are not met/spoofed by design. Disabling TPM in
 BIOS/UEFI firmware is the persistent complete mitigation. Validated on LAPTOP
 with TPM on (4.5.19): active `verify`/consistency 98/0, TPM caches 0/absent
 and `EKPub` absent after boot re-scrub, idempotent second `scrub-net`, restore
