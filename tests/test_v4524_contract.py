@@ -93,6 +93,49 @@ def _derive_fallback_key(seed: str, key: str) -> str:
     raise AssertionError("unreachable")
 
 
+def _valid_global_prefix(prefix10: str) -> bool:
+    if not re.fullmatch(r"[0-9a-f]{10}", prefix10):
+        return False
+    oui = prefix10[:6]
+    if oui in ("000000", "ffffff"):
+        return False
+    return (int(prefix10[:2], 16) & 0x03) == 0
+
+
+def _sibling_candidate(seed: str, orig: str, attempt: int = 0, wireless: bool = False) -> str:
+    """Host reference for netcfg.ps1 Get-SiblingMacCandidate."""
+    prefix = orig[:10]
+    domain = f"hwidlab/net/v2/sibling/{seed}:{prefix}" + (f":{attempt}" if attempt else "")
+    h = _sha(domain)
+    if _valid_global_prefix(prefix):
+        shared5 = prefix[:6] + h[:2].hex()
+        delta = h[2]
+    else:
+        shared5 = FALLBACK_OUIS[h[0] % len(FALLBACK_OUIS)] + h[1:3].hex()
+        delta = h[3]
+    new_last = (int(orig[10:], 16) + delta) & 0xFF
+    cand = shared5 + f"{new_last:02x}"
+    if wireless:
+        cand = _set_laa(cand)
+    return cand
+
+
+def _derive_sibling_group(seed: str, members: list[tuple[str, bool]]) -> dict[str, str]:
+    """Host reference for netcfg.ps1 Get-SiblingMacPlan single-group planning."""
+    prefix = members[0][0][:10]
+    known = {m[0] for m in members}
+    for attempt in range(32):
+        out: dict[str, str] = {}
+        for orig, wireless in members:
+            cand = _sibling_candidate(seed, orig, attempt, wireless)
+            if cand in (orig, *known) or cand in out.values():
+                break
+            out[orig] = cand
+        if len(out) == len(members) and len(set(out.values())) == len(members):
+            return out
+    raise AssertionError("no non-colliding sibling attempt")
+
+
 def _dash(mac: str) -> str:
     return "-".join(mac[i : i + 2] for i in range(0, 12, 2)).upper()
 
@@ -317,3 +360,94 @@ def test_v4524_version_and_docs() -> None:
     for removed in ("auto-load-driver", "phase2-task"):
         assert removed not in _read("lab/final/kaspoof.ps1")
     assert "STATE: PHASE 2 PENDING" in _read("lab/final/kaspoof.ps1")
+
+
+def test_sibling_mac_coherence_and_existing_golden_vectors() -> None:
+    # Existing ordinary adapter golden vectors must remain byte-for-byte
+    # unchanged so CfgCtl UUID-MAC cross-layer alignment keeps working.
+    assert _derive_mac("seed-a", "001b21aabbcc") == "001b210bdc16"
+    assert _derive_mac("phase4-net-laptop", "3c5282123456") == "3c52827d9f4d"
+    assert _derive_mac("seed-a", "001b21aabbcc", wireless=True) == "021b210bdc16"
+
+    wifi = "185680f81169"
+    bt = "185680f8116d"
+    assert wifi[:10] == bt[:10]
+    w_cand = _sibling_candidate("seed-a", wifi, wireless=True)
+    b_cand = _sibling_candidate("seed-a", bt, wireless=True)
+    # Coherent shared first 5 bytes + preserved last-byte difference (+4).
+    assert w_cand[:10] == b_cand[:10]
+    assert ((int(b_cand[10:], 16) - int(w_cand[10:], 16)) & 0xFF) == (
+        (int(bt[10:], 16) - int(wifi[10:], 16)) & 0xFF
+    ) == 4
+    for cand in (w_cand, b_cand):
+        assert re.fullmatch(r"[0-9a-f]{12}", cand)
+        assert bytes.fromhex(cand)[0] & 0x03 == 0x02  # LAA unicast class rule
+        assert cand != wifi and cand != bt
+    # Deterministic, seed-separated, and different from the normal single path.
+    assert _sibling_candidate("seed-a", wifi, wireless=True) == w_cand
+    assert _sibling_candidate("seed-b", wifi, wireless=True)[:10] != w_cand[:10]
+    assert _derive_mac("seed-a", wifi, wireless=True) != w_cand
+
+    # Group planning preserves sibling relationship and never collides with
+    # originals/other siblings; mixed fallback (LAA original) stays coherent too.
+    group = _derive_sibling_group("seed-a", [(wifi, True), (bt, True)])
+    assert group[wifi] == w_cand and group[bt] == b_cand
+    assert len(set(group.values())) == 2
+    fa, fb = "021122334455", "02112233445a"
+    fallback_group = _derive_sibling_group("seed-a", [(fa, True), (fb, True)])
+    assert fallback_group[fa][:10] == fallback_group[fb][:10]
+    assert ((int(fallback_group[fb][10:], 16) - int(fallback_group[fa][10:], 16)) & 0xFF) == 5
+    for orig in (fa, fb):
+        cand = fallback_group[orig]
+        recovered_oui = f"{int(cand[:2], 16) & 0xFD:02x}" + cand[2:6]
+        assert recovered_oui in FALLBACK_OUIS
+        assert bytes.fromhex(cand)[0] & 0x03 == 0x02
+    # Ethernet (non-wireless) siblings keep global-unicast class.
+    ea, eb = "001b21aabbcc", "001b21aabbd0"
+    eg = _derive_sibling_group("seed-a", [(ea, False), (eb, False)])
+    assert eg[ea][:10] == eg[eb][:10]
+    assert ((int(eg[eb][10:], 16) - int(eg[ea][10:], 16)) & 0xFF) == 4
+    for orig in (ea, eb):
+        assert bytes.fromhex(eg[orig])[0] & 0x03 == 0
+
+    netcfg = _read("lab/netcfg.ps1")
+    kas = _read("lab/final/kaspoof.ps1")
+    for token in (
+        "hwidlab/net/v2/sibling/",
+        "function Get-SiblingMacPrefix",
+        "function Get-SiblingMacCandidate",
+        "function Get-DerivedSiblingMac",
+        "function Get-SiblingMacPlan",
+        "function Test-BluetoothAdapter",
+        "function Test-VirtualAdapter",
+        "function Test-WifiDirectVirtualAdapter",
+        "function Test-WanVirtualAdapter",
+        "function Test-LaaMacClass",
+        "sibling         = [bool]$isSibling",
+        "bluetooth       = [bool]$bluetooth",
+        "virtual         = [bool]$virtual",
+        "adapterClass    = $adapterClass",
+        "KnownOriginals",
+        "UsedSpoofs",
+        "$cand -eq $m.orig",
+        "$localUsed.ContainsKey($cand)",
+    ):
+        assert token in netcfg, token
+    assert "hwidlab/net/v2/sibling/" in kas
+    assert "function Get-DerivedSiblingNetMac" in kas
+    assert "Get-DerivedNetMac([string]$seed, [string]$orig12, [switch]$Wireless)" in kas
+
+
+def test_default_seed_entropy_128bit_and_custom_seed_contract() -> None:
+    kas = _read("lab/final/kaspoof.ps1")
+    # Default random seed is 128-bit (16 bytes -> 32 hex chars + 'master-' =
+    # 39 printable ASCII chars, within the 1-63 printable-ASCII seed contract).
+    assert kas.count("New-Object byte[] 16") == 2
+    assert "New-Object byte[] 8" not in kas
+    assert "128-bit" in kas
+    assert "'master-<random 16 bytes>'" in kas
+    assert "1-63 printable ASCII" in kas
+    assert "\\A[\\x20-\\x7E]{1,63}\\z" in kas
+    # Custom seeds remain accepted unchanged: only empty uses RNG.
+    assert "if (-not $newSeed)" in kas
+    assert "$newSeed = 'master-' + (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')" in kas

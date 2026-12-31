@@ -181,3 +181,109 @@ def test_consistency_and_kaspoof_permanent_mac_surface_contract() -> None:
         "writable=False (hardware/NDIS cached PermanentAddress",
     ):
         assert token in kas, token
+
+
+def test_review_fixes_guid_cim_permanent_residual_and_reapply_metadata() -> None:
+    cons = _read("lab/consistency-check.ps1")
+    assert "function Normalize-NetGuid" in cons
+    assert ".Trim([char[]]'{}').ToUpperInvariant()" in cons
+    # Both network sections match InterfaceGuid vs NetCfgInstanceId with
+    # normalized braces instead of raw string comparison.
+    net_start = cons.index("# ---------- network ----------")
+    net_end = cons.index("# ---------- NIC PnP registry derivation")
+    net = cons[net_start:net_end]
+    assert "Normalize-NetGuid ([string]$na.InterfaceGuid)" in net
+    assert "Normalize-NetGuid ([string]$_.NetCfgInstanceId)" in net
+    assert "$_.NetCfgInstanceId -eq $na.InterfaceGuid" not in net
+    perm = cons[cons.index("# ---------- NIC permanent address leak info"):]
+    assert "Normalize-NetGuid ([string]$pp.NetCfgInstanceId)" in perm
+    assert "Normalize-NetGuid ([string]$cna.InterfaceGuid)" in perm
+    assert "Normalize-NetGuid ([string]$na.InterfaceGuid)" in perm
+    # Per-adapter CIM match flag (no cumulative $permCimChecked leak).
+    assert "$permMatchesCim = $false" in perm
+    assert "$permMatchesCim = $true" in perm
+    assert '" permanent_matches_cim=" + $permMatchesCim' in perm
+    assert "$permCimChecked -gt 0 -and $cimPerm -eq $perm" not in perm
+
+    netcfg = _read("lab/netcfg.ps1")
+    assert "function Normalize-NetGuid" in netcfg
+    assert "function Get-JournalEntryForGuid" in netcfg
+    assert "Normalize-NetGuid ([string]$p.NetCfgInstanceId)" in netcfg
+    # Reapply must not flip createdParamKey when the param key existed before
+    # apply, and must preserve origDefault/hadDefault for revert.
+    reapply = netcfg[netcfg.index("if ($Action -eq 'reapply')"):netcfg.index("if ($Action -eq 'revert')")]
+    assert "$paramKeyWasOriginal" in reapply
+    assert "$paramMissing -and -not [bool]$j.createdParamKey -and -not $paramKeyWasOriginal" in reapply
+    assert "preserve origDefault/hadDefault" in reapply
+    assert "$j.origDefault =" not in reapply
+    assert "Add-Member -NotePropertyName origDefault" not in reapply
+    assert "if ($paramMissing -and -not [bool]$j.createdParamKey) {" not in reapply
+    assert "New-ItemProperty -LiteralPath $ck.Path -Name 'NetworkAddress'" in reapply
+    apply = netcfg[netcfg.index("if ($Action -eq 'apply')"):netcfg.index("if ($Action -eq 'reapply')")]
+    assert "if (-not $keyNow -and -not $paramKeyExisted) { $createdParam = $true }" in apply
+    assert "if ($madeParam -and -not $paramKeyExisted) { $createdParam = $true }" in apply
+    revert = netcfg[netcfg.index("if ($Action -eq 'revert')"):]
+    assert "$hadOriginalDefault = (($j.PSObject.Properties.Name -contains 'hadDefault') -and $j.hadDefault -eq $true)" in revert
+    # Status permanent_residual is computed from permanent vs journal spoof or
+    # current MAC, independent of whether a journal entry exists.
+    status = netcfg[netcfg.index("if ($Action -eq 'status')"):netcfg.index("if ($Action -eq 'apply')")]
+    assert "$permTarget = if ($j -and $j.spoof)" in status
+    assert "$permResidual = [bool]($permPresent -and ($perm -ne $permTarget))" in status
+    assert "$permLocals = [bool]($j -and $permPresent" not in status
+    assert "[bool]($j -and $permPresent -and -not $permMatchesSpoof)" not in status
+
+    kas = _read("lab/final/kaspoof.ps1")
+    assert "function Normalize-NetGuid" in kas
+    perm_info = kas[kas.index("function Get-NetPermanentResidualInfo"):kas.index("function Test-BluetoothPanAdapter")]
+    assert "Normalize-NetGuid ([string]$e.guid)" in perm_info
+    assert "Normalize-NetGuid ([string]$na.InterfaceGuid)" in perm_info
+    assert ".ToLowerInvariant())] = ([string]$e.spoof)" not in perm_info
+
+
+def test_bluetooth_virtual_adapter_and_service_state_contract() -> None:
+    netcfg = _read("lab/netcfg.ps1")
+    for token in (
+        "function Test-BluetoothAdapter",
+        "function Test-WifiDirectVirtualAdapter",
+        "function Test-WanVirtualAdapter",
+        "function Test-VirtualAdapter",
+        "bluetooth=$bluetooth",
+        "virtual=$virtual",
+        "adapter_class=$adapterClass",
+        "skipped_unsupported=True",
+        "driver_honors_keyword=",
+        "vwifimp/wanarp service state",
+        "stopping/restarting vwifimp/wanarp is NOT needed",
+        "Bluetooth PAN miniports",
+    ):
+        assert token in netcfg, token
+    # Registry-keyword path must not stop/restart shared networking services.
+    assert "Stop-Service" not in netcfg
+    assert "Restart-Service" not in netcfg
+    assert "Set-Service" not in netcfg
+    # Virtual adapter without a class key is reported/skipped, not fatal.
+    assert "if ($virtual) {" in netcfg
+    # Bluetooth/virtual adapters still go through the journaled scrub path.
+    assert "Get-NicScrubRoots $a $ck" in netcfg
+
+    kas = _read("lab/final/kaspoof.ps1")
+    disc = kas[kas.index("function Test-BluetoothPanAdapter"):kas.index("function Get-SpoofAdapterNames")]
+    assert "Test-BluetoothPanAdapter" in disc
+    assert "Test-VirtualNetAdapter" in disc
+    assert "vwifimp/wanarp services are left untouched" in disc
+    assert "Name -notmatch 'Bluetooth'" not in disc
+    assert "InterfaceDescription -notmatch 'Bluetooth'" not in disc
+    assert "$_.Status -ne 'Not Present'" in disc
+    assert "$macBad = @($r -split" in kas
+    assert "$_ -notmatch 'skipped_unsupported=True'" in kas
+    assert "residual: an adapter driver ignored NetworkAddress" in kas
+
+    cons = _read("lab/consistency-check.ps1")
+    for token in (
+        "function Test-BluetoothNetAdapter",
+        "function Test-LaaMacClassNetAdapter",
+        "$wifi = Test-LaaMacClassNetAdapter $na",
+        "$laaClass = Test-LaaMacClassNetAdapter $na",
+        "bluetooth=",
+    ):
+        assert token in cons, token

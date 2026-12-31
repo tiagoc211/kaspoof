@@ -335,6 +335,33 @@ function Test-WirelessNetAdapter($na) {
     } catch { }
     return $false
 }
+function Test-BluetoothNetAdapter($na) {
+    if (-not $na) { return $false }
+    try {
+        if ([string]$na.Name -match '(?i)bluetooth|personal area network') { return $true }
+        if ([string]$na.InterfaceDescription -match '(?i)bluetooth|personal area network|BTHPAN|BthPan') { return $true }
+        if ([string]$na.PNPDeviceID -match '(?i)BTHENUM|BTHPAN|MS_BTHPAN') { return $true }
+    } catch { }
+    return $false
+}
+function Test-LaaMacClassNetAdapter($na) {
+    if (-not $na) { return $false }
+    if (Test-WirelessNetAdapter $na) { return $true }
+    if (Test-BluetoothNetAdapter $na) { return $true }
+    try {
+        $desc = [string]$na.InterfaceDescription
+        $nm = [string]$na.Name
+        $pnp = [string]$na.PNPDeviceID
+        if ($desc -match '(?i)wi-?fi direct virtual|hosted network virtual|VWIFIMP') { return $true }
+        if ($nm -match '(?i)wi-?fi direct virtual|hosted network virtual') { return $true }
+        if ($pnp -match '(?i)VWIFIMP') { return $true }
+    } catch { }
+    return $false
+}
+function Normalize-NetGuid([string]$g) {
+    if ($null -eq $g) { return '' }
+    return (([string]$g).Trim().Trim([char[]]'{}').ToUpperInvariant())
+}
 function Check([string]$name, [string]$a, [string]$b) {
     $x = if ($null -eq $a) { '' } else { ([string]$a).Trim().Trim([char]0) }
     $y = if ($null -eq $b) { '' } else { ([string]$b).Trim().Trim([char]0) }
@@ -930,10 +957,11 @@ try {
 }
 
 # ---------- network ----------
-foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -or $_.Name -like 'Wi-Fi*' -or $_.Name -like 'Ethernet*' })) {
+foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Present' })) {
     $mac = ($na.MacAddress -replace '[^0-9A-Fa-f]', '').ToUpper()
-    $wifi = Test-WirelessNetAdapter $na
-    $ck = Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' } | ForEach-Object { Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue } | Where-Object { $_.NetCfgInstanceId -eq $na.InterfaceGuid } | Select-Object -First 1
+    $wifi = Test-LaaMacClassNetAdapter $na
+    $naGuid = Normalize-NetGuid ([string]$na.InterfaceGuid)
+    $ck = Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' } | ForEach-Object { Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue } | Where-Object { $naGuid -and ((Normalize-NetGuid ([string]$_.NetCfgInstanceId)) -eq $naGuid) } | Select-Object -First 1
     if ($ck) {
         $naddr = [string]$ck.NetworkAddress
         if ($naddr) {
@@ -1175,13 +1203,14 @@ try {
     foreach ($ckp in @(Get-ChildItem -LiteralPath $netClassRootPerm -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' })) {
         try {
             $pp = Get-ItemProperty -LiteralPath $ckp.PSPath -ErrorAction Stop
-            if ($pp.NetCfgInstanceId) { $netClassByGuid[([string]$pp.NetCfgInstanceId).ToUpperInvariant()] = $pp }
+            $ckGuid = Normalize-NetGuid ([string]$pp.NetCfgInstanceId)
+            if ($ckGuid) { $netClassByGuid[$ckGuid] = $pp }
         } catch { }
     }
     $cimAdapterPerm = @{}
     try {
         foreach ($cna in @(Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName MSFT_NetAdapter -ErrorAction SilentlyContinue)) {
-            $gkey = ([string]$cna.InterfaceGuid).ToUpperInvariant()
+            $gkey = Normalize-NetGuid ([string]$cna.InterfaceGuid)
             if ($gkey) { $cimAdapterPerm[$gkey] = [string]$cna.PermanentAddress }
         }
     } catch { }
@@ -1191,27 +1220,36 @@ try {
         $perm = ([string]$na.PermanentAddress -replace '[^0-9A-Fa-f]', '').ToUpper()
         $permOk = ($perm.Length -eq 12)
         if ($permOk) { $permPresent++ }
-        $gKey = ([string]$na.InterfaceGuid).ToUpperInvariant()
+        $gKey = Normalize-NetGuid ([string]$na.InterfaceGuid)
         $naAddr = ''
-        if ($ckPerm = $netClassByGuid[$gKey]) { $naAddr = (([string]$ckPerm.NetworkAddress) -replace '[^0-9A-Fa-f]', '').ToUpper() }
+        $ckPerm = $null
+        if ($gKey -and $netClassByGuid.ContainsKey($gKey)) { $ckPerm = $netClassByGuid[$gKey] }
+        if ($ckPerm) { $naAddr = (([string]$ckPerm.NetworkAddress) -replace '[^0-9A-Fa-f]', '').ToUpper() }
         $permMatchesSpoof = [bool]($permOk -and $naAddr.Length -eq 12 -and $perm -eq $naAddr)
         if ($permMatchesSpoof) { $permSpoofMatch++ }
         $cimPerm = ''
-        if ($cimAdapterPerm.ContainsKey($gKey)) {
+        $permMatchesCim = $false
+        if ($gKey -and $cimAdapterPerm.ContainsKey($gKey)) {
             $permCimChecked++
             $cimPerm = ([string]$cimAdapterPerm[$gKey] -replace '[^0-9A-Fa-f]', '').ToUpper()
-            if ($permOk -and $cimPerm.Length -eq 12 -and $cimPerm -eq $perm) { $permCimMatch++ }
+            if ($permOk -and $cimPerm.Length -eq 12 -and $cimPerm -eq $perm) {
+                $permCimMatch++
+                $permMatchesCim = $true
+            }
         }
         if ($permOk -and $perm -ne $cur) {
             $permDiff++
             $bits = Get-MacBits $cur
             $wifi = Test-WirelessNetAdapter $na
-            $classOk = if ($wifi) { [bool]$bits.laa } else { [bool]$bits.global }
+            $bt = Test-BluetoothNetAdapter $na
+            $laaClass = Test-LaaMacClassNetAdapter $na
+            $classOk = if ($laaClass) { [bool]$bits.laa } else { [bool]$bits.global }
             Write-Output ("INFO nic.permanent_differs=1 name=" + $na.Name + " wireless=" + $wifi +
-                " expected_class=" + $(if ($wifi) { 'laa_unicast' } else { 'global_unicast' }) +
+                " bluetooth=" + $bt +
+                " expected_class=" + $(if ($laaClass) { 'laa_unicast' } else { 'global_unicast' }) +
                 " current_is_global_unicast=" + $bits.global + " current_is_laa_unicast=" + $bits.laa +
                 " mac_class_ok=" + $classOk + " permanent_matches_spoof=" + $permMatchesSpoof +
-                " permanent_matches_cim=" + [bool]($permCimChecked -gt 0 -and $cimPerm -eq $perm) +
+                " permanent_matches_cim=" + $permMatchesCim +
                 " source=ndis_miniport_cache writable=false residual=documented")
         }
     }

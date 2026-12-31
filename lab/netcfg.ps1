@@ -35,6 +35,26 @@
 #     seed-a gateway seed-only  -> 00-1B-21-31-D0-73
 #   NetworkAddress = derived token (12 hex, uppercase)
 #
+# Sibling MAC coherence (v4.5.29): adapters that originally share their first
+# 5 MAC bytes (typical Intel Wi-Fi + Bluetooth PAN pair, and a Wi-Fi Direct
+# virtual child) form a sibling group keyed by those 10 hex digits. The normal
+# hwidlab/net/v2 derivation above is left BYTE-FOR-BYTE unchanged for every
+# ordinary independently-derived adapter (including Ethernet), so the CfgCtl
+# UUID-MAC cross-layer alignment and all existing golden vectors keep working.
+# For a detected sibling group only, the shared 5-byte prefix is derived once:
+#   domain = "hwidlab/net/v2/sibling/" + seed + ":" + orig_prefix10_lower
+#   valid global prefix: keep OUI[0:3], bytes 3..4 = h[0..1], delta = h[2]
+#   invalid/LAA prefix: curated fallback OUI = curated[h[0] % 8], bytes 3..4 =
+#     h[1..2], delta = h[3]
+#   each sibling's last byte = (orig_last + delta) mod 256, preserving the
+#   sibling last-byte difference exactly; retry with ":"+attempt (0..31) if a
+#   candidate equals an original / collides with another derived adapter.
+#   Wireless and Bluetooth PAN (and Wi-Fi Direct virtual) siblings use the LAA
+#   unicast bit rule, so the shared first 5 bytes stay coherent after Set-LAA.
+#   Group membership/derived values are deterministic, seed-separated, and
+#   journaled/restored like every other adapter (journal entry records the
+#   original, derived spoof and sibling flag; revert restores the original).
+#
 # Drivers that hide the "Network Address" advanced property (e.g. Intel Wi-Fi)
 # ignore the keyword until the Ndi\Params\NetworkAddress definition exists, so
 # apply creates that parameter subkey the first time it is missing.
@@ -74,6 +94,26 @@
 #     registry copy, reapply the journaled copy plan on boot, and report
 #     permanent_matches_spoof / permanent_residual booleans honestly.
 #
+# Bluetooth / virtual adapters (v4.5.29):
+#   * Bluetooth PAN adapters (Bluetooth Device (Personal Area Network) / PAN
+#     name or description) are classified separately and derive LAA-unicast
+#     MACs like Wi-Fi. Registry NetworkAddress + NDI keyword + copy scrub are
+#     attempted where the class key exists. Some Bluetooth PAN miniports
+#     ignore the keyword (LAB-37); the output reports mac_equals_spoof=False
+#     honestly instead of claiming the live MAC changed.
+#   * Virtual Wi-Fi Direct (Microsoft Wi-Fi Direct Virtual Adapter / VWIFIMP)
+#     and WAN Miniport adapters are identified. NetworkAddress spoofing and
+#     registry copy scrub are attempted when a class key/keyword is reachable;
+#     adapters without a class key (or WAN ports with no MAC) are reported
+#     skipped_unsupported=True and never make the whole apply fail. A live
+#     virtual adapter that cannot be changed in user mode is reported honestly.
+#   * vwifimp/wanarp service state: Sync stopped vwifimp and wanarp because it
+#     patched live driver/kernel state at runtime. This layer only writes the
+#     persistent class-key NetworkAddress keyword and restarts the adapter (or
+#     waits for reboot), so stopping/restarting vwifimp/wanarp is NOT needed;
+#     those shared services are deliberately left untouched (no networking
+#     disruption, no service-state journal mutation).
+#
 # Actions:
 #   apply   - derive + set NetworkAddress for each -Adapter, scrub registry
 #             copies, journal, restart it (idempotent; re-derives from the
@@ -104,9 +144,25 @@ $ErrorActionPreference = 'Stop'
 $ClassBase = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-BFC1-08002BE10318}'
 $script:NetMacV2Domain = 'hwidlab/net/v2/'
 $script:NetMacV2FallbackDomain = 'hwidlab/net/v2/fallback/'
+$script:NetMacV2SiblingDomain = 'hwidlab/net/v2/sibling/'
 $script:NetMacV2FallbackOuis = @('001b21', '00e04c', '001018', '3c5282', '50eb71', 'b42e99', 'f48e38', '2cf05d')
 
 function Out([string]$s) { Write-Output $s }
+
+function Normalize-NetGuid([string]$g) {
+    if ($null -eq $g) { return '' }
+    return (([string]$g).Trim().Trim([char[]]'{}').ToUpperInvariant())
+}
+
+function Get-JournalEntryForGuid($entries, [string]$guid) {
+    $want = Normalize-NetGuid $guid
+    if (-not $want) { return $null }
+    foreach ($e in @($entries)) {
+        if ($null -eq $e -or -not $e.guid) { continue }
+        if ((Normalize-NetGuid ([string]$e.guid)) -eq $want) { return $e }
+    }
+    return $null
+}
 
 function Convert-JournalXor([string]$seed, [byte[]]$data) {
     # XOR keystream chained from SHA-256("hwidlab/mac-journal/v2/" + seed)
@@ -179,10 +235,11 @@ function Save-Journal($entries) {
 }
 
 function Find-ClassKey($a) {
-    $g = '{' + ($a.InterfaceGuid.Trim('{}')) + '}'
+    $g = Normalize-NetGuid ([string]$a.InterfaceGuid)
     foreach ($k in Get-ChildItem $ClassBase -ErrorAction SilentlyContinue) {
         $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
-        if ($p.NetCfgInstanceId -eq $g) {
+        if (-not $p -or -not $p.NetCfgInstanceId) { continue }
+        if ((Normalize-NetGuid ([string]$p.NetCfgInstanceId)) -eq $g -and $g) {
             return [pscustomobject]@{ Path = $k.PSPath; SubKey = $k.PSChildName; Props = $p }
         }
     }
@@ -238,10 +295,131 @@ function Test-WirelessAdapter($a) {
     return $false
 }
 
-function Get-DerivedMac([string]$seed, [string]$orig12, [switch]$Wireless) {
+function Test-BluetoothAdapter($a) {
+    if (-not $a) { return $false }
+    try {
+        $name = [string]$a.Name
+        $desc = [string]$a.InterfaceDescription
+        $pnp = [string]$a.PNPDeviceID
+        if ($name -match '(?i)bluetooth|personal area network') { return $true }
+        if ($desc -match '(?i)bluetooth|personal area network|BTHPAN|BthPan') { return $true }
+        if ($pnp -match '(?i)BTHENUM|BTHPAN|MS_BTHPAN') { return $true }
+    } catch { }
+    return $false
+}
+
+function Test-WifiDirectVirtualAdapter($a) {
+    if (-not $a) { return $false }
+    try {
+        $name = [string]$a.Name
+        $desc = [string]$a.InterfaceDescription
+        $pnp = [string]$a.PNPDeviceID
+        if ($name -match '(?i)wi-?fi direct virtual|hosted network virtual|virtual wi-?fi') { return $true }
+        if ($desc -match '(?i)wi-?fi direct virtual|hosted network virtual|virtual wi-?fi|VWIFIMP') { return $true }
+        if ($pnp -match '(?i)VWIFIMP_WFD|VWIFIMP|WIFI_DIRECT') { return $true }
+    } catch { }
+    return $false
+}
+
+function Test-WanVirtualAdapter($a) {
+    if (-not $a) { return $false }
+    try {
+        $name = [string]$a.Name
+        $desc = [string]$a.InterfaceDescription
+        $pnp = [string]$a.PNPDeviceID
+        if ($name -match '(?i)\bWAN Miniport\b') { return $true }
+        if ($desc -match '(?i)\bWAN Miniport\b|MS_WAN|WAN Miniport') { return $true }
+        if ($pnp -match '(?i)MS_WAN|WAN Miniport') { return $true }
+    } catch { }
+    return $false
+}
+
+function Test-VirtualAdapter($a) {
+    if (-not $a) { return $false }
+    if (Test-WifiDirectVirtualAdapter $a) { return $true }
+    if (Test-WanVirtualAdapter $a) { return $true }
+    try {
+        $desc = [string]$a.InterfaceDescription
+        $pnp = [string]$a.PNPDeviceID
+        if ($desc -match '(?i)virtual adapter|virtual nic|hyper-v virtual|vmware virtual|virtualbox|loopback|kernel debug') { return $true }
+        if ($pnp -match '(?i)^ROOT\\') { return $true }
+    } catch { }
+    return $false
+}
+
+function Get-NetAdapterClass($a) {
+    if (-not $a) { return 'unknown' }
+    if (Test-BluetoothAdapter $a) { return 'bluetooth_pan' }
+    if (Test-WifiDirectVirtualAdapter $a) { return 'virtual_wifi_direct' }
+    if (Test-WanVirtualAdapter $a) { return 'virtual_wan' }
+    if (Test-WirelessAdapter $a) { return 'wireless' }
+    if (Test-VirtualAdapter $a) { return 'virtual' }
+    return 'ethernet'
+}
+
+function Test-LaaMacClass($a) {
+    $cls = Get-NetAdapterClass $a
+    return @('wireless', 'bluetooth_pan', 'virtual_wifi_direct') -contains $cls
+}
+
+function Test-GlobalUnicastMacPrefix10([string]$prefix10) {
+    $m = ([string]$prefix10).ToLowerInvariant()
+    if ($m -notmatch '^[0-9a-f]{10}$') { return $false }
+    $oui = $m.Substring(0, 6)
+    if ($oui -eq '000000' -or $oui -eq 'ffffff') { return $false }
+    $b0 = [Convert]::ToByte($m.Substring(0, 2), 16)
+    return (($b0 -band 0x03) -eq 0)
+}
+
+function Get-SiblingMacPrefix([string]$mac12) {
+    $m = ([string]$mac12).ToLowerInvariant()
+    if ($m -notmatch '^[0-9a-f]{12}$') { return '' }
+    return $m.Substring(0, 10)
+}
+
+function Get-SiblingMacCandidate([string]$seed, [string]$orig12, [string]$prefix10, [int]$attempt, [switch]$Wireless) {
+    $orig = ([string]$orig12).ToLowerInvariant()
+    $prefix = ([string]$prefix10).ToLowerInvariant()
+    if ($orig -notmatch '^[0-9a-f]{12}$' -or $prefix -notmatch '^[0-9a-f]{10}$') { return '' }
+    if ($orig.Substring(0, 10) -ne $prefix) { return '' }
+    $domain = $script:NetMacV2SiblingDomain + $seed + ':' + $prefix
+    if ($attempt -gt 0) { $domain += ':' + $attempt }
+    $h = Get-Sha256Ascii $domain
+    if (Test-GlobalUnicastMacPrefix10 $prefix) {
+        $shared5 = $prefix.Substring(0, 6) + (($h[0..1] | ForEach-Object { $_.ToString('x2') }) -join '')
+        $delta = [int]$h[2]
+    } else {
+        $idx = [int]$h[0] % $script:NetMacV2FallbackOuis.Count
+        $oui = [string]$script:NetMacV2FallbackOuis[$idx]
+        $shared5 = $oui + (($h[1..2] | ForEach-Object { $_.ToString('x2') }) -join '')
+        $delta = [int]$h[3]
+    }
+    $origLast = [Convert]::ToByte($orig.Substring(10, 2), 16)
+    $newLast = (($origLast + $delta) % 256)
+    $cand = $shared5 + $newLast.ToString('x2')
+    if ($Wireless) { $cand = Set-MacLaa $cand }
+    return $cand
+}
+
+function Get-DerivedSiblingMac([string]$seed, [string]$orig12, [string]$prefix10, [switch]$Wireless, [string[]]$Avoid = @()) {
+    $orig = ([string]$orig12).ToLowerInvariant()
+    $avoidSet = @{}
+    foreach ($av in @($Avoid)) { if ($av) { $avoidSet[([string]$av).ToLowerInvariant()] = $true } }
+    for ($attempt = 0; $attempt -lt 32; $attempt++) {
+        $cand = Get-SiblingMacCandidate $seed $orig $prefix10 $attempt -Wireless:$Wireless
+        if (-not $cand -or $cand -eq $orig) { continue }
+        if ($avoidSet.ContainsKey($cand)) { continue }
+        return $cand
+    }
+    return ''
+}
+
+function Get-DerivedMac([string]$seed, [string]$orig12, [switch]$Wireless, [string[]]$Avoid = @()) {
     $norm = ([string]$orig12).ToLowerInvariant()
     $isHex = ($norm -match '^[0-9a-f]{12}$')
     $out = ''
+    $avoidSet = @{}
+    foreach ($av in @($Avoid)) { if ($av) { $avoidSet[([string]$av).ToLowerInvariant()] = $true } }
     if ($isHex -and (Test-GlobalUnicastMac12 $norm)) {
         $oui = $norm.Substring(0, 6)
         $origTail = $norm.Substring(6, 6)
@@ -252,7 +430,7 @@ function Get-DerivedMac([string]$seed, [string]$orig12, [switch]$Wireless) {
             $tail = (($h[0..2] | ForEach-Object { $_.ToString('x2') }) -join '')
             $cand = $oui + $tail
             if ($Wireless) { $cand = Set-MacLaa $cand }
-            if ($tail -ne $origTail -and $cand -ne $norm) { return $cand }
+            if ($tail -ne $origTail -and $cand -ne $norm -and -not $avoidSet.ContainsKey($cand.ToLowerInvariant())) { return $cand }
         }
     }
     $key = if ($isHex) { $norm } else { 'invalid:' + $norm }
@@ -267,7 +445,7 @@ function Get-DerivedMac([string]$seed, [string]$orig12, [switch]$Wireless) {
         $out = $oui + $tail
         if ($Wireless) { $out = Set-MacLaa $out }
         $last = $out
-        if (-not $isHex -or $out -ne $norm) { return $out }
+        if ((-not $isHex -or $out -ne $norm) -and -not $avoidSet.ContainsKey($out.ToLowerInvariant())) { return $out }
     }
     if ($last -eq $norm -and $last.Length -eq 12) {
         $b = [Convert]::ToByte($last.Substring(10, 2), 16)
@@ -291,6 +469,100 @@ function Get-PermanentDiffers($a) {
         $perm = Get-PermanentMac12 $a
         return ($perm.Length -eq 12 -and $cur.Length -eq 12 -and $perm -ne $cur)
     } catch { return $false }
+}
+
+function Get-EffectiveOriginalMac($a, $entries) {
+    if (-not $a) { return '' }
+    $j = Get-JournalEntryForGuid $entries ([string]$a.InterfaceGuid)
+    if ($j -and ([string]$j.original) -match '^[0-9a-fA-F]{12}$') {
+        return ([string]$j.original).ToLowerInvariant()
+    }
+    $cur = ([string]$a.MacAddress -replace '[^0-9A-Fa-f]', '').ToLowerInvariant()
+    $perm = ([string]$a.PermanentAddress -replace '[^0-9A-Fa-f]', '').ToLowerInvariant()
+    if ($perm.Length -eq 12 -and $perm -ne $cur) { return $perm }
+    return $cur
+}
+
+function Get-SiblingMacPlan([string]$seed, $entries) {
+    # Build a deterministic per-group derivation for adapters whose effective
+    # originals share the first 5 MAC bytes. Ordinary adapters are NOT put in
+    # this plan and keep the exact hwidlab/net/v2 derivation.
+    $records = New-Object System.Collections.Generic.List[object]
+    $seenGuid = @{}
+    foreach ($a in @(Get-NetAdapter -ErrorAction SilentlyContinue)) {
+        if (-not $a) { continue }
+        $g = Normalize-NetGuid ([string]$a.InterfaceGuid)
+        if ($g -and $seenGuid.ContainsKey($g)) { continue }
+        $orig = Get-EffectiveOriginalMac $a $entries
+        if ($orig -notmatch '^[0-9a-f]{12}$') { continue }
+        if ($g) { $seenGuid[$g] = $true }
+        $cls = Get-NetAdapterClass $a
+        $laa = Test-LaaMacClass $a
+        [void]$records.Add([pscustomobject]@{
+            guid = $g; name = [string]$a.Name; orig = $orig; laa = [bool]$laa; cls = $cls
+        })
+    }
+    foreach ($j in @($entries)) {
+        if ($null -eq $j) { continue }
+        $g = Normalize-NetGuid ([string]$j.guid)
+        if ($g -and $seenGuid.ContainsKey($g)) { continue }
+        $orig = ([string]$j.original).ToLowerInvariant()
+        if ($orig -notmatch '^[0-9a-f]{12}$') { continue }
+        if ($g) { $seenGuid[$g] = $true }
+        $cls = 'ethernet'
+        if ($j.bluetooth -eq $true) { $cls = 'bluetooth_pan' }
+        elseif ($j.wireless -eq $true) { $cls = 'wireless' }
+        [void]$records.Add([pscustomobject]@{
+            guid = $g; name = [string]$j.name; orig = $orig; laa = [bool]$j.wireless; cls = $cls
+        })
+    }
+    $groups = @{}
+    $knownOriginals = @{}
+    foreach ($r in $records) {
+        $knownOriginals[$r.orig] = $true
+        $p = $r.orig.Substring(0, 10)
+        if (-not $groups.ContainsKey($p)) { $groups[$p] = New-Object System.Collections.Generic.List[object] }
+        [void]$groups[$p].Add($r)
+    }
+    $plan = @{}
+    $usedSpoofs = @{}
+    foreach ($p in @($groups.Keys | Sort-Object)) {
+        $members = @($groups[$p] | Sort-Object orig, guid)
+        $origSet = @{}
+        foreach ($m in $members) { $origSet[$m.orig] = $true }
+        if ($origSet.Count -lt 2) { continue }
+        $resolved = $null
+        for ($attempt = 0; $attempt -lt 32; $attempt++) {
+            $candByOrig = @{}
+            $localUsed = @{}
+            $ok = $true
+            foreach ($m in $members) {
+                if ($m.laa) { $cand = Get-SiblingMacCandidate $seed $m.orig $p $attempt -Wireless }
+                else { $cand = Get-SiblingMacCandidate $seed $m.orig $p $attempt }
+                if (-not $cand -or $cand -eq $m.orig) { $ok = $false; break }
+                if ($localUsed.ContainsKey($cand)) { $ok = $false; break }
+                if ($knownOriginals.ContainsKey($cand)) { $ok = $false; break }
+                if ($usedSpoofs.ContainsKey($cand)) { $ok = $false; break }
+                $localUsed[$cand] = $true
+                $candByOrig[$m.orig] = $cand
+            }
+            if ($ok) { $resolved = $candByOrig; break }
+        }
+        if ($null -eq $resolved) { continue }
+        foreach ($m in $members) {
+            $cand = [string]$resolved[$m.orig]
+            if (-not $cand) { continue }
+            $usedSpoofs[$cand] = $true
+            if ($m.guid) {
+                $plan[$m.guid] = [pscustomobject]@{
+                    spoof = $cand; original = $m.orig; prefix = $p; sibling = $true; className = $m.cls; laa = [bool]$m.laa
+                }
+            }
+        }
+    }
+    return [pscustomobject]@{
+        Plan = $plan; UsedSpoofs = $usedSpoofs; KnownOriginals = $knownOriginals; Records = $records
+    }
 }
 
 function Get-MacBytes([string]$mac12) {
@@ -593,7 +865,7 @@ if ($Action -eq 'status') {
         if (-not $a) { Out ("adapter=$name present=False"); continue }
         $ck = Find-ClassKey $a
         $cur = Get-Mac12 $a
-        $j = $entries | Where-Object { $_.guid -eq $a.InterfaceGuid } | Select-Object -First 1
+        $j = Get-JournalEntryForGuid $entries ([string]$a.InterfaceGuid)
         $hasVal = [bool]($ck -and ($null -ne $ck.Props.NetworkAddress))
         $paramKey = [bool]($ck -and (Test-Path -LiteralPath (Join-Path $ck.Path 'Ndi\Params\NetworkAddress')))
         $ndiDefaultMatch = $false
@@ -605,16 +877,22 @@ if ($Action -eq 'status') {
         }
         $globalUnicast = Test-GlobalUnicastMac12 $cur
         $laaUnicast = Test-LocallyAdministeredUnicastMac12 $cur
-        $wireless = Test-WirelessAdapter $a
+        $wifiOnly = Test-WirelessAdapter $a
+        $bluetooth = Test-BluetoothAdapter $a
+        $virtual = Test-VirtualAdapter $a
+        $adapterClass = Get-NetAdapterClass $a
+        $wireless = Test-LaaMacClass $a
         $classOk = if ($wireless) { $laaUnicast } else { $globalUnicast }
         $scrubCount = 0
         if ($j -and ($j.PSObject.Properties.Name -contains 'scrubs')) { $scrubCount = @($j.scrubs).Count }
         $perm = Get-PermanentMac12 $a
         $permPresent = ($perm.Length -eq 12)
         $permMatchesSpoof = [bool]($j -and $permPresent -and ($perm -eq ([string]$j.spoof).ToUpper()))
-        $permResidual = [bool]($j -and $permPresent -and -not $permMatchesSpoof)
+        $permTarget = if ($j -and $j.spoof) { ([string]$j.spoof).ToUpperInvariant() } else { $cur.ToUpperInvariant() }
+        $permResidual = [bool]($permPresent -and ($perm -ne $permTarget))
         Out ("adapter=$name status=" + $a.Status + " class_key=" + $(if ($ck) { $ck.SubKey } else { 'none' }) +
-             " wireless=$wireless mac_class=" + $(if ($wireless) { 'laa_unicast' } else { 'global_unicast' }) +
+             " wireless=$wifiOnly bluetooth=$bluetooth virtual=$virtual adapter_class=$adapterClass" +
+             " mac_class=" + $(if ($wireless) { 'laa_unicast' } else { 'global_unicast' }) +
              " has_network_address_value=" + $hasVal + " param_key_present=" + $paramKey +
              " ndi_default_matches=" + $ndiDefaultMatch +
              " current_is_global_unicast=" + $globalUnicast + " current_is_laa_unicast=" + $laaUnicast +
@@ -627,13 +905,27 @@ if ($Action -eq 'status') {
 }
 
 if ($Action -eq 'apply') {
+    $siblingPlan = Get-SiblingMacPlan $Seed $entries
+    $usedSpoofs = $siblingPlan.UsedSpoofs
     foreach ($name in $adapterNames) {
         $a = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
         if (-not $a) { Out ("adapter=$name present=False"); continue }
+        $wifiOnly = Test-WirelessAdapter $a
+        $bluetooth = Test-BluetoothAdapter $a
+        $virtual = Test-VirtualAdapter $a
+        $adapterClass = Get-NetAdapterClass $a
+        $wireless = Test-LaaMacClass $a
         $ck = Find-ClassKey $a
-        if (-not $ck) { Out ("adapter=$name class_key_found=False"); continue }
+        if (-not $ck) {
+            if ($virtual) {
+                Out ("adapter=$name present=True class_key_found=False virtual=True adapter_class=$adapterClass spoof_supported=False skipped_unsupported=True reason=no_class_key")
+            } else {
+                Out ("adapter=$name class_key_found=False adapter_class=$adapterClass spoof_supported=False")
+            }
+            continue
+        }
         $cur = Get-Mac12 $a
-        $j = $entries | Where-Object { $_.guid -eq $a.InterfaceGuid } | Select-Object -First 1
+        $j = Get-JournalEntryForGuid $entries ([string]$a.InterfaceGuid)
         $paramPath = Join-Path $ck.Path 'Ndi\Params\NetworkAddress'
         $keyNow = Test-Path -LiteralPath $paramPath
         $hadDefaultNow = $false
@@ -680,9 +972,24 @@ if ($Action -eq 'apply') {
             $hadDefault = $hadDefaultNow
             $origDefault = $defaultNow
         }
-        $wireless = Test-WirelessAdapter $a
-        $spoof = Get-DerivedMac $Seed $orig -Wireless:$wireless
-        if (-not $keyNow) { $createdParam = $true }
+        $guidNorm = Normalize-NetGuid ([string]$a.InterfaceGuid)
+        $planEntry = $null
+        if ($guidNorm -and $siblingPlan.Plan.ContainsKey($guidNorm)) { $planEntry = $siblingPlan.Plan[$guidNorm] }
+        $isSibling = [bool]($planEntry -and ([string]$planEntry.original -eq ([string]$orig).ToLowerInvariant()))
+        $spoof = ''
+        if ($isSibling) {
+            $spoof = [string]$planEntry.spoof
+        } else {
+            $avoidList = New-Object System.Collections.Generic.List[string]
+            foreach ($k in @($usedSpoofs.Keys)) { $avoidList.Add([string]$k) }
+            foreach ($k in @($siblingPlan.KnownOriginals.Keys)) {
+                if ([string]$k -ne ([string]$orig).ToLowerInvariant()) { $avoidList.Add([string]$k) }
+            }
+            $spoof = Get-DerivedMac $Seed $orig -Wireless:$wireless -Avoid @($avoidList.ToArray())
+            if (-not $spoof) { $spoof = Get-DerivedMac $Seed $orig -Wireless:$wireless }
+            $usedSpoofs[$spoof] = $true
+        }
+        if (-not $keyNow -and -not $paramKeyExisted) { $createdParam = $true }
         $priorScrubs = @()
         if ($j -and ($j.PSObject.Properties.Name -contains 'scrubs')) { $priorScrubs = @($j.scrubs) }
         $scrubRoots = @(Get-NicScrubRoots $a $ck)
@@ -703,13 +1010,21 @@ if ($Action -eq 'apply') {
             origDefault     = $origDefault
             origSource      = $origSource
             wireless        = [bool]$wireless
+            bluetooth       = [bool]$bluetooth
+            virtual         = [bool]$virtual
+            adapterClass    = $adapterClass
+            sibling         = [bool]$isSibling
             scrubs          = @($scrubPlan.Scrubs)
         }
-        $entries = @($entries | Where-Object { $_.guid -ne $a.InterfaceGuid }) + @($rec)
+        if ($guidNorm) {
+            $entries = @($entries | Where-Object { (Normalize-NetGuid ([string]$_.guid)) -ne $guidNorm }) + @($rec)
+        } else {
+            $entries = @($entries | Where-Object { $_.guid -ne $a.InterfaceGuid }) + @($rec)
+        }
         Save-Journal $entries
 
         $madeParam = Ensure-ParamKey $ck.Path $spoof
-        if ($madeParam) { $createdParam = $true }
+        if ($madeParam -and -not $paramKeyExisted) { $createdParam = $true }
         New-ItemProperty -LiteralPath $ck.Path -Name 'NetworkAddress' -Value $spoof.ToUpper() -PropertyType String -Force | Out-Null
         $updated = Invoke-MacRegistryScrubApply $scrubPlan.Updates
 
@@ -721,10 +1036,14 @@ if ($Action -eq 'apply') {
         $permAfter = Get-PermanentMac12 $a2
         $permPresent = ($permAfter.Length -eq 12)
         $permMatches = ($permPresent -and ($permAfter -eq $spoof.ToUpper()))
-        Out ("adapter=$name spoof=$spoof wireless=$wireless mac_class=" + $(if ($wireless) { 'laa_unicast' } else { 'global_unicast' }) +
+        $macEquals = ($after -eq $spoof)
+        $honors = if ($NoRestart) { 'pending_restart' } else { [bool]$macEquals }
+        Out ("adapter=$name spoof=$spoof wireless=$wifiOnly bluetooth=$bluetooth virtual=$virtual adapter_class=$adapterClass sibling=$isSibling" +
+             " mac_class=" + $(if ($wireless) { 'laa_unicast' } else { 'global_unicast' }) +
              " registry_set=True param_key_created=$madeParam registry_copies_updated=" +
              $updated + " restarted=$restarted " +
-             "mac_equals_spoof=" + ($after -eq $spoof) +
+             "mac_equals_spoof=$macEquals" +
+             " driver_honors_keyword=$honors" +
              " mac_is_global_unicast=" + (Test-GlobalUnicastMac12 $after) +
              " mac_is_laa_unicast=" + (Test-LocallyAdministeredUnicastMac12 $after) +
              " permanent_differs=" + (Get-PermanentDiffers $a2) +
@@ -746,14 +1065,15 @@ if ($Action -eq 'reapply') {
         if ($null -eq $j) { continue }
         $name = [string]$j.name
         $guid = [string]$j.guid
+        $guidNorm = Normalize-NetGuid $guid
         $orig = [string]$j.original
         $spoof = [string]$j.spoof
-        if (-not $guid -or $orig -notmatch '^[0-9a-fA-F]{12}$' -or $spoof -notmatch '^[0-9a-fA-F]{12}$') {
+        if (-not $guidNorm -or $orig -notmatch '^[0-9a-fA-F]{12}$' -or $spoof -notmatch '^[0-9a-fA-F]{12}$') {
             Out ("adapter=$name reapply_skipped=True reason=bad_journal")
             continue
         }
         $a = $null
-        try { $a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceGuid -eq $guid } | Select-Object -First 1 } catch { }
+        try { $a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { (Normalize-NetGuid ([string]$_.InterfaceGuid)) -eq $guidNorm } | Select-Object -First 1 } catch { }
         if (-not $a) { Out ("adapter=$name present=False reapply_skipped=True"); continue }
         $ck = Find-ClassKey $a
         if (-not $ck) { Out ("adapter=$name class_key_found=False reapply_skipped=True"); continue }
@@ -781,13 +1101,18 @@ if ($Action -eq 'reapply') {
         }
         $paramPath = Join-Path $ck.Path 'Ndi\Params\NetworkAddress'
         $paramMissing = -not (Test-Path -LiteralPath $paramPath)
-        if ($paramMissing -and -not [bool]$j.createdParamKey) {
+        $paramKeyWasOriginal = (($j.PSObject.Properties.Name -contains 'paramKeyExisted') -and $j.paramKeyExisted -eq $true)
+        # Only mark the key as created-by-us when it did not exist before the
+        # original apply. If it existed originally, keep createdParamKey false
+        # and preserve origDefault/hadDefault so revert restores the original
+        # keyword definition instead of deleting the key.
+        if ($paramMissing -and -not [bool]$j.createdParamKey -and -not $paramKeyWasOriginal) {
             if ($j.PSObject.Properties.Name -contains 'createdParamKey') { $j.createdParamKey = $true }
             else { $j | Add-Member -NotePropertyName createdParamKey -NotePropertyValue $true -Force }
             $journalChanged = $true
         }
         if ($journalChanged) {
-            $entries = @($entries | ForEach-Object { if ($_.guid -eq $guid) { $j } else { $_ } })
+            $entries = @($entries | ForEach-Object { if ((Normalize-NetGuid ([string]$_.guid)) -eq $guidNorm) { $j } else { $_ } })
             Save-Journal $entries
         }
         $madeParam = Ensure-ParamKey $ck.Path $spoof
@@ -800,7 +1125,7 @@ if ($Action -eq 'reapply') {
         }
         $updated = Invoke-MacRegistryScrubApply $scrubPlan.Updates
         $a2 = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
-        if (-not $a2) { $a2 = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceGuid -eq $guid } | Select-Object -First 1 }
+        if (-not $a2) { $a2 = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { (Normalize-NetGuid ([string]$_.InterfaceGuid)) -eq $guidNorm } | Select-Object -First 1 }
         $perm = Get-PermanentMac12 $a2
         $permPresent = ($perm.Length -eq 12)
         $permMatches = ($permPresent -and ($perm -eq $spoof.ToUpper()))
@@ -819,7 +1144,7 @@ if ($Action -eq 'revert') {
         if (-not $a) { Out ("adapter=$name present=False"); continue }
         $ck = Find-ClassKey $a
         if (-not $ck) { Out ("adapter=$name class_key_found=False"); continue }
-        $j = $entries | Where-Object { $_.guid -eq $a.InterfaceGuid } | Select-Object -First 1
+        $j = Get-JournalEntryForGuid $entries ([string]$a.InterfaceGuid)
         $curMac = Get-Mac12 $a
         $removedValue = $false
         if ($null -ne $ck.Props.NetworkAddress) {
@@ -857,9 +1182,12 @@ if ($Action -eq 'revert') {
             }
         } elseif ($j -and ($j.PSObject.Properties.Name -contains 'paramKeyExisted') -and $j.paramKeyExisted -eq $true) {
             if (Test-Path -LiteralPath $p) {
-                if ($j.hadDefault -eq $true -and $j.origDefault) {
-                    New-ItemProperty -LiteralPath $p -Name 'default' -Value ([string]$j.origDefault) -PropertyType String -Force | Out-Null
-                } elseif ($j.hadDefault -ne $true) {
+                $hadOriginalDefault = (($j.PSObject.Properties.Name -contains 'hadDefault') -and $j.hadDefault -eq $true)
+                if ($hadOriginalDefault) {
+                    $origDef = ''
+                    if ($j.PSObject.Properties.Name -contains 'origDefault' -and $null -ne $j.origDefault) { $origDef = [string]$j.origDefault }
+                    New-ItemProperty -LiteralPath $p -Name 'default' -Value $origDef -PropertyType String -Force | Out-Null
+                } else {
                     Remove-ItemProperty -LiteralPath $p -Name 'default' -ErrorAction SilentlyContinue
                 }
             }
@@ -867,7 +1195,11 @@ if ($Action -eq 'revert') {
         if ($j -and ($j.PSObject.Properties.Name -contains 'scrubs')) {
             $restoredScrubs = Restore-MacRegistryScrubs @($j.scrubs)
         }
-        if ($j) { $entries = @($entries | Where-Object { $_.guid -ne $a.InterfaceGuid }); Save-Journal $entries }
+        if ($j) {
+            $guidNorm = Normalize-NetGuid ([string]$a.InterfaceGuid)
+            $entries = @($entries | Where-Object { (Normalize-NetGuid ([string]$_.guid)) -ne $guidNorm })
+            Save-Journal $entries
+        }
         $restarted = $false
         if (-not $NoRestart) { $restarted = Restart-Adapter $name }
         if ($restarted) { Start-Sleep -Seconds 3 }

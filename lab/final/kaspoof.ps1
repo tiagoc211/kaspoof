@@ -21,7 +21,8 @@
 #        uninstall | deep-clean | preflight | repair | load-driver | unload-driver |
 #        backup-seed | restore-seed |
 #        profile-save | profile-list | profile-apply | profile-delete
-#        -Seed <hex> for new-identity (default: random 16-byte hex)
+#        -Seed <hex> for new-identity (default: 128-bit random 16-byte hex,
+#        master-<32 hex> = 39 printable ASCII chars inside the 1-63 contract)
 #        -Path <file> for backup-seed / restore-seed
 #        -Name <profile> for profile-* modes
 #        -Adapters <names> override auto-detected physical network adapters
@@ -72,6 +73,11 @@ function Test-ValidSeed([string]$s) {
     if ($null -eq $s) { return $false }
     if ($s.Length -lt 1 -or $s.Length -gt 63) { return $false }
     return ($s -match '\A[\x20-\x7E]{1,63}\z')
+}
+
+function Normalize-NetGuid([string]$g) {
+    if ($null -eq $g) { return '' }
+    return (([string]$g).Trim().Trim([char[]]'{}').ToUpperInvariant())
 }
 
 function Get-FreeEspDriveLetter {
@@ -212,7 +218,7 @@ function Get-NetPermanentResidualInfo {
     try {
         $spoofByGuid = @{}
         foreach ($e in @(Get-MacEntries)) {
-            if ($e.guid -and $e.spoof) { $spoofByGuid[([string]$e.guid).ToLowerInvariant()] = ([string]$e.spoof).ToUpperInvariant() }
+            if ($e.guid -and $e.spoof) { $spoofByGuid[(Normalize-NetGuid ([string]$e.guid))] = ([string]$e.spoof).ToUpperInvariant() }
         }
         foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Present' })) {
             $res.total++
@@ -221,8 +227,8 @@ function Get-NetPermanentResidualInfo {
             if ($perm.Length -eq 12 -and $cur.Length -eq 12 -and $perm -ne $cur) { $res.differing++ }
             if ($perm.Length -eq 12) {
                 $res.present++
-                $g = ([string]$na.InterfaceGuid).ToLowerInvariant()
-                if ($spoofByGuid.ContainsKey($g)) {
+                $g = Normalize-NetGuid ([string]$na.InterfaceGuid)
+                if ($g -and $spoofByGuid.ContainsKey($g)) {
                     $res.spoof_checked++
                     if ($perm -eq [string]$spoofByGuid[$g]) { $res.matches_spoof++ }
                 }
@@ -231,16 +237,51 @@ function Get-NetPermanentResidualInfo {
     } catch { }
     return $res
 }
+function Test-BluetoothPanAdapter($na) {
+    if (-not $na) { return $false }
+    try {
+        $n = [string]$na.Name
+        $d = [string]$na.InterfaceDescription
+        $p = [string]$na.PNPDeviceID
+        if ($n -match '(?i)bluetooth|personal area network') { return $true }
+        if ($d -match '(?i)bluetooth|personal area network|BTHPAN|BthPan') { return $true }
+        if ($p -match '(?i)BTHENUM|BTHPAN|MS_BTHPAN') { return $true }
+    } catch { }
+    return $false
+}
+function Test-VirtualNetAdapter($na) {
+    if (-not $na) { return $false }
+    try {
+        $n = [string]$na.Name
+        $d = [string]$na.InterfaceDescription
+        $p = [string]$na.PNPDeviceID
+        if ($n -match '(?i)wi-?fi direct virtual|hosted network virtual|virtual wi-?fi|\bWAN Miniport\b') { return $true }
+        if ($d -match '(?i)wi-?fi direct virtual|hosted network virtual|virtual wi-?fi|VWIFIMP|\bWAN Miniport\b') { return $true }
+        if ($p -match '(?i)VWIFIMP|MS_WAN|WAN Miniport') { return $true }
+    } catch { }
+    return $false
+}
 function Get-PhysicalAdapterNames {
-    $phys = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notmatch 'Bluetooth' -and [string]$_.InterfaceDescription -notmatch 'Bluetooth' } |
-        Sort-Object ifIndex)
-    if ($phys.Count -eq 0) {
-        $phys = @(Get-NetAdapter -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -notmatch 'Bluetooth' -and [string]$_.InterfaceDescription -notmatch 'Bluetooth' } |
-            Sort-Object ifIndex)
+    # Include physical Ethernet/Wi-Fi plus Bluetooth PAN adapters (previously
+    # filtered out) and any present virtual Wi-Fi Direct/WAN adapter with a
+    # real MAC. netcfg identifies each class and attempts NetworkAddress
+    # spoofing/scrub safely; vwifimp/wanarp services are left untouched because
+    # this registry-keyword path doesn't need to stop them.
+    $all = @(Get-NetAdapter -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.Status -ne 'Not Present' -and
+            ([string]$_.Name -notmatch '(?i)^(loopback|isatap|teredo|pseudo|kernel debug)') -and
+            ((([string]$_.MacAddress) -replace '[^0-9A-Fa-f]', '') -match '^(?!000000000000$|ffffffffffff$)[0-9A-Fa-f]{12}$')
+        } | Sort-Object ifIndex)
+    $seen = @{}
+    $names = @()
+    foreach ($a in $all) {
+        $nm = [string]$a.Name
+        if (-not $nm) { continue }
+        $k = $nm.ToLowerInvariant()
+        if (-not $seen.ContainsKey($k)) { $seen[$k] = $true; $names += $nm }
     }
-    return @($phys | ForEach-Object { [string]$_.Name })
+    return @($names)
 }
 function Get-SpoofAdapterNames {
     if ($Adapters -and @($Adapters).Count -gt 0) {
@@ -604,6 +645,46 @@ function Get-DerivedNetMac([string]$seed, [string]$orig12, [switch]$Wireless) {
         return $result
     } finally { $sha.Dispose() }
 }
+function Get-DerivedSiblingNetMac([string]$seed, [string]$orig12, [string]$prefix10, [switch]$Wireless) {
+    # Keep in lockstep with netcfg.ps1 Get-SiblingMacCandidate /
+    # Get-DerivedSiblingMac for adapters whose originals share the first 5 MAC
+    # bytes (Wi-Fi + Bluetooth PAN). Mirrors the hwidlab/net/v2/sibling/ domain,
+    # shared-first-5 derivation, additive last-byte delta and LAA class bit.
+    $ouis = @('001b21', '00e04c', '001018', '3c5282', '50eb71', 'b42e99', 'f48e38', '2cf05d')
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $orig = ([string]$orig12).ToLowerInvariant()
+        $prefix = ([string]$prefix10).ToLowerInvariant()
+        if ($orig -notmatch '^[0-9a-f]{12}$' -or $prefix -notmatch '^[0-9a-f]{10}$') { return '' }
+        if ($orig.Substring(0, 10) -ne $prefix) { return '' }
+        for ($attempt = 0; $attempt -lt 32; $attempt++) {
+            $dom = 'hwidlab/net/v2/sibling/' + $seed + ':' + $prefix
+            if ($attempt -gt 0) { $dom += ':' + $attempt }
+            $h = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($dom))
+            $b0 = [Convert]::ToByte($prefix.Substring(0, 2), 16)
+            $oui0 = $prefix.Substring(0, 6)
+            $valid = ($oui0 -ne '000000' -and $oui0 -ne 'ffffff' -and (($b0 -band 0x03) -eq 0))
+            if ($valid) {
+                $shared5 = $oui0 + (($h[0..1] | ForEach-Object { $_.ToString('x2') }) -join '')
+                $delta = [int]$h[2]
+            } else {
+                $idx = [int]$h[0] % $ouis.Count
+                $shared5 = $ouis[$idx] + (($h[1..2] | ForEach-Object { $_.ToString('x2') }) -join '')
+                $delta = [int]$h[3]
+            }
+            $lastByte = [Convert]::ToByte($orig.Substring(10, 2), 16)
+            $newLast = (($lastByte + $delta) % 256)
+            $cand = $shared5 + $newLast.ToString('x2')
+            if ($Wireless) {
+                $c0 = [Convert]::ToByte($cand.Substring(0, 2), 16)
+                $c0 = (($c0 -bor 0x02) -band 0xFE)
+                $cand = $c0.ToString('x2') + $cand.Substring(2)
+            }
+            if ($cand -ne $orig) { return $cand }
+        }
+        return ''
+    } finally { $sha.Dispose() }
+}
 
 function Get-LastVerifySummary {
     $cache = 'C:\ProgramData\OemCfg\last-verify.txt'
@@ -790,7 +871,11 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
     $log = New-Object System.Collections.Generic.List[string]
     if (-not (Test-Admin)) { throw 'Administrator rights are required.' }
     if (-not $newSeed) {
-        $bytes = New-Object byte[] 8
+        # 128-bit default entropy (16 random bytes -> 32 hex chars); the
+        # resulting 'master-...' seed is 39 printable ASCII chars, well inside
+        # the strict 1-63 printable-ASCII seed contract. Custom -Seed values
+        # are still accepted unchanged if they satisfy Test-ValidSeed.
+        $bytes = New-Object byte[] 16
         $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
         $rng.GetBytes($bytes); $rng.Dispose()
         $newSeed = 'master-' + (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
@@ -898,11 +983,18 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag) {
                     $tailMac = (($r -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' ')
                     throw ('mac-spoof apply failed rc=' + $macRc + ' ' + $tailMac)
                 }
-                if ($r -match 'registry_set=False' -or $r -match 'class_key_found=False') {
+                $macBad = @($r -split "`r?`n" | Where-Object {
+                    $_ -match '^adapter=' -and $_ -notmatch 'skipped_unsupported=True' -and
+                    ($_ -match 'registry_set=False' -or $_ -match 'class_key_found=False')
+                })
+                if ($macBad.Count -gt 0) {
                     throw 'mac-spoof apply did not set NetworkAddress on all selected adapters'
                 }
                 if ($r -match 'permanent_residual=True' -or $r -match 'permanent_differs=True') {
                     $log.Add('[mac-spoof apply] residual: NDIS cached PermanentAddress not writable; remains hardware-backed on at least one adapter')
+                }
+                if ($r -match 'driver_honors_keyword=False') {
+                    $log.Add('[mac-spoof apply] residual: an adapter driver ignored NetworkAddress (registry set, live MAC unchanged; Bluetooth PAN/virtual adapter limitation)')
                 }
             } else {
                 $log.Add('[mac-spoof apply] no physical adapters found; skipped')
@@ -1867,7 +1959,7 @@ function Invoke-ProfileDelete([string]$ProfileName) {
     return ('profile_deleted=True name=' + $ProfileName)
 }
 function Get-NewIdentityPlan([string]$SeedIn) {
-    $useSeed = if ($SeedIn) { $SeedIn } else { 'master-<random 8 bytes>' }
+    $useSeed = if ($SeedIn) { $SeedIn } else { 'master-<random 16 bytes>' }
     $L = New-Object System.Collections.Generic.List[string]
     $L.Add('dry_run=True (no changes made)')
     $L.Add('requested_seed=' + $useSeed)
@@ -2245,7 +2337,8 @@ $txtSeed.ForeColor = [System.Drawing.Color]::FromArgb(230, 232, 236)
 $tabNew.Controls.Add($txtSeed)
 $btnGen = New-Button (T 'btn_gen') 454 38 180 28
 $btnGen.Add_Click({
-    $bytes = New-Object byte[] 8
+    # 128-bit default entropy, same contract as Invoke-NewIdentity.
+    $bytes = New-Object byte[] 16
     $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
     $rng.GetBytes($bytes); $rng.Dispose()
     $txtSeed.Text = 'master-' + (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
