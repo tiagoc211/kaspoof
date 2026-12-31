@@ -245,11 +245,18 @@ try {
     $breg = Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS' -ErrorAction SilentlyContinue
     if ($null -ne $breg) {
         if ($null -ne $breg.BIOSVendor) { Check 'biosreg.BIOSVendor==bios.manufacturer' ([string]$breg.BIOSVendor) ([string]$bios.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$breg.BIOSVersion)) { Check 'biosreg.BIOSVersion==bios.smbiosBIOSVersion' ([string]$breg.BIOSVersion) ([string]$bios.SMBIOSBIOSVersion) }
         if ($null -ne $breg.BIOSReleaseDate) { $rd = [datetime]$bios.ReleaseDate; $inv = [Globalization.CultureInfo]::InvariantCulture; $sl = $rd.ToString('MM/dd/yyyy', $inv); $su = $rd.ToUniversalTime().ToString('MM/dd/yyyy', $inv); $exp = if ([string]$breg.BIOSReleaseDate -eq $su) { $su } else { $sl }; Check 'biosreg.BIOSReleaseDate==bios.releaseDate' ([string]$breg.BIOSReleaseDate) $exp }
         if ($null -ne $breg.SystemManufacturer) { Check 'biosreg.SystemManufacturer==cs.manufacturer' ([string]$breg.SystemManufacturer) ([string]$cs.Manufacturer) }
         if ($null -ne $breg.SystemProductName) { Check 'biosreg.SystemProductName==cs.model' ([string]$breg.SystemProductName) ([string]$cs.Model) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$breg.SystemVersion)) { Check 'biosreg.SystemVersion==csp.version' ([string]$breg.SystemVersion) ([string]$csp.Version) }
         if ($null -ne $breg.SystemSKU) { Check 'biosreg.SystemSKU==cs.systemSku' ([string]$breg.SystemSKU) ([string]$cs.SystemSKUNumber) }
         if ($null -ne $breg.SystemFamily) { Check 'biosreg.SystemFamily==cs.family' ([string]$breg.SystemFamily) ([string]$cs.SystemFamily) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$breg.BaseBoardManufacturer) -and $null -ne $bb) { Check 'biosreg.BaseBoardManufacturer==baseboard.manufacturer' ([string]$breg.BaseBoardManufacturer) ([string]$bb.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$breg.BaseBoardProduct) -and $null -ne $bb) { Check 'biosreg.BaseBoardProduct==baseboard.product' ([string]$breg.BaseBoardProduct) ([string]$bb.Product) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$breg.BaseBoardVersion) -and $null -ne $bb) { Check 'biosreg.BaseBoardVersion==baseboard.version' ([string]$breg.BaseBoardVersion) ([string]$bb.Version) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$breg.ChassisManufacturer)) { Check 'biosreg.ChassisManufacturer==chassis.manufacturer' ([string]$breg.ChassisManufacturer) ([string]$ch.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$breg.ChassisVersion)) { Check 'biosreg.ChassisVersion==chassis.version' ([string]$breg.ChassisVersion) ([string]$ch.Version) }
         if (-not [string]::IsNullOrWhiteSpace([string]$breg.ChassisSerialNumber)) { Check 'biosreg.ChassisSerialNumber==chassis.serialNumber' ([string]$breg.ChassisSerialNumber) ([string]$ch.SerialNumber) }
         if (-not [string]::IsNullOrWhiteSpace([string]$breg.ChassisAssetTag)) { Check 'biosreg.ChassisAssetTag==chassis.smbiosAssetTag' ([string]$breg.ChassisAssetTag) ([string]$ch.SMBIOSAssetTag) }
     }
@@ -268,6 +275,9 @@ try {
         if (-not [string]::IsNullOrWhiteSpace([string]$si.BIOSVersion)) { Check 'sysinfo.BIOSVersion==bios.smbiosBIOSVersion' ([string]$si.BIOSVersion) ([string]$bios.SMBIOSBIOSVersion) }
         if (-not [string]::IsNullOrWhiteSpace([string]$si.BaseBoardManufacturer) -and $null -ne $bb) { Check 'sysinfo.BaseBoardManufacturer==baseboard.manufacturer' ([string]$si.BaseBoardManufacturer) ([string]$bb.Manufacturer) }
         if (-not [string]::IsNullOrWhiteSpace([string]$si.BaseBoardProduct) -and $null -ne $bb) { Check 'sysinfo.BaseBoardProduct==baseboard.product' ([string]$si.BaseBoardProduct) ([string]$bb.Product) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.BaseBoardVersion) -and $null -ne $bb) { Check 'sysinfo.BaseBoardVersion==baseboard.version' ([string]$si.BaseBoardVersion) ([string]$bb.Version) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.ChassisManufacturer)) { Check 'sysinfo.ChassisManufacturer==chassis.manufacturer' ([string]$si.ChassisManufacturer) ([string]$ch.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$si.ChassisVersion)) { Check 'sysinfo.ChassisVersion==chassis.version' ([string]$si.ChassisVersion) ([string]$ch.Version) }
         if (-not [string]::IsNullOrWhiteSpace([string]$si.ChassisSerialNumber)) { Check 'sysinfo.ChassisSerialNumber==chassis.serialNumber' ([string]$si.ChassisSerialNumber) ([string]$ch.SerialNumber) }
         if (-not [string]::IsNullOrWhiteSpace([string]$si.ChassisAssetTag)) { Check 'sysinfo.ChassisAssetTag==chassis.smbiosAssetTag' ([string]$si.ChassisAssetTag) ([string]$ch.SMBIOSAssetTag) }
     }
@@ -278,6 +288,13 @@ try {
         if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemVersion)) { Check 'hardwareconfig.SystemVersion==csp.version' ([string]$hc.SystemVersion) ([string]$csp.Version) }
         if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemSKU)) { Check 'hardwareconfig.SystemSKU==cs.systemSku' ([string]$hc.SystemSKU) ([string]$cs.SystemSKUNumber) }
         if (-not [string]::IsNullOrWhiteSpace([string]$hc.SystemFamily)) { Check 'hardwareconfig.SystemFamily==cs.family' ([string]$hc.SystemFamily) ([string]$cs.SystemFamily) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.BIOSVendor)) { Check 'hardwareconfig.BIOSVendor==bios.manufacturer' ([string]$hc.BIOSVendor) ([string]$bios.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.BIOSVersion)) { Check 'hardwareconfig.BIOSVersion==bios.smbiosBIOSVersion' ([string]$hc.BIOSVersion) ([string]$bios.SMBIOSBIOSVersion) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.BaseBoardManufacturer) -and $null -ne $bb) { Check 'hardwareconfig.BaseBoardManufacturer==baseboard.manufacturer' ([string]$hc.BaseBoardManufacturer) ([string]$bb.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.BaseBoardProduct) -and $null -ne $bb) { Check 'hardwareconfig.BaseBoardProduct==baseboard.product' ([string]$hc.BaseBoardProduct) ([string]$bb.Product) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.BaseBoardVersion) -and $null -ne $bb) { Check 'hardwareconfig.BaseBoardVersion==baseboard.version' ([string]$hc.BaseBoardVersion) ([string]$bb.Version) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.ChassisManufacturer)) { Check 'hardwareconfig.ChassisManufacturer==chassis.manufacturer' ([string]$hc.ChassisManufacturer) ([string]$ch.Manufacturer) }
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc.ChassisVersion)) { Check 'hardwareconfig.ChassisVersion==chassis.version' ([string]$hc.ChassisVersion) ([string]$ch.Version) }
         if (-not [string]::IsNullOrWhiteSpace([string]$hc.ChassisSerialNumber)) { Check 'hardwareconfig.ChassisSerialNumber==chassis.serialNumber' ([string]$hc.ChassisSerialNumber) ([string]$ch.SerialNumber) }
         if (-not [string]::IsNullOrWhiteSpace([string]$hc.ChassisAssetTag)) { Check 'hardwareconfig.ChassisAssetTag==chassis.smbiosAssetTag' ([string]$hc.ChassisAssetTag) ([string]$ch.SMBIOSAssetTag) }
     }

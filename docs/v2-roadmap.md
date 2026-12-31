@@ -91,7 +91,7 @@
   `GET_DRIVES` replies and `load-driver` refreshes the provider cache
   (validated on LAPTOP; non-NAA/EUI provider formats remain residual).
 
-## V4.5 identity surface expansion (4.5.1–4.5.25)
+## V4.5 identity surface expansion (4.5.1–4.5.26)
 
 Each point was implemented on an isolated branch/worktree as `4.5.N` against
 the `4.5.0` baseline and then merged in order into the combined `4.5.17`
@@ -549,6 +549,30 @@ validated in the same combined cycle (see below).
   + LAPTOP validation pending (see `docs/release-steps.md`). Residual unchanged:
   `Get-NetAdapter.PermanentAddress`/NDIS miniport cache stays hardware-backed
   and is reported via `permanent_differs`.
+- [x] **4.5.26 — SMBIOS remaining field coverage (Type 0/1/2/3/4 + multi-structure indexing)**:
+  UEFI loader derives Type 0 BIOS vendor/version/release date (date-like
+  originals keep valid `MM/DD/YYYY`, `YYYY-MM-DD` or `MM/DD/YY` shapes),
+  Type 1 System manufacturer/product/version (alongside serial/UUID/SKU/
+  family), Type 2 Baseboard manufacturer/product/version, Type 3 Chassis
+  manufacturer/version (alongside serial/asset/OEM; v4.5.18 chassis-serial
+  policy unchanged) and Type 4 Processor manufacturer/version strings
+  (serial/asset/part kept; Processor Family enum and CPUID at `0x08..0x0F`
+  stay hardware-backed). Each new/changed field uses its own domain;
+  multi-instance Type 2/3/4/22 structures derive by occurrence index (base
+  domain for occurrence 0 so single-structure outputs stay unchanged,
+  `domain:<n>` for later occurrences). Empty/unset and placeholder strings
+  skip except the v4.5.18 Type 3 serial rule; `fields=256` gates Type 0 BIOS
+  strings (default mask `0x1FF`). CfgCtl mirrors derivation/date/indexing and
+  plans cached SystemInformation/HardwareConfig/BIOS copies for the new fields
+  only when the existing REG_SZ matches the firmware original and the field
+  is non-empty/non-placeholder; post-boot scrub also syncs BIOSReleaseDate,
+  ChassisManufacturer and ChassisVersion. Host UEFI/CfgCtl selftest vectors
+  cover every new field, placeholders/empty, date shapes, deterministic and
+  seed-separated output, multi-structure indexing, Type 3 policy and Type 4
+  family/CPUID preservation. Windows x64/arm64 build + LAPTOP validation
+  pending (see `docs/release-steps.md`); residuals: CPUID/Processor Family
+  enum, ACPI/MSDM, SPD SMBus, vendor kernel caches and non-primary SMBIOS
+  structure caches outside Windows registry views.
 
 ## V3 BYOVD architecture (3.2.x, x64)
 

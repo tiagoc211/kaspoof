@@ -210,6 +210,26 @@ changed in user mode and remains reported via `permanent_differs`. Windows
 build/LAPTOP validation is pending (host contract/golden vectors and CfgCtl
 selftests added in source).
 
+V4.5.26 SMBIOS remaining field coverage: the UEFI loader now also derives
+Type 0 BIOS vendor/version/release date (date-shaped originals derive valid
+`MM/DD/YYYY`, `YYYY-MM-DD` or `MM/DD/YY` dates), Type 1 manufacturer/product/
+version, Type 2 manufacturer/product/version, Type 3 manufacturer/version and
+Type 4 processor manufacturer/version strings, alongside the existing
+serial/UUID/SKU/family/asset/OEM/Type 17/Type 22 fields. Type 2/3/4/22
+multi-structure tables derive distinct per-occurrence values (`base` for
+occurrence 0, `base:<n>` after), while single-structure outputs remain
+deterministic; empty/unset and placeholder fields keep the placeholder-skip
+policy (except the v4.5.18 Type 3 chassis serial rule). Processor Family enum
+(`0x06`) and Processor ID CPUID (`0x08..0x0F`) are intentionally hardware-
+backed and documented residuals; ACPI/MSDM and direct SPD SMBus reads remain
+unmodified. CfgCtl mirrors the same derivation/date/indexed domains and
+updates cached `SystemInformation`, `HardwareConfig` and
+`HARDWARE\DESCRIPTION\System\BIOS` copies only when the existing value
+matches the firmware original and the field is non-empty/non-placeholder
+(BIOSReleaseDate/ChassisManufacturer/ChassisVersion also re-synced post-boot).
+Host UEFI/CfgCtl selftest vectors cover every new field; Windows x64/arm64
+build and LAPTOP validation are pending.
+
 UEFI SMBIOS loader footprint (v4.5.17–v4.5.18): the firmware entry uses the
 generic description `Windows Boot Manager`; `stage-uefi.ps1` migrates legacy
 `OEM Configuration Table Loader` entries and removes leftover staging files so

@@ -26,7 +26,7 @@
 # V3 Free requires Secure Boot OFF only for the unsigned UEFI SMBIOS loader;
 # DSE can stay ON and testsigning is not required.
 param(
-    [string]$Version = '4.5.25',
+    [string]$Version = '4.5.26',
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [string]$OutDir = 'C:\ProgramData\OemCfg\release',
     [string]$Repo = 'C:\OemCfgLab',
@@ -258,6 +258,7 @@ $notes = @(
     '  V4.5.23: removed automatic Phase 2 auto-load task/mode/status; two-phase is manual again (Apply -> Restart -> load-driver), keeping idempotent manual load-driver + storage cache sync and cleaning legacy OemCfgPhase2Load task/log on upgrade/apply/restore.',
     '  V4.5.24: realistic global-unicast MAC derivation: preserve valid adapter/gateway OUI and derive last 3 bytes from versioned SHA-256 hwidlab/net/v2/ (retry on collision, never original); LAA/multicast/all-zero/all-FF/zero-or-FF OUI originals use a deterministic curated real globally administered OUI fallback keyed by seed/original (no 02: LAA and no bit-cleared fake OUI); netcfg journal/restore/reapply/idempotence unchanged (always re-derives from journaled original); CfgCtl ARP/gateway, NetworkList signature cache, DHCP gateway cache and DHCPv6 DUID link-layer use matching derivation; Ndi default + registry copies aligned; NDIS PermanentAddress miniport cache remains residual.',
     '  V4.5.25: per-disk realistic storage firmware revision: versioned "revision-v2" domain derives a deterministic 8-char canonical token per disk (normalized original revision prefix shared across NVMe Identify FR 8B, ATA firmware 8B, descriptor ProductRevision, STORAGE_HW_FIRMWARE_INFO Revision[16] NUL-padded and SCSI INQUIRY 4B prefix; zero/short/placeholder revisions fall back to model/serial context), mirrored by CfgCtl diskpnp; no global 4-char token or 4-char+padding in 8-byte fields.',
+    '  V4.5.26: SMBIOS remaining field coverage: Type 0 BIOS vendor/version/release date (valid date-shaped derivation), Type 1/2/3 manufacturer/product/version and Type 4 processor manufacturer/version strings; per-field domains with occurrence-indexed Type 2/3/4/22 structures; Type 3 chassis serial v4.5.18 policy preserved; Processor Family/CPUID/SPD/ACPI remain hardware residuals; CfgCtl derives cached SystemInformation/BIOS/HardwareConfig copies only when existing values match firmware originals (empty/placeholder skipped).',
     '',
     'REQUIREMENTS: UEFI, Secure Boot OFF (unsigned UEFI SMBIOS loader), BitLocker OFF/suspended.',
     'DSE / Driver Signature Enforcement stays ON (testsigning OFF).',

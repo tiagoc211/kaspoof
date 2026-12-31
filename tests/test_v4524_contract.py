@@ -250,8 +250,8 @@ def test_cfgctl_network_cache_and_duid_consistency() -> None:
 def test_v4524_version_and_docs() -> None:
     build = _read("lab/final/build-release.ps1")
     verify = _read("lab/final/verify-reproducible-build.ps1")
-    assert "[string]$Version = '4.5.25'" in build
-    assert "[string]$Version = '4.5.25'" in verify
+    assert "[string]$Version = '4.5.26'" in build
+    assert "[string]$Version = '4.5.26'" in verify
     assert "V4.5.24:" in build
     note = build[build.index("V4.5.24:") : build.index("V4.5.24:") + 900]
     for token in ("OUI", "fallback", "global-unicast", "netcfg", "CfgCtl", "DUID", "PermanentAddress"):
@@ -259,7 +259,7 @@ def test_v4524_version_and_docs() -> None:
     roadmap = _read("docs/v2-roadmap.md")
     release = _read("docs/release-steps.md")
     readme = _read("lab/driver/byovd/README.md")
-    assert "4.5.1–4.5.25" in roadmap
+    assert "4.5.1–4.5.26" in roadmap
     assert "4.5.24 — realistic global-unicast MAC derivation" in roadmap
     assert "curated" in roadmap.lower() and "permanentaddress" in roadmap.lower()
     assert "V4.5.24 host-side tests" in release
