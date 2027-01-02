@@ -1,10 +1,4 @@
-# uefi-audit.ps1 - read-only UEFI / ACPI / SMBIOS / CHID audit (C2 + B10).
-#   - raw SMBIOS (RSMB) identity vs Windows WMI vs mssmbios cache value presence
-#   - ACPI firmware tables present (signatures + sizes only; no table contents)
-#   - TPM present/ready/off + registry EK cache counts/EKPub presence (no raw EK)
-#   - a few common UEFI variables (presence/length only)
-#   - CHID list via ComputerHardwareIds.exe (WDK): compare with a previous file
-# Output is tokens/hashes + booleans only (no original identifiers).
+﻿# uefi-audit.ps1
 param(
     [string]$ChidExe = '',
     [string]$ChidOut = 'C:\ProgramData\Microsoft\Windows\CacheData\chids.txt',
@@ -489,7 +483,6 @@ if ($ms) {
     Write-Output ("msoemcfg.cache values=" + (($props | ForEach-Object { $_.Name + ':' + $(if ($_.Value -is [byte[]]) { $_.Value.Length } else { [string]$_.Value }) }) -join ','))
 } else { Write-Output 'msoemcfg.cache absent' }
 
-# ACPI tables (signatures/lengths/hashes only; no raw OEM IDs or MSDM key)
 $acpiStr = [UefiAudit]::AcpiTables()
 Write-Output ("acpi=" + $acpiStr)
 Write-Output ("acpi.detail=" + [UefiAudit]::AcpiDetail())

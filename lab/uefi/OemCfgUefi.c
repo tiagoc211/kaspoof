@@ -1,172 +1,4 @@
-// oemcfg.c - OemCfg Phase 3 UEFI SMBIOS layer (freestanding, no CRT/EDK2).
-//
-// Runs before Windows Boot Manager as a firmware boot application (neutral
-// Microsoft boot path \EFI\Microsoft\Boot\bootres.efi, entry first in the
-// firmware boot order, plus one-shot {fwbootmgr} bootsequence). Modes, selected
-// by the OCF1-obfuscated \EFI\Microsoft\Boot\bootres.dat (legacy
-// \EFI\OemCfg\config.txt is read only for migration): (mode=probe|patch, seed=...)
-//
-//   probe  Dump the firmware SMBIOS entry point(s), walk the structure table,
-//          write a text report + raw table to the ESP, then chainload Windows.
-//   patch  Same, then deterministically rewrite a copy of the table from seed:
-//            Type 0  BIOS Vendor, BIOS Version, Release Date (date-shape valid)
-//            Type 1  Manufacturer, Product Name, Version, Serial Number, UUID,
-//                    SKU Number, Family
-//            Type 2  Manufacturer, Product, Version, Serial Number, Asset Tag
-//                    (fields present in firmware)
-//            Type 3  Manufacturer, Version, Serial Number, Asset Tag,
-//                    4-byte OEM-defined field
-//            Type 4  coherent CPU profile (V5.0.1): Manufacturer (0x07),
-//                    Version (0x10, same brand as ProcessorNameString),
-//                    Processor Family (0x06)/Family2 (0x28), ProcessorId
-//                    CPUID EAX+EDX (0x08..0x0F), external/max/current clocks
-//                    (0x12/0x14/0x16), core/thread counts (0x23..0x25 and
-//                    0x2A..0x2E), Serial Number, Asset Tag, Part Number
-//            Type 7  L1/L2/L3 cache installed/max sizes aligned to the same
-//                    CPU profile (16-bit 0x07/0x09 and 32-bit 0x13/0x17)
-//            Type 11 OEM Strings: only tokens matching a known original identity
-//                    string/UUID are replaced (unrelated OEM strings are kept)
-//            Type 17 Manufacturer, Serial Number, Asset Tag, Part Number,
-//                    Firmware Version and module/controller JEDEC IDs (each
-//                    populated DIMM/device, index-based; Size == 0 empty slots
-//                    are skipped; locator labels/geometry are preserved)
-//            Type 22 Battery Manufacturer/Serial/Device Name (if present)
-//            Type 30 OOB Manufacturer, Type 39 Power Supply identity fields,
-//            Type 43 TPM Description/OEM-defined field (when present)
-//          re-serialize, build new SMBIOS 3.0 and/or 2.1 entry points, replace
-//          the UEFI configuration tables via InstallConfigurationTable, then
-//          chainload Windows. When the firmware exposes an existing SystemUUID
-//          EFI_GLOBAL_VARIABLE NVRAM variable, it is updated to the derived
-//          SMBIOS Type 1 UUID with its original attributes (probe mode writes
-//          the original SMBIOS UUID back) so firmware-vs-SMBIOS cross-checks
-//          stay coherent; absent/read-only variables are left untouched and
-//          documented as a residual. Diagnostic report/raw files are opt-in.
-//   copy   Diagnostic: re-install an unchanged relocated copy of the table
-//          (isolates Windows acceptance of a relocated table from content).
-//
-// Patch mode also performs a copy-on-write ACPI namespace rewrite: the RSDP,
-// XSDT/RSDT, FADT DSDT pointers, DSDT/SSDT AML vendor `_HID`/`_CID` strings,
-// every copied table's OEMID/OEM Table ID, and MSDM product key (OA3 shape)
-// are derived from the same seed in a low-4GB runtime workspace. Original
-// tables are never modified; the new RSDP is installed with
-// InstallConfigurationTable only after full validation/checksum verification.
-// MSDM metadata/key-shape malformed or any checksum failure leaves the
-// original ACPI namespace intact (conservative fail-open to Windows).
-//
-// Optional TPM attestation hiding (opt-in `tpm=hide`, default off):
-//   Builds a relocated ACPI XSDT/RSDT copy with every TPM2 (and legacy TCPA)
-//   table entry removed, updates the RSDP checksum/table address, installs the
-//   ACPI 1.0/2.0 configuration tables, and drops SMBIOS Type 43 (TPM Device)
-//   from the relocated SMBIOS table copy when patch/copy rebuilds it. This
-//   hides the TPM2 ACPI device from Windows PnP/TBS/attestation on that boot
-//   (firmware flash is never changed; a normal probe boot or firmware TPM-off
-//   restores visibility). BitLocker/Windows Hello are never touched by the
-//   app; stage-uefi.ps1 refuses tpm=hide while BitLocker is On and the feature
-//   is opt-in because a TPM-bound Hello PIN needs the TPM present.
-//
-// Optional config keys:
-//   fields=<decimal bitmask>  limits what patch rewrites (1=T1 strings,
-//                             2=T1 UUID, 4=T3 strings/OEM, 8=T17, 16=T2 strings,
-//                             32=T4 strings, 64=T11 OEM token scrub,
-//                             128=T22 battery serial, 256=T0 BIOS strings;
-//                             default 511)
-//   acpi=1                    patch ACPI namespace (default 1; 0 disables)
-//   acpi_msdm=1               derive MSDM product key payload (default 1)
-//   acpi_pnp=1                derive AML vendor _HID/_CID PNP IDs (default 1)
-//   tpm=hide                  opt-in: hide ACPI TPM2/TCPA table + SMBIOS T43
-//                             from the Windows view for this boot
-//   report=1                  write verbose report.txt (default 0: no report;
-//                             stale diagnostic files are deleted at boot; reports
-//                             never contain raw seeds or raw identifiers)
-//   raw=1                     write raw-before/raw-after.bin diagnostic dumps
-//   chain=skip                diagnostic: return to the firmware instead of
-//                             chainloading Windows
-//
-// Derivation (mirrors CfgCtl.cpp conventions):
-//   hash   = SHA-256("hwidlab/smbios/v1/" + domain + ":" + seed)
-//   UUID   = standard 16-byte value: first 10 bytes from the existing
-//            SHA-256("hwidlab/smbios/v1/system-uuid:" + seed) with RFC 4122
-//            version 4 / variant bits; last 6 bytes = canonical netcfg v2
-//            Ethernet/global MAC derivation from the ORIGINAL UUID's last 6
-//            display bytes (raw Type 1 bytes 10..15, all 6 bytes are displayed
-//            as-is after the three bytes_le field swaps) with the same seed.
-//            Stored in SMBIOS little-endian layout (so WMI shows the standard
-//            string). MAC mirror: valid global-unicast original keeps its OUI
-//            and sets tail = SHA-256("hwidlab/net/v2/" + seed + ":" +
-//            orig12lower [+ ":" + attempt])[0:3], 32 attempts, retrying on
-//            collision with the original; invalid/LAA/multicast original uses
-//            SHA-256("hwidlab/net/v2/fallback/" + seed + ":" + orig12lower
-//            [+ ":" + attempt]) with OUI = curated[h[0] % 8] and tail =
-//            h[1:4] (curated 00:1b:21, 00:e0:4c, 00:10:18, 3c:52:82, 50:eb:71,
-//            b4:2e:99, f4:8e:38, 2c:f0:5d; after 32 fallback collisions flip
-//            the low bit of the last byte). This always uses the Ethernet/
-//            global variant: a Wi-Fi adapter's netcfg result additionally has
-//            the LAA bit 0x02 set, so an original suffix matching a Wi-Fi MAC
-//            differs from its netcfg MAC in that one bit (documented residual;
-//            the target laptop suffix matches Ethernet).
-//            Golden host vectors (seed "test-seed") live in
-//            tests/test_uefi_vectors.c and tests/test_uefi_smbios.py so the
-//            CfgCtl mirror can be aligned in the next wave.
-//   serial = SMBIOS Type 0 (BIOS Information) defines no serial field;
-//            Windows exposes Win32_BIOS.SerialNumber and CSProduct.
-//            IdentifyingNumber from the single Type 1 System Serial Number
-//            (0x07). Both use one content-keyed system-serial derivation so
-//            equal originals stay equal (and the derived value is what Type
-//            11 OEM token scrubbing replaces).
-//   strings = format-preserving pattern derivation from the ORIGINAL string:
-//            digits -> derived digit, A-Z -> derived upper letter, a-z -> derived
-//            lower letter, punctuation/spaces kept. Length and OEM grammar stay
-//            identical (e.g. HP 10-char serial stays 10 chars, "4JW49EA#AB9"
-//            keeps the '#' layout, DIMM part "16ATF2G64HZ-2G6E1" stays 20 chars).
-//            system-family additionally keeps pure-letter words (e.g. "HP OMEN")
-//            and only derives code tokens containing digits/underscores/dashes.
-//            OEM placeholder strings ("Default string", "To Be Filled By
-//            O.E.M.", "Not Specified", "Chassis Asset Tag", ...) are left
-//            unchanged. Dedicated exception (v4.5.18): SMBIOS Type 3 Chassis
-//            Serial Number (0x07) is derived for any non-empty original value,
-//            including generic firmware placeholders such as "Chassis Serial
-//            Number" that Windows exposes via Win32_SystemEnclosure.SerialNumber;
-//            empty/unset chassis serial and all other placeholder surfaces stay
-//            unchanged.
-//   dates  = release date fields keep a real date-like shape (MM/DD/YYYY,
-//            YYYY-MM-DD or MM/DD/YY) with valid derived month/day/year; other
-//            text falls back to format-preserving pattern derivation.
-//   domains: bios-vendor, bios-version, bios-date,
-//            system-manufacturer, system-product, system-version,
-//            system-uuid, system-serial, system-sku, system-family,
-//            baseboard-manufacturer, baseboard-product, baseboard-version,
-//            baseboard-serial, baseboard-asset,
-//            chassis-manufacturer, chassis-version, chassis-serial,
-//            chassis-asset, chassis-oem,
-//            processor-manufacturer, processor-version, processor-serial,
-//            processor-asset, processor-part,
-//            memory-manufacturer:<n>, memory-serial:<n>, memory-asset:<n>,
-//            memory-part:<n>, memory-firmware:<n>, memory-mfg-id:<n>,
-//            memory-prod-id:<n>, memory-ctrl-mfg-id:<n>,
-//            memory-ctrl-prod-id:<n>, battery-serial
-//            Multi-instance types (Type 2/3/4/22) use the base domain for
-//            occurrence 0 and base:<n> for occurrence n (distinct per structure,
-//            single-structure output unchanged).
-//
-// ACPI/AML device instance paths and non-string EisaId/integer/package IDs are
-// not rewritten; only vendor string `_HID`/`_CID` literals are derived in place
-// (same byte length, standard PNP/ACPI/INT/ARM/MSFT/LNX/AMD/GOOG/NVDA/PRP/THE
-// prefixes preserved). SLIC header OEMID/OEM Table ID are derived while its
-// internal SLIC marker/license body and creator IDs stay intact. MSDM product
-// key bytes are derived only when the table metadata and 5x5 key shape validate.
-// FACS bytes are not copied/modified.
-//
-// Firmware changes are volatile: the original table lives in firmware memory
-// and is restored on every normal boot; `vmctl reset` discards the clone.
-//
-// Output files (on the ESP, \EFI\Microsoft\Boot\), opt-in diagnostics:
-//   report.txt      human-readable log of the run (only when report=1)
-//   raw-before.bin  raw structure table as the firmware provided it (raw=1)
-//   raw-after.bin   rebuilt table (raw=1, patch mode only)
-//   chainload-failed.txt  only if LoadImage/StartImage of bootmgfw failed
-// Stale copies of these files (plus legacy \EFI\OemCfg diag files) are deleted
-// at boot and by stage-uefi staging. Reports never contain raw seeds/IDs.
-
+// OemCfgUefi.c
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
@@ -399,7 +231,6 @@ static void r_guid(const GUID *g) {
     r_ch('-');
     for (int i = 2; i < 8; ++i) r_hex(g->d4[i], 2);
 }
-// Diagnostic reports deliberately never contain raw seeds or raw identifiers;
 // only counts, lengths, booleans and sanitized labels are emitted.
 
 // ---------------------------------------------------------------------------
@@ -1281,7 +1112,6 @@ static void acpi_msdm_key_derive(const char *seed, const u8 *orig, u8 out[29], u
 }
 
 static int acpi_msdm_patch(const char *seed, u8 *t, u32 len) {
-    // MSDM payload: version=1 (0x24), reserved=0 (0x28), data_type=1 (0x2C),
     // data_reserved=0 (0x30), data_length=29 (0x34), key at 0x38.
     if (len < 85) return 0;
     if (rd32(t + 36) != 1u || rd32(t + 40) != 0u || rd32(t + 44) != 1u ||
@@ -1445,7 +1275,6 @@ static int acpi_plan_build(const u8 *rsdp, u32 rsdp_avail, ACPI_PATCH_RESULT *pl
     }
     // FADT points at the DSDT outside the XSDT/RSDT entry list; copy/patch it
     // too and rewrite the FADT DSDT pointers to the new copy. FACS stays at the
-    // original firmware address (we do not touch FACS bytes).
     for (u32 i = 0; i < plan->ntables; ++i) {
         ACPI_TABLE_ENTRY *e = &plan->tables[i];
         if (!acpi_sig_eq(e->sig, "FACP")) continue;
@@ -1466,7 +1295,6 @@ static int acpi_plan_build(const u8 *rsdp, u32 rsdp_avail, ACPI_PATCH_RESULT *pl
 // AML _HID/_CID direct string literals: patch vendor-specific OEM PNP IDs in
 // place (same byte length -> no PkgLength changes). Standard PNP/ACPI/INT/ARM/
 // MSFT/LNX/AMD/GOOG IDs and non-string EisaId/integer/package encodings are
-// left untouched; no other AML bytecode is modified.
 static int acpi_hid_is_standard(const char *s, u32 n) {
     if (n < 3) return 1;
     static const char *const kKeep[] = {
@@ -1561,7 +1389,6 @@ static int acpi_verify_built(const u8 *ws, const ACPI_PATCH_RESULT *res) {
 
 // Returns 0 on success, 1 when workspace is missing/too small (required_size is
 // set in res), negative on any validation/build error (original namespace must
-// be left untouched by the caller).
 static int acpi_patch_build(const char *seed, const u8 *rsdp, u32 rsdp_avail,
                             u8 *ws, u32 cap, u64 phys_base,
                             ACPI_PATCH_RESULT *res) {
@@ -2705,7 +2532,6 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                     // v4.5.18: derive every non-empty chassis serial, including
                     // firmware placeholders ("Chassis Serial Number") that
                     // Windows reports as the chassis serial via WMI. Empty/
-                    // unset stays untouched. Do not record placeholder text as
                     // a Type 11 OEM token so unrelated OEM strings are kept.
                     if (get_string(s, 0x07, orig, sizeof(orig)) && orig[0] != 0) {
                         if (idx == 0) {
@@ -2968,7 +2794,6 @@ static void build_eps2(const EPS *orig, u32 table_addr, u32 table_size, u16 nstr
 // Keep the EFI SystemUUID NVRAM variable coherent with the patched SMBIOS
 // Type 1 UUID (detectors compare the two; mismatch is a definitive indicator).
 // Only existing variables are updated using their original attributes; absent
-// or read-only firmware variables are left alone and reported as a residual.
 // In probe mode the original SMBIOS UUID is written back (restore path).
 static void sync_efi_system_uuid(SYSTEM_TABLE *ST, const char *mode) {
     const u8 *target = 0;

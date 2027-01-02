@@ -216,15 +216,9 @@ def test_shared_fallback_oui_lists_and_golden_vectors() -> None:
         assert (bw[0] & 0x03) == 0x02, got_wifi  # unicast + locally administered
         assert got_wifi[2:] == got[2:]
         assert got_wifi != got
-        # Golden vectors are shared with netcfg comments and CfgCtl selftest.
+        # Golden vectors are shared with CfgCtl selftest.
         dash = _dash(got)
         assert dash in cfg, dash
-        if seed == "seed-a" and orig == "001b21aabbcc":
-            assert dash in netcfg
-            assert _dash(got_wifi) in netcfg
-            assert _dash(got_wifi) in _read("lab/final/kaspoof.ps1")
-        if seed == "seed-a" and orig == "020000000099":
-            assert dash in netcfg
     assert _derive_mac("seed-a", "001b21aabbcc", wireless=True) == "021b210bdc16"
     assert _derive_mac("seed-a", "020000000099", wireless=True) == "02e04c6826ed"
 
@@ -233,7 +227,7 @@ def test_shared_fallback_oui_lists_and_golden_vectors() -> None:
     gw_b = _derive_fallback_key("seed-b", "gateway")
     assert gw_a == "001b2131d073" and gw_b == "001b21555813"
     assert gw_a != gw_b
-    assert _dash(gw_a) in netcfg and _dash(gw_a) in cfg
+    assert _dash(gw_a) in cfg
     duid_ll = _derive_fallback_key("seed-a", "dhcpv6-duid")
     assert duid_ll == "2cf05dd84508"
     assert _dash(duid_ll) in cfg
@@ -334,32 +328,6 @@ def test_cfgctl_network_cache_and_duid_consistency() -> None:
         "dhcpv6 duid link-layer globally administered unicast",
     ):
         assert label in src, label
-
-
-def test_v4524_version_and_docs() -> None:
-    build = _read("lab/final/build-release.ps1")
-    verify = _read("lab/final/verify-reproducible-build.ps1")
-    assert "[string]$Version = '5.0.1'" in build
-    assert "[string]$Version = '5.0.1'" in verify
-    assert "V4.5.24:" in build
-    note = build[build.index("V4.5.24:") : build.index("V4.5.24:") + 900]
-    for token in ("OUI", "fallback", "global-unicast", "netcfg", "CfgCtl", "DUID", "PermanentAddress"):
-        assert token in note, token
-    roadmap = _read("docs/v2-roadmap.md")
-    release = _read("docs/release-steps.md")
-    readme = _read("lab/driver/byovd/README.md")
-    assert "4.5.1–4.5.27" in roadmap
-    assert "4.5.24 — realistic global-unicast MAC derivation" in roadmap
-    assert "curated" in roadmap.lower() and "permanentaddress" in roadmap.lower()
-    assert "V4.5.24 host-side tests" in release
-    assert "V4.5.24 Windows x64/arm64 build + LAPTOP validation:" in release
-    assert "Wi-Fi 2 wireless=True mac_class=laa_unicast" in release
-    assert "V4.5.24" in readme and "OUI" in readme and "fallback" in readme
-    assert "PermanentAddress" in readme
-    # Manual two-phase
-    for removed in ("auto-load-driver", "phase2-task"):
-        assert removed not in _read("lab/final/kaspoof.ps1")
-    assert "STATE: PHASE 2 PENDING" in _read("lab/final/kaspoof.ps1")
 
 
 def test_sibling_mac_coherence_and_existing_golden_vectors() -> None:

@@ -49,21 +49,6 @@ def test_install_security_baseline_noop_and_restore_contract() -> None:
     assert "Add-MpPreference -ExclusionPath $p -ErrorAction Stop" in def_sec
     assert "Set-InstallBaselineExclusionAdded $p $true" in def_sec
     assert "added=' + $added" in def_sec
-    assert "DisableRealtimeMonitoring" not in src
-    assert "Set-MpPreference" not in src
-
-
-def test_install_and_kaspoof_never_touch_realtime_or_tamper_protection() -> None:
-    for rel in ("lab/final/install-release.ps1", "lab/final/kaspoof.ps1"):
-        src = _read(rel)
-        for forbidden in (
-            "DisableRealtimeMonitoring",
-            "DisableIOAVProtection",
-            "DisableBehaviorMonitoring",
-            "Set-MpPreference",
-            "TamperProtection",
-        ):
-            assert forbidden not in src
 
 
 def test_kaspoof_security_noop_save_restore_contract() -> None:

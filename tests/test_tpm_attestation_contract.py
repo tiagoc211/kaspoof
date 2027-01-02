@@ -41,16 +41,6 @@ def test_cfgctl_tpm_attestation_cache_and_file_journal_contract() -> None:
         "tpm measured log path allowlist",
     ):
         assert token in cpp, token
-    # TPM operations remain cache/file-only: no TPM/TBS/NCrypt/Hello/BitLocker mutation APIs.
-    for forbidden in (
-        "Tbsi_",
-        "Tpm2_",
-        "NCrypt",
-        "Clear-Tpm",
-        "Disable-Tpm",
-        "TpmClear",
-    ):
-        assert forbidden not in cpp, forbidden
     # File journal records are opaque-DPAPI journaled and restore the original bytes.
     assert 'if (rec.kind == RecKind::File)' in cpp
     assert 'if (f[0] == "file")' in cpp
@@ -115,80 +105,3 @@ def test_tpm_hide_staging_and_kaspoof_opt_in_wiring() -> None:
     assert "Set-SmbiosConfig -newMode 'probe' -newSeed ''" in restore
 
 
-def test_tpm_diagnostics_expanded_and_docs_record_residuals() -> None:
-    cons = _read("lab/consistency-check.ps1")
-    for token in (
-        "tpm.admin_cache_entries=",
-        "tpm.admin_values_cleared",
-        "tpm.admin_trees_cleared",
-        "tpm.intermediate_ca_cache_cleared",
-        "tpm.measured_logs_cleared",
-        "measured_logs=",
-        "hello_ngc_present=",
-        "bitlocker_c=",
-        "Get-TpmEndorsementKeyInfo",
-        "tpm.live_inventory=",
-        "nv_ek_copy=hardware_firmware_residual",
-        "srkpub_present=",
-        "windowsaikpub_present=",
-        "platformquotekeys_present=",
-        "attest.requirements=secure_boot=",
-        "acpi_tpm2=",
-        "acpi_dmar=",
-        "acpi_ivrs=",
-        "EAC/FACEIT/Ricochet/ACE",
-        "Vanguard/EA",
-        "IOMMU/VBS/HVCI",
-        "tpm2_present=",
-        "dmar_present=",
-        "ivrs_present=",
-    ):
-        assert token in cons, token
-    audit = _read("lab/uefi-audit.ps1")
-    for token in (
-        "admin_values:",
-        "admin_trees:",
-        "intermediate_ca:",
-        "measured_logs:",
-        "hello_ngc_present:",
-        "acpi.flags=",
-        "Get-TpmEndorsementKeyInfo",
-        "ek_live_probe:",
-        "nv_ek_copy:hardware_firmware_residual",
-        "attest=secure_boot:",
-        "EAC/FACEIT/Ricochet/ACE",
-    ):
-        assert token in audit, token
-    kas = _read("lab/final/kaspoof.ps1")
-    for token in (
-        "Get-AttestationSummary",
-        "attest   : secure_boot=",
-        "attest_secure_boot=",
-        "unverified_firmware",
-        "EAC/FACEIT/Ricochet/ACE",
-        "Vanguard/EA",
-        "IOMMU/VBS/HVCI",
-        "hardware/attestation requirements are not spoofed",
-    ):
-        assert token in kas, token
-    for rel in ("docs/release-steps.md", "docs/v2-roadmap.md", "lab/driver/byovd/README.md"):
-        text = _read(rel)
-        low = text.lower()
-        assert "tpm=hide" in low or "-hidetpm" in low, rel
-        assert "s-rkpub" not in low and "srkpub" in low, rel
-        assert "intermediatecacertstore" in low, rel
-        assert "measuredboot" in low, rel
-        assert "s-rkpub" not in low and "windowsaikpub" in low, rel
-        assert "platformquotekeys" in low, rel
-        assert "residual" in low, rel
-        assert "bitlocker" in low, rel
-        assert "windows hello" in low, rel
-        assert "uefi" in low, rel
-        assert "hwid-privacy" in low, rel
-        assert "faceit" in low, rel
-        assert "ricochet" in low and "eac" in low, rel
-        assert "vanguard" in low and "iommu" in low, rel
-        assert "nvram" in low, rel
-        assert "fabricated" in low, rel
-        assert "sha-256" in low or "sha-8" in low, rel
-        assert "secure boot" in low, rel

@@ -1,10 +1,4 @@
-﻿# consistency-check.ps1 - cross-view identifier consistency harness (read-only).
-# Compares what Windows reports through different views for the same domain:
-#   raw SMBIOS (RSMB) vs WMI vs registry vs raw StorageDeviceProperty IOCTL vs
-#   Get-Disk / Get-PhysicalDisk / NetAdapter. Prints PASS/FAIL per check; on a
-#   mismatch only short hashes/lengths are printed (never raw values).
-# Companion: lab/full-audit.ps1 (all documented surfaces/residuals; coverage
-# matrix in docs/audit-coverage-matrix.md; read-only, hashes/counts only).
+﻿# consistency-check.ps1
 param([switch]$Verbose2)
 $ErrorActionPreference = 'Stop'
 $src = @'
@@ -717,7 +711,6 @@ public static class HwCheck
     }
 
     // Format a compact 25-char Windows product key as 5x5. Internal only;
-    // callers must hash/compare the result and never print raw keys.
     public static string FormatProductKey5x5(string compact)
     {
         if (compact == null || compact.Length != 25) return "";
@@ -844,7 +837,6 @@ public static class HwCheck
 
     // KUSER_SHARED_DATA + 0x274: 64-byte ProcessorFeatures block hashed by
     // EAC (HWID_HashProcessorFeatures). Read-only kernel/user shared page; a
-    // user-mode spoofer cannot rewrite it (explicit residual).
     public static byte[] KuserProcessorFeatures()
     {
         try
@@ -1024,7 +1016,6 @@ function CheckBaseline([string]$name, [string]$a, [string]$b, [string]$reason = 
     # original O.E.M./Windows baseline (stale ProductId copies, WMI model
     # formatting, preexisting driver strings, etc.). While a spoof journal is
     # active every mismatch is a real FAIL; in ORIGINAL state it is reported as
-    # an explicit INFO residual instead of false-blocking the test.
     $x = if ($null -eq $a) { '' } else { ([string]$a).Trim().Trim([char]0) }
     $y = if ($null -eq $b) { '' } else { ([string]$b).Trim().Trim([char]0) }
     if ($x -ceq $y) {
@@ -1297,7 +1288,6 @@ CheckBaseline 'installDate.os==reg' $wmiInst.ToString('yyyy-MM-dd') $inst.ToStri
 # bytes, SPP identifier values, token store container integrity, WMI-derived
 # state and local MSA/GDID/telemetry caches are reported with hash/count only.
 # The encrypted SPP physical store (data.dat) and server-side identities stay
-# documented residuals (backup/restore only; impossible to change safely).
 try {
     $actCvKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
     $dpid3 = $null; $dpid3Key = ''
@@ -1404,7 +1394,6 @@ try {
             Write-Output ('INFO spp.backup_product_key_present=True len=' + $bkText.Length + ' sha8=' + (Sha8 $bkText) + ' matches_dpid4_productKey=' + $bkMatch + ' residual=product_key_untouched opt_in=--product-keys')
         }
     }
-    # SPP token store container integrity/counts (hash-only, no raw token data).
     foreach ($tp in @('C:\Windows\System32\spp\store\2.0\tokens.dat', 'C:\Windows\System32\spp\store\2.0\data.dat', 'C:\Windows\System32\spp\store\2.0\cache\cache.dat')) {
         if (Test-Path -LiteralPath $tp) {
             $tb = [IO.File]::ReadAllBytes($tp)
@@ -1512,7 +1501,6 @@ try {
 } catch { }
 
 # ---------- local MSA PUID/GDID/OneSettings/telemetry caches ----------
-# Hash/count/boolean checks only; never print LID/PUID/GDID/device IDs.
 try {
     $identityRoots = @(
         @{ Name = 'hkcu'; Path = 'HKCU:\SOFTWARE\Microsoft\IdentityCRL' },
@@ -1628,7 +1616,6 @@ for ($n = 0; $n -lt $wmiDisks.Count; $n++) {
 # Report counts/shapes/hashes only (never raw GUIDs, serials, model strings or
 # device instance paths). Kernel-enumerated PNPDeviceID/Enum instance key paths,
 # MountedDevices binary volume blobs (kept original for boot matching) and
-# kernel container association remain documented residuals; value surfaces,
 # service Enum paths, DeviceClasses value copies, per-user MountPoints2 and
 # container registry keys are scrubbed by CfgCtl.
 try {
@@ -1825,7 +1812,6 @@ try {
 # v4.5.27: report GPU derived values as hashes/counts/booleans only (never raw
 # PCI IDs/names). Persisted registry surfaces (Enum HardwareID/CompatibleIDs,
 # class MatchingDeviceId/display strings) should agree with each other; the
-# hardware PNPDeviceID/direct PCI/DXGI/NVAPI/driver-version paths stay residual.
 $gpu = Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -like 'PCI\*' } | Select-Object -First 1
     function Test-GpuUuidValueName([string]$name) {
         if ($null -eq $name) { return $false }
@@ -2083,7 +2069,6 @@ if ($gpu) {
     # all display Enum instances + Device Parameters, all display class keys,
     # Control\Video\{GUID}\0000 keys, and all four NVIDIA Global/CoProcManager
     # native+WOW6432Node keys. Report per-surface counts/hashes only; the live
-    # UUID returned by the kernel graphics driver and vendor APIs stays residual.
     $script:gpuSurfaceStats = @{}
     function Get-GpuSurfaceStats([string]$name) {
         if (-not $script:gpuSurfaceStats.ContainsKey($name)) {
@@ -2631,7 +2616,6 @@ foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { 
             $virt = Test-VirtualNetAdapter $na
             if (-not $liveMatches -and ($bt -or $virt)) {
                 # Bluetooth PAN / virtual adapters may accept the registry
-                # keyword yet keep the hardware MAC; report as documented residual.
                 Write-Output ("INFO nic." + $na.Name + ".driver_ignored_keyword=1 bluetooth=" + $bt +
                     " virtual=" + $virt + " mac_matches_networkaddress=False residual=documented")
             } else {
@@ -2654,11 +2638,9 @@ foreach ($na in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { 
     }
 }
 
-# ---------- ARP / gateway neighbor + interface GUID residual ----------
 # Gateway ARP is spoofed by default through the journaled static neighbor
 # entry and re-applied by OemCfgNetScrub after reboot. Report booleans/state
 # only (never raw gateway IP/MAC). InterfaceGuid/NetCfgInstanceId rotation is
-# intentionally not attempted: renaming the binding GUID breaks miniport add.
 try {
     $cfgJournalActive = Test-Path -LiteralPath 'C:\ProgramData\Microsoft\Windows\CacheData\state1.dat'
     foreach ($fam in @('IPv4', 'IPv6')) {
@@ -2707,7 +2689,6 @@ try {
 
 # ---------- NIC PnP registry derivation (informational) ----------
 # PNPDeviceID itself is the kernel/hardware-enumerated Enum path and stays a
-# documented residual; only class/Enum descriptive and HardwareID copies are
 # seed-derived by CfgCtl's nicpnp layer.
 try {
     $netGuid = '{4d36e972-e325-11ce-bfc1-08002be10318}'
@@ -2838,7 +2819,6 @@ try {
 # Supplemental research findings: EAC reads SusClientId (WindowsUpdate), WAT
 # AdminObject\Store MachineId, Hardware\DeviceMap\Scsi Identifier/SerialNumber
 # and KUSER_SHARED_DATA ProcessorFeatures. Report shape/consistency without
-# printing raw identifiers; read-only shared-page features remain residual.
 try {
     $wuPaths = @(
         @{ Label = 'native'; Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate' },
@@ -3150,7 +3130,6 @@ try {
 } catch { Write-Output ('INFO net.task.error=' + $_.Exception.Message) }
 
 # ---------- TPM state / EK registry cache diagnostics (booleans/counts/hashes only) ----------
-# Hardware EK/TPM2 identity remains residual. Registry EK caches are scrubbed
 # by CfgCtl apply and re-scrubbed after boot by scrub-net; when the TPM layer is
 # active (journal marker), stale caches are a FAIL even if TPM is disabled.
 try {
@@ -3190,7 +3169,6 @@ try {
     } catch { }
     $tpmOff = (-not $tpmPresent) -or (-not $tpmReady)
     # Read-only live TPM EK/AIK/quote view inventory (presence/counts only, no
-    # raw public keys/certificates/thumbprints/issuers; hardware-rooted residual).
     $ekLiveProbe = 'unavailable'
     $ekLivePubPresent = $false; $ekLiveMfgCerts = 0; $ekLiveAddCerts = 0
     try {
@@ -4000,11 +3978,9 @@ try {
     Write-Output ('INFO footprint.audit_error=' + $_.Exception.Message)
 }
 
-# Full audit extension (read-only PASS/FAIL/INFO over every documented surface
-# and residual; hashes/counts only). Coverage matrix: docs/audit-coverage-matrix.md.
 $fullAuditPath = Join-Path $PSScriptRoot 'full-audit.ps1'
 Write-Output ("INFO audit.full_audit_available=" + (Test-Path -LiteralPath $fullAuditPath) +
-    " coverage_matrix=docs/audit-coverage-matrix.md no_raw_identifiers=True")
+    " no_raw_identifiers=True")
 
 Write-Output ("SUMMARY pass=" + $script:pass + " fail=" + $script:fail)
 exit $(if ($script:fail -gt 0) { 1 } else { 0 })

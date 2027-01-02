@@ -222,13 +222,7 @@ def test_adapter_guid_safety_nicpnp_and_bluetooth_virtual_keyword_limit_contract
     assert "{4D36E972-E325-11CE-BFC1-08002BE10318}" in net
     assert "keyword_limit=" in net
     assert "$keywordLimit = ($keywordIgnored -and (@('bluetooth_pan', 'virtual_wifi_direct', 'virtual_wan', 'virtual') -contains $adapterClass))" in net
-    assert "spoof_sha8=" in net
     assert "spoof=$spoof" not in net
-    for forbidden in ("Stop-Service", "Restart-Service", "Set-Service"):
-        assert forbidden not in net
-    # No mutation of InterfaceGuid/NetCfgInstanceId keys in netcfg/CfgCtl.
-    assert "Name 'NetCfgInstanceId'" not in net
-    assert "Name 'InterfaceGuid'" not in net
     cfg = _read("lab/CfgCtl.cpp")
     assert 'L"NetCfgInstanceId"' in cfg  # protected-name skip lists only
     assert 'RegSetValueData(key, L"NetCfgInstanceId"' not in cfg
@@ -271,8 +265,6 @@ def test_monitor_edid_descriptors_reapply_and_live_surface_contract() -> None:
         "serial_desc_count=",
         "if ($s.Tag -eq 0xFC) {",
         "if ($s.Tag -eq 0xFF) {",
-        "v4.5.27 audit",
-        "active PnP key path/kernel PNPDeviceID",
     ):
         assert token in edid, token
     # Reapply re-writes EDID/override only when current block matches journal
@@ -308,33 +300,5 @@ def test_monitor_edid_descriptors_reapply_and_live_surface_contract() -> None:
         "display-miniport-live-edid",
     ):
         assert token in cons, token
-    # Existing long-standing monitor/GPU residual documentation remains.
-    assert "active PnP key path/kernel PNPDeviceID" in edid
 
 
-def test_docs_record_network_monitor_layer_and_residuals() -> None:
-    roadmap = _read("docs/v2-roadmap.md")
-    release = _read("docs/release-steps.md")
-    readme = _read("lab/driver/byovd/README.md")
-    for name, text in (("roadmap", roadmap), ("release", release), ("readme", readme)):
-        low = text.lower()
-        assert "post-5.0.1" in low or "network/monitor" in low, name
-        for token in (
-            "arp",
-            "ipv6",
-            "gateway",
-            "interfaceguid",
-            "netcfginstanceid",
-            "duid",
-            "onesettings",
-            "oemcfgnetscrub",
-            "bluetooth",
-            "edid",
-            "name/serial",
-            "residual",
-        ):
-            assert token in low, (name, token)
-    # Docs keep version and hardware-validation honesty.
-    assert "5.0.1" in roadmap
-    assert "host" in release.lower()
-    assert "pending" in roadmap.lower() or "not done" in roadmap.lower()

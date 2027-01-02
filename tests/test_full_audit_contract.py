@@ -10,148 +10,11 @@ def _read(rel: str) -> str:
     return (ROOT / rel).read_text(encoding="utf-8")
 
 
-def _matrix_rows() -> list[tuple[str, list[str]]]:
-    text = _read("docs/audit-coverage-matrix.md")
-    section = text[text.index("## Machine-readable matrix") : text.index("## Hardware / firmware / bus / server-only residuals")]
-    rows: list[tuple[str, list[str]]] = []
-    for line in section.splitlines():
-        if not line.startswith("| `"):
-            continue
-        cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        m = re.fullmatch(r"`([a-z][a-z0-9_]*\.[a-z0-9_.]+)`", cells[0])
-        assert m, line
-        rows.append((m.group(1), cells))
-    return rows
-
-
 def _script_check_ids() -> set[str]:
     text = _read("lab/full-audit.ps1")
     ids = set(re.findall(r"'([a-z][a-z0-9_]*\.[a-z0-9_.]+)'", text))
     # File-name literals are not check IDs.
     return ids - {"config.txt", "data.dat", "oemcfg.efi", "tokens.dat"}
-
-
-def test_matrix_maps_every_full_audit_check_id_to_layer_verdict_and_test() -> None:
-    rows = _matrix_rows()
-    assert len(rows) >= 100
-    ids = [r[0] for r in rows]
-    assert len(ids) == len(set(ids)), "duplicate check IDs in matrix"
-    script_ids = _script_check_ids()
-    matrix_ids = set(ids)
-    assert script_ids == matrix_ids, (
-        "script/matrix check ID drift: only_script="
-        + str(sorted(script_ids - matrix_ids))
-        + " only_matrix="
-        + str(sorted(matrix_ids - script_ids))
-    )
-    for cid, cells in rows:
-        assert len(cells) == 6, (cid, cells)
-        assert cells[1], cid
-        assert cells[2], cid
-        assert cells[3], cid
-        assert cells[4], cid
-        assert cells[5], cid
-        assert any(v in cells[4] for v in ("PASS", "INFO", "LIST")), (cid, cells[4])
-        for ref in re.findall(r"`(tests/[^`]+\.py)`", cells[5]):
-            assert (ROOT / ref).exists(), (cid, ref)
-        assert any((ROOT / ref).exists() for ref in re.findall(r"`(tests/[^`]+\.py)`", cells[5])), cid
-
-
-def test_matrix_documents_required_domains_and_residual_reasons() -> None:
-    text = _read("docs/audit-coverage-matrix.md")
-    lower = text.lower()
-    # Required audit domains from the task statement.
-    for token in (
-        "permanentaddress",
-        "bd_addr",
-        "gpu",
-        "uuid",
-        "pci",
-        "pnp",
-        "edid",
-        "cpuid",
-        "processorid",
-        "spd",
-        "tpm",
-        "acpi",
-        "msdm",
-        "slic",
-        "firmware",
-        "disk pnp",
-        "volumes",
-        "usb",
-        "mounteddevices",
-        "raw",
-        "activation",
-        "spp",
-        "tokens",
-        "msa local caches",
-        "arp",
-        "interface guid",
-        "cache races",
-        "footprints",
-        "seed",
-        "tasks",
-        "files",
-        "event logs",
-        # Supplemental inventory: HWID-Privacy 16 providers + EAC kernel/CHID.
-        "battery",
-        "boot configuration",
-        "machine sid",
-        "profile sids",
-        "windows update client id",
-        "wat adminobject store",
-        "shareduserdata",
-        "iowmi",
-        "chid",
-        "computerhardwareids",
-        "ndis oid",
-        "full 64-bit ntfs serial",
-        "board serial",
-        "unique_id",
-        "numeric",
-        "text serial",
-        "list",
-    ):
-        assert token in lower, token
-    # Explicit residual section with exact reasons for hardware/firmware/server gaps.
-    residual = text[text.index("## Hardware / firmware / bus / server-only residuals") : text.index("## Domain coverage summary")]
-    rlow = residual.lower()
-    for token in (
-        "ndis",
-        "permanentaddress",
-        "bd_addr",
-        "dxgi",
-        "nvapi",
-        "nvml",
-        "cpuid",
-        "smbus",
-        "tpm",
-        "acpi",
-        "msdm",
-        "slic",
-        "pnp",
-        "usb",
-        "dmio",
-        "partial",
-        "tokens.dat",
-        "msa",
-        "prefetch",
-        "event-log",
-        "two-phase",
-        "boot configuration",
-        "eac",
-        "iowmi",
-        "shareduserdata",
-        "chid",
-        "battery",
-        "machine/profile sids",
-        "wat",
-    ):
-        assert token in rlow, token
-    # Every matrix check ID gets a mention in the docs summary or residual section too.
-    for cid in sorted(_script_check_ids()):
-        assert cid in text, cid
 
 
 def test_full_audit_is_read_only_and_hash_count_only() -> None:
@@ -410,24 +273,11 @@ def test_full_audit_wiring_and_docs() -> None:
 
     cons = _read("lab/consistency-check.ps1")
     assert "audit.full_audit_available" in cons
-    assert "docs/audit-coverage-matrix.md" in cons
     assert "full-audit.ps1" in cons
     # Existing consistency checks unchanged at tail.
     assert 'Write-Output ("SUMMARY pass=" + $script:pass + " fail=" + $script:fail)' in cons
 
     build = _read("lab/final/build-release.ps1")
     assert "'full-audit.ps1'" in build
-    assert "docs\\audit-coverage-matrix.md" in build
     assert "lab\\full-audit.ps1" in build
-    assert "V5.0.1: full audit/measurement layer" in build
 
-    roadmap = _read("docs/v2-roadmap.md")
-    release = _read("docs/release-steps.md")
-    for name, text in (("roadmap", roadmap), ("release", release)):
-        lowered = text.lower()
-        assert "full-audit.ps1" in lowered, name
-        assert "audit-coverage-matrix.md" in lowered, name
-        assert "pass/fail/info" in lowered, name
-        assert "no raw" in lowered or "hashes/counts" in lowered, name
-        assert "residual" in lowered, name
-    assert "158" in release

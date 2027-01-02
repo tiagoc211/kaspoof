@@ -187,22 +187,7 @@ def test_cfgctl_mirrors_smbios_fields_caches_and_selftest_vectors() -> None:
         assert token in src, token
 
 
-def test_reporting_docs_and_version_4526() -> None:
-    build = _read("lab/final/build-release.ps1")
-    verify = _read("lab/final/verify-reproducible-build.ps1")
-    assert "[string]$Version = '5.0.1'" in build
-    assert "[string]$Version = '5.0.1'" in verify
-    assert "V4.5.26:" in build
-    assert "5.0.1" in verify
-    roadmap = _read("docs/v2-roadmap.md")
-    release = _read("docs/release-steps.md")
-    readme = _read("lab/driver/byovd/README.md")
-    assert "4.5.1–4.5.27" in roadmap
-    assert "4.5.26 — SMBIOS remaining field coverage" in roadmap
-    assert "V4.5.26 host-side tests" in release
-    assert "V4.5.26 Windows x64/arm64 build + reproducibility + LAPTOP validation:" in release
-    assert "36 PASS checks" in release
-    assert "V4.5.26" in readme and "SMBIOS remaining field coverage" in readme
+def test_reporting_fields_4526() -> None:
     # New reporting fields in audit/consistency (hashes/counts only).
     audit = _read("lab/uefi-audit.ps1")
     for token in ("T2{mfg=", "T2{", "T3{mfg=", "family=\" + b[p + 6]", "cpuid=", "raw.type1 serial="):
@@ -236,6 +221,3 @@ def test_reporting_docs_and_version_4526() -> None:
         "hardwareconfig.SystemUUID==csp.uuid",
     ):
         assert token in cons, token
-    # Architecture unchanged: no auto-load reintroduction, manual two-phase kept.
-    kas = _read("lab/final/kaspoof.ps1")
-    assert "auto-load-driver" not in kas and "Ensure-Phase2LoadTask" not in kas

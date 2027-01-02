@@ -245,17 +245,3 @@ def test_locale_and_dynamic_esp_mount_contract() -> None:
     assert "-notmatch 'Volume'" in kas
 
 
-def test_release_version_and_notes_4520() -> None:
-    build = _read("lab/final/build-release.ps1")
-    verify = _read("lab/final/verify-reproducible-build.ps1")
-    assert "[string]$Version = '5.0.1'" in build
-    assert "[string]$Version = '5.0.1'" in verify
-    assert "V4.5.20:" in build
-    roadmap = _read("docs/v2-roadmap.md")
-    release = _read("docs/release-steps.md")
-    assert "4.5.20" in roadmap and "4.5.20" in release
-    assert "volume GUID" in roadmap or "volume GUID" in release.lower()
-    assert "seed contract" in roadmap.lower()
-    readme = _read("lab/driver/byovd/README.md")
-    assert "V4.5.20" in readme
-    assert "ProtocolTypeNvme=3" in readme

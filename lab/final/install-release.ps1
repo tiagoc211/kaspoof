@@ -1,19 +1,4 @@
-﻿# install-release.ps1 - V4 BYOVD installer for Windows x64 / ARM64.
-#
-# V3 BYOVD uses user-mode layers, the UEFI SMBIOS loader, and (on x64) a runtime
-# disk filter loaded through a signed vulnerable driver:
-#   - no testsigning, no local driver signing; DSE stays ON
-#   - Secure Boot must be OFF so the unsigned UEFI SMBIOS loader can run
-#   - x64 BYOVD requires Memory Integrity/HVCI OFF and the vulnerable driver
-#     blocklist disabled
-#
-# What it does:
-#   1. copies app\ -> C:\ProgramData\Microsoft\Windows\CacheData\app (neutral runtime tree) and data\ ->
-#      C:\ProgramData\Microsoft\Windows\CacheData (devctl.exe, procmod.exe, fwcfg.efi, drvldr.exe); migrates legacy state
-#   2. cleans up a legacy V2 OemCfgFilter driver registration/cert if present
-#   3. creates the normal-app shortcut to winapp.exe
-# Then run:  C:\ProgramData\Microsoft\Windows\CacheData\app\winapp.exe  ->  New identity -> Apply -> Restart -> Load disk driver (Phase 2)
-# v4.5.23: automatic Phase 2 task removed; two-phase is manual by design.
+﻿# install-release.ps1
 param(
     [string]$Source = $PSScriptRoot,
     [string]$Repo = 'C:\ProgramData\Microsoft\Windows\CacheData\app',
@@ -75,7 +60,6 @@ if ($hadExistingInstall) {
 }
 
 # 0) environment status/preconditions
-# Secure Boot must be OFF because the SMBIOS loader is an unsigned UEFI app.
 # DSE does not need to be disabled: V3 has no kernel driver and works with
 # normal DSE (testsigning OFF). If testsigning was left on by a V2 install,
 # turn it off so Windows returns to normal driver signature enforcement.
@@ -97,7 +81,6 @@ if ($sb) {
 if ((Test-Path -LiteralPath (Join-Path $Pd 'state1.dat')) -or (Test-Path -LiteralPath (Join-Path $Repo 'sys\host.ps1'))) { Say 'existing_install=True (files updated in place; journals/state are kept)' }
 
 # Security environment baseline (v4.5.20): save original registry values and
-# Defender exclusion existence once (never overwrite) so kaspoof restore/
 # uninstall can put them back exactly. Baseline tracks whether each exclusion
 # preexisted and whether we actually added it across repeated install/update.
 $SecurityBaseline = Join-Path $Pd 'env.json'

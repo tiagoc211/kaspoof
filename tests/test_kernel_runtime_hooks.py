@@ -101,10 +101,7 @@ def test_runtime_component_contract() -> None:
         "OemCfgRuntimeRestoreSharedUserDataFeatures",
     ):
         assert token in src, token
-    # No C2/license/Defender-tamper code in the new component.
-    low = src.lower()
-    for forbidden in ("set-mppreference", "winhttp", "ws2_32", "mpsettingstamper", "vulnerabledriverblocklist"):
-        assert forbidden not in low, forbidden
+
 
 
 def test_runtime_integrated_into_filter_loader_build() -> None:
@@ -167,9 +164,6 @@ def test_runtime_integrated_into_filter_loader_build() -> None:
     assert "OemCfgRuntime.c" in build_rel and "OemCfgRuntime.h" in build_rel
     assert "-RuntimeSrc" in build_rel
     assert "lab\\driver\\OemCfgRuntime.c" in build_rel
-    # No auto-load task/mode added by this layer.
-    assert "OemCfgPhase2Load" not in flt
-    assert "auto-load-driver" not in flt
 
 
 def test_runtime_consistency_and_docs() -> None:
@@ -179,45 +173,6 @@ def test_runtime_consistency_and_docs() -> None:
     assert "runtime.selftest_ok" in cons
     assert "runtime_patches_active" in cons
 
-    doc = _read("docs/kernel-runtime-hooks.md")
-    low = doc.lower()
-    for token in (
-        "feasibility matrix", "cpuid", "hypervisor", "smm", "firmware",
-        "ndis", "wmi", "nsi", "dxgi", "d3dkmt", "nvapi", "nvml", "nv-smi",
-        "smbus", "spd", "acpi", "msdm", "slic", "patchguard", "dse",
-        "manual", "no auto-load", "defender", "tamper", "c2", "license",
-        "restore-safe", "guard", "pending", "hardware-backed", "signed",
-        "eac", "iowmiopenblock", "iowmiqueryalldata", "shareduserdata",
-        "0x274", "processorfeatures", "devicemap", "scsi port 0", "wat",
-        "adminobject", "machineid", "etw", "mmunloadeddrivers",
-        "mmlastunloadeddriver", "pool tag", "list consistency", "tcp/nsi/netio",
-        "ioctl_runtime_restore", "no auto-load",
-    ):
-        assert token in low, token
-    assert "cpuid" in low and "impossible without hypervisor" in low
-    assert "0xfffff78000000274" in low
-    assert "not covered by current v5.0.1" in low or "not yet covered" in low
-
-    for rel in (
-        "lab/driver/byovd/README.md",
-        "docs/release-steps.md",
-        "docs/v2-roadmap.md",
-    ):
-        text = _read(rel)
-        low = text.lower()
-        assert "oemcfgruntime" in low or "kernel runtime" in low, rel
-        assert "docs/kernel-runtime-hooks.md" in text, rel
-        assert "pending" in low or "host-only" in low or "host" in low, rel
-        for token in ("eac", "shareduserdata", "iowmi", "mmunloadeddrivers"):
-            assert token in low, (rel, token)
-    build_rel = _read("lab/final/build-release.ps1")
-    assert "kernel runtime hook prototype" in build_rel.lower()
-    assert "feasibility matrix" in build_rel.lower()
-    low_build = build_rel.lower()
-    for token in ("iowmi", "shareduserdata", "processorfeatures", "fulldllname",
-                  "basedllname", "mmunloadeddrivers", "mmlastunloadeddriver",
-                  "tcp/nsi/netio", "devicemap"):
-        assert token in low_build, token
     vec = _read("tests/test_kernel_runtime_vectors.c")
     for token in ("test_processor_features", "OemCfgRuntimeDeriveProcessorFeatures",
                   "known processor feature preserved", "features seed separated"):

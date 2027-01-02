@@ -559,17 +559,6 @@ def test_monitor_edid_and_consistency_live_contract() -> None:
     assert "gpu-live" in kas
     assert "name_sha8=" in kas and "compat_sha8=" in kas and "driver_sha8=" in kas
     assert "pnp_sha8=" in kas
-    build = _read("lab/final/build-release.ps1")
-    assert "V5.1 live GPU/monitor layer:" in build
-    for doc in ("docs/v2-roadmap.md", "docs/release-steps.md", "lab/driver/byovd/README.md"):
-        text = _read(doc)
-        low = text.lower()
-        assert "v5.1" in low, doc
-        assert "gpu-live-map.dat" in text, doc
-        assert "residual" in low, doc
-    readme = _read("lab/driver/byovd/README.md").lower()
-    for token in ("nvapi", "nvml", "dxgi", "pci config", "edid", "monitor", "gpu_map_entries"):
-        assert token in readme, token
 
 
 def _compile_and_run(tmp_path: Path, sanitize: bool) -> None:

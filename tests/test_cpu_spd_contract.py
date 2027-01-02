@@ -235,10 +235,6 @@ def test_driver_cpu_spd_kernel_integration_contract() -> None:
         "proc_features_active=%u proc_features_restored=%u",
     ):
         assert token in loader, token
-    # No DSE disable/tamper/VMProtect/auto-load additions in this layer.
-    for forbidden in ("g_CiOptions =", "VMProtect", "DisableRealtimeMonitoring",
-                      "OemCfgPhase2Load"):
-        assert forbidden not in src, forbidden
 
 
 def test_cfgctl_cpu_registry_plan_scrub_and_smbios_contract() -> None:
@@ -386,48 +382,3 @@ def test_consistency_cpu_spd_checks_and_no_raw_ids() -> None:
                 assert tok not in line, (tok, line)
 
 
-def test_docs_record_cpu_spd_layer_and_honest_residuals() -> None:
-    roadmap = _read("docs/v2-roadmap.md")
-    release = _read("docs/release-steps.md")
-    readme = _read("lab/driver/byovd/README.md")
-    build = _read("lab/final/build-release.ps1")
-    for name, text in (("roadmap", roadmap), ("release", release),
-                       ("readme", readme), ("build", build)):
-        low = text.lower()
-        assert "V5.0.1" in text or "V5.0.1" in build, name
-        for token in (
-            "cpu",
-            "spd",
-            "smbus",
-            "0x50",
-            "0x57",
-            "processorid",
-            "cpuid",
-            "type 4",
-            "type 7",
-            "microcode",
-            "virtual",
-            "residual",
-            "journal",
-            "restore",
-            "scrub",
-        ):
-            assert token in low, (name, token)
-    # Honest hardware/firmware residuals documented.
-    for text in (roadmap, release, readme):
-        low = text.lower()
-        assert "direct" in low and "cpuid" in low
-        assert "smbus" in low and "hardware" in low
-        assert "hypervisor" in low or "firmware" in low
-    # Build notes mention the new layer and keep old version defaults.
-    assert "[string]$Version = '5.0.1'" in build
-    assert "V5.0.1:" in build
-    assert "CPU/SPD" in build or "cpu/spd" in build.lower()
-    for token in ("SharedUserData", "0x7FFE0000", "0x274", "0x40",
-                  "HWID_HashProcessorFeatures", "HWID-Privacy"):
-        assert token.lower() in build.lower(), token
-    for text in (roadmap, release, readme):
-        low = text.lower()
-        for token in ("shareduserdata", "0x7ffe0000", "0x274", "0x40",
-                      "hwid_hashprocessorfeatures", "hwid-privacy"):
-            assert token in low, (token, text[:20])

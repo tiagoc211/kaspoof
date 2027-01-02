@@ -72,18 +72,3 @@ def test_tpm_diagnostics_and_tpm_off_reporting_contract() -> None:
     assert "ekpub_present:" in uefi_audit
 
 
-def test_release_version_and_tpm_residual_docs() -> None:
-    build = _read("lab/final/build-release.ps1")
-    verify = _read("lab/final/verify-reproducible-build.ps1")
-    assert "[string]$Version = '5.0.1'" in build
-    assert "[string]$Version = '5.0.1'" in verify
-    assert "V4.5.19:" in build
-    roadmap = _read("docs/v2-roadmap.md")
-    release = _read("docs/release-steps.md")
-    for text in (roadmap, release):
-        lowered = text.lower()
-        assert "4.5.19" in text
-        assert "tpm" in lowered
-        assert "bios/uefi" in lowered
-        assert "direct tpm" in lowered or "tpm/tbs/tpm2" in lowered
-        assert "residual" in lowered

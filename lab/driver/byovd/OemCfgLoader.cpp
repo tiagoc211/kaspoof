@@ -1,30 +1,4 @@
-// OemCfgLoader.cpp - free BYOVD loader for the kaspoof disk filter (V4).
-//
-// Embeds XOR-obfuscated iqvw64e.sys + OemCfgFilter.sys. At load time it writes
-// iqvw64e.sys to a random temp path under a matching random service name,
-// cleans the vulnerable driver's kernel traces (PiDDBCacheTable,
-// g_KernelHashBucketList, MmUnloadedDrivers, WdFilter RuntimeDriversList) while
-// its kernel read/write primitives are available, manually maps the filter into
-// executable kernel pool with IoCreateDriver (PE header wiped afterwards), then
-// overwrites/deletes the temp file and unloads/removes the vulnerable service.
-// DSE is never toggled.
-//
-// The disk filter (lab/driver/OemCfgFilter.c) attaches to the existing
-// \Device\HarddiskN\DRN stacks at runtime and intercepts storage identity
-// IOCTLs. It does not need UpperFilters or a boot-start service, and is
-// reloaded after each reboot (two-phase design). Its control device/symlink
-// names and sensitive strings are seed-derived/obfuscated.
-//
-// Commands:
-//   probe                             print ci.dll CiPolicy candidate values
-//   load <seed>                       map the filter with a valid seed (1-63 printable ASCII)
-//   status                            exit 0 if the filter control device answers
-//   unload                            keep filter attached until reboot, keep seed
-//   remove                            keep filter attached, remove old keys/seed
-//   test-traces                       load/unload iqvw64e and exercise trace cleanup
-//
-// Exit codes: 0 ok, 1 failure, 2 usage.
-
+// OemCfgLoader.cpp
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -2161,7 +2135,6 @@ static bool RestoreRuntimeHooks() {
 }
 
 static bool UnloadFilter(bool removeService) {
-    // Never detach/delete live storage-stack filter devices: volume/partmgr and
     // cached handles may still reference them, which corrupts filesystem I/O
     // and can kill critical processes (csrss 0xEF). The filter stays attached
     // until reboot; this command only marks/cleans the service registration.

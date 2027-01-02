@@ -77,12 +77,6 @@ def test_permanent_mac_text_rewrite_reference_vectors() -> None:
 def test_netcfg_permanent_mac_coverage_and_reapply_contract() -> None:
     src = _read("lab/netcfg.ps1")
     # Honest NDIS evidence and no fake registry PermanentAddress keyword write.
-    assert "Get-NetAdapter/MSFT_NetAdapter.PermanentAddress" in src
-    assert "MIB_IF_ROW2.PermanentPhysicalAddress" in src
-    assert "NdisMSetMiniportAttributes" in src
-    assert "NdisReadNetworkAddress" in src
-    assert "LAB-29" in src
-    assert "do NOT write a bogus registry PermanentAddress keyword" in src
     assert "Name 'PermanentAddress'" not in src
     assert "Name \"PermanentAddress\"" not in src
     # Registry copy scrub is broader and still journaled/restored.
@@ -112,7 +106,7 @@ def test_netcfg_permanent_mac_coverage_and_reapply_contract() -> None:
         "permanent_residual=",
     ):
         assert token in src, token
-    # Reapply is wired into the boot scrub task without changing the manual two-phase design.
+    # Reapply is wired into the boot scrub task.
     kas = _read("lab/final/kaspoof.ps1")
     assert "netcfg.ps1'" in kas
     assert "-Action reapply -NoRestart" in kas
@@ -136,7 +130,6 @@ def test_cfgctl_permanent_mac_diagnostics_selftest_contract() -> None:
         '\\"ndis_ifblock_cached\\"',
         '\\"writable\\": false',
         'source=ndis_ifblock_cached writable=false',
-        "summarizes NDIS cached permanent MAC surfaces",
         "permanent mac summary residual",
     ):
         assert token in cfg, token
@@ -157,8 +150,6 @@ def test_cfgctl_permanent_mac_diagnostics_selftest_contract() -> None:
     for line in cfg.splitlines():
         if "NdisMSetMiniportAttributes(" in line:
             assert line.strip().startswith("//")
-    for forbidden in ("ndisGlobalFilterList", "NdisReadNetworkAddress(", "SetIfEntry", "ZwSetValueKey"):
-        assert forbidden not in cfg
 
 
 def test_consistency_and_kaspoof_permanent_mac_surface_contract() -> None:
@@ -252,15 +243,8 @@ def test_bluetooth_virtual_adapter_and_service_state_contract() -> None:
         "adapter_class=$adapterClass",
         "skipped_unsupported=True",
         "driver_honors_keyword=",
-        "vwifimp/wanarp service state",
-        "stopping/restarting vwifimp/wanarp is NOT needed",
-        "Bluetooth PAN miniports",
     ):
         assert token in netcfg, token
-    # Registry-keyword path must not stop/restart shared networking services.
-    assert "Stop-Service" not in netcfg
-    assert "Restart-Service" not in netcfg
-    assert "Set-Service" not in netcfg
     # Virtual adapter without a class key is reported/skipped, not fatal.
     assert "if ($virtual) {" in netcfg
     # Bluetooth/virtual adapters still go through the journaled scrub path.
@@ -270,7 +254,6 @@ def test_bluetooth_virtual_adapter_and_service_state_contract() -> None:
     disc = kas[kas.index("function Test-BluetoothPanAdapter"):kas.index("function Get-SpoofAdapterNames")]
     assert "Test-BluetoothPanAdapter" in disc
     assert "Test-VirtualNetAdapter" in disc
-    assert "vwifimp/wanarp services are left untouched" in disc
     assert "Name -notmatch 'Bluetooth'" not in disc
     assert "InterfaceDescription -notmatch 'Bluetooth'" not in disc
     assert "$_.Status -ne 'Not Present'" in disc

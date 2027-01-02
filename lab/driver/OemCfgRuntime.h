@@ -1,14 +1,4 @@
-// OemCfgRuntime.h - reusable kernel-mode runtime patch/hook component
-// (prototype) linked into the manually mapped BYOVD filter image.
-//
-// Design goals:
-//   * DSE stays ON: no service, no boot-start install, no auto-load, no
-//     Defender/tamper changes, no network/C2/license code.
-//   * Data patches are journaled with expected-byte guards and exact restore.
-//   * Inline detours are exact-byte restorable and reject unsafe prologues
-//     (control flow, unsupported encodings, out-of-range RIP-relative moves).
-//   * Works inside the existing seed-derived control device image; counters
-//     are appended to OEMCFG_STATS after the existing V4.5.21 prefix.
+// OemCfgRuntime.h
 #ifndef OEMCFG_RUNTIME_H
 #define OEMCFG_RUNTIME_H
 

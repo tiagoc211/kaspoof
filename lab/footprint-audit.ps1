@@ -1,8 +1,4 @@
-# footprint-audit.ps1 - read-only spoofer footprint / detection-tell audit.
-# Checks the runtime state for plaintext seeds, legacy/obvious artifact names,
-# boot/ESP naming, task/service/driver/process exposure and residual log traces.
-# Prints aggregate counts/booleans only (never seeds, MACs, serials or UUIDs).
-# Exit 0 when no FAIL findings; 1 otherwise.
+﻿# footprint-audit.ps1
 param(
     [string]$Report = 'C:\ProgramData\Microsoft\Windows\CacheData\footprint.rpt',
     [string]$RuntimeRoot = 'C:\ProgramData\Microsoft\Windows\CacheData',
@@ -93,7 +89,6 @@ try {
                 elseif ($t -match '^seed=\S') { $espPlainSeed++ }
             }
         }
-        # Diagnostic/raw artifacts should not be left on ESP
         $espDiag = 0
         foreach ($d in @((Join-Path $root 'EFI\System'), $oldDir)) {
             foreach ($f in @('sys.rpt','p0.bin','p1.bin','cl.txt','report.txt','raw-before.bin','raw-after.bin','chainload-failed.txt')) {
@@ -279,7 +274,6 @@ try {
 Check 'process_cmdline_no_marker' ($procMarker -eq 0) ('hits=' + $procMarker)
 Check 'process_cmdline_no_plaintext_seed' ($procSeed -eq 0) ('hits=' + $procSeed)
 
-# 8) Security posture: we never disable Defender RTP/IOAV/tamper and never operate a C2/license server.
 # Report read-only values (never mutate).
 $defOk = $true; $defNote = 'unavailable'
 try {

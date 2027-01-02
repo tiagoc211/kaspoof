@@ -1,184 +1,4 @@
-// CfgCtl.cpp - OemCfg Phase 2 user-mode identifier layer.
-//
-// Own code, built from scratch for OemCfg. Runs as SYSTEM in the disposable
-// work VM and makes reversible, journaled changes to identifiers reachable
-// without a kernel driver or firmware modification:
-//
-//   registry  HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid
-//             HKLM\SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\*\HwProfileGuid
-//             HKLM\SOFTWARE\Microsoft\SQMClient\MachineId               (telemetry id)
-//             ProductId + InstallDate (Windows NT\CurrentVersion), computer
-//             name (ComputerName / ActiveComputerName / Tcpip Hostname + NV
-//             Hostname -> DESKTOP-XXXXXXX; full effect after reboot)
-//   activation  Windows activation/licensing registry caches:
-//             DigitalProductId v3 hardware-binding fields (HardwareIdStatic/
-//             Dynamic, BIOS/volume/RAM/video checksum fields) + ProductId copy
-//             + CRC32; DigitalProductId v2 ProductId; DigitalProductId4
-//             AdvancedPid + ActivationId GUID copy + Hash256; ProductId copies
-//             incl. DefaultProductKey/2, WOW6432Node and IE Registration;
-//             SoftwareProtectionPlatform identifier values (HardwareHash/
-//             HardwareID/ActivationID/InstallationID/ClientMachineID) only
-//             behind explicit --spp-identifiers opt-in (default-safe; safe
-//             scrub guard never overwrites a refreshed value); MSLicensing
-//             ClientHWID native+WOW (first 4 bytes preserved); opt-in
-//             --product-keys derives DPID3/DPID4 CDKeyBytes + SPP
-//             BackupProductKeyDefault/BackupProductKey; opt-in --spp-tokens
-//             journals exact backup/restore of tokens.dat/data.dat/cache.dat,
-//             rewrites tokens.dat v3 metadata with recomputed SHA-256 hashes
-//             and restarts sppsvc (data.dat encrypted/integrity-protected is
-//             backup/restore only); default-on local MSA/GDID (HKCU/HKU
-//             IdentityCRL LID/PUID/GDID/DeviceId/Property, NegativeCache) +
-//             OneSettings/DiagTrack/telemetry caches (--skip-msa opts out).
-//             All journaled and idempotently re-scrubbed from journal
-//             originals. Live WMI activation state derived from the signed/
-//             encrypted physical store and server-side identities cannot be
-//             changed locally.
-//   gpu       display-class PnP device instances (Enum\PCI\* with ClassGUID
-//             {4d36e968-...}): registry PCI identity copies (Enum HardwareID/
-//             CompatibleIDs and display-class MatchingDeviceId) get a
-//             deterministic identity from a curated catalog of real GPU PCI
-//             IDs (known vendor VEN preserved; vendor/type matched where
-//             possible), and DeviceDesc/Mfg + display-class DriverDesc/
-//             ProviderName/AdapterString/ChipType/VideoProcessor align to the
-//             selected catalog model/vendor. Reachable GPU UUID/graphical
-//             identifier caches are also derived from the seed: NVIDIA-style
-//             GPU-<uuid> strings and UUID/GUID values in display Enum/class/
-//             device keys (incl. UserModeDriverGUID) plus NVIDIA Global
-//             ClientUUID/PersistenceIdentifier/ChipsetMatchID caches, all
-//             journaled/restored and re-scrubbed after boot. Board serial and
-//             DriverVersion/DriverDate metadata copies are derived too; on
-//             unwritable/protected keys DriverVersion/DriverDate stay unchanged.
-//             The live UUID queried from the graphics kernel driver/DXGI/vendor
-//             IOCTLs is covered by the runtime OemCfgFilter hooks via
-//             gpu-live-map.dat; the instance key path (kernel PNPDeviceID) and
-//             Driver/Service/ClassGUID binding remain binding-safe and active
-//             boot-enumerated paths stay residual until re-enumeration; opaque
-//             vendor firmware identifiers stay residual.
-//   diskpnp   DiskDrive-class PnP device instances (Enum\SCSI\* with ClassGUID
-//             {4d36e967-...}): FriendlyName -> disk "product" field token
-//             (same derivation as OemCfgFilter's StorageDeviceProperty ProductId
-//             patch), so Win32_DiskDrive Model/Caption match Get-Disk Model.
-//             DeviceDesc, HardwareID, CompatibleIDs, Mfg and model-bearing disk
-//             class strings are derived from the same mirror model token (and
-//             canonical derived revision); generic IDs such as SCSI\GenDisk are
-//             preserved. The kernel-enumerated PnP instance ID / Enum\SCSI key
-//             path cannot be renamed safely (breaks device binding; recreated
-//             at reboot), so Win32_DiskDrive.PNPDeviceID stays residual; the
-//             cached value surfaces in Services\disk|partmgr|EhStorClass|
-//             volsnap|...\Enum, Enum\STORAGE\Volume(+Snapshot),
-//             DeviceClasses/volume-class value copies, ContainerID values +
-//             DeviceContainers keys, per-user MountPoints2 volume-GUID keys
-//             and USBSTOR serial path strings are derived/journaled/restored
-//             and replayed by scrub-net. MountedDevices binary volume-ID blobs
-//             remain original for boot matching (DeriveMountedVolumeBlob is a
-//             pure helper; rewriting requires a boot-start filter or on-disk
-//             GPT/MBR rewrite).
-//   storagectrl  Storage-controller PCI PnP instances (SCSIAdapter/HDC class):
-//             identifier-named string values (SerialNumber/UniqueId/FRU/etc.)
-//             -> format-preserving derived tokens. PCI VEN/DEV/SUBSYS hardware
-//             IDs, instance paths, FriendlyName/DeviceDesc and DeviceInstance
-//             stay hardware/boot-bound.
-//   nicpnp    network-class PnP device instances/class keys ({4d36e972-...}):
-//             class DriverDesc/ProviderName/ComponentId/MatchingDeviceId and
-//             Enum DeviceDesc/FriendlyName/Mfg/HardwareID/CompatibleIDs and
-//             legacy NetworkCards Description are seed-derived (also installed
-//             Bluetooth PAN/virtual/WAN class keys without a hardware-ID token).
-//             Key names, NetCfgInstanceId/Linkage/Service/Driver and
-//             hardware-enumerated PNPDeviceID paths are preserved for driver
-//             binding (residual; interface GUID rotation intentionally not
-//             attempted because it breaks miniport add after reboot).
-//   volume    NTFS boot-sector serial (8 bytes at offset 0x48) of every fixed
-//             NTFS volume (all drive letters: C:, D:, E:, ...), patched through
-//             \\.\X: at both the primary VBR (sector 0) and the backup boot
-//             sector (last logical sector, located from the NTFS BPB geometry),
-//             full-sector write, flushed and verified; the mounted filesystem
-//             shows it after the next reboot. Both original serials are
-//             journaled and restored.
-//   volguid   MountedDevices (\??\Volume{GUID}) alias value names for fixed
-//             volumes are moved to seed-derived GUIDs (GPT uses the same
-//             disk-part derivation as the runtime filter's PartitionId; MBR
-//             uses a volume-guid domain). Value data, drive-letter entries and
-//             the persistent volume-ID -> mount mapping stay untouched so the
-//             boot-time mount manager still matches on-disk original IDs; the
-//             new alias becomes visible after reboot. Old/new value changes are
-//             journaled with the existing reg record type.
-//   netprof   NetworkList profiles + signatures: rename profile keys to
-//             derived UUIDs, rewrite ProfileGuid references, profile names,
-//             created/last-connected dates, signature gateway MAC (matching the
-//             ARP spoof for the active gateway) and DNS suffix. Journaled via
-//             full registry-tree snapshots (keytree records).
-//   tpm       user-mode TPM attestation cache mitigation: remove cached leaf
-//             EK certificates (Endorsement\EKCertStore / EKCertStoreECC
-//             Certificates) and cached EKPub, plus TPM\WMI\Admin caches:
-//             SRKPub/WindowsAIKPub/PlatformQuoteKeys and
-//             IntermediateCACertStore\Certificates entries (values/trees
-//             journaled so restore brings them back), and journal/restore
-//             Windows measured-boot event-log files under
-//             C:\Windows\Logs\MeasuredBoot. scrub-net re-scrubs any cache or
-//             log Windows repopulates after boot (idempotent; journaled
-//             originals stay intact for restore). When TPM is absent/disabled
-//             in firmware the same plan/scrub is a successful no-op or cleans
-//             stale caches/logs. The hardware EK/TPM2 identity, TPM NV
-//             certificates, owner/auth values, Windows Hello NGC containers,
-//             BitLocker keys and root/intermediate CA stores are never
-//             modified; no TPM/TBS commands are issued. Opt-in UEFI `tpm=hide`
-//             strips the ACPI TPM2 table/device and SMBIOS Type 43 on the
-//             pre-boot copy (BitLocker-guarded, default off, restored by
-//             reboot/stage probe). Never fabricates/replaces EK keys or cert
-//             chains; the firmware NVRAM EK cert copy and direct TPM/TBS
-//             challenges remain hardware/firmware residuals (EK/cert mismatch
-//             or a fabricated chain stays detectable), and anti-cheat
-//             TPM2/Secure Boot/VBS/HVCI/IOMMU requirements are not spoofed.
-//   arp       flush the IPv4 neighbor cache and add a static spoofed neighbor
-//             entry for the default gateway on the active virtual NIC.
-//             Neighbor cache state is volatile: a reboot clears it.
-//   cpu       registry/WMI/SMBIOS identity alignment (V5.0.1): shared curated
-//             CPU profile catalog (16 real Intel/AMD/ARM/virtual/generic
-//             profiles, seed-selected hwidlab/cpu-profile/v2, clock suffix
-//             preserved) drives journaled registry caches under
-//             HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\<N>:
-//             ProcessorNameString, Identifier (vendor-family-model-stepping),
-//             VendorIdentifier, ProcessorId (EDX:EAX hex), FeatureSet, ~MHz,
-//             Update Revision / Previous Update Revision (profile microcode
-//             mixed with seed, zero-padding preserved), plus PROCESSOR_*
-//             Session Manager environment copies. Live SMBIOS Type 4 CPU
-//             fields (family/family2/CPUID EAX+EDX/manufacturer/version/
-//             clocks/cores/threads) and Type 7 L1/L2/L3 cache sizes are
-//             rewritten with variable-length canonical profile strings
-//             (table rebuilt, header length updated). Volatile HARDWARE values
-//             are scrubbed after boot by scrub-net from journaled originals.
-//             Direct CPUID instruction, actual MSR microcode, scheduler core
-//             topology, live process environments and direct SPD SMBus
-//             port/MMIO reads remain hardware-backed residuals.
-//
-// Every change is written to a tab-separated journal before anything is
-// modified, so `restore` can put the original values back (and a failed apply
-// rolls itself back).  `vmctl reset` discards the whole clone instead.
-//
-// Commands:
-//   apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-diskpnp] [--skip-storagectrl] [--skip-nicpnp] [--skip-arp] [--arp-spoof] [--skip-netprof]
-//   restore
-//   status [--json]       (also summarizes NDIS cached permanent MAC surfaces:
-//                          counts/booleans only; read-only residual)
-//   scrub-net [--quiet]   (boot-time cache/copy scrubber: ARP gateway neighbor
-//                          reapply, DHCP gateway MAC/suffix, static DNS
-//                          Domain/SearchList, OneSettings deviceid copies, NDI
-//                          NetworkAddress default, DUID, NetworkList signature
-//                          gateway MAC/DNS suffix, NIC PnP repair, GPU
-//                          registry/VBIOS, CPU and TPM EK caches; persistent new
-//                          values are write-ahead journaled before mutation)
-//   selftest
-//   EAC-facing surfaces: WindowsUpdate SusClientId/SusClientIdValidation,
-//                        WAT AdminObject\Store MachineId (journaled/derived),
-//                        Hardware\DeviceMap\Scsi Identifier/SerialNumber
-//                        (mirrors storage filter model/serial), plus existing
-//                        SMBIOS/CPU/GPU/network/MachineGuid telemetry copies.
-//                        SharedUserData processor features stay read-only
-//                        kernel-page hardware residual (reported by consistency).
-//   version | help
-//
-// Exit codes: 0 ok, 1 failure, 2 usage error, 3 state conflict.
-
+// CfgCtl.cpp
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -720,8 +540,6 @@ Uuid16 DeriveUuid(const std::string& seed, const std::string& domain) {
 // ":" + attempt on collision. LAA/multicast/all-zero/all-FF/zero-FF OUI (or
 // any non-global original) uses a deterministic curated real-OUI fallback:
 // SHA-256("hwidlab/net/v2/fallback/" + seed + ":" + key), OUI = list[h[0]%8],
-// last 3 bytes = h[1:4], retrying on collision. Never clear bits to invent an
-// unassigned OUI and never emit 02: LAA. Mirrors lab/netcfg.ps1 Get-DerivedMac.
 const uint8_t kNetMacV2FallbackOuis[][3] = {
     {0x00, 0x1B, 0x21},  // Intel
     {0x00, 0xE0, 0x4C},  // Realtek
@@ -812,8 +630,6 @@ Mac6 DeriveAdapterMac(const std::string& seed, const Mac6& orig, bool wireless) 
 //    An NDIS LWF OID hook therefore cannot change it (LAB-29 saw zero address
 //    OIDs after boot); a signed miniport/filter/provider or unsafe kernel
 //    memory patching of NDIS internals would be required.
-// We never fake a registry PermanentAddress keyword or mutate NDIS blocks.
-// Instead status reports only counts/booleans so the residual is visible.
 struct PermanentMacPair {
     bool hasPermanent = false;
     bool wireless = false;
@@ -2327,7 +2143,6 @@ std::string JournalUnbase64(const std::string& text) {
 }
 
 // Journal v3: the complete v2 text (XOR body + seed header) is wrapped with
-// Windows DPAPI at machine scope. Without this machine's DPAPI key the file
 // cannot be decoded even though the seed is present on the machine.
 static const char kJournalV3Magic[] = "# win-state journal v3";
 static const char kJournalV3MagicLegacy[] = "# hwidctl journal v3";  // pre-rename journals
@@ -2721,7 +2536,6 @@ std::string Sha256HexBytes(const Bytes& data) {
 }
 
 // Best-effort SCM control for sppsvc around token-store file writes/restores.
-// Returns false only when the service exists but could not reach the desired
 // state; absent service (e.g. stripped OS) is a clean success.
 bool SppServiceState(bool& running) {
     running = false;
@@ -3286,7 +3100,6 @@ struct DiskPnpIdentity {
 };
 
 // Rewrite a hardware/compatible ID string or a PnP text value tail. Generic IDs
-// (GenDisk, SCSI\GenDisk, SCSI\Disk) are left untouched.
 std::string RewriteDiskHardwareId(const std::string& id, const DiskPnpIdentity& idn) {
     if (id.empty()) return id;
     if (EqualsFoldAscii(id, "GenDisk") || EqualsFoldAscii(id, "SCSI\\GenDisk") ||
@@ -3789,12 +3602,10 @@ std::wstring RewriteVolumeGuidsInText(const std::wstring& text, const std::strin
 // consistency and future boot-time/on-disk-coordinated modes). GPT blobs are
 // DMIO:ID: + derived disk-part GUID; MBR blobs derive the 4-byte disk
 // signature and keep the 8-byte partition offset; UTF-16 device-path blobs
-// rewrite embedded Volume{GUID} tokens. NOTE: CfgCtl intentionally does not
 // write these derived blobs into MountedDevices while the on-disk GPT/MBR
 // still holds original IDs: the boot-time mount manager matches them before
 // the manual Phase 2 disk filter loads, so rewriting them persistently would
 // break volume mounting (boot safety). This helper is exercised by selftests
-// and documented as the safe pure mapping.
 bool DeriveMountedVolumeBlob(const std::string& seed,
                              const std::map<std::wstring, std::wstring>* volumeMap,
                              const Bytes& blob, Bytes& out) {
@@ -3939,7 +3750,6 @@ bool AsciiEqualsFold(const std::string& a, const std::string& b) {
 // name. Entries have complete real-format 4/4/8/2 hex fields; the model string
 // matches the real GPU family so all persisted display strings agree with the
 // derived PCI identity. Unknown/empty values fall back deterministically to
-// the any-catalog tier; malformed/absent PCI identities are left untouched.
 struct GpuCatalogEntry {
     const char* vendor;
     const char* type;
@@ -3974,9 +3784,7 @@ const GpuCatalogEntry kGpuCatalog[] = {
 // forms PNPDeviceID), so only these informational copies can be rewritten.
 // Values are format-valid VEN/DEV/SUBSYS/REV identities chosen deterministically
 // from the curated real-GPU catalog (v4.5.27; see SelectGpuCatalogEntry) with a
-// legacy hash fallback only when no catalog entry can differ. The instance key
 // path, Driver/Service binding, ClassGUID, Parent and bus-reported device
-// properties are intentionally untouched so GPU driver enumeration/boot binding
 // keeps working.
 struct GpuPciId {
     bool valid = false;
@@ -4196,7 +4004,6 @@ GpuPciId DeriveGpuPciIdentity(const std::string& seed, const GpuPciId& orig,
     if (const GpuCatalogEntry* entry = SelectGpuCatalogEntry(seed, orig, origMfg, origDesc)) {
         return GpuPciIdFromCatalog(*entry, orig);
     }
-    // Defensive fallback only when the catalog cannot yield a different real
     // identity (e.g. an exhaustive single-entry catalog matching the input).
     GpuPciId out;
     const std::string origKey = orig.ven + ":" + orig.dev + ":" + orig.subsys + ":" + orig.rev;
@@ -6115,7 +5922,6 @@ std::string DerivedProductId(const std::string& seed, const std::string& orig) {
 //                   registry cache derivation (HKCU/HKU LID, IdentityCRL
 //                   DeviceId/Property copies, OneSettings/DiagTrack caches).
 // Online/server-side identities (MSA account PUID/GDID at Microsoft, activation
-// servers, license status, device registration) cannot be changed locally.
 //
 // Content-keyed shared domains keep copies of the same identifier coherent
 // across surfaces: DigitalProductId4 ActivationId and SPP ActivationID use the
@@ -6394,7 +6200,6 @@ std::string ReadFixedAsciiField(const Bytes& data, size_t off, size_t width) {
 }
 
 // DigitalProductId v3 (164-byte blob): ProductId copy + legacy hardware ID /
-// hardware hash fields + CRC32. CDKeyBytes (installed license key) unchanged.
 // productIdSource (when non-empty) is the shared CurrentVersion\ProductId
 // original so upgraded images whose cached DPID3 ProductId drifted still align
 // with the active ProductId. Hardware Id fields use the shared content-keyed
@@ -8006,7 +7811,6 @@ bool IsCpuIdentityLogValue(const std::wstring& subkey, const std::wstring& name)
     return false;
 }
 
-// Sanitize registry paths before printing/logging: never echo raw UUIDs,
 // volume GUIDs, device instance paths, serials or model-bearing key names.
 std::wstring RegLogSubkey(const std::wstring& subkey) {
     std::wstring s = subkey;
@@ -8181,7 +7985,6 @@ void AddCpuIdentityPlan(Plan& plan, const std::string& seedUtf8) {
 
     // PROCESSOR_* registry environment copies (visible to newly spawned
     // services/processes after reboot; already-running process environments
-    // remain a documented residual until restart/re-login).
     RegValue envName = RegQueryValue(kSessionManagerEnvKey, L"PROCESSOR_IDENTIFIER");
     std::string envOrig;
     if (envName.exists && envName.type == REG_SZ) {
@@ -8401,7 +8204,6 @@ bool EncodeStringLikeBytes(const RegValue& original, const std::wstring& newText
 
 // Plans a string update for an existing value, preserving REG_SZ/REG_EXPAND_SZ
 // or binary UTF-16 (REG_BINARY) representation. Missing/unsupported values are
-// left alone (used for optional GPU display/VBIOS fields).
 bool AddRegStringLikePlan(Plan& plan, const std::wstring& subkey, const std::wstring& name,
                           const std::wstring& newText) {
     RegValue old = RegQueryValue(subkey, name);
@@ -8446,7 +8248,6 @@ bool AddRegGpuVbiosPlan(Plan& plan, const std::wstring& subkey, const std::wstri
 // display UUID/GUID values such as UserModeDriverGUID, and the NVIDIA Global
 // ClientUUID/PersistenceIdentifier/ChipSetMatchID caches. The live UUID
 // returned directly by the graphics kernel driver to vendor/API queries is
-// not reachable from user-mode registry edits and stays a documented residual.
 bool IsGpuUuidValueName(const std::wstring& name) {
     std::wstring norm;
     norm.reserve(name.size());
@@ -9150,7 +8951,6 @@ GpuUuidContext ResolveCanonicalGpuContext(const std::string& seed,
 // Boot scrub for GPU UUID cache values: replay the same derivation from the
 // journaled originals so PnP/driver re-enumeration after boot cannot leak an
 // original UUID copy. Only journaled target keys are touched; current values
-// are rewritten only when they differ. Never creates/deletes values or keys.
 int ScrubGpuUuidRegistry(const std::string& seedUtf8, const std::vector<JournalRec>& recs) {
     int updated = 0;
     const std::wstring enumPrefix = kEnumPciKey + L"\\";
@@ -10152,7 +9952,6 @@ bool RewriteRegValueDataForDiskVolume(const std::string& seed, DWORD type, const
 
 // Recurse into a registry key's string/multi-string values and rewrite embedded
 // disk device paths / derived volume GUIDs. Binary values (Properties blobs)
-// and protected subkeys are left untouched; each change is journaled as a reg
 // record (old bytes + type) for exact restore.
 int ScrubStringValuesInKeyTree(Plan& plan, const std::string& seed,
                                const std::map<std::wstring, DiskPnpIdentity>& diskMap,
@@ -10446,7 +10245,6 @@ void PlanMountPoints2Key(Plan& plan, const std::string& seed,
 // volume-GUID key names to the same derived volume GUIDs as MountedDevices and
 // scrub GUID strings in values; journaled as keytree moves/reg records. Only
 // currently loaded user hives are covered (unloaded users' hives update at
-// next logon/apply; documented residual).
 int AddMountPoints2Plan(Plan& plan, const std::string& seed,
                         const std::map<std::wstring, std::wstring>& volumeMap) {
     int changed = 0;
@@ -11045,7 +10843,6 @@ void AddNicPnpPlan(Plan& plan, const std::string& seedUtf8) {
     //    the value rewrite to avoid a split value/key identity.
     // Interface Guid / NetCfgInstanceId binding keys, Enum instance key paths,
     // PNPDeviceID/PnpInstanceID key names and PCI/USB config space stay as
-    // documented kernel/bus residual (renaming breaks driver binding).
     {
         const std::wstring netConnRoot =
             L"SYSTEM\\CurrentControlSet\\Control\\Network\\" + kNetClassGuid;
@@ -11251,9 +11048,7 @@ const wchar_t* const kTpmAdminKey = L"SYSTEM\\CurrentControlSet\\Services\\TPM\\
 const wchar_t* const kTpmCertStores[] = {L"EKCertStore", L"EKCertStoreECC"};
 const wchar_t* const kTpmIntermediateCertStore = L"IntermediateCACertStore";
 const wchar_t* const kTpmMeasuredBootLogDir = L"C:\\Windows\\Logs\\MeasuredBoot";
-// Documented Windows TPM WMI caches (public key/cert/quote caches only).
 // OwnerAuth/auth values and Windows Hello NGC credential containers are
-// deliberately absent: removing them is destructive (BitLocker/Hello/boot).
 const wchar_t* const kTpmIdentityValueNames[] = {L"EKPub"};
 const wchar_t* const kTpmAdminCacheValueNames[] = {L"SRKPub", L"WindowsAIKPub",
                                                    L"PlatformQuoteKeys"};
@@ -11333,7 +11128,6 @@ bool RegTreeDeletable(const std::wstring& subkey) {
     return true;
 }
 
-// TPM EK/TPM2 identity is hardware-backed: user-mode cannot derive or alter the
 // EK key pair, TPM NV EK certificates, AIK/SRK or owner/endorsement auth without
 // dangerous TPM command tampering (which this tool never does). The safe
 // mitigation in this architecture is to scrub Windows registry/measured-boot
@@ -11619,8 +11413,6 @@ TpmScrubResult ScrubTpmCaches() {
 // Windows keeps outside the live SMBIOS/WMI views. Only existing REG_SZ values
 // that exactly match the current firmware string are rewritten, with the same
 // pattern/UUID derivation the UEFI loader will apply to the SMBIOS table.
-// Volatile kernel cache keys we do not understand (HKLM\HARDWARE\ACPI, Enum\ACPI)
-// are deliberately left alone; see docs/v2-roadmap.md residual.
 void AddSmbiosOemCachePlan(Plan& plan, const std::string& seedUtf8,
                            const SmbiosIdentity& id) {
     if (!id.hasType0 && !id.hasType1 && !id.hasType2 && !id.hasType3) return;
@@ -11859,7 +11651,6 @@ SmbiosCacheScrubAction DecideSmbiosCacheScrub(const Bytes& original, const Bytes
 // UEFI loader patches so WMI/RSMB reflect the derived values without waiting
 // for reboot; journal the exact original blob (AddRegBinaryPlan) so restore
 // writes it back byte-for-byte. Malformed/unsupported/mismatched tables are a
-// safe no-op with a short diagnostic (no raw identifiers printed).
 void AddSmbiosLiveCachePlan(Plan& plan, const std::string& seedUtf8, const Bytes& source) {
     if (!RegKeyWritable(kMssmbiosDataKey)) {
         Print(L"smbios cache: skipped (cache not writable)");
@@ -12234,7 +12025,6 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
         } catch (const std::exception&) {
         }
         // NVIDIA vendor global caches (ClientUUID/PersistenceIdentifier/
-        // ChipsetMatchID) are present only when the vendor user-mode stack is
         // installed; absent keys/values are a clean no-op.
         for (const wchar_t* nvKey : {
                  L"SOFTWARE\\NVIDIA Corporation\\Global",
@@ -12615,7 +12405,6 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                     const bool recreate = IsRestoreSelfHealingKey(rec.a);
                     RegSetValueData(rec.a, rec.b, static_cast<DWORD>(typeValue), rec.data,
                                     recreate);
-                    // Original value is restored silently: never echo it to logs.
                     Print(L"restore registry: HKLM\\" + RegLogSubkey(rec.a) + L"\\" + shownName +
                           (recreate ? L" = ok (original restored; self-healing key ensured)"
                                     : L" = ok (original restored)"));
@@ -12642,7 +12431,6 @@ bool RestoreRecords(const std::vector<JournalRec>& recs, std::wstring& errors) {
                 } else {
                     // Idempotent/safe restore: if the file already has the
                     // original bytes (e.g. apply failed before deleting it, or
-                    // a previous restore already wrote it), do not rewrite it.
                     // Some Windows files (MeasuredBoot logs) deny overwrite of
                     // an existing handle even when delete/create succeeds.
                     Bytes current;
@@ -12879,7 +12667,6 @@ int CmdApply(const ApplyOptions& options) {
                     shownNew = L"<type " + std::to_wstring(change.type) + L", " + std::to_wstring(change.newData.size()) + L" bytes>";
                 }
             }
-            // Never print the original value (logs must not persist original identifiers).
             // Activation/SPP/MSA/telemetry derived values are also hashed rather than echoed.
             if (!change.remove && IsActivationSensitiveLogKey(change.subkey)) {
                 shownNew = L"<derived hidden; sha256=" +
@@ -13085,7 +12872,6 @@ int CmdRestore() {
 // naturally when the task is removed and the journal is restored; persistent
 // values discovered after apply (static DNS, OneSettings, DUID/signature
 // copies) are write-ahead journaled before the first mutation so restore is
-// exact. The ARP entry is volatile and re-applied only when the current
 // default route still matches the journaled ifIndex+gateway.
 // ---------------------------------------------------------------------------
 struct JournalSigMac {
@@ -13334,7 +13120,6 @@ int ScrubGpuRegistry(const std::string& seedUtf8, const std::vector<JournalRec>&
 // deterministic derivation from journaled originals so a Windows refresh of
 // DigitalProductId/DigitalProductId4, SPP identifier caches or MSLicensing
 // ClientHWID is rewritten to the same seed-derived values. No-op when values
-// are absent; SPP token store / live WMI license state untouched.
 int ScrubActivationLicensing(const std::string& seedUtf8, const std::vector<JournalRec>& recs) {
     int updated = 0;
     auto applyValue = [&](const std::wstring& key, const std::wstring& name, DWORD wantType,
@@ -14199,7 +13984,6 @@ int ScrubOemCaches(bool quiet) {
     }
 
     // HardwareConfig keeps one key per firmware UUID; remove leftover original
-    // UUID keys once the spoofed UUID is active so old UUID strings do not stay.
     if (!id.uuid.empty()) {
         const std::wstring root = L"SYSTEM\\HardwareConfig";
         try {
@@ -14671,7 +14455,6 @@ int CmdScrubNet(bool quiet) {
     };
 
     // Re-apply the journaled static gateway neighbor after reboot (neighbor
-    // cache is volatile). Only when the current default route still matches
     // the journaled ifIndex+gateway; otherwise skip safely (no disruption).
     int arpReapplied = 0, arp6Reapplied = 0, arpAlready = 0, arpSkipped = 0;
     if (haveJournal) {
@@ -15347,7 +15130,6 @@ StatusSnapshot CollectStatus() {
         s.permanentMacOk = false;
         s.permanentMacError = Utf8ToWide(exc.what());
     }
-    // Status is diagnostic: never print raw identifiers/serials/UUIDs/MACs.
     s.machineGuid = RedactStatusId(s.machineGuid);
     for (auto& hp : s.hwProfiles) hp.second = RedactStatusId(hp.second);
     s.telemetryId = RedactStatusId(s.telemetryId);

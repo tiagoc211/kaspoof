@@ -538,31 +538,3 @@ def test_consistency_check_activation_full_contract() -> None:
         assert forbidden not in cons, forbidden
 
 
-def test_docs_cover_full_activation_and_server_side_limits() -> None:
-    roadmap = _read("docs/v2-roadmap.md")
-    release = _read("docs/release-steps.md")
-    readme = _read("lab/driver/byovd/README.md")
-    for name, text in (("roadmap", roadmap), ("release", release), ("readme", readme)):
-        low = text.lower()
-        for token in (
-            "--product-keys",
-            "--spp-tokens",
-            "--skip-msa",
-            "tokens.dat",
-            "data.dat",
-            "cache.dat",
-            "clientmachineid",
-            "msa",
-            "puid",
-            "gdid",
-            "onesettings",
-            "telemetry",
-            "server-side",
-            "wat",
-            "bcd",
-            "--machine-sid",
-            "profilelist",
-            "susclientid",
-            "cannot be changed locally" if name != "readme" else "locally impossible",
-        ):
-            assert token in low, (name, token)

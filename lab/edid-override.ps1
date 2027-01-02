@@ -1,74 +1,4 @@
-# edid-override.ps1 - B4 monitor identity layer (Microsoft-documented EDID
-# override route: registry value EDID_OVERRIDE under the monitor device key;
-# no kernel filter, no display-stack hooking).
-#
-# What is derived (block 0 only; timing/range descriptors stay byte-identical):
-#   bytes 8-9   manufacturer PNP ID   catalog vendor, != original
-#   bytes 10-11 product code          16-bit, != original
-#   bytes 12-15 serial number         32-bit, non-zero, != original
-#   bytes 16-17 week (1..52) / year (2019..2023)
-#   descriptor 0xFC monitor name      <PNP><product hex4>   (only in a slot that
-#                                     is empty/unknown: never a DTD or 0xFD/0xFE)
-#   descriptor 0xFF serial text       10 chars A-Z0-9       (same slot rule)
-#   byte 127    checksum
-#
-# Derivation domains (SHA-256, mirrored in docs/token-formats.md):
-#   hwidlab/edid/v1/vendor:<seed>:<orig pnp 3 letters>
-#   hwidlab/edid/v1/product:<seed>:<orig product hex4>:<i>
-#   hwidlab/edid/v1/serial:<seed>:<orig serial hex8>:<i>
-#   hwidlab/edid/v1/date:<seed>
-#   hwidlab/edid/v1/serialtext:<seed>:<new serial hex8>[:<try>]
-#
-# Writes (block 0 = value "0", REG_BINARY 128 bytes):
-#   Control\Class\{4d36e96e-...}\<NNNN>\EDID_OVERRIDE      (HKR = the device's driver/hardware key,
-#                                                            the Microsoft INF AddReg location)
-#   Enum\DISPLAY\<pnp>\<inst>\EDID_OVERRIDE                (device instance key)
-#   Enum\DISPLAY\<pnp>\<inst>\Device Parameters\EDID_OVERRIDE
-# and replaces Device Parameters\EDID block 0 with the same bytes. The original
-# EDID is kept in a DPAPI (machine scope) journal, so revert is exact.
-# Reboot (or monitor re-enumeration) applies the override.
-#
-# v4.5.12 Monitor Enum\DISPLAY registry scrub (best-effort, journaled):
-#   * Derives the Windows monitor hardware ID from the same derived EDID block
-#     0: <derived mfg><derived product hex4> (same as the 0xFC name).
-#   * Active monitor keys: rewrites string values (HardwareID, CompatibleIDs,
-#     DeviceDesc, Mfg, FriendlyName, DriverDesc, MatchingDeviceId, ...) that
-#     contain the original monitor hardware ID, original 0xFC name or original
-#     0xFF serial text to their derived equivalents. Exact originals are stored
-#     in the journal's optional `pnp` section (journal v2; v1 still readable).
-#   * Orphan/stale Enum\DISPLAY model/instance keys not present in PnP are
-#     snapshotted into the journal and deleted when a present-monitor list can
-#     be obtained.
-#   * Kernel/PnP limitation: the live PNPDeviceID and the active
-#     Enum\DISPLAY\<hwid>\<instance> key path are enumerated by Windows from
-#     hardware EDID before this user-mode layer runs. Renaming the active key
-#     path would break EDID_OVERRIDE lookup/device binding, so it is left in
-#     place and reported as residual. PnP re-enumeration may also rewrite the
-#     scrubbed string values; rerun apply/repair after hardware changes.
-#     Device Parameters\EDID/EDID_OVERRIDE remain handled by the existing flow.
-#   * v4.5.27 audit: only safe string kinds (String/ExpandString/MultiString)
-#     in active Enum\DISPLAY model/instance/Device Parameters and the monitor
-#     class key are scrubbed from the same derived block-0 identity; all 0xFC
-#     and 0xFF text descriptors in block 0 are replaced. Binary blobs (other
-#     than EDID/EDID_OVERRIDE), Properties, EDID extension blocks (128+),
-#     other descriptor tags and the active PnP key path/kernel PNPDeviceID
-#     remain untouched/documented residuals.
-#   * Post-5.0.1 monitor residual coverage: collect ALL block-0 0xFC Name and
-#     0xFF Serial descriptors (not just the first) and journal original
-#     names/serials plus derived serial text; replace every duplicate
-#     descriptor; `reapply` idempotently re-writes EDID/EDID_OVERRIDE from the
-#     journal when PnP resets them (skips a changed/replaced monitor EDID), so
-#     the live display path recovers after boot. Status/apply/preview emit
-#     hashes/lengths/booleans only (never raw mfg/product/serial/name text).
-#     Plausibility enforced: vendor is a registered PNP code and differs from
-#     original, product code is non-zero/non-FFFF and differs, numeric serial
-#     is non-zero/changed, numeric and 0xFF text serial are derived/changed
-#     together (text derives from the NEW numeric serial and avoids original
-#     text), week is in 0/1..54/0xFF, year is valid, and checksum is recomputed.
-#     Live display-miniport/kernel PNPDeviceID, active Enum\DISPLAY key path,
-#     extension blocks and other descriptor tags remain residual.
-#
-# Actions: status | apply -Seed <s> | revert | reapply | preview
+﻿# edid-override.ps1
 [CmdletBinding()]
 param(
     [ValidateSet('status', 'apply', 'revert', 'preview', 'reapply')]
@@ -757,14 +687,12 @@ function Test-DerivedBlock([byte[]]$orig, [byte[]]$b) {
     } elseif ($origSerialTexts.Count -gt 0) {
         $errs += 'serialDescMissing'
     }
-    # every non-identity byte must be either unchanged or part of an allowed text descriptor slot
     $slots = Get-SlotInfo $orig
     for ($s = 0; $s -lt 4; $s++) {
         $off = 0x36 + 18 * $s
         $isData = $slots[$s].IsData; $tag = $slots[$s].Tag
         $same = $true; for ($k = 0; $k -lt 18; $k++) { if ($b[$off + $k] -ne $orig[$off + $k]) { $same = $false; break } }
         if ($same) { continue }
-        # changed slot must be a monitor descriptor slot that became (or already was) a 0xFC/0xFF text descriptor
         $newTag = $b[$off + 3]
         $allowed = $isData -and (@(0x00, 0x02, 0x10, 0xFC, 0xFF) -contains $tag) -and (@(0xFC, 0xFF) -contains $newTag) -and ($b[$off] -eq 0) -and ($b[$off + 1] -eq 0) -and ($b[$off + 2] -eq 0)
         if (-not $allowed) { $errs += ('slot' + $s) }
@@ -891,7 +819,6 @@ if ($Action -eq 'reapply') {
     # EDID_OVERRIDE or rewrite Enum/DISPLAY string values back to hardware
     # originals after the initial apply. Re-apply only from the existing
     # journal (never rewrites/journals originals); mismatched monitor EDID is
-    # left untouched so a replaced display is never overwritten.
     $j = $null
     try { $j = Read-Journal } catch { Write-Output 'reapply=journal_error'; exit 0 }
     $jSeed = Get-JournalSeed $j
@@ -997,7 +924,6 @@ if ($Action -eq 'status') {
     foreach ($m in $mons) {
         $e = $m.Edid
         $st = Get-OverrideState $m
-        # do not print raw identifiers: print only lengths + whether EDID equals the journaled spoofed block
         $eqDerived = $false
         $overrideChecksumOk = $false
         $origHwid = ''

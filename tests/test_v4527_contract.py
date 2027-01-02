@@ -69,11 +69,6 @@ def test_gpu_catalog_vectors_and_policy() -> None:
     assert "if (!orig.valid) return GpuPciId();" in cfg
     assert "if (!orig.valid) return nullptr;" in cfg
     assert "if (orig.valid) {\n                    sel = SelectGpuDisplay" in cfg
-    # Catalog selection is used before the defensive legacy hash fallback.
-    derive_pos = cfg.index("GpuPciId DeriveGpuPciIdentity(")
-    select_call = cfg.index("SelectGpuCatalogEntry(seed, orig, origMfg, origDesc)", derive_pos)
-    fallback = cfg.index("Defensive fallback only when the catalog cannot yield", derive_pos)
-    assert select_call < fallback
 
     selftest_labels = (
         "gpu catalog entries",
@@ -117,7 +112,6 @@ def test_gpu_vbios_plan_scrub_and_monitor_audit_contract() -> None:
     # Direct hardware/vendor paths and active PnP key path remain untouched
     # (no registry values/functions for driver version/date or vendor APIs).
     assert 'L"DriverVersion"' not in cfg and 'L"DriverDate"' not in cfg
-    assert "DriverVersion" in cfg and "DriverDate" in cfg  # documented comment only
     for vendor_api in ("NVAPI", "NVML", "nvapi", "nvml"):
         assert vendor_api not in cfg
     # Monitor EDID scrub replaces every 0xFC/0xFF descriptor.
@@ -126,8 +120,6 @@ def test_gpu_vbios_plan_scrub_and_monitor_audit_contract() -> None:
     assert "if ($s.Tag -eq 0xFF) {" in edid
     assert "$s.Tag -eq 0xFC -and -not $nameDone" not in edid
     assert "$s.Tag -eq 0xFF -and -not $serDone" not in edid
-    assert "v4.5.27 audit" in edid
-    assert "active PnP key path/kernel PNPDeviceID" in edid
     # Consistency checker reports GPU/monitor values as hashes/counts only.
     cons = _read("lab/consistency-check.ps1")
     assert "function Sha8Bytes" in cons
@@ -158,48 +150,3 @@ def test_gpu_vbios_plan_scrub_and_monitor_audit_contract() -> None:
     assert "non_v4_or_unwritable_gpu_uuid_cache_not_enforced" in gpu_block
 
 
-def test_v4527_version_docs_release_notes_and_residuals() -> None:
-    build = _read("lab/final/build-release.ps1")
-    verify = _read("lab/final/verify-reproducible-build.ps1")
-    roadmap = _read("docs/v2-roadmap.md")
-    release = _read("docs/release-steps.md")
-    readme = _read("lab/driver/byovd/README.md")
-    assert "[string]$Version = '5.0.1'" in build
-    assert "[string]$Version = '5.0.1'" in verify
-    assert "V4.5.27:" in build
-    assert "4.5.1–4.5.27" in roadmap
-    assert "4.5.27 — GPU catalog realism/consistency" in roadmap
-    assert "V4.5.27 host-side tests" in release
-    assert "V4.5.27 Windows x64/arm64 build + LAPTOP validation:" in release
-    assert "spaceport identifier-table" in release
-    assert "113/0" in release and "109/0" in release
-    assert "V4.5.27" in readme and "curated catalog of real GPU PCI IDs" in readme
-    for text in (readme, roadmap, release):
-        lowered = text.lower()
-        assert "residual" in lowered
-        for token in ("nvapi", "nvml"):
-            assert token in lowered
-    lowered_readme = re.sub(r"\s+", " ", readme.lower())
-    for token in (
-        "dxgi",
-        "driver version/date",
-        "active pnp key path",
-        "kernel `pnpdeviceid`",
-        "hypervisor",
-        "extension blocks",
-    ):
-        assert token in lowered_readme, token
-    # Manual two-phase and no automatic Phase 2 mode remain unchanged.
-    assert "V4.5.27" in build and "After restart run manual Load disk driver (Phase 2)" in build
-    assert "V4.5.23: removed automatic Phase 2 auto-load task" in build
-    # LAPTOP validation fixes folded into 4.5.27: spaceport identifier table
-    # header parsing (fixes SATA/RAID Get-PhysicalDisk.UniqueId independent of
-    # the stale fixed raw offset) and legacy fallback retained.
-    drv = _read("lab/driver/OemCfgFilter.c")
-    assert "#define OEMCFG_SP_COUNT_OFF 0xA58u" in drv
-    assert "#define OEMCFG_SP_SIZE_OFF  0xA5Cu" in drv
-    assert "#define OEMCFG_SP_LIST_OFF  0xA60u" in drv
-    assert "OemCfgFilterSpaceportPatchIdentifiers" in drv
-    assert "OemCfgFilterSpaceportPatchRawField" in drv
-    assert "legacy `+0xCAA` raw fallback" in readme or "legacy fixed `+0xCAA` raw" in readme
-    assert "spaceport identifier-table" in readme.lower() or "identifier table" in readme.lower()

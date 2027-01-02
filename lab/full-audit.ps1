@@ -1,13 +1,4 @@
-# full-audit.ps1 - comprehensive read-only identifier / residual / footprint audit.
-#
-# Enumerates every documented identifier surface and residual from the
-# coverage matrix (docs/audit-coverage-matrix.md) and emits PASS / FAIL / INFO
-# lines. Every value printed is a hash, length, count, boolean or fixed enum;
-# raw IDs, MACs, serials, UUIDs, GPU IDs, seeds and keys are never printed.
-# The script performs no repository/system mutation; it only mounts the ESP
-# temporarily (mountvol /s then /d) to inspect the staged UEFI config/artifacts.
-#
-# Check IDs are stable and mapped one-to-one in docs/audit-coverage-matrix.md.
+﻿# full-audit.ps1
 param(
     [switch]$SkipConsistency
 )
@@ -2013,7 +2004,6 @@ if ($null -ne $gpu) {
     Add-Info 'gpu.uuid_vendor_caches' ('values=' + $script:gpuNvCache + ' sha8=' + $nvHash + ' residual=vendor_cache_partial')
     Add-Info 'gpu.live_uuid_residual' 'kernel_graphics_driver=residual dxgi=residual nvapi=residual nvml=residual state=' + $(if ($cfgActive) { 'active' } else { 'original' })
 
-    # Vendor board serial / AMD unique_id / NVML residual inventory.
     $gpuVendorCount = 0; $gpuVendorHashes = @()
     function Scan-GpuVendorIdKey([string]$path) {
         $up = $null

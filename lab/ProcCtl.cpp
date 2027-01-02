@@ -1,43 +1,4 @@
-// ProcCtl.cpp - OemCfg process memory and thread-control layer.
-//
-// Own code, built from scratch with MSVC for the disposable work VM and the
-// dedicated x64 laptop. It is the generic process-memory/thread-control layer
-// used alongside cfgctl and the OemCfg lifecycle (shared ProgramData journal
-// directory, machine-scope DPAPI journal, OemCfg restore/status integration):
-//
-//   list                                  enumerate processes (pid, ppid, threads, image)
-//   modules  TARGET                       list modules (base, size, name, path)
-//   threads  TARGET                       list threads (tid, base priority, flags)
-//   regions  TARGET                       list virtual memory regions
-//   find     TARGET --hex HEX [--module NAME] [--max HITS]
-//                                         search committed readable memory
-//   read     TARGET (--address HEX | --module NAME --rva HEX) --length N
-//   patch    TARGET (--address HEX | --module NAME --rva HEX) --hex HEX [--journal PATH]
-//   restore  [--journal PATH]             undo every journaled patch in reverse order
-//   status   [--journal PATH] [--json]    inspect the journal (records, pids, ranges)
-//   suspend  TARGET                       suspend every thread in a process
-//   resume   TARGET                       resume every thread in a process
-//   selftest                              spawn a benign target child and test all of the above
-//   version | help
-//
-// TARGET is exactly one of `--pid N` or `--name IMAGE.EXE` (unique match).
-//
-// Safety properties:
-//   - patch/suspend/read guards refuse the current process and core system images;
-//   - patch freezes every target thread first, snapshots original bytes while
-//     frozen, writes the DPAPI journal before touching memory, verifies after the
-//     write, and rolls back on any failure;
-//   - the journal is serialized by a machine-local mutex so concurrent invocations
-//     cannot overwrite each other's records; overlapping records are refused (exit 3);
-//   - restore verifies the process creation time + image path (PID reuse safe),
-//     freezes the surviving process, restores/verifies original bytes, restores page
-//     protection, and drops stale records for dead/reused processes;
-//   - every code/data write changes page protection for the touched regions,
-//     writes only the requested bytes, flushes the instruction cache, and restores
-//     the original protection.
-//
-// Exit codes: 0 ok, 1 failure, 2 usage error, 3 state conflict.
-
+// ProcCtl.cpp
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -825,7 +786,6 @@ void WriteBytesProtected(HANDLE process, uint64_t address, const Bytes& data) {
 }
 
 // ---------------------------------------------------------------------------
-// Journal (DPAPI-protected, machine scope)
 // ---------------------------------------------------------------------------
 
 struct PatchRecord {
@@ -1613,7 +1573,6 @@ int RunSelftest() {
         check(got.size() == 17 && memcmp(got.data(), kTargetOriginal, 17) == 0, "read target ident");
     }
 
-    // Pattern search finds the ident in the target process (and in module scope).
     {
         const Bytes needle(kTargetOriginal, kTargetOriginal + 16);
         const FindOutcome all = FindPattern(childPid, L"", needle, 64);
@@ -1688,7 +1647,6 @@ int RunSelftest() {
     }
     check(sawPatch, "child worker observed patched ident");
 
-    // Overlapping patch is rejected as a state conflict without touching memory.
     expectThrow([&] {
         ApplyPatchToProcess(childPid, shared->identAddr + 4, Bytes{0x90}, journalPath);
     }, "overlapping patch rejected");

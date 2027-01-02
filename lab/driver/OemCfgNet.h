@@ -1,17 +1,4 @@
-/* OemCfgNet.h - live network hardware identity layer (host-testable core +
- * manually-mapped kernel runtime patcher).
- *
- * Included by OemCfgFilter.c after the seed/SHA-256 helpers. The pure helpers
- * (MAC/GUID/PNP derivations, plan validation, buffer patchers, miniport/IF
- * block validators) compile under OEMCFG_HOST_TEST and are covered by
- * tests/test_net_identity_vectors.c. The kernel section reads the plan from
- * the loader over OEMCFG_IOCTL_NET_APPLY, patches NDIS/miniport/IF-block and
- * adapter/BT driver memory with exact write-ahead original snapshots, and
- * restores every recorded byte on OEMCFG_IOCTL_NET_RESTORE / DriverUnload.
- *
- * No plan => no memory patching at all (feature-gated by the loader's
- * encrypted netplan file). Raw identifiers are never logged.
- */
+// OemCfgNet.h
 #ifndef OEMCFG_NET_H
 #define OEMCFG_NET_H
 

@@ -1,27 +1,4 @@
-// OemCfgRuntime.c - reusable kernel-mode runtime patch/hook component
-// (prototype) for the BYOVD-loaded OemCfgFilter image.
-//
-// Scope:
-//   * Pure x64 instruction-length/relocation planner + inline detour patch
-//     builder (rel32 preferred when detour is within +/-2 GiB, otherwise a
-//     14-byte absolute indirect jump, no register clobber).
-//   * Journaled kernel data-patch engine with expected-byte guard, exact
-//     original snapshot and confirmation-guarded restore.
-//   * Kernel-side install/remove/restore-all using a writable MDL alias and a
-//     KeIpiGenericCall cross-processor barrier; no PatchGuard-protected
-//     kernel text is targeted.
-//   * Self-test at init (hooks a private test function, calls through both the
-//     detour and trampoline, verifies exact restore; applies/guards/restores a
-//     private data buffer).
-//   * PE export resolver (ZwQuerySystemInformation + ntoskrnl export walk) so
-//     follow-up NDIS/WMI/GPU/SMBus/ACPI hooks can resolve targets by module
-//     leaf + export name without adding service registrations.
-//
-// Explicit non-goals / impossible surfaces: CPUID cannot be intercepted from
-// a kernel driver (it is an unprivileged user instruction and would require a
-// hypervisor/SMM/firmware); PatchGuard-protected core kernel text/tables are
-// never patched. See docs/kernel-runtime-hooks.md for the feasibility matrix.
-
+// OemCfgRuntime.c
 #include "OemCfgRuntime.h"
 
 #ifndef OEMCFG_HOST_TEST

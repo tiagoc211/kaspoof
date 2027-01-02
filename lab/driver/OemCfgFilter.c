@@ -1,94 +1,4 @@
-// OemCfgFilter.c - OemCfg Phase 4: DiskDrive class upper filter that spoofs the
-// disk identity surfaces returned to user mode:
-//
-//   * IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceProperty):
-//       SerialNumber -> format-preserving derived serial (same length/classes;
-//         bounded manufacturer prefix kept, tail derived via
-//         SHA-256("hwidlab/disk-pattern/v1/serial:" + seed + ":" + trimmed))
-//       VendorId / ProductId -> derived tokens; ProductRevision -> canonical
-//         per-disk 8-char revision token shared with every other storage surface
-//   * IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceUniqueIdProperty /
-//     StorageDeviceIdProperty): printable ASCII identifier runs -> same-length
-//     derived tokens (changes Get-PhysicalDisk / Get-Disk UniqueId)
-//   * Storage Spaces \Device\spaceport IOCTL_SPACEPORT_GET_DRIVE_INFO /
-//     GET_DRIVES replies: cached EUI/NAA hex identifier strings, UTF-16 copies
-//     and raw identifier bytes -> same uid-id derivation as the properties
-//     above, so Get-PhysicalDisk.UniqueId matches Get-Disk.UniqueId.
-//   * IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceProtocolSpecificProperty /
-//     StorageAdapterProtocolSpecificProperty) NVMe Identify Controller:
-//       SN (bytes 4..23), MN (24..63), FR (64..71) -> derived tokens
-//   * IOCTL_SCSI_PASS_THROUGH(_DIRECT) INQUIRY:
-//       standard inquiry vendor/product/revision -> derived tokens
-//       VPD page 0x80 (unit serial) -> 12-char serial token, space padded
-//       VPD page 0x83 (device identification) -> ASCII runs derived
-//   * IOCTL_ATA_PASS_THROUGH(_DIRECT) IDENTIFY DEVICE (0xEC) /
-//     IDENTIFY PACKET DEVICE (0xA1):
-//       serial (words 10..19), firmware (23..26), model (27..46) -> derived
-//       (ATA byte order preserved); v4.5.21 also handles SCSI SAT ATA
-//       PASS-THROUGH (12)=0xA1 / (16)=0x85 IDENTIFY data-in replies and VPD
-//       page 0x89 (ATA Information) embedded IDENTIFY data.
-//   * SMART_RCV_DRIVE_DATA (IOCTL_SMART_RCV_DRIVE_DATA 0x7C088) with bCommandReg =
-//       ID_CMD (0xEC) / ATAPI_ID_CMD (0xA1): the 512-byte ATA IDENTIFY block at
-//       SENDCMDOUTPARAMS.bBuffer (+16) is patched like IDENTIFY above.
-//   * IOCTL_STORAGE_PROTOCOL_COMMAND (0x002DD3C0) NVMe admin IDENTIFY
-//       (opcode 0x06, CommandSpecific admin): CNS=1 Identify Controller and
-//       CNS=0 Identify Namespace reuse the NVMe patch functions above.
-//   * IOCTL_STORAGE_FIRMWARE_GET_INFO (0x2D1C00): each STORAGE_HW_FIRMWARE_SLOT_INFO
-//       Revision[16] -> canonical per-disk 8-char revision token, NUL padded
-//       (Storage WMI FirmwareVersion / Get-StorageFirmwareInformation).
-//   * V5.0.1 CPU/SPD helper: shared CPU profile catalog (hwidlab/cpu-profile/v2)
-//       + virtual CPUID identity leaf provider (control IOCTL 0x00222008) and
-//       safe virtualized DDR4 SPD cache built from patched SMBIOS Type 17
-//       (read 0x50..0x57 via IOCTL 0x00222004; patch existing SPD 0x0022200C).
-//       Direct ring-3 CPUID and third-party SMBus port/MMIO reads remain
-//       documented hardware residuals (no hypervisor/firmware flash).
-//   * Spaceport STORAGE_IDENTIFIER table: binary (1), ASCII (2), UTF-8 (3)
-//     and UTF-16LE (4) payloads plus canonical GUID tokens; NVMe Identify
-//     Controller IEEE OUI, ATA IDENTIFY WWN and ATA ProtocolSpecific
-//     Identify; format-preserving serial derivation mirrored in CfgCtl.
-//   * Additional IOCTL_STORAGE_QUERY_PROPERTY ids (v4.5.6):
-//       StorageAdapterSerialNumberProperty (57): printable ASCII wide serial ->
-//         same-length format-preserving derived token
-//       StorageFruIdProperty (65): ASCII FRU identifier -> derived token; binary
-//         identifiers are left untouched so FRU checksums/formats stay valid
-//       StorageAdapter/DeviceProtocolSpecificPropertyEx (67/68): parsed like the
-//         non-Ex properties; NVMe Identify Namespace CNS=0 NGUID/EUI64 derived.
-//       Topology/health properties (Location, Attributes, ManagementStatus,
-//       Endurance) are intentionally preserved (no identifier payload).
-//
-// Live network runtime identity (v5, OemCfgNet.h): feature-gated NDIS
-// miniport/IF-block/OID/WMI/MIB_IF_ROW2 cached MAC patcher + Bluetooth radio
-// BD_ADDR (OS-visible cached copies), NIC/virtual/BT driver-extension cached
-// copies, opt-in InterfaceGuid and PNP hardware-ID string copies. Loaded via
-// the existing manual-map loader control IOCTLs (NET_APPLY/NET_RESTORE/
-// NET_STATUS); exact original-byte snapshots are restored on unload/restore.
-// No plan => no network patching; vwifimp/wanarp service state is untouched.
-//
-// String realism (v9): disk models come from real vendor model catalogs matched
-// by media class (HDD/SSD) and exact original length (mirrored in CfgCtl's
-// DiskProductToken); serials are format-preserving derivations of the trimmed
-// original (same length / character classes). Firmware revisions (v4.5.25) are
-// per-disk 8-char canonical tokens keyed on the normalized original revision
-// (first 4 chars shared by NVMe 8-byte FR, ATA 8-byte firmware, SCSI 4-byte
-// INQUIRY revision and 16-byte firmware info; placeholder revisions also mix
-// original model/serial), so two disks no longer report one global token.
-//
-// V5.1 live GPU/monitor layer (host-testable core + runtime hooks):
-//   * gpu-live-map.dat (OEMCFG_IOCTL_GPU_MAP) carries original->derived text,
-//     binary UUID and PCI pairs from CfgCtl; Loader pushes it after mapping.
-//   * PCI/display/monitor/vendor GPU device objects are attached best-effort.
-//   * Patches: GPU vendor IOCTL replies (GPU-<uuid>, binary UUID, mapped
-//     board-serial/driver-version/date/PCI/display strings), PnP query-ID
-//     DeviceID strings, PCI config-space VEN/DEV/SUBSYS/REV reads, monitor
-//     EDID block-0 buffers (extension blocks preserved), monitor ID strings
-//     and WMI buffers; per-boot caches keep rewrites idempotent.
-//   * Diagnostics are appended to OEMCFG_STATS (loader mirrors the tail).
-//
-// Install as a class upper filter of DiskDrive (HKLM\...\Class\{4D36E967-...}\
-// UpperFilters += OemCfgFilter) with the service OemCfgFilter (start= boot); a reboot
-// attaches the filter to every disk (see install-filter.ps1).
-// seed = HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\LastProfileUpdate (REG_SZ).
-
+// OemCfgFilter.c
 #ifdef OEMCFG_HOST_TEST
 #include <stddef.h>
 #include <stdint.h>
@@ -4545,14 +4455,12 @@ static ULONG OemCfgFilterClassifyStandardProperty(ULONG propertyId)
 // SMBIOS Type 4/7) and OemCfgUefi.c (firmware SMBIOS Type 4/7) so every view
 // agrees. CPUID identity leaves are exposed through the control-device
 // virtual CPUID query; direct ring-3 CPUID instructions still require a
-// hypervisor/CPUID-faulting trap and remain a documented residual.
 //
 // SPD: builds a safe virtualized DDR4 SPD image per populated DIMM from the
 // patched SMBIOS Type 17 identity (manufacturer/serial/part/JEDEC IDs,
 // capacity/speed) and serves 0x50..0x57 SMBus-style reads via the control
 // device. Existing SPD snapshots can be format-preservingly patched + CRC
 // repaired. Direct hardware SMBus port/MMIO reads by third-party kernel
-// drivers remain a documented residual.
 // ---------------------------------------------------------------------------
 
 

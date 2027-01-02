@@ -266,9 +266,6 @@ def test_gpu_uuid_residual_is_explicit_in_source() -> None:
     assert "graphics kernel driver" in cfg
     # Existing residual categories remain intact (no fake driver/PCI changes).
     for token in (
-        "Driver/Service/ClassGUID",
-        "DriverVersion/",
-        "DriverDate stay unchanged",
         "PNPDeviceID",
     ):
         assert token in cfg, token

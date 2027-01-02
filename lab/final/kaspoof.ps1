@@ -1,37 +1,4 @@
-﻿# kaspoof.ps1 - kaspoof desktop app (WinForms UI + CLI core).
-#
-# Flow (all layers share one master seed):
-#   New identity : generate random seed -> revert old -> stage SMBIOS ESP seed,
-#                  cfgctl apply --seed (registry incl. computer name/ProductId/
-#                  InstallDate, CPU registry caches, GPU name + VBIOS registry
-#                  values, NetworkList profiles, MountedDevices volume-GUID
-#                  aliases, all fixed NTFS volumes)
-#                  -> mac-spoof apply (Wi-Fi 2, Ethernet 2, no restart) -> prompt
-#                  Restart. One reboot activates SMBIOS (UEFI pre-boot), computer
-#                  name, MACs, mounted volume serials and volume-GUID aliases.
-#   Status       : compares the four layer seeds and prints derived tokens.
-#   Restore      : cfgctl restore, mac-spoof revert, SMBIOS config -> probe,
-#                  legacy disk-filter cleanup -> prompt Restart (originals return).
-#   V3 BYOVD     : user-mode layers + UEFI SMBIOS loader + unsigned disk filter
-#                  loaded at runtime through a signed vulnerable driver (BYOVD).
-#                  DSE stays ON; Secure Boot stays OFF (unsigned UEFI loader).
-#                  Two-phase: apply -> restart -> Load disk driver (Phase 2).
-#
-# Modes: -Mode gui (default) | status | verify | audit | full-audit | new-identity | restore |
-#        uninstall | deep-clean | preflight | posture | repair | load-driver | unload-driver |
-#        backup-seed | restore-seed |
-#        profile-save | profile-list | profile-apply | profile-delete
-#        -Seed <hex> for new-identity (default: 128-bit random 16-byte hex,
-#        master-<32 hex> = 39 printable ASCII chars inside the 1-63 contract)
-#        -Path <file> for backup-seed / restore-seed
-#        -Name <profile> for profile-* modes
-#        -Adapters <names> override auto-detected physical network adapters
-#        -DryRun (with new-identity: show plan, change nothing)
-#        -Json (with status/verify) / -NoReboot (CLI: do not schedule Restart)
-#        -PurgeVss / -PurgeUsn / -PurgeEventLogs (with deep-clean: destructive opt-in trace cleanup;
-#        full event-log wipe is opt-in only, targeted network/registry scrub runs by default)
-#        -HideTpm (with new-identity: opt-in UEFI ACPI TPM2/TCPA + SMBIOS Type 43 hiding;
-#        refused while BitLocker protection is On; restore/probe boot restores TPM visibility)
+﻿# kaspoof.ps1
 param(
     [ValidateSet('gui', 'status', 'verify', 'audit', 'full-audit', 'new-identity', 'restore', 'uninstall', 'deep-clean', 'preflight', 'posture', 'repair', 'load-driver', 'unload-driver', 'backup-seed', 'restore-seed', 'profile-save', 'profile-list', 'profile-apply', 'profile-delete')]
     [string]$Mode = 'gui',
@@ -503,7 +470,6 @@ function Get-PhysicalAdapterNames {
     # Include physical Ethernet/Wi-Fi plus Bluetooth PAN adapters (previously
     # filtered out) and any present virtual Wi-Fi Direct/WAN adapter with a
     # real MAC. netcfg identifies each class and attempts NetworkAddress
-    # spoofing/scrub safely; vwifimp/wanarp services are left untouched because
     # this registry-keyword path doesn't need to stop them.
     $all = @(Get-NetAdapter -ErrorAction SilentlyContinue |
         Where-Object {
@@ -1003,7 +969,6 @@ function Invoke-RefreshStorageCache {
     return ($notes -join ' ')
 }
 function Remove-LegacyPhase2Task {
-    # v4.5.23: auto-load removed; clean up OemCfgPhase2Load from earlier builds.
     $name = 'OemCfgPhase2Load'
     try {
         $t = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
@@ -1251,7 +1216,6 @@ function Get-SecurityPostureState {
     # Honest anti-cheat/security posture telemetry. Modern AC (EAC/Rust/FACEIT/
     # Ricochet/ACE/EA/Vanguard) may require Secure Boot, TPM 2.0, IOMMU/DMA
     # Guard, VBS/HVCI and may flag disabled security features or the BYOVD /
-    # unsigned-UEFI flow. This function only reports observed state and warns;
     # it never fakes compliance or mutates security settings.
     $r = @{
         secure_boot_known = $false; secure_boot = $false
@@ -1686,7 +1650,6 @@ function Invoke-NewIdentity([string]$newSeed, [switch]$NoRebootFlag, [switch]$Hi
         try {
             # 4) MACs (no adapter restart here: the Restart activates them, avoids dropping the network mid-apply)
             # Auto-detect physical adapters unless -Adapters was supplied. NOTE:
-            # -Adapter must be one comma-joined token for powershell.exe -File;
             # mac-spoof re-derives from its journaled originals (never from a spoofed MAC).
             $spoofAdapters = @(Get-SpoofAdapterNames)
             if ($spoofAdapters.Count -gt 0) {
@@ -1971,7 +1934,6 @@ function Clear-DeepTraces {
     # Deeper OS-artifact cleanup: SetupAPI/update logs, crash dumps, prefetch,
     # PowerShell history, temp files, targeted network/registry identity copies
     # and our own leftovers. Does not touch installed programs or game/anti-cheat
-    # data. Full event logs are NOT wiped by default (residual documented);
     # -PurgeEventLogs / -PurgeVss / -PurgeUsn are destructive opt-ins.
     $done = New-Object System.Collections.Generic.List[string]
     if ($PurgeEventLogs) {
@@ -2135,7 +2097,6 @@ function Clear-DeepTraces {
     }
     $done.Add('mru_recent_registry_cleaned=' + $mruCleaned + ' failed=' + $mruFailed)
     # LogonUI last-user hints (username footprint) best-effort; profile folder/SID
-    # itself cannot be safely renamed and remains a documented residual.
     $logonCleaned = 0
     $logonKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI'
     if (Test-Path -LiteralPath $logonKey) {
@@ -2151,7 +2112,6 @@ function Clear-DeepTraces {
     $done.Add('logonui_user_hints_removed=' + $logonCleaned)
     # Steam local footprint: logs, htmlcache and loginusers.vdf (account names /
     # SteamIDs local cache). Account/SteamID server-side identity is not modifiable;
-    # userdata saves are intentionally preserved.
     $steamRemoved = 0
     $steamDirs = New-Object System.Collections.Generic.List[string]
     foreach ($rk in @('HKCU:\Software\Valve\Steam', 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam')) {
@@ -2207,7 +2167,6 @@ function Clear-DeepTraces {
     Get-ChildItem -Path $env:TEMP -Filter '*hwid*' -Force -ErrorAction SilentlyContinue | ForEach-Object {
         Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
     }
-    # Residual copies of identifiers outside the journaled layers: app caches,
     # stale hardware-config history and feature-update leftovers. Best-effort:
     # protected keys are reported as not removed, never forced.
     $regVals = @(
@@ -2270,7 +2229,6 @@ function Clear-DeepTraces {
     $done.Add('setup_leftover SourceOS removed=' + $srcN + '/' + $srcOs.Count)
     # Setup\Upgrade\PnP is ACL-protected on some systems: if the tree delete was
     # denied, best-effort remove values/children individually so old device
-    # instance paths (disk/network serial/model copies) do not remain.
     $pnpKey = 'HKLM:\SYSTEM\Setup\Upgrade\PnP'
     if (Test-Path -LiteralPath $pnpKey) {
         $pnpRemoved = 0; $pnpKept = 0
@@ -3082,7 +3040,7 @@ function Invoke-Verify {
 function Invoke-FullAudit {
     # Read-only comprehensive audit (sys\full-audit.ps1 in installed runtime;
     # lab\full-audit.ps1 in a source checkout): PASS/FAIL/INFO with
-    # hashes/counts only, mapped in docs\audit-coverage-matrix.md.
+    # hashes/counts only.
     $auditScript = Join-Path $Repo 'sys\full-audit.ps1'
     if (-not (Test-Path -LiteralPath $auditScript)) {
         $auditScript = Join-Path $Repo 'lab\full-audit.ps1'
@@ -3105,7 +3063,6 @@ function Invoke-FullAudit {
 
 function Invoke-Audit {
     $lines = New-Object System.Collections.Generic.List[string]
-    # Footprint audit runs first and needs no identifier needles; no raw values printed.
     $fpScript = Join-Path $Repo 'sys\footprint.ps1'
     if (-not (Test-Path -LiteralPath $fpScript)) { $fpScript = Join-Path $Repo 'sys\footprint-audit.ps1' }
     if (Test-Path -LiteralPath $fpScript) {

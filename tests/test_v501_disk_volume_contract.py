@@ -138,9 +138,6 @@ def test_cfgctl_disk_volume_layers_sources_and_selftest() -> None:
         if token == "House":
             continue
         assert token in cpp, token
-    # Boot safety: MountedDevices binary blobs are not rewritten in BuildPlan;
-    # the alias plan only moves names / keeps data, and helper is pure mapping.
-    assert "MountedDevices binary volume IDs are intentionally" in cpp or "intentionally does not" in cpp
     assert "DeriveMountedVolumeBlob" in cpp
     # Selftest vectors for new helpers (no raw identifiers emitted).
     for token in (
@@ -232,40 +229,3 @@ def test_device_map_plausibility_and_supplemental_eac_surfaces() -> None:
         "residual=bcd_store_boot_critical",
     ):
         assert token in cons, token
-    for rel in ("docs/v2-roadmap.md", "docs/release-steps.md", "lab/driver/byovd/README.md"):
-        low = _read(rel).lower()
-        for token in ("devicemap", "eac", "bcd", "plausib", "capacity"):
-            assert token in low, (rel, token)
-
-
-def test_disk_volume_docs_and_release_notes() -> None:
-    build = _read("lab/final/build-release.ps1")
-    roadmap = _read("docs/v2-roadmap.md")
-    release = _read("docs/release-steps.md")
-    readme = _read("lab/driver/byovd/README.md")
-    assert "V5.0.1 disk/volume full coverage" in build
-    assert "Disk/volume full coverage" not in build
-    assert "V5.0.1 disk/volume runtime coverage" in roadmap
-    assert "V5.0.1 disk/volume runtime coverage notes" in release
-    for text in (roadmap, release, readme):
-        low = text.lower()
-        for token in (
-            "chained-mdl",
-            "buffered",
-            "partial",
-            "entry-array-only",
-            "spaceport",
-            "mountpoints2",
-            "devicecontainers",
-            "containerid",
-            "mounteddevices",
-            "boot safety",
-            "arm64",
-            "residual",
-        ):
-            assert token in low, (token, text[:40])
-    assert "V5.0.1" in build and "V5.0.0" in build
-    # Version defaults remain V5.0.1.
-    assert "[string]$Version = '5.0.1'" in build
-    verify = _read("lab/final/verify-reproducible-build.ps1")
-    assert "[string]$Version = '5.0.1'" in verify

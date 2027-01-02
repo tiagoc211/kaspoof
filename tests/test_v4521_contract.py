@@ -191,31 +191,3 @@ def test_stats_structs_match_between_driver_and_loader() -> None:
         assert token in stats_block, token
 
 
-def test_v4521_version_docs_and_release_notes() -> None:
-    build = _read("lab/final/build-release.ps1")
-    verify = _read("lab/final/verify-reproducible-build.ps1")
-    assert "[string]$Version = '5.0.1'" in build
-    assert "[string]$Version = '5.0.1'" in verify
-    assert "V4.5.21:" in build
-    roadmap = _read("docs/v2-roadmap.md")
-    release = _read("docs/release-steps.md")
-    readme = _read("lab/driver/byovd/README.md")
-    for text in (roadmap, release, readme):
-        lowered = text.lower()
-        assert "4.5.21" in lowered
-    assert "storage filter architecture v2" in roadmap.lower()
-    assert "GUID_DEVINTERFACE_DISK" in roadmap
-    assert "IOCTL_STORAGE_PROTOCOL_COMMAND" in roadmap
-    assert "VPD" in roadmap and "0x89" in roadmap
-    assert "V4.5.21 host-side tests" in release
-    assert "V4.5.21 Windows" in release and "validated" in release.lower()
-    assert "CB3A4004-46F0-11D0-B08F-00609713053F" in roadmap
-    assert "STORAGE_PROTOCOL_STATUS_SUCCESS" in readme
-    assert "storage filter architecture v2" in readme.lower()
-    assert "GUID_DEVINTERFACE_DISK" in readme
-    assert "IOCTL_STORAGE_PROTOCOL_COMMAND" in readme
-    assert "0x002DD3C0" in readme
-    assert "vpd89_patched" in readme
-    # Two-phase / unsigned BYOVD architecture unchanged.
-    assert "two-phase" in readme.lower()
-    assert "signing" in roadmap.lower() or "unsigned" in readme.lower()

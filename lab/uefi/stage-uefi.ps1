@@ -1,4 +1,4 @@
-# Stage the firmware boot application on the ESP using neutral paths and an
+﻿# Stage the firmware boot application on the ESP using neutral paths and an
 # obfuscated OCF1 config:
 #   \EFI\System\fwcfg.efi  (application)
 #   \EFI\System\fwcfg.dat  (OCF1 obfuscated mode/seedv2/tpm/fields/config)
@@ -6,7 +6,6 @@
 # is made FIRST in the firmware boot order so the app runs at every boot
 # (patch SMBIOS+ACPI, chainload bootmgfw.efi). Legacy OemCfg/Microsoft-boot
 # copies, duplicate/legacy entries and stale diagnostic files are removed. If
-# Secure Boot is enabled the unsigned loader cannot run: patch mode refuses,
 # probe/restore removes any staged loader entry/files instead of risking a loop.
 #
 # -Mode probe|patch, -Seed <text>, -Fields <decimal bitmask> (optional),
@@ -53,7 +52,6 @@ function Protect-SeedToken([string]$seed) {
 
 # Opt-in TPM2 ACPI/SMBIOS hiding. Refuse while BitLocker protection is On so
 # an encrypted volume cannot drop into recovery when the TPM device disappears.
-# Windows Hello PIN users must be warned by the caller (opt-in only).
 if ($Tpm -eq 'hide') {
     try {
         $blVols = @(Get-BitLockerVolume -ErrorAction Stop)
@@ -218,7 +216,6 @@ function Write-ObfConfig([string]$path, [string]$text) {
     [IO.File]::WriteAllBytes($path, $out)
 }
 
-# Secure Boot state: unsigned UEFI app requires Secure Boot OFF.
 $secureBoot = $null
 try { $secureBoot = [bool](Confirm-SecureBootUEFI -ErrorAction Stop) } catch { $secureBoot = $null }
 if ($secureBoot -eq $true -and $Mode -eq 'patch') {
@@ -238,7 +235,6 @@ $espDir = Join-Path $espRoot $espDirRel
 $legacyEspDir = Join-Path $espRoot $legacyEspDirRel
 try {
     if ($secureBoot -eq $true) {
-        # Probe/restore with Secure Boot ON cannot run the unsigned app: remove
         # staged files and entries so firmware falls back to Windows cleanly.
         foreach ($f in $keepFiles + $diagFiles) {
             Remove-Item -LiteralPath (Join-Path $espDir $f) -Force -ErrorAction SilentlyContinue
@@ -276,7 +272,6 @@ try {
     foreach ($lf in @('bootres.efi', 'bootres.dat')) {
         Remove-Item -LiteralPath (Join-Path $legacyBootresDir $lf) -Force -ErrorAction SilentlyContinue
     }
-    # Clean stale diagnostic files in the neutral dir; never touch other files.
     foreach ($f in $diagFiles) {
         Remove-Item -LiteralPath (Join-Path $espDir $f) -Force -ErrorAction SilentlyContinue
     }
@@ -293,7 +288,6 @@ try {
     Write-ObfConfig (Join-Path $espDir $cfgName) $cfg
     Get-ChildItem $espDir -File | Where-Object { $keepFiles -contains $_.Name -or $diagFiles -contains $_.Name } |
         Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Output
-    # Never echo the raw seed/config; only sanitized metadata.
     $acpiShow = if ($Acpi -ne '') { $Acpi } else { 'default' }
     Write-Output ('config: format=ocf1 mode=' + $Mode + ' seed_present=' + [bool]$Seed + ' fields=' + $(if ($Fields) { $Fields } else { 'default' }) + ' acpi=' + $acpiShow + ' report=' + $(if ($NoReport) { '0' } else { '1' }) + ' nvram_backup_present=' + ($carry.Count -gt 0))
 } finally {
